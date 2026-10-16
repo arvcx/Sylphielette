@@ -1,0 +1,241 @@
+#include "Bot/Automation/AutomationManager.hpp"
+
+#include <algorithm>
+
+#include "Bot/Bot.hpp"
+#include "Bot/BotEvents.hpp"
+#include "Core/Logger.hpp"
+
+namespace sylphie::bot {
+
+namespace {
+constexpr const char* kSubsystem = "bot.automation";
+constexpr size_t kMaxHistory = 40;
+}
+
+AutomationManager::~AutomationManager() { cancelAll(); }
+
+core::Status AutomationManager::enqueue(TaskPtr task, uint32_t maxAttempts) {
+    if (!task) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "cannot queue a null task");
+    }
+    {
+        std::lock_guard lock(mutex_);
+        if (queue_.size() >= 32) {
+            return Error(ErrorCode::PROXY_LIMIT_EXCEEDED, "automation queue is full")
+                .with("depth", std::to_string(queue_.size()));
+        }
+        TaskEntry entry;
+        entry.task = std::move(task);
+        entry.maxAttempts = std::max<uint32_t>(1, maxAttempts);
+        queue_.push_back(std::move(entry));
+    }
+    LUM_DEBUG(kSubsystem, "bot %u queued task '%s'", owner_ != nullptr ? owner_->id() : 0,
+              task->name());
+    return Status::ok();
+}
+
+void AutomationManager::cancelAll() {
+    std::deque<TaskEntry> pending;
+    {
+        std::lock_guard lock(mutex_);
+        pending.swap(queue_);
+    }
+    for (auto& entry : pending) {
+        if (entry.task && entry.state == TaskState::Running) {
+            entry.task->stop(*owner_);
+        }
+        entry.state = TaskState::Cancelled;
+        ++cancelled_;
+    }
+}
+
+core::Status AutomationManager::cancelCurrent() {
+    TaskPtr running;
+    {
+        std::lock_guard lock(mutex_);
+        if (queue_.empty() || queue_.front().state != TaskState::Running) {
+            return Error(ErrorCode::NOT_RUNNING, "no automation task is running");
+        }
+        running = queue_.front().task;
+        queue_.front().state = TaskState::Cancelled;
+    }
+    if (running && owner_ != nullptr) {
+        running->stop(*owner_);
+    }
+    ++cancelled_;
+    return Status::ok();
+}
+
+void AutomationManager::tick(uint64_t now) {
+    if (owner_ == nullptr) {
+        return;
+    }
+
+    TaskPtr running;
+    TaskState state = TaskState::Pending;
+    {
+        std::lock_guard lock(mutex_);
+        if (queue_.empty()) {
+            return;
+        }
+        TaskEntry& entry = queue_.front();
+        if (entry.state == TaskState::Pending) {
+            entry.state = TaskState::Running;
+            entry.startedAtMs = now;
+            ++started_;
+        }
+        if (entry.state != TaskState::Running) {
+            return; // cancelled or waiting
+        }
+        running = entry.task;
+    }
+
+    static_cast<void>(state);
+
+    if (running) {
+        TaskState next = TaskState::Running;
+        try {
+            next = running->update(*owner_, now);
+        } catch (const std::exception& error) {
+            LUM_ERROR(kSubsystem, "task '%s' threw: %s", running->name(), error.what());
+            next = TaskState::Failed;
+        } catch (...) {
+            LUM_ERROR(kSubsystem, "task '%s' threw an unknown exception", running->name());
+            next = TaskState::Failed;
+        }
+
+        std::lock_guard lock(mutex_);
+        TaskEntry& entry = queue_.front();
+        switch (next) {
+        case TaskState::Running:
+            break;
+        case TaskState::Waiting:
+            break;
+        case TaskState::Completed:
+            ++completed_;
+            ++entry.attempts;
+            record(std::string("completed ") + running->name());
+            break;
+        case TaskState::Failed:
+            ++entry.attempts;
+            if (entry.attempts < entry.maxAttempts && running->restartable()) {
+                entry.state = TaskState::Pending;
+                record(std::string("retrying ") + running->name() + " (" +
+                       std::to_string(entry.attempts) + '/' + std::to_string(entry.maxAttempts) + ')');
+                break;
+            }
+            ++failed_;
+            record(std::string("failed ") + running->name());
+            break;
+        case TaskState::Cancelled:
+            ++cancelled_;
+            record(std::string("cancelled ") + running->name());
+            break;
+        case TaskState::Pending:
+            break;
+        }
+
+        if (isTerminal(next) || entry.state == TaskState::Pending) {
+            if (entry.state != TaskState::Pending) {
+                entry.state = next;
+                entry.completedAtMs = now;
+            }
+            if (isTerminal(entry.state)) {
+                if (owner_->eventBus() != nullptr) {
+                    owner_->eventBus()->publish(std::make_shared<core::TaskEvent>(
+                        owner_->id(), running->name(), toString(entry.state)));
+                }
+                queue_.pop_front();
+            }
+        }
+    }
+}
+
+std::string AutomationManager::currentTaskName() const {
+    std::lock_guard lock(mutex_);
+    if (queue_.empty() || !queue_.front().task) {
+        return {};
+    }
+    return queue_.front().task->name();
+}
+
+TaskState AutomationManager::currentTaskState() const {
+    std::lock_guard lock(mutex_);
+    if (queue_.empty()) {
+        return TaskState::Completed;
+    }
+    return queue_.front().state;
+}
+
+AutomationStats AutomationManager::stats() const {
+    AutomationStats out;
+    std::lock_guard lock(mutex_);
+    out.queued = queue_.size();
+    if (!queue_.empty() && queue_.front().state == TaskState::Running) {
+        out.running = 1;
+    }
+    out.started = started_.load();
+    out.completed = completed_.load();
+    out.failed = failed_.load();
+    out.cancelled = cancelled_.load();
+    return out;
+}
+
+size_t AutomationManager::queueSize() const {
+    std::lock_guard lock(mutex_);
+    return queue_.size();
+}
+
+bool AutomationManager::idle() const { return queueSize() == 0; }
+
+std::vector<std::string> AutomationManager::history() const {
+    std::lock_guard lock(mutex_);
+    return history_;
+}
+
+void AutomationManager::record(std::string line) {
+    history_.push_back(line);
+    while (history_.size() > kMaxHistory) {
+        history_.erase(history_.begin());
+    }
+}
+
+core::JsonValue AutomationManager::toJson() const {
+    std::lock_guard lock(mutex_);
+    const AutomationStats snapshot = [&] {
+        AutomationStats stats;
+        stats.queued = queue_.size();
+        stats.started = started_.load();
+        stats.completed = completed_.load();
+        stats.failed = failed_.load();
+        stats.cancelled = cancelled_.load();
+        return stats;
+    }();
+
+    core::JsonArray pending;
+    for (const auto& entry : queue_) {
+        core::JsonValue item = core::JsonValue::object();
+        item.set("name", std::string(entry.task ? entry.task->name() : "?"));
+        item.set("state", std::string(toString(entry.state)));
+        item.set("attempts", static_cast<int64_t>(entry.attempts));
+        pending.push_back(std::move(item));
+    }
+
+    core::JsonArray log;
+    for (const auto& line : history_) {
+        log.push_back(line);
+    }
+
+    core::JsonValue root = core::JsonValue::object();
+    root.set("queued", static_cast<int64_t>(snapshot.queued));
+    root.set("started", static_cast<int64_t>(snapshot.started));
+    root.set("completed", static_cast<int64_t>(snapshot.completed));
+    root.set("failed", static_cast<int64_t>(snapshot.failed));
+    root.set("cancelled", static_cast<int64_t>(snapshot.cancelled));
+    root.set("tasks", core::JsonValue::array(std::move(pending)));
+    root.set("history", core::JsonValue::array(std::move(log)));
+    return root;
+}
+
+} // namespace sylphie::bot

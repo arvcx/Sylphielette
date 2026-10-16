@@ -1,0 +1,288 @@
+#pragma once
+
+// The Growtopia web login handshake, as the real client performs it.
+//
+// Growtopia does not accept a bot that simply POSTs credentials to a game
+// server. The client authenticates through four web endpoints before it ever
+// opens the ENet connection, and the game server only sees the ltoken those
+// four steps produce:
+//
+//   1. server_data.php  -> which server, which port, the login host, and `meta`
+//   2. login/dashboard  -> a KLV-signed form; the reply hides the Growtopia
+//                          entry URL behind a link the bot has to look for
+//   3. growid/login     -> a CSRF token out of the page, then credentials in,
+//                          which yields the ltoken itself
+//   4. (optional) checktoken -> refresh an ltoken that has expired
+//
+// Every field and constant here is transcribed from the GrowNest client, which
+// is MIT licensed (Copyright (c) 2026 GrowNest), cross-checked against the
+// protocol notes in AGENTS.md 5. What is transcribed and what is inferred is
+// called out at each function; nothing is guessed silently.
+//
+// This lives in the game layer rather than the UI, and the parsers are pure
+// functions over a string, so the whole thing is covered by the engine tests
+// without touching the network.
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "Core/Error.hpp"
+#include "Core/Json.hpp"
+
+namespace sylphie::game {
+
+using core::JsonValue;
+using core::Result;
+
+/// Constants the game client sends. They are not secret and they are not
+/// discovered at runtime; the real client hardcodes them and so does ours.
+struct GrowtopiaConstants {
+    /// Growtopia's wire protocol revision.
+    uint32_t protocol = 225;
+    /// The client version string sent in the web requests.
+    std::string gameVersion = "5.59";
+    /// The build hash the dashboard form has to agree with.
+    int32_t fhash = -716928004;
+    /// The valKey query argument the login endpoints expect.
+    std::string valKey = "40db4045f2d8c572efe8c4a060605726";
+    /// The browser-shaped User-Agent the login page is fetched with.
+    std::string browserUserAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)";
+    /// The Ubi services agent the game endpoints are fetched with.
+    std::string servicesUserAgent = "UbiServices_SDK_2022.Release.9_PC64_ansi_static";
+
+    // -- the fields that differ between the two login packets ---------------
+    //
+    // These were inline literals in two different functions, which is how the
+    // redirect ended up sending protocol 211 while the dashboard call sent the
+    // main protocol.
+    // Both packets are the same client's identity, so the numbers live here
+    // together and are overridable as a set (PRD2 F-14, and the inconsistency
+    // §5.2.1 of the PRD asks to be cleaned up).
+    //
+    // The two sets genuinely differ: the redirect is the door handshake and the
+    // dashboard form is the browser-shaped one. Keeping them in one struct is
+    // the point - a mismatch should be a deliberate choice visible in one place,
+    // not two literals that drifted apart.
+
+    /// Dashboard / checktoken form (`buildClientData`).
+    int32_t webFz = 22243512;
+    int32_t webCbits = 1024;
+    int32_t webPlayerAge = 20;
+    int32_t webGdpr = 2;
+    int32_t webZf = 31631978;
+    std::string webPlatformIds = "0,1,1";
+
+    /// Door redirect packet (`buildRedirectPacket`).
+    ///
+    /// protocol is 211 here and 225 above, and that is not a typo: this is what
+    /// GTBot-JS and the real client send, verified in section 5. It is called out
+    /// here so nobody "fixes" it into consistency with the web form.
+    uint32_t redirectProtocol = 211;
+    int32_t redirectFz = 47142936;
+    int32_t redirectCbits = 1536;
+    int32_t redirectPlayerAge = 18;
+    int32_t redirectGdpr = 1;
+    int32_t redirectZf = -821693372;
+    std::string redirectPlatformIds = "0,1,1";
+};
+
+/// The process-wide identity. A non-const handle exists only so startup can
+/// apply config overrides once; nothing else may write to it, because every
+/// caller reads the same object and a change mid-session would make two packets
+/// disagree.
+const GrowtopiaConstants& growtopiaConstants();
+GrowtopiaConstants& mutableIdentity();
+
+/// Overrides the constants from a JSON object, so a protocol change is a config
+/// edit and not a rebuild. Only the keys present are touched; everything else
+/// keeps its verified default. Returns the list of keys that were applied, so a
+/// caller can log what it changed and a typo'd key is visible rather than
+/// silently ignored.
+Result<std::vector<std::string>> applyIdentityOverrides(GrowtopiaConstants& constants,
+                                                        const JsonValue& value);
+
+/// The same overrides as a flat JSON object, for a config file and for a remote
+/// /v1/config response.
+GrowtopiaConstants constantsFromJson(const JsonValue& value);
+
+/// Growtopia's own string hash: rotate-left five over the bytes with a NUL
+/// terminator, seeded with 0x55555555. Returns the value as a signed int32,
+/// which is how it goes on the wire.
+[[nodiscard]] int32_t growtopiaHash(std::string_view text);
+
+/// The `klv` field: an MD5 over five embedded keys interleaved with MD5s of
+/// the request's own values. Reproduces the client exactly; GrowNest's
+/// `compute_klv` is the reference implementation (MIT).
+[[nodiscard]] std::string computeKlv(const std::string& gameVersion, const std::string& protocol,
+                                     const std::string& rid, int32_t hash);
+
+/// A 32 character uppercase hex request id, derived from the wall clock in
+/// nanoseconds. GrowNest uses the same source (MIT).
+[[nodiscard]] std::string generateRid();
+
+/// `n` random uppercase hex characters, from the system CSPRNG.
+[[nodiscard]] std::string randomHex(size_t count);
+
+/// A locally administered unicast MAC. The leading 02 keeps it clear of any
+/// real vendor's OUI, which is what the client does too.
+[[nodiscard]] std::string randomMac();
+
+/// What server_data.php reports. Only the fields the login needs are kept; the
+/// beta servers and the maintenance notice are parsed and discarded rather than
+/// half implemented.
+struct ServerData {
+    std::string server;
+    uint16_t port = 0;
+    /// Host that serves steps 2 and 3, without a scheme.
+    std::string loginUrl;
+    /// Opaque string echoed back in every login packet.
+    std::string meta;
+    /// Present when the server reports an outage.
+    std::string maintenance;
+
+    [[nodiscard]] bool usable() const noexcept { return !server.empty() && port != 0; }
+};
+
+/// Parses the pipe-delimited server_data body. The format is `key|value` per
+/// line until `RTENDMARKERBS1001`; unknown keys are ignored so a server that
+/// adds one does not break the parse. GrowNest's `ServerData::parse_from_response`
+/// is the reference (MIT).
+[[nodiscard]] core::Result<ServerData> parseServerData(const std::string& body);
+
+/// Pulls the CSRF token out of the login page HTML. GrowNest uses a CSS
+/// selector on `input[name='_token']`; this is the same thing without a HTML
+/// parser dependency, and it fails rather than guessing when the input is
+/// absent.
+[[nodiscard]] core::Result<std::string> extractCsrfToken(const std::string& html);
+
+/// Reads the error the login page shows when a credential is refused. GrowNest
+/// maps the two known messages to distinct outcomes; this returns the raw text
+/// and lets the caller classify it.
+[[nodiscard]] std::string extractLoginError(const std::string& html);
+
+/// The ltoken carried by a validate reply's redirect.
+///
+/// Growtopia's login/validate answers 302 to
+/// `/player/growid/login?token=<percent-encoded>` on success and to an HTML error
+/// page on refusal. Reading the token out of the `Location` header is therefore the
+/// only way to tell the two apart: the success body is a meta-refresh page, so a
+/// check on the body sees neither.
+///
+/// Returns empty when there is no token, which is what a refusal looks like.
+std::string tokenFromRedirectHeader(std::string_view location);
+
+/// As above, from a whole response: the `Location` header, or the URL inside the
+/// meta-refresh `content` of a body that is only a redirect target.
+std::string tokenFromRedirect(std::string_view locationHeader, std::string_view body);
+
+/// The three links the dashboard hides behind its option buttons. Only the
+/// Growtopia one matters to a bot, but the others are read so a missing one is
+/// distinguishable from a parse failure.
+struct DashboardLinks {
+    std::string apple;
+    std::string google;
+    std::string growtopia;
+
+    [[nodiscard]] bool usable() const noexcept { return !growtopia.empty(); }
+};
+
+/// Finds the three option links in the dashboard HTML. GrowNest keys off the
+/// `onclick` attribute containing `optionChose('<name>')`; the same rule is
+/// applied here without a HTML parser.
+[[nodiscard]] core::Result<DashboardLinks> parseDashboard(const std::string& html);
+
+/// Builds the pipe-encoded form body the dashboard expects (`key|value` per
+/// line, each terminated with a newline). Exposed so the exact bytes can be
+/// asserted in a test rather than inferred.
+[[nodiscard]] std::string buildPipeBody(const std::vector<std::pair<std::string, std::string>>& fields);
+
+/// Builds the dashboard payload with the same session identity used by the
+/// later checktoken and ENet redirect steps. The dashboard rejects a request
+/// when its rid/mac/wk/hash do not describe the same client session.
+[[nodiscard]] std::string buildDashboardBody(std::string_view rid, int32_t hash,
+                                             std::string_view meta,
+                                             std::string_view country,
+                                             std::string_view mac,
+                                             std::string_view wk);
+
+/// Why a login attempt failed, kept distinct because the caller's response
+/// differs: an exhausted account must stop, a typo should be retried.
+enum class LoginFailure : uint8_t {
+    None = 0,
+    /// The account's daily attempts are used up. Retrying will not help.
+    Exhausted,
+    /// The username or password is wrong.
+    WrongCredentials,
+    /// The server is asking us to slow down: a soft block. Not fatal, but it
+    /// must be answered by waiting `kRateLimitBackoffSeconds`, and by giving up
+    /// on the account entirely once several have accumulated.
+    RateLimited,
+    /// Anything else the server said, or something unparseable.
+    Other,
+};
+
+[[nodiscard]] constexpr bool isFatalLoginFailure(LoginFailure failure) noexcept {
+    return failure == LoginFailure::Exhausted || failure == LoginFailure::WrongCredentials;
+}
+
+/// Classifies the login page's error text, matched case-insensitively.
+///
+/// The three refusals need three different responses from the caller, which is
+/// why this is an enum rather than a bool. `Exhausted` and `WrongCredentials`
+/// are fatal for the session; `RateLimited` is not a failure at all but a demand
+/// to stop logging in for a while, and treating it as a generic error is what
+/// turns a soft block into the 24 hour hard lock the server applies to accounts
+/// that keep trying (F-02b, PRD2 5.2).
+[[nodiscard]] LoginFailure classifyLoginError(const std::string& message);
+
+/// A refusal the game server sends as an `action|log` / `action|logon_fail`
+/// text during the ENet login (after the web steps succeeded). Mori reads the
+/// same strings and waits a fixed, per-category time before retrying; matching
+/// them is what keeps a soft block from turning into a hard lock, because the
+/// server counts retries and does not forget one that arrives too soon.
+struct LoginCooldown {
+    /// A short machine token for the kind of hold, for the UI to colour and
+    /// label. One of: "", "rate_limited", "two_factor", "maintenance",
+    /// "server_overload", "too_many_logins", "banned", "wrong_credentials",
+    /// "update_required", "proxy", "network".
+    std::string kind;
+    /// Seconds to wait before the next attempt. 0 means no special cooldown.
+    uint32_t seconds = 0;
+    /// The account must not be retried at all (wrong password, update required).
+    bool stop = false;
+    /// Short human reason, for the log and the UI.
+    std::string reason;
+};
+
+/// Classifies a game-server message. The categories and their waits mirror Mori
+/// (bot/core.rs::logon_fail): 2FA/Advanced Account Protection is 120 s, a server
+/// overload 30 s, "too many people logging in" 5 s, maintenance 600 s, and a
+/// required update stops the bot.
+[[nodiscard]] LoginCooldown classifyGameServerRefusal(const std::string& message);
+
+/// How long the caller must wait after a soft block before trying again, in
+/// seconds. Zero for every other outcome.
+///
+/// 60 s is not conservative padding, it is the value GTBot-JS arrived at by
+/// getting itself soft-blocked with a shorter one (src/lib/bot_auth.js
+/// `RATE_LIMIT_BACKOFF`, and its AGENTS.md warns against lowering it). Lowering
+/// this trades a slower recovery for a hard-locked account.
+constexpr uint32_t kRateLimitBackoffSeconds = 60;
+
+/// Everything the four web steps produce, ready for the ENet login packet.
+struct GameCredentials {
+    /// The ltoken, which is what goes on the wire.
+    std::string ltoken;
+    /// server_data's meta field.
+    std::string meta;
+    /// The resolved game server.
+    std::string server;
+    uint16_t port = 0;
+
+    [[nodiscard]] bool valid() const noexcept { return !ltoken.empty() && !server.empty() && port != 0; }
+};
+
+} // namespace sylphie::game

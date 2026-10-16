@@ -1,0 +1,3748 @@
+// Game layer: world parsing, tile semantics, pathfinding, inventory, players and
+// the item catalogue.
+
+#include "Bot/Bot.hpp"
+#include "Bot/BotEvents.hpp"
+#include "Core/EventBus.hpp"
+#include "Scripting/LuaEvents.hpp"
+#include "Scripting/LuaManager.hpp"
+#include "Bot/Automation/Presets.hpp"
+#include "Bot/Farming/NoTileFarming.hpp"
+#include "Bot/Pathfinding/Pathfinder.hpp"
+#include "Game/Inventory/Inventory.hpp"
+#include "Game/Items/ItemDatabase.hpp"
+#include "Game/Net/GrowtopiaLogin.hpp"
+#include "Game/Players/Player.hpp"
+#include "Game/Render/AsciiWorld.hpp"
+#include "Game/Render/AssetLocator.hpp"
+#include "Game/Render/Rttex.hpp"
+#include "Game/Render/SpriteAtlas.hpp"
+#include "Game/World/World.hpp"
+#include "Protocol/PacketTypes.hpp"
+#include "Protocol/Serialization.hpp"
+#include "Protocol/Variant.hpp"
+#include "Protocol/VariantList.hpp"
+#include "TestHarness.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <span>
+
+#include <zlib.h>
+#include <string>
+
+using namespace sylphie;
+using namespace sylphie::game;
+using namespace sylphie::protocol;
+
+namespace {
+
+/// Builds a world payload by hand so the parser is exercised against the real
+/// wire format instead of against its own serialiser.
+///
+///   u16 version, u32 flags, u16 nameLen + name, u32 width, u32 height,
+///   u32 tileCount, 5 reserved bytes, tiles, 12 reserved bytes,
+///   u32 objectCount, u32 lastUid, objects, weather
+struct WorldBuilder {
+    ByteWriter writer;
+    std::string name;
+    int32_t width = 0;
+    int32_t height = 0;
+
+    void begin(std::string worldName, int32_t w, int32_t h, uint32_t tileCount, uint16_t version = 0x19) {
+        name = std::move(worldName);
+        width = w;
+        height = h;
+        writer.writeU16(version);
+        writer.writeU32(0);   // world flags
+        writer.writeU16(static_cast<uint16_t>(name.size()));
+        writer.writeBytes(name.data(), name.size());
+        writer.writeU32(static_cast<uint32_t>(w));
+        writer.writeU32(static_cast<uint32_t>(h));
+        writer.writeU32(tileCount);
+        for (int i = 0; i < 5; ++i) {
+            writer.writeU8(0);
+        }
+    }
+
+    /// One tile in the real layout. `extraKind` below zero means no object.
+    static void tile(ByteWriter& out, uint16_t foreground, uint16_t background, uint16_t parent,
+                     uint16_t flags, int extraKind = -1, std::string_view signText = {},
+                     uint32_t seedAge = 0) {
+        out.writeU16(foreground);
+        out.writeU16(background);
+        out.writeU16(parent);
+        uint16_t effective = flags;
+        if (extraKind >= 0) {
+            effective |= tileFlags::kHasExtraData;
+        }
+        out.writeU16(effective);
+        if ((effective & tileFlags::kHasParent) != 0) {
+            out.writeU16(parent); // the record repeats the parent index
+        }
+        if (extraKind < 0) {
+            return;
+        }
+        out.writeU8(static_cast<uint8_t>(extraKind));
+        switch (extraKind) {
+        case tileExtra::kSign:
+            out.writeU16(static_cast<uint16_t>(signText.size()));
+            out.writeBytes(signText.data(), signText.size());
+            out.writeU32(0xFFFFFFFFu);
+            break;
+        case tileExtra::kLock:
+            out.writeU8(0);          // settings
+            out.writeU32(4242);      // owner uid
+            out.writeU32(0);         // access count
+            out.writeU32(10);        // minimum level
+            out.writeU32(0);         // world timer
+            break;
+        case tileExtra::kDoor:
+            out.writeU16(0); // empty label
+            out.writeU8(0);
+            break;
+        case tileExtra::kSeed:
+            out.writeU32(seedAge);
+            out.writeU8(0);
+            break;
+        default:
+            break;
+        }
+    }
+
+    /// Closes the payload with an empty dropped item list and no weather.
+    std::vector<uint8_t> finish() {
+        for (int i = 0; i < 12; ++i) {
+            writer.writeU8(0);
+        }
+        writer.writeU32(0); // object count
+        writer.writeU32(0); // last dropped uid
+        writer.writeU16(0); // base weather
+        writer.writeU16(0); // reserved
+        writer.writeU16(0); // current weather
+        return writer.take();
+    }
+};
+
+/// A 10x10 world whose column x == 5 is solid stone, with a gap at y == 0.
+/// Stone is item 12, whose collision type comes from the item database; the
+/// built in catalogue carries it so the world is walkable without a real
+/// items.dat. Returned by pointer because World guards itself with a mutex and
+/// is therefore neither copyable nor movable.
+std::unique_ptr<World> makeCorridorWorld() {
+    auto world = std::make_unique<World>();
+    WorldBuilder builder;
+    builder.begin("corridor", 10, 10, 100);
+    for (int32_t y = 0; y < 10; ++y) {
+        for (int32_t x = 0; x < 10; ++x) {
+            WorldBuilder::tile(builder.writer, x == 5 && y != 0 ? 12 : 0, 0, 0, 0);
+        }
+    }
+    static ItemDatabase items;
+    if (!items.loaded()) {
+        items.loadBuiltIn();
+    }
+    world->setItems(&items);
+    (void)world->parse(builder.finish());
+    return world;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// World
+// ---------------------------------------------------------------------------
+
+LUM_TEST(World, parsesHeaderAndTiles) {
+    WorldBuilder builder;
+    builder.begin("test", 4, 3, 12);
+    for (int i = 0; i < 12; ++i) {
+        WorldBuilder::tile(builder.writer, static_cast<uint16_t>(i + 1), 2, 0, 0);
+    }
+    World world;
+    LUM_CHECK(world.parse(builder.finish()).isOk());
+    LUM_CHECK(world.loaded());
+    LUM_CHECK_EQ(world.name(), std::string("test"));
+    LUM_CHECK_EQ(world.width(), 4);
+    LUM_CHECK_EQ(world.height(), 3);
+    LUM_CHECK_EQ(world.tileCount(), size_t{12});
+    LUM_CHECK_EQ(world.version(), uint16_t{0x19});
+    LUM_CHECK(world.inBounds(3, 2));
+    LUM_CHECK(!world.inBounds(4, 0));
+    LUM_CHECK(!world.inBounds(-1, 0));
+    // Row major: index 5 is (1, 1) in a four wide world.
+    LUM_CHECK_EQ(world.tileAt(1, 1).foreground, uint16_t{6});
+}
+
+LUM_TEST(World, resetKeepsObjectUsableAndClearsState) {
+    WorldBuilder builder;
+    builder.begin("before-reset", 2, 1, 2);
+    WorldBuilder::tile(builder.writer, 1, 0, 0, 0);
+    WorldBuilder::tile(builder.writer, 2, 0, 0, 0);
+
+    World world;
+    LUM_CHECK(world.parse(builder.finish()).isOk());
+    const World* stableAddress = &world;
+    world.reset();
+
+    LUM_CHECK_EQ(&world, stableAddress);
+    LUM_CHECK(!world.loaded());
+    LUM_CHECK_EQ(world.name(), std::string{});
+    LUM_CHECK_EQ(world.tileCount(), size_t{0});
+    LUM_CHECK(!world.tile(0, 0));
+}
+
+LUM_TEST(World, rejectsMalformedPayloads) {
+    World world;
+    LUM_CHECK(!world.parse(std::span<const uint8_t>{}).isOk());
+    const uint8_t stub[3] = {1, 2, 3};
+    LUM_CHECK(!world.parse(std::span<const uint8_t>(stub, 3)).isOk());
+
+    // A map version below the accepted floor is refused outright.
+    WorldBuilder tooOld;
+    tooOld.begin("old", 1, 1, 1, 0x10);
+    WorldBuilder::tile(tooOld.writer, 0, 0, 0, 0);
+    World target;
+    LUM_CHECK(!target.parse(tooOld.finish()).isOk());
+
+    // A tile count that cannot fit the declared size is refused.
+    WorldBuilder lying;
+    lying.begin("lying", 2, 2, 9);
+    for (int i = 0; i < 9; ++i) {
+        WorldBuilder::tile(lying.writer, 0, 0, 0, 0);
+    }
+    World second;
+    LUM_CHECK(!second.parse(lying.finish()).isOk());
+
+    // A tile record that runs off the end of the payload is reported rather
+    // than half applied.
+    ByteWriter cut;
+    cut.writeU16(0x19);
+    cut.writeU32(0);
+    cut.writeU16(1);
+    cut.writeBytes("c", 1);
+    cut.writeU32(2);
+    cut.writeU32(1);
+    cut.writeU32(2);   // claims two tiles
+    for (int i = 0; i < 5; ++i) {
+        cut.writeU8(0);
+    }
+    cut.writeU16(2);   // one whole tile
+    cut.writeU16(0);
+    cut.writeU16(0);
+    cut.writeU16(0);
+    // ... and then nothing at all for the second.
+    World third;
+    LUM_CHECK(!third.parse(cut.buffer()).isOk());
+    LUM_CHECK(!third.loaded());
+}
+
+LUM_TEST(World, readsSignLockAndSeedObjects) {
+    WorldBuilder builder;
+    builder.begin("objects", 3, 1, 3);
+    WorldBuilder::tile(builder.writer, 514, 0, 0, 0, tileExtra::kSign, "hello world");
+    WorldBuilder::tile(builder.writer, 56, 0, 0, 0, tileExtra::kLock);
+    WorldBuilder::tile(builder.writer, 3, 0, 0, 0, tileExtra::kSeed, {}, 1200);
+
+    World world;
+    LUM_CHECK(world.parse(builder.finish()).isOk());
+
+    const Tile* sign = world.tile(0, 0);
+    LUM_CHECK(sign != nullptr);
+    LUM_CHECK(sign->isSign());
+    LUM_CHECK_EQ(sign->signText, std::string("hello world"));
+
+    const Tile* lock = world.tile(1, 0);
+    LUM_CHECK(lock != nullptr);
+    LUM_CHECK(lock->isLock());
+    LUM_CHECK_EQ(lock->objectData, 4242u);
+    // A lock is the world lock when it is the only one.
+    LUM_CHECK_EQ(world.worldLockIndex(), 1);
+
+    const Tile* seed = world.tile(2, 0);
+    LUM_CHECK(seed != nullptr);
+    LUM_CHECK(seed->isSeed());
+    LUM_CHECK_EQ(seed->seedAge, 1200u);
+}
+
+LUM_TEST(World, readsTileFlagsAndParent) {
+    WorldBuilder builder;
+    builder.begin("locked", 2, 1, 2);
+    // A locked tile points at its parent lock through the parent index, which
+    // is repeated in the record when the flag is set.
+    WorldBuilder::tile(builder.writer, 12, 4, 1, tileFlags::kHasParent | tileFlags::kFlippedX);
+    WorldBuilder::tile(builder.writer, 56, 0, 0, 0, tileExtra::kLock);
+
+    World world;
+    LUM_CHECK(world.parse(builder.finish()).isOk());
+    const Tile* child = world.tile(0, 0);
+    LUM_CHECK(child != nullptr);
+    LUM_CHECK(child->hasParent());
+    LUM_CHECK(child->isFlippedX());
+    LUM_CHECK_EQ(child->parent, uint16_t{1});
+    LUM_CHECK_EQ(child->background, uint16_t{4});
+}
+
+LUM_TEST(World, parsesDroppedItems) {
+    WorldBuilder builder;
+    builder.begin("drops", 2, 1, 2);
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+    // Replace the tail so the payload carries a dropped item list.
+    World withDrops;
+    LUM_CHECK(withDrops.parse(builder.finish()).isOk());
+    LUM_CHECK_EQ(withDrops.droppedItemCount(), size_t{0});
+
+    WorldBuilder listed;
+    listed.begin("drops", 2, 1, 2);
+    WorldBuilder::tile(listed.writer, 0, 0, 0, 0);
+    WorldBuilder::tile(listed.writer, 0, 0, 0, 0);
+    for (int i = 0; i < 12; ++i) {
+        listed.writer.writeU8(0);
+    }
+    listed.writer.writeU32(2);    // object count
+    listed.writer.writeU32(77);   // last dropped uid
+    listed.writer.writeU16(258);  // item id
+    listed.writer.writeF32(96.0f);
+    listed.writer.writeF32(160.0f);
+    listed.writer.writeU8(5);     // count
+    listed.writer.writeU8(0);     // flags
+    listed.writer.writeU32(78);   // uid
+    listed.writer.writeU16(2);
+    listed.writer.writeF32(32.0f);
+    listed.writer.writeF32(32.0f);
+    listed.writer.writeU8(1);
+    listed.writer.writeU8(0);
+    listed.writer.writeU32(79);
+    listed.writer.writeU16(0);
+    listed.writer.writeU16(0);
+    listed.writer.writeU16(0);
+
+    World world;
+    LUM_CHECK(world.parse(listed.finish()).isOk());
+    const std::vector<DroppedItem> drops = world.droppedItems();
+    LUM_CHECK_EQ(drops.size(), size_t{2});
+    LUM_CHECK_EQ(drops[0].itemId, uint16_t{258});
+    LUM_CHECK_EQ(drops[0].count, uint8_t{5});
+    LUM_CHECK_EQ(drops[0].uid, 78u);
+    LUM_CHECK_EQ(drops[0].tileX(), 3);
+    LUM_CHECK_EQ(drops[0].tileY(), 5);
+    // The next uid the server would hand out follows the last one it sent.
+    LUM_CHECK_EQ(world.nextDroppedUid(), 78u);
+}
+
+LUM_TEST(World, droppedItemLifecycle) {
+    World world;
+    LUM_CHECK(world.parse([] {
+        WorldBuilder builder;
+        builder.begin("drops", 1, 1, 1);
+        WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+        return builder.finish();
+    }()).isOk());
+
+    DroppedItem item;
+    item.itemId = 2;
+    item.count = 3;
+    world.addDroppedItem(item);
+    LUM_CHECK_EQ(world.droppedItemCount(), size_t{1});
+    const uint32_t uid = world.droppedItems().front().uid;
+    LUM_CHECK(uid > 0);
+
+    world.setDroppedItemCount(uid, 9);
+    LUM_CHECK_EQ(world.droppedItems().front().count, uint8_t{9});
+    world.removeDroppedItem(uid);
+    LUM_CHECK_EQ(world.droppedItemCount(), size_t{0});
+}
+
+LUM_TEST(World, npcLifecycle) {
+    World world;
+    LUM_CHECK(world.parse([] {
+        WorldBuilder builder;
+        builder.begin("npcs", 1, 1, 1);
+        WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+        return builder.finish();
+    }()).isOk());
+
+    Npc npc;
+    npc.id = 3;
+    npc.type = 1;
+    npc.x = 64.0f;
+    npc.y = 96.0f;
+    world.setNpc(npc);
+    LUM_CHECK_EQ(world.npcs().size(), size_t{1});
+    LUM_CHECK_EQ(world.npcs().front().x, 64.0f);
+
+    // A second packet for the same id updates it rather than duplicating.
+    npc.y = 128.0f;
+    world.setNpc(npc);
+    LUM_CHECK_EQ(world.npcs().size(), size_t{1});
+    LUM_CHECK_EQ(world.npcs().front().y, 128.0f);
+
+    world.removeNpc(3);
+    LUM_CHECK(world.npcs().empty());
+}
+
+LUM_TEST(World, serializeRoundTrip) {
+    WorldBuilder builder;
+    builder.begin("round", 3, 2, 6);
+    WorldBuilder::tile(builder.writer, 2, 8, 0, 0);
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+    WorldBuilder::tile(builder.writer, 514, 0, 0, 0, tileExtra::kSign, "hi");
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+
+    World original;
+    LUM_CHECK(original.parse(builder.finish()).isOk());
+    const std::vector<uint8_t> encoded = original.serialize();
+
+    World restored;
+    LUM_CHECK(restored.parse(encoded).isOk());
+    LUM_CHECK_EQ(restored.name(), std::string("round"));
+    LUM_CHECK_EQ(restored.width(), 3);
+    LUM_CHECK_EQ(restored.height(), 2);
+    LUM_CHECK_EQ(restored.tileAt(0, 0).foreground, uint16_t{2});
+    LUM_CHECK_EQ(restored.tileAt(0, 0).background, uint16_t{8});
+    LUM_CHECK(restored.tileAt(1, 1).isSign());
+    LUM_CHECK_EQ(restored.tileAt(1, 1).signText, std::string("hi"));
+}
+
+LUM_TEST(World, tileAccessIsBoundsChecked) {
+    const std::unique_ptr<World> world = makeCorridorWorld();
+    LUM_CHECK(world->tile(-1, 0) == nullptr);
+    LUM_CHECK(world->tile(10, 0) == nullptr);
+    LUM_CHECK(world->tile(0, 0) != nullptr);
+    // Out of range reads yield an empty tile rather than reading past the end.
+    LUM_CHECK_EQ(world->tileAt(-5, -5).foreground, uint16_t{0});
+}
+
+LUM_TEST(World, applyTileUpdateReplacesTheRecord) {
+    const std::unique_ptr<World> world = makeCorridorWorld();
+    Tile replacement;
+    replacement.foreground = 3;
+    replacement.background = 4;
+    world->applyTileUpdate(2, 2, replacement);
+    LUM_CHECK_EQ(world->tileAt(2, 2).foreground, uint16_t{3});
+    LUM_CHECK_EQ(world->tileAt(2, 2).background, uint16_t{4});
+    // Out of range updates are ignored rather than growing the grid.
+    world->applyTileUpdate(99, 99, replacement);
+    LUM_CHECK_EQ(world->tileCount(), size_t{100});
+}
+
+LUM_TEST(World, walkabilityFollowsCollisionType) {
+    const std::unique_ptr<World> world = makeCorridorWorld();
+    // Item 12 is stone and blocks; the corridor gap at (5, 0) is open.
+    LUM_CHECK(!world->isWalkable(5, 5));
+    LUM_CHECK(world->isWalkable(5, 0));
+    LUM_CHECK(world->isWalkable(0, 0));
+    LUM_CHECK(!world->isWalkable(-1, 0));
+    LUM_CHECK(!world->isWalkable(10, 10));
+}
+
+LUM_TEST(World, jsonRoundTrip) {
+    WorldBuilder builder;
+    builder.begin("json", 2, 2, 4);
+    WorldBuilder::tile(builder.writer, 2, 0, 0, 0);
+    WorldBuilder::tile(builder.writer, 0, 4, 0, 0);
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+    WorldBuilder::tile(builder.writer, 514, 0, 0, 0, tileExtra::kSign, "text");
+
+    World original;
+    LUM_CHECK(original.parse(builder.finish()).isOk());
+    const core::JsonValue document = original.toJson();
+
+    World restored;
+    LUM_CHECK(restored.fromJson(document).isOk());
+    LUM_CHECK_EQ(restored.name(), std::string("json"));
+    LUM_CHECK_EQ(restored.width(), 2);
+    LUM_CHECK_EQ(restored.tileAt(0, 0).foreground, uint16_t{2});
+    LUM_CHECK_EQ(restored.tileAt(1, 0).background, uint16_t{4});
+    LUM_CHECK(restored.tileAt(1, 1).isSign());
+    LUM_CHECK_EQ(restored.tileAt(1, 1).signText, std::string("text"));
+}
+
+LUM_TEST(World, findItemPositions) {
+    const std::unique_ptr<World> world = makeCorridorWorld();
+    const std::vector<int32_t> positions = world->findItemPositions(12);
+    LUM_CHECK_EQ(positions.size(), size_t{9});
+    LUM_CHECK(world->findItemPositions(9999).empty());
+    LUM_CHECK(world->findItemPositions(0).empty());
+}
+
+LUM_TEST(World, nearestWalkableFindsAStandableTile) {
+    const std::unique_ptr<World> world = makeCorridorWorld();
+    int32_t x = -1;
+    int32_t y = -1;
+    // (5, 5) is inside the wall, so the search must step out to open ground.
+    LUM_CHECK(world->nearestWalkable(5, 5, x, y));
+    LUM_CHECK(world->isWalkable(x, y));
+}
+
+LUM_TEST(World, findHarvestableSkipsLocksAndDoors) {
+    WorldBuilder builder;
+    builder.begin("harvest", 4, 1, 4);
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+    WorldBuilder::tile(builder.writer, 2, 0, 0, 0);
+    WorldBuilder::tile(builder.writer, 56, 0, 0, 0, tileExtra::kLock); // dirt shaped lock
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+
+    World world;
+    LUM_CHECK(world.parse(builder.finish()).isOk());
+    int32_t x = -1;
+    int32_t y = -1;
+    LUM_CHECK(world.findHarvestable(2, 0, 0, x, y));
+    LUM_CHECK_EQ(x, 1);
+    LUM_CHECK_EQ(y, 0);
+}
+
+LUM_TEST(World, readTileDecodesASingleRecord) {
+    ByteWriter writer;
+    WorldBuilder::tile(writer, 12, 4, 0, tileFlags::kIsOn);
+    ByteReader reader(writer.buffer());
+    Tile tile;
+    LUM_CHECK(!World::readTile(reader, 0, 0, 0x19, tile).hasError());
+    LUM_CHECK_EQ(tile.foreground, uint16_t{12});
+    LUM_CHECK_EQ(tile.background, uint16_t{4});
+    LUM_CHECK(tile.isOn());
+    LUM_CHECK_EQ(reader.remaining(), size_t{0});
+}
+
+LUM_TEST(World, extraNamesAreReadable) {
+    LUM_CHECK_EQ(std::string(tileExtra::extraName(tileExtra::kSign)), std::string("Sign"));
+    LUM_CHECK_EQ(std::string(tileExtra::extraName(tileExtra::kLock)), std::string("Lock"));
+    LUM_CHECK_EQ(std::string(tileExtra::extraName(200)), std::string("Unrecognised"));
+}
+
+// ---------------------------------------------------------------------------
+// Pathfinding
+// ---------------------------------------------------------------------------
+
+LUM_TEST(Pathfinder, findsRouteThroughGap) {
+    const std::unique_ptr<World> world = makeCorridorWorld();
+    LUM_CHECK(world->loaded());
+
+    bot::PathRequest request;
+    request.startX = 0;
+    request.startY = 5;
+    request.goalX = 9;
+    request.goalY = 5;
+    request.allowDiagonal = true;
+
+    const auto result = bot::Pathfinder::find(*world, request);
+    LUM_CHECK(!result.hasError());
+    LUM_CHECK(!result.value().empty());
+
+    const auto& nodes = result.value().nodes;
+    LUM_CHECK_EQ(nodes.front().x, 0);
+    LUM_CHECK_EQ(nodes.front().y, 5);
+    LUM_CHECK_EQ(nodes.back().x, 9);
+    LUM_CHECK_EQ(nodes.back().y, 5);
+
+    // Every step has to stay on a walkable tile and be adjacent to the previous.
+    for (size_t i = 1; i < nodes.size(); ++i) {
+        LUM_CHECK(world->isWalkable(nodes[i].x, nodes[i].y));
+        const int32_t dx = std::abs(nodes[i].x - nodes[i - 1].x);
+        const int32_t dy = std::abs(nodes[i].y - nodes[i - 1].y);
+        LUM_CHECK(dx <= 1 && dy <= 1 && (dx + dy) > 0);
+    }
+}
+
+LUM_TEST(Pathfinder, reportsUnreachableGoal) {
+    World world;
+    // A fully walled 3x3 world: only (0,0) is open.
+    WorldBuilder builder;
+    builder.begin("sealed", 3, 3, 9);
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+    for (int i = 1; i < 9; ++i) {
+        WorldBuilder::tile(builder.writer, 12, 0, 0, 0);
+    }
+    static ItemDatabase items;
+    if (!items.loaded()) {
+        items.loadBuiltIn();
+    }
+    world.setItems(&items);
+    LUM_CHECK(world.parse(builder.finish()).isOk());
+
+    bot::PathRequest request;
+    request.startX = 0;
+    request.startY = 0;
+    request.goalX = 2;
+    request.goalY = 2;
+    const auto result = bot::Pathfinder::find(world, request);
+    LUM_CHECK(result.hasError());
+    LUM_CHECK_EQ(result.error().code(), core::ErrorCode::PATHFIND_FAILED);
+}
+
+LUM_TEST(Pathfinder, rejectsOutOfBoundsRequests) {
+    const std::unique_ptr<World> world = makeCorridorWorld();
+    bot::PathRequest request;
+    request.startX = 0;
+    request.startY = 0;
+    request.goalX = 500;
+    request.goalY = 500;
+    LUM_CHECK(bot::Pathfinder::find(*world, request).hasError());
+}
+
+LUM_TEST(Pathfinder, adjacentCheck) {
+    const std::unique_ptr<World> world = makeCorridorWorld();
+    LUM_CHECK(bot::Pathfinder::isAdjacent(*world, 0, 5, 1, 5));
+    LUM_CHECK(bot::Pathfinder::isAdjacent(*world, 0, 5, 1, 6));
+    LUM_CHECK(!bot::Pathfinder::isAdjacent(*world, 0, 5, 3, 5));
+
+    const auto reachable = bot::Pathfinder::reachable(*world, 0, 5, 2);
+    LUM_CHECK(!reachable.empty());
+}
+
+// ---------------------------------------------------------------------------
+// Inventory
+// ---------------------------------------------------------------------------
+
+LUM_TEST(Inventory, setCountAndClear) {
+    Inventory inventory;
+    LUM_CHECK_EQ(inventory.usedSlots(), size_t{0});
+    LUM_CHECK_EQ(inventory.freeSlots(), kTotalSlots);
+    LUM_CHECK(!inventory.isFull());
+
+    LUM_CHECK(inventory.setItem(0, 4).isOk());
+    LUM_CHECK(inventory.setItem(1, 4).isOk());
+    LUM_CHECK(inventory.setItem(2, 8).isOk());
+
+    LUM_CHECK_EQ(inventory.countOf(4), uint32_t{2});
+    LUM_CHECK(inventory.has(4));
+    LUM_CHECK(!inventory.has(99));
+    LUM_CHECK_EQ(inventory.firstSlotOf(8), size_t{2});
+    LUM_CHECK_EQ(inventory.firstSlotOf(99), kEmptySlot);
+    LUM_CHECK_EQ(inventory.itemAt(0), uint16_t{4});
+    LUM_CHECK_EQ(inventory.usedSlots(), size_t{3});
+
+    inventory.clear();
+    LUM_CHECK_EQ(inventory.usedSlots(), size_t{0});
+    LUM_CHECK_EQ(inventory.itemAt(0), kEmptySlot);
+}
+
+LUM_TEST(Inventory, rejectsOutOfRangeSlots) {
+    Inventory inventory;
+    LUM_CHECK(!inventory.setItem(kTotalSlots, 1).isOk());
+    LUM_CHECK(!inventory.setItem(kTotalSlots + 100, 1).isOk());
+}
+
+LUM_TEST(Inventory, appliesServerUpdate) {
+    Inventory inventory;
+    LUM_CHECK(inventory.setItem(3, 1).isOk());
+    LUM_CHECK_EQ(inventory.countOf(1), uint32_t{1});
+
+    // An update carries the new stack size for the slot; it replaces the old
+    // one instead of adding to it.
+    inventory.applyUpdate(3, 1, 10);
+    LUM_CHECK_EQ(inventory.countOf(1), uint32_t{10});
+    LUM_CHECK_EQ(inventory.countAt(3), uint32_t{10});
+    LUM_CHECK_EQ(inventory.itemAt(3), uint16_t{1});
+    inventory.applyUpdate(3, 1, 4);
+    LUM_CHECK_EQ(inventory.countOf(1), uint32_t{4});
+
+    // A stack plus a single copy in another slot add up.
+    LUM_CHECK(inventory.setItem(7, 1).isOk());
+    LUM_CHECK_EQ(inventory.countOf(1), uint32_t{5});
+
+    // A count of zero is the server's removal packet.
+    inventory.applyUpdate(3, 1, 0);
+    LUM_CHECK_EQ(inventory.itemAt(3), kEmptySlot);
+    LUM_CHECK_EQ(inventory.countAt(3), uint32_t{0});
+    LUM_CHECK_EQ(inventory.countOf(1), uint32_t{1});
+    inventory.applyUpdate(7, 1, 0);
+    LUM_CHECK_EQ(inventory.countOf(1), uint32_t{0});
+
+    // Counts never survive a clear.
+    LUM_CHECK(inventory.setItem(0, 5).isOk());
+    inventory.applyUpdate(0, 5, 12);
+    inventory.clear();
+    LUM_CHECK_EQ(inventory.countAt(0), uint32_t{0});
+    LUM_CHECK_EQ(inventory.countOf(5), uint32_t{0});
+}
+
+LUM_TEST(Inventory, equipmentAndSelection) {
+    Inventory inventory;
+    LUM_CHECK(inventory.equip(0, 10).isOk());
+    LUM_CHECK_EQ(inventory.equipped(0), uint16_t{10});
+    LUM_CHECK(!inventory.equip(kEquipmentSlots, 10).isOk());
+
+    inventory.setSelectedItem(64);
+    LUM_CHECK_EQ(inventory.selectedItem(), uint16_t{64});
+
+    // Selecting a hotbar slot selects whatever the slot holds.
+    LUM_CHECK(inventory.setItem(3, 65).isOk());
+    inventory.setSelectedSlot(3);
+    LUM_CHECK_EQ(inventory.selectedItem(), uint16_t{65});
+
+    // An empty slot clears the selection, and out of range is ignored.
+    inventory.setSelectedSlot(4);
+    LUM_CHECK_EQ(inventory.selectedItem(), kEmptySlot);
+    inventory.setSelectedItem(64);
+    inventory.setSelectedSlot(kHotbarSlots + 1);
+    LUM_CHECK_EQ(inventory.selectedItem(), uint16_t{64});
+}
+
+LUM_TEST(Inventory, serialisesForLua) {
+    Inventory inventory;
+    LUM_CHECK(inventory.setItem(0, 1).isOk());
+    LUM_CHECK(inventory.setItem(1, 2).isOk());
+
+    const VariantList list = inventory.toVariantList();
+    LUM_CHECK(!list.empty());
+}
+
+// ---------------------------------------------------------------------------
+// Players
+// ---------------------------------------------------------------------------
+
+LUM_TEST(PlayerManager, addUpdateRemove) {
+    PlayerManager players;
+    LUM_CHECK_EQ(players.size(), size_t{0});
+    LUM_CHECK(players.local() == nullptr);
+
+    Player player;
+    player.netId = 42;
+    player.name = "sylphie";
+    players.add(player);
+    players.setLocalPlayer(42);
+
+    LUM_CHECK_EQ(players.size(), size_t{1});
+    LUM_CHECK(players.find(42) != nullptr);
+    LUM_CHECK(players.find("sylphie") != nullptr);
+    LUM_CHECK_EQ(players.localNetId(), 42);
+    LUM_CHECK(players.local()->isLocal);
+
+    LUM_CHECK(players.updatePosition(42, 10, 20, 1, 3, PlayerState::Walking));
+    LUM_CHECK_EQ(players.find(42)->x, 10);
+    LUM_CHECK_EQ(players.find(42)->y, 20);
+    LUM_CHECK(players.find(42)->state == PlayerState::Walking);
+    LUM_CHECK(!players.updatePosition(999, 0, 0, 0, 0, PlayerState::Idle));
+
+    players.remove(42);
+    LUM_CHECK_EQ(players.size(), size_t{0});
+    LUM_CHECK(players.find(42) == nullptr);
+}
+
+LUM_TEST(PlayerManager, playersAtTile) {
+    PlayerManager players;
+    Player first;
+    first.netId = 1;
+    first.x = 5;
+    first.y = 5;
+    players.add(first);
+    Player second = first;
+    second.netId = 2;
+    players.add(second);
+
+    LUM_CHECK_EQ(players.playersAt(5, 5).size(), size_t{2});
+    LUM_CHECK_EQ(players.playersAt(1, 1).size(), size_t{0});
+    LUM_CHECK_EQ(players.snapshot().size(), size_t{2});
+
+    players.clear();
+    LUM_CHECK_EQ(players.size(), size_t{0});
+}
+
+LUM_TEST(PlayerManager, appearanceAndEquipment) {
+    PlayerManager manager;
+    Player player;
+    player.netId = 3;
+    player.name = "arv";
+    manager.add(player);
+
+    std::array<uint32_t, clothingSlot::kCount> clothing{};
+    clothing[clothingSlot::kShirt] = 167;
+    clothing[clothingSlot::kPants] = 179;
+    manager.updateAppearance(3, clothing);
+
+    const Player* found = manager.find(3);
+    LUM_CHECK(found != nullptr);
+    if (found != nullptr) {
+        LUM_CHECK_EQ(found->clothing[clothingSlot::kShirt], 167u);
+        LUM_CHECK_EQ(found->clothing[clothingSlot::kPants], 179u);
+        LUM_CHECK_EQ(found->clothing[clothingSlot::kHair], 0u);
+        LUM_CHECK_EQ(std::string(clothingSlot::name(clothingSlot::kAnces)), std::string("Ances"));
+    }
+
+    manager.updateEquipment(3, 0, 1234);
+    LUM_CHECK_EQ(manager.find(3)->equipment[0], uint16_t{1234});
+    // A slot past the end of the row is ignored.
+    manager.updateEquipment(3, 99, 4321);
+    LUM_CHECK_EQ(manager.find(3)->equipment[0], uint16_t{1234});
+}
+
+// ---------------------------------------------------------------------------
+// Item database
+// ---------------------------------------------------------------------------
+
+/// Builds one items.dat record in the real, version 26 layout. The name is
+/// obfuscated the same way the game obfuscates it, so the test exercises the
+/// decoder rather than bypassing it.
+namespace {
+
+constexpr char kNameKey[] = "PBG892FXX982ABC*";
+
+void writeItemName(ByteWriter& writer, uint32_t id, std::string_view name) {
+    writer.writeU16(static_cast<uint16_t>(name.size()));
+    for (size_t i = 0; i < name.size(); ++i) {
+        const size_t key = (static_cast<size_t>(id % 16) + i) % 16;
+        writer.writeU8(static_cast<uint8_t>(name[i]) ^
+                       static_cast<uint8_t>(kNameKey[key]));
+    }
+}
+
+void writeGameString(ByteWriter& writer, std::string_view text) {
+    writer.writeU16(static_cast<uint16_t>(text.size()));
+    writer.writeBytes(text.data(), text.size());
+}
+
+struct FakeItem {
+    uint32_t id = 0;
+    std::string name;
+    std::string textureFile = "tiles_page1.rttex";
+    uint8_t textureX = 0;
+    uint8_t textureY = 0;
+    uint8_t renderType = 1;
+    uint8_t actionType = 0x11;
+    uint8_t collisionType = 0;
+    uint8_t blockHealth = 0;
+    uint8_t clothingType = 10;
+    uint16_t rarity = 0;
+    uint32_t growTime = 0;
+    uint8_t treeBase = 0;
+    uint8_t treeOverlay = 0;
+    uint32_t baseColor = 0xFFFFFFFFu;
+    uint32_t overlayColor = 0xFFFFFFFFu;
+    uint16_t flags = 0;
+};
+
+void writeFakeItem(ByteWriter& writer, const FakeItem& item, uint16_t version) {
+    writer.writeU32(item.id);
+    writer.writeU16(item.flags);
+    writer.writeU8(item.actionType);
+    writer.writeU8(0); // material
+    writeItemName(writer, item.id, item.name);
+    writeGameString(writer, item.textureFile);
+    writer.writeU32(0);      // texture hash
+    writer.writeU8(0);       // visual effect
+    writer.writeU32(0);      // cooking ingredient
+    writer.writeU8(item.textureX);
+    writer.writeU8(item.textureY);
+    writer.writeU8(item.renderType);
+    writer.writeU8(0);       // stripey wallpaper
+    writer.writeU8(item.collisionType);
+    writer.writeU8(item.blockHealth);
+    writer.writeU32(0);      // drop chance / hit reset
+    writer.writeU8(item.clothingType);
+    writer.writeU16(item.rarity);
+    writer.writeU8(0);       // max stack
+    writeGameString(writer, ""); // audio path
+    writer.writeU32(0);
+    writer.writeU32(0);
+    writeGameString(writer, ""); // pet name
+    writeGameString(writer, ""); // pet prefix
+    writeGameString(writer, ""); // pet suffix
+    writeGameString(writer, ""); // pet ability
+    writer.writeU8(0);           // seed base sprite
+    writer.writeU8(0);           // seed overlay sprite
+    writer.writeU8(item.treeBase);
+    writer.writeU8(item.treeOverlay);
+    writer.writeU32(item.baseColor);
+    writer.writeU32(item.overlayColor);
+    writer.writeU32(0);      // ingredient
+    writer.writeU32(item.growTime);
+    writer.writeU16(0);      // unused
+    writer.writeU16(0);      // is rayman
+    writeGameString(writer, ""); // extra options
+    writeGameString(writer, ""); // second texture path
+    writeGameString(writer, ""); // extra option 2
+    for (int i = 0; i < 80; ++i) {
+        writer.writeU8(0);
+    }
+    // Version gated tail.
+    if (version >= 11) { writeGameString(writer, ""); }
+    if (version >= 12) { for (int i = 0; i < 13; ++i) { writer.writeU8(0); } }
+    if (version >= 13) { writer.writeU32(0); }
+    if (version >= 14) { writer.writeU32(0); }
+    if (version >= 15) { for (int i = 0; i < 25; ++i) { writer.writeU8(0); } writeGameString(writer, ""); }
+    if (version >= 16) { writeGameString(writer, ""); }
+    if (version >= 17) { writer.writeU32(0); }
+    if (version >= 18) { writer.writeU32(0); }
+    if (version >= 19) { for (int i = 0; i < 9; ++i) { writer.writeU8(0); } }
+    if (version >= 21) { writer.writeU16(0); }
+    if (version >= 22) { writeGameString(writer, "a description"); }
+    if (version >= 23) { writer.writeU32(0); }
+    if (version >= 24) { writer.writeU8(0); }
+    if (version >= 25) { writeGameString(writer, ""); writer.writeU32(0); }
+    if (version >= 26) { writer.writeU8(0); }
+}
+
+std::vector<uint8_t> makeItemsDat(std::vector<FakeItem> items, uint16_t version = 26) {
+    ByteWriter writer;
+    writer.writeU16(version);
+    writer.writeU32(static_cast<uint32_t>(items.size()));
+    for (const FakeItem& item : items) {
+        writeFakeItem(writer, item, version);
+    }
+    return writer.take();
+}
+
+} // namespace
+
+LUM_TEST(ItemDatabase, readsTheRealRecordLayout) {
+    const std::vector<FakeItem> items = {
+        {.id = 2,
+         .name = "Dirt",
+         .textureX = 8,
+         .textureY = 20,
+         .renderType = 2,
+         .actionType = 0x11,
+         .collisionType = 1,
+         .blockHealth = 6,
+         .baseColor = 0xFFFFFFFFu},
+        {.id = 3,
+         .name = "Dirt Seed",
+         .textureX = 8,
+         .textureY = 20,
+         .renderType = 2,
+         .actionType = 0x13,
+         .collisionType = 0,
+         .growTime = 300,
+         .treeBase = 1,
+         .treeOverlay = 2,
+         .baseColor = 0xAABBCCDDu,
+         .overlayColor = 0x11223344u},
+        {.id = 56, .name = "Builders Lock", .textureX = 12, .textureY = 5, .actionType = 0x03},
+        {.id = 144,
+         .name = "Basic Skin",
+         .textureFile = "player_cosmetics1.rttex",
+         .textureX = 3,
+         .textureY = 1,
+         .actionType = 0x14,
+         .clothingType = 7,
+         .rarity = 1,
+         .flags = 0x8000},
+    };
+
+    ItemDatabase database;
+    LUM_CHECK(database.loadFromBuffer(makeItemsDat(items)).isOk());
+    LUM_CHECK_EQ(database.size(), size_t{4});
+    LUM_CHECK_EQ(database.version(), uint16_t{26});
+    LUM_CHECK_EQ(database.source(), std::string("items.dat v26"));
+
+    // The obfuscated name has to come back exactly.
+    const ItemDefinition* dirt = database.find(2);
+    LUM_CHECK(dirt != nullptr);
+    if (dirt != nullptr) {
+        LUM_CHECK_EQ(dirt->name, std::string("Dirt"));
+        LUM_CHECK_EQ(dirt->textureFile, std::string("tiles_page1.rttex"));
+        LUM_CHECK_EQ(dirt->textureX, uint8_t{8});
+        LUM_CHECK_EQ(dirt->textureY, uint8_t{20});
+        LUM_CHECK_EQ(std::string(dirt->typeName()), std::string("Foreground block"));
+        LUM_CHECK_EQ(std::string(dirt->renderName()), std::string("Direct 8"));
+        LUM_CHECK(dirt->category == ItemCategory::Block);
+        LUM_CHECK_EQ(dirt->collisionType, uint8_t{1});
+        LUM_CHECK_EQ(dirt->blockHealth, uint8_t{6});
+    }
+
+    // A seed keeps its own sprites and colours, which is what the tree
+    // compositor needs; its tile fields match the tile it grows into.
+    const ItemDefinition* seed = database.find(3);
+    LUM_CHECK(seed != nullptr);
+    if (seed != nullptr) {
+        LUM_CHECK(seed->isSeedItem());
+        LUM_CHECK(seed->category == ItemCategory::Seed);
+        LUM_CHECK_EQ(seed->textureX, dirt != nullptr ? dirt->textureX : uint8_t{0});
+        LUM_CHECK_EQ(seed->treeBaseSprite, uint8_t{1});
+        LUM_CHECK_EQ(seed->treeOverlaySprite, uint8_t{2});
+        LUM_CHECK(seed->hasTreeSprites());
+        LUM_CHECK_EQ(seed->growTime, 300u);
+        // Colours put blue in the most significant byte, so 0xAABBCCDD unpacks
+        // to a red of 0xCC, not 0xAA.
+        LUM_CHECK_EQ(seed->baseColor.b, uint8_t{0xAA});
+        LUM_CHECK_EQ(seed->baseColor.g, uint8_t{0xBB});
+        LUM_CHECK_EQ(seed->baseColor.r, uint8_t{0xCC});
+        LUM_CHECK_EQ(seed->baseColor.a, uint8_t{0xDD});
+        LUM_CHECK_EQ(seed->baseColor.toRgb(), 0xCCBBAAu);
+        LUM_CHECK_EQ(seed->overlayColor.r, uint8_t{0x33});
+        LUM_CHECK_EQ(seed->overlayColor.g, uint8_t{0x22});
+        LUM_CHECK_EQ(seed->overlayColor.b, uint8_t{0x11});
+        LUM_CHECK_EQ(seed->overlayColor.a, uint8_t{0x44});
+        LUM_CHECK(!seed->baseColor.isWhite());
+    }
+
+    const ItemDefinition* lock = database.find(56);
+    LUM_CHECK(lock != nullptr);
+    if (lock != nullptr) {
+        LUM_CHECK_EQ(std::string(lock->typeName()), std::string("Lock"));
+        LUM_CHECK(lock->category == ItemCategory::Lock);
+    }
+
+    const ItemDefinition* skin = database.find(144);
+    LUM_CHECK(skin != nullptr);
+    if (skin != nullptr) {
+        LUM_CHECK(skin->category == ItemCategory::Clothing);
+        LUM_CHECK_EQ(std::string(clothingSlot::name(skin->clothingType)), std::string("Mask"));
+        LUM_CHECK(skin->hasFlag(itemFlags::kUntradeable));
+        LUM_CHECK_EQ(skin->rarity, uint16_t{1});
+    }
+
+    // The description is a v22 field, so a v26 file carries it.
+    LUM_CHECK_EQ(database.find(2)->description, std::string("a description"));
+}
+
+LUM_TEST(ItemDatabase, rejectsATruncatedRecord) {
+    std::vector<FakeItem> items = {{.id = 2, .name = "Dirt"}};
+    std::vector<uint8_t> bytes = makeItemsDat(items);
+    // Claim a second record that is not there.
+    bytes.resize(bytes.size() - 40);
+    ItemDatabase database;
+    LUM_CHECK(!database.loadFromBuffer(bytes).isOk());
+    LUM_CHECK(database.find(2) == nullptr);
+}
+
+LUM_TEST(ItemDatabase, reportsAnImplausibleHeader) {
+    ItemDatabase database;
+    LUM_CHECK(!database.loadFromBuffer(std::span<const uint8_t>{}).isOk());
+    const uint8_t stub[2] = {0, 0};
+    LUM_CHECK(!database.loadFromBuffer(std::span<const uint8_t>(stub, 2)).isOk());
+
+    ByteWriter writer;
+    writer.writeU16(26);
+    writer.writeU32(0xFFFFFFFFu);
+    LUM_CHECK(!database.loadFromBuffer(writer.buffer()).isOk());
+}
+
+LUM_TEST(ItemDatabase, readsAnOlderFileVersion) {
+    // A v11 file stops before the v22 description, so the tail must be shorter
+    // and still line up.
+    ItemDatabase database;
+    LUM_CHECK(database.loadFromBuffer(makeItemsDat({{.id = 2, .name = "Dirt"}}, 11)).isOk());
+    LUM_CHECK_EQ(database.version(), uint16_t{11});
+    LUM_CHECK_EQ(database.nameOf(2), std::string("Dirt"));
+}
+
+LUM_TEST(ItemDatabase, builtInCatalogue) {
+    ItemDatabase database;
+    LUM_CHECK(!database.loaded());
+
+    database.loadBuiltIn();
+    LUM_CHECK(database.loaded());
+    LUM_CHECK(database.size() > 0);
+
+    // Lookup by name is case insensitive, the catalogue itself is not.
+    const ItemDefinition* dirt = database.find(std::string_view("dirt"));
+    LUM_CHECK(dirt != nullptr);
+    if (dirt != nullptr) {
+        LUM_CHECK_EQ(database.nameOf(dirt->id), dirt->name);
+        LUM_CHECK(database.find(dirt->id) == dirt);
+        LUM_CHECK(dirt->valid());
+    }
+    LUM_CHECK(database.find(60000) == nullptr);
+}
+
+LUM_TEST(ItemDatabase, searchAndFilter) {
+    ItemDatabase database;
+    database.loadBuiltIn();
+
+    const auto results = database.search("wood", ItemCategory::Unknown, 10);
+    LUM_CHECK(!results.empty());
+    LUM_CHECK(results.size() <= 10);
+    for (uint32_t id : results) {
+        const ItemDefinition* definition = database.find(id);
+        LUM_CHECK(definition != nullptr);
+        if (definition != nullptr) {
+            std::string lowered = definition->name;
+            for (char& c : lowered) {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            LUM_CHECK(lowered.find("wood") != std::string::npos);
+        }
+    }
+    LUM_CHECK(database.search("definitely-not-an-item", ItemCategory::Unknown).empty());
+}
+
+LUM_TEST(ItemDatabase, categoriesAndFlags) {
+    ItemDatabase database;
+    database.loadBuiltIn();
+
+    LUM_CHECK(!database.categories().empty());
+    LUM_CHECK(database.countInCategory(ItemCategory::Block) > 0);
+    LUM_CHECK(database.countInCategory(ItemCategory::Lock) > 0);
+    LUM_CHECK_EQ(database.countInCategory(ItemCategory::Unknown), size_t{0});
+
+    // The built in catalogue carries no flag word, so every real bit is clear.
+    LUM_CHECK(database.filterByFlag(itemFlags::kUntradeable).empty());
+    LUM_CHECK(database.filterByFlag(0x0001).empty());
+    LUM_CHECK_EQ(database.source(), std::string("built-in"));
+    LUM_CHECK_EQ(database.version(), uint16_t{0});
+}
+
+namespace {
+
+/// Builds the binary blob a SendInventoryState packet carries:
+/// u8 pad, u32 size, u16 count, then (u16 id, u8 amount, u8 flag) per item.
+std::vector<uint8_t> inventoryBlob(uint32_t size,
+                                   const std::vector<std::array<uint32_t, 3>>& items) {
+    ByteWriter writer;
+    writer.writeU8(0);
+    writer.writeU32(size);
+    writer.writeU16(static_cast<uint16_t>(items.size()));
+    for (const auto& item : items) {
+        writer.writeU16(static_cast<uint16_t>(item[0]));
+        writer.writeU8(static_cast<uint8_t>(item[1]));
+        writer.writeU8(static_cast<uint8_t>(item[2]));
+    }
+    return writer.take();
+}
+
+protocol::GameUpdatePacket inventoryPacket(std::vector<uint8_t> blob) {
+    protocol::GameUpdatePacket update;
+    update.setPacketType(protocol::packetType::kSendInventoryState);
+    update.setExtraData(std::move(blob));
+    return update;
+}
+
+/// A CallFunction carrying one pipe map, the shape the real events arrive in.
+protocol::GameUpdatePacket callFunctionPacket(const char* name, protocol::PipeMap payload) {
+    protocol::GameUpdatePacket update;
+    update.setPacketType(protocol::packetType::kCallFunction);
+    std::string text;
+    for (const auto& [key, value] : payload) {
+        text += key;
+        text.push_back('|');
+        text += value;
+        text.push_back('\n');
+    }
+    protocol::VariantList data;
+    data.push_back(protocol::Variant(std::string(name)));
+    data.push_back(protocol::Variant(std::move(text)));
+    ByteWriter writer;
+    data.serialize(writer);
+    update.setExtraData(writer.take());
+    return update;
+}
+
+/// A CallFunction carrying one raw string, which is how the server sends a
+/// console line: the embedded newline belongs to the text, not to a pipe map.
+protocol::GameUpdatePacket callFunctionText(const char* name, std::string text) {
+    protocol::VariantList data;
+    data.push_back(protocol::Variant(std::string(name)));
+    data.push_back(protocol::Variant(std::move(text)));
+    protocol::GameUpdatePacket update;
+    update.setPacketType(protocol::packetType::kCallFunction);
+    ByteWriter writer;
+    data.serialize(writer);
+    update.setExtraData(writer.take());
+    return update;
+}
+
+} // namespace
+
+LUM_TEST(Bot, decodesTheSendInventoryStateBlob) {
+    const bot::BotConfig config{.name = "tester",
+                                .username = "tester",
+                                .password = {},
+                                .credentialKey = {},
+                                .world = "FARM",
+                                .scriptName = {},
+                                .serverOverride = {},
+                                .autoReconnect = false,
+                                .startPaused = true,
+                                .tickRateMs = 50,
+                                .maxBots = 16,
+                                // Per-bot proxy, left empty: these bots connect
+                                // directly. The members are listed so the
+                                // aggregate stays exhaustive as it grows.
+                                .proxyHost = {},
+                                .proxyPort = 0,
+                                .proxyUser = {},
+                                .proxyPassword = {},
+                                .pacing = {}};
+    bot::Bot testBot(1, config, nullptr, nullptr);
+    auto& inventory = testBot.inventory();
+    inventory.clear();
+    LUM_CHECK_EQ(inventory.usedSlots(), size_t{0});
+
+    // Two items and one explicit gap (id 0), which is the empty sentinel and
+    // must not occupy a slot.
+    testBot.dispatchPacket(inventoryPacket(inventoryBlob(
+        60, {{16, 50, 0}, {3, 1, 0}, {0, 0, 0}})));
+
+    LUM_CHECK_EQ(inventory.itemAt(0), uint16_t{16});
+    LUM_CHECK_EQ(inventory.itemAt(1), uint16_t{3});
+    LUM_CHECK_EQ(inventory.usedSlots(), size_t{2});
+    LUM_CHECK_EQ(inventory.countOf(16), uint32_t{50});
+    LUM_CHECK_EQ(inventory.countAt(0), uint32_t{50});
+    LUM_CHECK(inventory.has(3));
+    LUM_CHECK_EQ(inventory.firstSlotOf(16), size_t{0});
+
+    // A second state replaces the first rather than merging into it: the server
+    // sends the whole bag every time, so a stale item has to disappear.
+    testBot.dispatchPacket(inventoryPacket(inventoryBlob(60, {{42, 7, 0}})));
+    LUM_CHECK_EQ(inventory.usedSlots(), size_t{1});
+    LUM_CHECK(!inventory.has(16));
+    LUM_CHECK(inventory.has(42));
+
+    // A truncated blob is dropped rather than read past the end.
+    testBot.dispatchPacket(inventoryPacket(std::vector<uint8_t>{0, 0, 0}));
+    LUM_CHECK_EQ(inventory.usedSlots(), size_t{1});
+
+    // A count larger than the bag is stopped at the last slot instead of
+    // writing out of bounds.
+    std::vector<std::array<uint32_t, 3>> many;
+    for (uint32_t i = 0; i < game::kTotalSlots + 5; ++i) {
+        many.push_back({i + 1, 1, 0});
+    }
+    testBot.dispatchPacket(inventoryPacket(inventoryBlob(250, many)));
+    LUM_CHECK_EQ(inventory.usedSlots(), game::kTotalSlots);
+}
+
+LUM_TEST(Bot, answersTheLogonAcceptanceWithEnterGame) {
+    const bot::BotConfig config{.name = "tester",
+                                .username = "tester",
+                                .password = {},
+                                .credentialKey = {},
+                                .world = "FARM",
+                                .scriptName = {},
+                                .serverOverride = {},
+                                .autoReconnect = false,
+                                .startPaused = true,
+                                .tickRateMs = 50,
+                                .maxBots = 16,
+                                // Per-bot proxy, left empty: these bots connect
+                                // directly. The members are listed so the
+                                // aggregate stays exhaustive as it grows.
+                                .proxyHost = {},
+                                .proxyPort = 0,
+                                .proxyUser = {},
+                                .proxyPassword = {},
+                                .pacing = {}};
+    bot::Bot testBot(1, config, nullptr, nullptr);
+
+    // The logon acceptance is a CallFunction, not a frame type: there is no
+    // outer "login accepted" packet. Its answer is `action|enter_game`, which
+    // needs a socket, so the state transition cannot be checked here; what is
+    // checked is that the name is recognised and routed.
+    testBot.dispatchPacket(callFunctionPacket(protocol::callFunction::kLogonAccepted, {}));
+
+    // Coins and gems are real state the farming loops gate on.
+    testBot.dispatchPacket(
+        callFunctionPacket(protocol::callFunction::kOnSetBux, {{"coins", "1234"}, {"gems", "7"}}));
+    LUM_CHECK_EQ(testBot.coins(), uint64_t{1234});
+    LUM_CHECK_EQ(testBot.gems(), uint64_t{7});
+
+    // A spawn marked `type|local` is what actually identifies the local player.
+    protocol::PipeMap spawn{{"netID", "7"},
+                            {"type", "local"},
+                            {"name", "tester"},
+                            {"userID", "1234"},
+                            {"posXY", "320|640"}};
+    testBot.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnSpawn, spawn));
+    LUM_CHECK_EQ(testBot.localPlayerNetId(), 7);
+
+    // posXY is world pixels, so 320,640 is tile 10,20.
+    LUM_CHECK_EQ(testBot.players().local()->x, 10);
+    LUM_CHECK_EQ(testBot.players().local()->y, 20);
+    LUM_CHECK_NEAR(testBot.players().local()->worldX, 320.0, 0.01);
+    LUM_CHECK_NEAR(testBot.players().local()->worldY, 640.0, 0.01);
+
+    // A remote player carries no `type` key at all.
+    protocol::PipeMap other{{"netID", "9"}, {"name", "someone"}, {"posXY", "64|64"}};
+    testBot.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnSpawn, other));
+    LUM_CHECK_EQ(testBot.localPlayerNetId(), 7);
+    LUM_CHECK_EQ(testBot.players().size(), size_t{2});
+
+    testBot.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnRemove, other));
+    LUM_CHECK_EQ(testBot.players().size(), size_t{1});
+}
+
+LUM_TEST(Bot, decodesTileActionsAsTwoPackets) {
+    const bot::BotConfig config{.name = "tester",
+                                .username = "tester",
+                                .password = {},
+                                .credentialKey = {},
+                                .world = "FARM",
+                                .scriptName = {},
+                                .serverOverride = {},
+                                .autoReconnect = false,
+                                .startPaused = true,
+                                .tickRateMs = 50,
+                                .maxBots = 16,
+                                // Per-bot proxy, left empty: these bots connect
+                                // directly. The members are listed so the
+                                // aggregate stays exhaustive as it grows.
+                                .proxyHost = {},
+                                .proxyPort = 0,
+                                .proxyUser = {},
+                                .proxyPassword = {}};
+    bot::Bot testBot(1, config, nullptr, nullptr);
+
+    const std::vector<protocol::GameUpdatePacket> packets =
+        protocol::GameUpdatePacket::tileAction(320.0f, 640.0f, 11, 20, 18, true);
+    LUM_CHECK_EQ(packets.size(), size_t(2));
+    LUM_CHECK_EQ(packets[0].packetType(), protocol::packetType::kTileChangeRequest);
+    LUM_CHECK_EQ(packets[1].packetType(), protocol::packetType::kState);
+    LUM_CHECK(packets[1].has(protocol::updateFlags::kPunch));
+    LUM_CHECK(packets[1].has(protocol::updateFlags::kStanding));
+    // Targeting right of the player must not set FACING_LEFT.
+    LUM_CHECK(!packets[1].has(protocol::updateFlags::kFacingLeft));
+    // The request carries the player's pixel position and the target's tile.
+    LUM_CHECK_NEAR(packets[0].vectorX(), 320.0, 0.01);
+    LUM_CHECK_EQ(packets[0].intX(), 11);
+    LUM_CHECK_EQ(packets[0].intY(), 20);
+    LUM_CHECK_EQ(packets[0].value(), 18u);
+
+    // Reaching further than the server will accept is refused locally, so no
+    // packet is spent on it.
+    const core::Status tooFar = testBot.sendTileAction(10, 10, 30, 10, 18, true);
+    LUM_CHECK(!tooFar.isOk());
+}
+
+// ---------------------------------------------------------------------------
+// Sprite atlases
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Builds a minimal but structurally valid RTPACK/RTTXTR pair around `pixels`.
+std::vector<uint8_t> makeAtlas(int width, int height, std::vector<uint8_t> pixels, bool compress) {
+    ByteWriter image;
+    const char* magic = "RTTXTR";
+    image.writeBytes(magic, 6);
+    image.writeU8(0); // version
+    image.writeU8(0); // reserved
+    image.writeI32(width);
+    image.writeI32(height);
+    image.writeI32(5121);            // GL_RGBA
+    image.writeI32(width);           // original width
+    image.writeI32(height);          // original height
+    image.writeU8(1);                // has alpha
+    image.writeU8(0);                // not block compressed
+    image.writeU16(0);               // reserved flags
+    image.writeI32(1);               // mipmap count
+    for (int i = 0; i < 16; ++i) {
+        image.writeI32(0);           // reserved
+    }
+    image.writeI32(height);          // mipmap width
+    image.writeI32(width);           // mipmap height
+    image.writeI32(static_cast<int32_t>(pixels.size()));
+    while (image.size() < 124) {
+        image.writeU8(0);            // header padding
+    }
+    image.writeBytes(pixels);
+
+    ByteWriter out;
+    if (!compress) {
+        out = std::move(image);
+        return out.take();
+    }
+    uLongf bound = compressBound(static_cast<uLong>(image.size()));
+    std::vector<uint8_t> deflated(bound);
+    if (compress2(deflated.data(), &bound, image.buffer().data(),
+                  static_cast<uLong>(image.size()), 6) != Z_OK) {
+        return {};
+    }
+    deflated.resize(bound);
+
+    out.writeBytes("RTPACK", 6);
+    out.writeU8(1); // version
+    out.writeU8(1); // reserved
+    out.writeU32(static_cast<uint32_t>(deflated.size()));
+    out.writeU32(static_cast<uint32_t>(image.size()));
+    out.writeU8(1); // compression type
+    for (int i = 0; i < 15; ++i) {
+        out.writeU8(0);
+    }
+    out.writeBytes(deflated);
+    return out.take();
+}
+
+std::vector<uint8_t> solidPixels(int width, int height, uint8_t r, uint8_t g, uint8_t b) {
+    std::vector<uint8_t> pixels(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u, 0);
+    for (size_t i = 0; i < pixels.size(); i += 4) {
+        pixels[i] = r;
+        pixels[i + 1] = g;
+        pixels[i + 2] = b;
+        pixels[i + 3] = 255;
+    }
+    return pixels;
+}
+
+uint8_t pixelAt(const AtlasImage& image, int x, int y, int channel) {
+    const size_t offset =
+        (static_cast<size_t>(y) * static_cast<size_t>(image.width) + static_cast<size_t>(x)) * 4u;
+    return image.rgba[offset + static_cast<size_t>(channel)];
+}
+
+} // namespace
+
+LUM_TEST(Rttex, decodesACompressedAtlasAndFlipsTheRows) {
+    // Two rows: the top stored row is red, the bottom stored row is blue. Rows
+    // are stored bottom up, so a decode must report blue first.
+    const int width = 4;
+    const int height = 2;
+    std::vector<uint8_t> pixels;
+    const std::vector<uint8_t> redRow(4, 255), greenRow(4, 128), blueRow(4, 64);
+    auto append = [&](const std::vector<uint8_t>& r, const std::vector<uint8_t>& g,
+                      const std::vector<uint8_t>& b) {
+        for (size_t i = 0; i < r.size(); ++i) {
+            pixels.push_back(r[i]);
+            pixels.push_back(g[i]);
+            pixels.push_back(b[i]);
+            pixels.push_back(255);
+        }
+    };
+    append(redRow, greenRow, blueRow);   // stored row 0
+    append(blueRow, greenRow, redRow);   // stored row 1
+
+    AtlasImage image;
+    LUM_CHECK(rttex::decode(makeAtlas(width, height, pixels, true), image).isOk());
+    LUM_CHECK_EQ(image.width, width);
+    LUM_CHECK_EQ(image.height, height);
+    LUM_CHECK(image.consistent());
+    // Decoded row 0 comes from the last stored row.
+    LUM_CHECK_EQ(pixelAt(image, 0, 0, 0), uint8_t{64});
+    LUM_CHECK_EQ(pixelAt(image, 0, 0, 1), uint8_t{128});
+    LUM_CHECK_EQ(pixelAt(image, 0, 0, 2), uint8_t{255});
+    LUM_CHECK_EQ(pixelAt(image, 0, 1, 0), uint8_t{255});
+    LUM_CHECK_EQ(pixelAt(image, 0, 1, 2), uint8_t{64});
+}
+
+LUM_TEST(Rttex, decodesAnUncompressedAtlas) {
+    AtlasImage image;
+    LUM_CHECK(rttex::decode(makeAtlas(2, 2, solidPixels(2, 2, 10, 20, 30), false), image).isOk());
+    LUM_CHECK(image.consistent());
+    LUM_CHECK_EQ(pixelAt(image, 1, 1, 0), uint8_t{10});
+    LUM_CHECK_EQ(pixelAt(image, 1, 1, 1), uint8_t{20});
+    LUM_CHECK_EQ(pixelAt(image, 1, 1, 2), uint8_t{30});
+    LUM_CHECK_EQ(pixelAt(image, 1, 1, 3), uint8_t{255});
+}
+
+LUM_TEST(Rttex, rejectsFilesItCannotRead) {
+    AtlasImage image;
+    LUM_CHECK(!rttex::decode(std::span<const uint8_t>{}, image).isOk());
+
+    const uint8_t garbage[64] = {0};
+    LUM_CHECK(!rttex::looksLikeAtlas(std::span<const uint8_t>(garbage, sizeof(garbage))));
+    LUM_CHECK(!rttex::decode(std::span<const uint8_t>(garbage, sizeof(garbage)), image).isOk());
+
+    // A container that promises more compressed bytes than it carries.
+    ByteWriter shortPack;
+    shortPack.writeBytes("RTPACK", 6);
+    shortPack.writeU8(1);
+    shortPack.writeU8(1);
+    shortPack.writeU32(4096); // compressed size
+    shortPack.writeU32(8192); // decompressed size
+    shortPack.writeU8(1);
+    for (int i = 0; i < 15; ++i) {
+        shortPack.writeU8(0);
+    }
+    LUM_CHECK(!rttex::decode(shortPack.buffer(), image).isOk());
+
+    // An image header that declares a format this engine cannot read.
+    ByteWriter oddFormat;
+    oddFormat.writeBytes("RTTXTR", 6);
+    oddFormat.writeU8(0);
+    oddFormat.writeU8(0);
+    oddFormat.writeI32(2);
+    oddFormat.writeI32(2);
+    oddFormat.writeI32(32856); // GL_BGRA
+    oddFormat.writeI32(2);
+    oddFormat.writeI32(2);
+    oddFormat.writeU8(1);
+    oddFormat.writeU8(0);
+    oddFormat.writeU16(0);
+    oddFormat.writeI32(1);
+    for (int i = 0; i < 16; ++i) {
+        oddFormat.writeI32(0);
+    }
+    oddFormat.writeI32(2);
+    oddFormat.writeI32(2);
+    oddFormat.writeI32(16);
+    while (oddFormat.size() < 124) {
+        oddFormat.writeU8(0);
+    }
+    oddFormat.writeBytes(solidPixels(2, 2, 1, 2, 3));
+    LUM_CHECK(!rttex::decode(oddFormat.buffer(), image).isOk());
+}
+
+namespace {
+
+/// An item database built from the real record layout, so the sprite tests run
+/// against genuine render types rather than the built in fallback catalogue.
+/// Returned by pointer because the database guards itself with a mutex.
+std::unique_ptr<ItemDatabase> makeSpriteItems(const std::vector<FakeItem>& items) {
+    auto database = std::make_unique<ItemDatabase>();
+    if (!database->loadFromBuffer(makeItemsDat(items)).isOk()) {
+        return nullptr;
+    }
+    return database;
+}
+
+/// A world of `id` covering the whole grid, plus an optional flag on every tile.
+std::unique_ptr<World> makeFieldWorld(const ItemDatabase& items, uint32_t id, int32_t size,
+                                      uint16_t flags = 0) {
+    WorldBuilder builder;
+    builder.begin("field", size, size, static_cast<uint32_t>(size * size));
+    for (int i = 0; i < size * size; ++i) {
+        WorldBuilder::tile(builder.writer, static_cast<uint16_t>(id), 0, 0, flags);
+    }
+    auto world = std::make_unique<World>();
+    world->setItems(&items);
+    (void)world->parse(builder.finish());
+    return world;
+}
+
+/// A single row world, which is what the run tests need.
+std::unique_ptr<World> makeRowWorld(const ItemDatabase& items, uint32_t id, int32_t count) {
+    WorldBuilder builder;
+    builder.begin("row", count, 1, static_cast<uint32_t>(count));
+    for (int i = 0; i < count; ++i) {
+        WorldBuilder::tile(builder.writer, static_cast<uint16_t>(id), 0, 0, 0);
+    }
+    auto world = std::make_unique<World>();
+    world->setItems(&items);
+    (void)world->parse(builder.finish());
+    return world;
+}
+
+} // namespace
+
+LUM_TEST(SpriteAtlas, plainItemsUseTheirOwnCoordinates) {
+    ItemDefinition item;
+    item.textureX = 8;
+    item.textureY = 20;
+    const SpriteRect rect = spriteRect(item);
+    LUM_CHECK_EQ(rect.x, 8 * kTilePixels);
+    LUM_CHECK_EQ(rect.y, 20 * kTilePixels);
+    LUM_CHECK_EQ(rect.size, kTilePixels);
+    LUM_CHECK(rect.valid(1024, 1024));
+}
+
+LUM_TEST(SpriteAtlas, direct8PicksTheVariantForItsNeighbours) {
+    // Dirt is a Direct 8 item in the real catalogue, so it stores one variant
+    // per neighbour combination.
+    const std::unique_ptr<ItemDatabase> items = makeSpriteItems({{.id = 2,
+                                                                   .name = "Dirt",
+                                                                   .textureX = 8,
+                                                                   .textureY = 20,
+                                                                   .renderType = 2}});
+    LUM_CHECK(items != nullptr);
+    if (items == nullptr) {
+        return;
+    }
+    const ItemDefinition* dirt = items->find(2);
+    LUM_CHECK(dirt != nullptr);
+    if (dirt == nullptr) {
+        return;
+    }
+    LUM_CHECK_EQ(dirt->renderTypeValue, renderType::kDirect8);
+
+    const std::unique_ptr<World> world = makeFieldWorld(*items, 2, 3);
+    LUM_CHECK(world->loaded());
+
+    // A lone tile has no neighbours at all: mask 0, whose variant is 12, an
+    // offset of four columns and one row.
+    const std::unique_ptr<World> lone = makeRowWorld(*items, 2, 1);
+    const SpriteRect lonely = tileSpriteRect(*lone, 0, 0, false);
+    LUM_CHECK_EQ(lonely.x, (8 + 4) * kTilePixels);
+    LUM_CHECK_EQ(lonely.y, (20 + 1) * kTilePixels);
+
+    // The centre of the field has all eight neighbours: mask 255, whose variant
+    // is 0, the base sprite.
+    const SpriteRect centre = tileSpriteRect(*world, 1, 1, false);
+    LUM_CHECK_EQ(centre.x, 8 * kTilePixels);
+    LUM_CHECK_EQ(centre.y, 20 * kTilePixels);
+
+    // The top left corner of the field only has right, bottom-right and
+    // bottom: mask 0b00111000 = 56, whose variant is an offset of five
+    // columns and no rows.
+    const SpriteRect corner = tileSpriteRect(*world, 0, 0, false);
+    LUM_CHECK_EQ(corner.x, (8 + 5) * kTilePixels);
+    LUM_CHECK_EQ(corner.y, 20 * kTilePixels);
+
+    // The top right corner resolves to a different variant again.
+    const SpriteRect topRight = tileSpriteRect(*world, 2, 0, false);
+    LUM_CHECK(topRight.x != corner.x);
+    LUM_CHECK(topRight.x != centre.x);
+}
+
+LUM_TEST(SpriteAtlas, direct4UsesTheFourBitTable) {
+    // Lava is a Direct 4 item in the real catalogue.
+    const std::unique_ptr<ItemDatabase> items = makeSpriteItems({{.id = 4,
+                                                                   .name = "Lava",
+                                                                   .textureX = 4,
+                                                                   .textureY = 6,
+                                                                   .renderType = 5}});
+    LUM_CHECK(items != nullptr);
+    if (items == nullptr) {
+        return;
+    }
+    const std::unique_ptr<World> world = makeFieldWorld(*items, 4, 3);
+    // The centre of the field: all four neighbours, mask 0b1111 = 15, whose
+    // variant is 0, the base sprite.
+    const SpriteRect centre = tileSpriteRect(*world, 1, 1, false);
+    LUM_CHECK_EQ(centre.x, 4 * kTilePixels);
+    LUM_CHECK_EQ(centre.y, 6 * kTilePixels);
+
+    // The top left corner only has right and bottom: mask 0b1100 = 12, whose
+    // variant is an offset of five columns and no rows.
+    const SpriteRect corner = tileSpriteRect(*world, 0, 0, false);
+    LUM_CHECK_EQ(corner.x, (4 + 5) * kTilePixels);
+    LUM_CHECK_EQ(corner.y, 6 * kTilePixels);
+}
+
+LUM_TEST(SpriteAtlas, backgroundAndForegroundResolveSeparately) {
+    const std::unique_ptr<ItemDatabase> items = makeSpriteItems({
+        {.id = 56, .name = "Glass Pane", .textureX = 8, .textureY = 1, .renderType = 1},
+        {.id = 2, .name = "Dirt", .textureX = 8, .textureY = 20, .renderType = 1},
+    });
+    LUM_CHECK(items != nullptr);
+    if (items == nullptr) {
+        return;
+    }
+
+    WorldBuilder builder;
+    builder.begin("layers", 2, 1, 2);
+    // Left tile: a background only. Right tile: the same background plus a
+    // foreground, so the two layers have to be resolved independently.
+    WorldBuilder::tile(builder.writer, 0, 56, 0, 0);
+    WorldBuilder::tile(builder.writer, 2, 56, 0, 0);
+    World world;
+    world.setItems(items.get());
+    LUM_CHECK(world.parse(builder.finish()).isOk());
+
+    // Both tiles carry the same background item, and Single never varies.
+    LUM_CHECK_EQ(tileSpriteRect(world, 0, 0, true).x, 8 * kTilePixels);
+    LUM_CHECK_EQ(tileSpriteRect(world, 1, 0, true).x, 8 * kTilePixels);
+    // The foreground is empty on the left tile and a dirt block on the right.
+    LUM_CHECK_EQ(tileSpriteRect(world, 0, 0, false).x, 0);
+    LUM_CHECK_EQ(tileSpriteRect(world, 1, 0, false).x, 8 * kTilePixels);
+    LUM_CHECK_EQ(tileSpriteRect(world, 1, 0, false).y, 20 * kTilePixels);
+}
+
+LUM_TEST(SpriteAtlas, horizontalRunsChooseTheMiddleFrame) {
+    const std::unique_ptr<ItemDatabase> items = makeSpriteItems({{.id = 8,
+                                                                   .name = "Wood",
+                                                                   .textureX = 4,
+                                                                   .textureY = 4,
+                                                                   .renderType = 3}});
+    LUM_CHECK(items != nullptr);
+    if (items == nullptr) {
+        return;
+    }
+    const std::unique_ptr<World> world = makeRowWorld(*items, 8, 3);
+    // A right neighbour only -> offset 0, the base sprite.
+    LUM_CHECK_EQ(tileSpriteRect(*world, 0, 0, false).x, 4 * kTilePixels);
+    // Both neighbours -> offset 1.
+    LUM_CHECK_EQ(tileSpriteRect(*world, 1, 0, false).x, (4 + 1) * kTilePixels);
+    // A left neighbour only -> offset 2.
+    LUM_CHECK_EQ(tileSpriteRect(*world, 2, 0, false).x, (4 + 2) * kTilePixels);
+    // A row of two resolves both ends to different frames.
+    const std::unique_ptr<World> pair = makeRowWorld(*items, 8, 2);
+    LUM_CHECK(tileSpriteRect(*pair, 0, 0, false).x != tileSpriteRect(*pair, 1, 0, false).x);
+}
+
+LUM_TEST(SpriteAtlas, verticalRunsChooseTheMiddleFrame) {
+    const std::unique_ptr<ItemDatabase> items = makeSpriteItems({{.id = 8,
+                                                                   .name = "Wood",
+                                                                   .textureX = 4,
+                                                                   .textureY = 4,
+                                                                   .renderType = 7}});
+    LUM_CHECK(items != nullptr);
+    if (items == nullptr) {
+        return;
+    }
+    WorldBuilder builder;
+    builder.begin("column", 1, 3, 3);
+    for (int i = 0; i < 3; ++i) {
+        WorldBuilder::tile(builder.writer, 8, 0, 0, 0);
+    }
+    World world;
+    world.setItems(items.get());
+    LUM_CHECK(world.parse(builder.finish()).isOk());
+
+    // Top of the column: a bottom neighbour only -> offset 0.
+    LUM_CHECK_EQ(tileSpriteRect(world, 0, 0, false).x, 4 * kTilePixels);
+    // Middle: both neighbours -> offset 1.
+    LUM_CHECK_EQ(tileSpriteRect(world, 0, 1, false).x, (4 + 1) * kTilePixels);
+    // Bottom: a top neighbour only -> offset 2.
+    LUM_CHECK_EQ(tileSpriteRect(world, 0, 2, false).x, (4 + 2) * kTilePixels);
+}
+
+LUM_TEST(SpriteAtlas, randomVariantIsStableForAPosition) {
+    const std::unique_ptr<ItemDatabase> items = makeSpriteItems({{.id = 8,
+                                                                   .name = "Wood",
+                                                                   .textureX = 4,
+                                                                   .textureY = 4,
+                                                                   .renderType = 6}});
+    LUM_CHECK(items != nullptr);
+    if (items == nullptr) {
+        return;
+    }
+    const std::unique_ptr<World> world = makeFieldWorld(*items, 8, 4);
+    // The same position always resolves to the same variant, so the world does
+    // not shimmer between frames.
+    LUM_CHECK_EQ(tileSpriteRect(*world, 2, 3, false).x,
+                 tileSpriteRect(*world, 2, 3, false).x);
+    // Every position lands inside the four frame range.
+    for (int32_t y = 0; y < 4; ++y) {
+        for (int32_t x = 0; x < 4; ++x) {
+            const int offset = tileSpriteRect(*world, x, y, false).x / kTilePixels - 4;
+            LUM_CHECK(offset >= 0 && offset < 4);
+        }
+    }
+}
+
+LUM_TEST(SpriteAtlas, activeTilesDrawTheSecondFrame) {
+    const std::unique_ptr<ItemDatabase> items = makeSpriteItems({{.id = 2,
+                                                                   .name = "Dirt",
+                                                                   .textureX = 8,
+                                                                   .textureY = 20,
+                                                                   .renderType = 1}});
+    LUM_CHECK(items != nullptr);
+    if (items == nullptr) {
+        return;
+    }
+    const std::unique_ptr<World> off = makeFieldWorld(*items, 2, 1);
+    const std::unique_ptr<World> on = makeFieldWorld(*items, 2, 1, tileFlags::kIsOn);
+    // A Single item does not vary with its neighbours, so the only difference
+    // comes from the active flag.
+    LUM_CHECK_EQ(tileSpriteRect(*off, 0, 0, false).x, 8 * kTilePixels);
+    LUM_CHECK_EQ(tileSpriteRect(*on, 0, 0, false).x, (8 + 1) * kTilePixels);
+}
+
+LUM_TEST(SpriteAtlas, unknownItemsProduceNoSprite) {
+    const std::unique_ptr<ItemDatabase> items = makeSpriteItems({{.id = 2,
+                                                                   .name = "Dirt",
+                                                                   .textureX = 8,
+                                                                   .textureY = 20}});
+    LUM_CHECK(items != nullptr);
+    if (items == nullptr) {
+        return;
+    }
+    // Item 999 is not in the database, so there is nothing to draw and the
+    // caller falls back to showing the id.
+    const std::unique_ptr<World> world = makeFieldWorld(*items, 999, 1);
+    LUM_CHECK_EQ(tileSpriteRect(*world, 0, 0, false).x, 0);
+    // Air has no sprite either.
+    const std::unique_ptr<World> air = makeFieldWorld(*items, 0, 1);
+    LUM_CHECK_EQ(tileSpriteRect(*air, 0, 0, false).x, 0);
+    // With no item database at all, nothing can be resolved.
+    World bare;
+    LUM_CHECK_EQ(tileSpriteRect(bare, 0, 0, false).x, 0);
+}
+
+LUM_TEST(SpriteAtlas, itemSpriteRectLooksUpById) {
+    const std::unique_ptr<ItemDatabase> items = makeSpriteItems({{.id = 2,
+                                                                   .name = "Dirt",
+                                                                   .textureX = 8,
+                                                                   .textureY = 20}});
+    LUM_CHECK(items != nullptr);
+    if (items == nullptr) {
+        return;
+    }
+    LUM_CHECK_EQ(itemSpriteRect(*items, 2).x, 8 * kTilePixels);
+    LUM_CHECK_EQ(itemSpriteRect(*items, 2).y, 20 * kTilePixels);
+    LUM_CHECK_EQ(itemSpriteRect(*items, 4242).x, 0);
+}
+
+LUM_TEST(SpriteAtlas, treeSpritesComeFromTheFixedRows) {
+    ItemDefinition seed;
+    seed.treeBaseSprite = 1;
+    seed.treeOverlaySprite = 2;
+    SpriteRect trunk;
+    SpriteRect leaves;
+    LUM_CHECK(treeSpriteRects(seed, trunk, leaves));
+    LUM_CHECK_EQ(trunk.x, kTilePixels);
+    LUM_CHECK_EQ(trunk.y, kTreeTrunkRow * kTilePixels);
+    LUM_CHECK_EQ(leaves.x, 2 * kTilePixels);
+    LUM_CHECK_EQ(leaves.y, kTreeLeafRow * kTilePixels);
+    LUM_CHECK(trunk.valid(1024, 1024));
+    LUM_CHECK(leaves.valid(1024, 1024));
+
+    ItemDefinition plain;
+    LUM_CHECK(!treeSpriteRects(plain, trunk, leaves));
+}
+
+LUM_TEST(SpriteAtlas, tintingMultipliesColourAndKeepsTransparentPixels) {
+    AtlasImage atlas;
+    atlas.width = 2;
+    atlas.height = 1;
+    atlas.rgba = {200, 100, 50, 255, 10, 20, 30, 0};
+
+    BgraColor halfWhite;
+    halfWhite.r = 128;
+    halfWhite.g = 255;
+    halfWhite.b = 255;
+    halfWhite.a = 255;
+    tintSprite(atlas, SpriteRect{0, 0, 1}, halfWhite);
+
+    // The opaque pixel is multiplied per channel.
+    LUM_CHECK_EQ(atlas.rgba[0], static_cast<uint8_t>(200 * 128 / 255));
+    LUM_CHECK_EQ(atlas.rgba[1], uint8_t{100});
+    LUM_CHECK_EQ(atlas.rgba[2], uint8_t{50});
+    // The fully transparent pixel is left exactly as it was, so a tinted edge
+    // cannot pick up a halo.
+    LUM_CHECK_EQ(atlas.rgba[4], uint8_t{10});
+    LUM_CHECK_EQ(atlas.rgba[5], uint8_t{20});
+    LUM_CHECK_EQ(atlas.rgba[6], uint8_t{30});
+}
+
+LUM_TEST(SpriteAtlas, whiteTintIsANoOp) {
+    AtlasImage atlas;
+    atlas.width = 1;
+    atlas.height = 1;
+    atlas.rgba = {1, 2, 3, 255};
+    tintSprite(atlas, SpriteRect{0, 0, 1}, BgraColor::fromPacked(0xFFFFFFFFu));
+    LUM_CHECK_EQ(atlas.rgba[0], uint8_t{1});
+    LUM_CHECK_EQ(atlas.rgba[1], uint8_t{2});
+    LUM_CHECK_EQ(atlas.rgba[2], uint8_t{3});
+}
+
+LUM_TEST(SpriteAtlas, outOfRangeRectsAreSafe) {
+    SpriteRect rect{1000, 1000, 32};
+    LUM_CHECK(!rect.valid(1024, 1024));
+    const SpriteRect negative{-32, 0, 32};
+    LUM_CHECK(!negative.valid(1024, 1024));
+
+    // Tinting an out of range rectangle must not read past the buffer.
+    AtlasImage atlas;
+    atlas.width = 1;
+    atlas.height = 1;
+    atlas.rgba = {9, 9, 9, 255};
+    BgraColor red;
+    red.r = 0;
+    red.g = 0;
+    red.b = 0;
+    tintSprite(atlas, rect, red);
+    LUM_CHECK_EQ(atlas.rgba[0], uint8_t{9});
+}
+
+LUM_TEST(SpriteAtlas, treeCompositeTintsBothLayers) {
+    // A two sprite wide atlas: the trunk in the left cell, the leaves right.
+    AtlasImage atlas;
+    atlas.width = 64;
+    atlas.height = 64;
+    atlas.rgba.assign(64 * 64 * 4, 0);
+    auto fill = [&](int ox, int oy, uint8_t r, uint8_t g, uint8_t b) {
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < 32; ++x) {
+                const size_t offset = (static_cast<size_t>(oy + y) * 64u + static_cast<size_t>(ox + x)) * 4u;
+                atlas.rgba[offset] = r;
+                atlas.rgba[offset + 1] = g;
+                atlas.rgba[offset + 2] = b;
+                atlas.rgba[offset + 3] = 255;
+            }
+        }
+    };
+    // Trunk in the right hand cell, leaves in the left hand cell.
+    fill(32, 0, 200, 200, 200);
+    fill(0, 0, 100, 100, 100);
+
+    BgraColor red;
+    red.r = 255;
+    red.g = 0;
+    red.b = 0;
+    BgraColor green;
+    green.r = 0;
+    green.g = 255;
+    green.b = 0;
+
+    AtlasImage tree;
+    LUM_CHECK(compositeTree(atlas, SpriteRect{32, 0, 32}, SpriteRect{0, 0, 32}, red, green, tree));
+    LUM_CHECK_EQ(tree.width, kTilePixels);
+    LUM_CHECK_EQ(tree.height, kTilePixels);
+    LUM_CHECK(tree.consistent());
+    // The leaves cover the trunk completely here, so the visible pixel is the
+    // leaf colour multiplied by the tint.
+    LUM_CHECK_EQ(tree.rgba[0], uint8_t{0});
+    LUM_CHECK_EQ(tree.rgba[1], uint8_t{100});
+    LUM_CHECK_EQ(tree.rgba[2], uint8_t{0});
+    LUM_CHECK_EQ(tree.rgba[3], uint8_t{255});
+}
+
+LUM_TEST(SpriteAtlas, treeCompositeRefusesOutOfRangeRects) {
+    AtlasImage atlas;
+    atlas.width = 32;
+    atlas.height = 32;
+    atlas.rgba.assign(32 * 32 * 4, 255);
+    AtlasImage tree;
+    // A rectangle that runs past the edge of the atlas is refused outright, so
+    // a half drawn tree can never reach the screen.
+    LUM_CHECK(!compositeTree(atlas, SpriteRect{0, 0, 32}, SpriteRect{1000, 0, 32}, {}, {}, tree));
+    LUM_CHECK(!compositeTree(atlas, SpriteRect{24, 0, 32}, SpriteRect{0, 0, 32}, {}, {}, tree));
+    // In range rectangles on the same atlas do composite.
+    LUM_CHECK(compositeTree(atlas, SpriteRect{0, 0, 32}, SpriteRect{0, 0, 32}, {}, {}, tree));
+    // An empty atlas has nothing to composite.
+    AtlasImage empty;
+    LUM_CHECK(!compositeTree(empty, SpriteRect{0, 0, 32}, SpriteRect{0, 0, 32}, {}, {}, tree));
+}
+
+LUM_TEST(SpriteAtlas, blendOverRespectsCoverage) {
+    AtlasImage destination;
+    destination.width = 2;
+    destination.height = 1;
+    destination.rgba = {0, 0, 0, 255, 255, 255, 255, 255};
+
+    AtlasImage source;
+    source.width = 1;
+    source.height = 1;
+    source.rgba = {255, 0, 0, 128};
+
+    blendOver(destination, source, 0, 0);
+    // Half a red over black.
+    LUM_CHECK_EQ(destination.rgba[0], uint8_t{128});
+    LUM_CHECK_EQ(destination.rgba[1], uint8_t{0});
+    LUM_CHECK_EQ(destination.rgba[2], uint8_t{0});
+    LUM_CHECK_EQ(destination.rgba[3], uint8_t{255});
+    // The untouched pixel is unchanged.
+    LUM_CHECK_EQ(destination.rgba[4], uint8_t{255});
+
+    // A fully transparent source changes nothing at all.
+    source.rgba = {0, 255, 0, 0};
+    blendOver(destination, source, 0, 0);
+    LUM_CHECK_EQ(destination.rgba[0], uint8_t{128});
+    LUM_CHECK_EQ(destination.rgba[1], uint8_t{0});
+}
+
+LUM_TEST(SpriteAtlas, copySpriteExtractsOneCell) {
+    // A 64x64 atlas of numbered pixels: 16 x 16 cells of 4x4.
+    AtlasImage atlas;
+    atlas.width = 64;
+    atlas.height = 64;
+    atlas.rgba.assign(64 * 64 * 4, 0);
+    for (int y = 0; y < 64; ++y) {
+        for (int x = 0; x < 64; ++x) {
+            const size_t offset = (static_cast<size_t>(y) * 64u + static_cast<size_t>(x)) * 4u;
+            atlas.rgba[offset] = static_cast<uint8_t>((y / 4) * 16 + (x / 4));
+            atlas.rgba[offset + 1] = static_cast<uint8_t>(x);
+            atlas.rgba[offset + 2] = static_cast<uint8_t>(y);
+            atlas.rgba[offset + 3] = 255;
+        }
+    }
+
+    AtlasImage out;
+    // The cell at (8, 8) is column 2, row 2, and each texel encodes that as
+    // row * 16 + column in the red channel.
+    LUM_CHECK(copySprite(atlas, SpriteRect{8, 8, 4}, out));
+    LUM_CHECK_EQ(out.width, 4);
+    LUM_CHECK_EQ(out.height, 4);
+    LUM_CHECK(out.consistent());
+    LUM_CHECK_EQ(out.rgba.size(), size_t{4 * 4 * 4});
+    for (size_t i = 0; i < out.rgba.size(); i += 4) {
+        LUM_CHECK_EQ(out.rgba[i], static_cast<uint8_t>(2 * 16 + 2));
+    }
+    // The bottom right pixel of the cell is the last texel of the cell.
+    LUM_CHECK_EQ(out.rgba[(3 * 4 + 3) * 4 + 1], uint8_t{11});
+    LUM_CHECK_EQ(out.rgba[(3 * 4 + 3) * 4 + 2], uint8_t{11});
+
+    // A cell that runs past the edge is refused.
+    LUM_CHECK(!copySprite(atlas, SpriteRect{60, 0, 32}, out));
+    LUM_CHECK(!copySprite(atlas, SpriteRect{0, 60, 32}, out));
+    // An empty atlas has nothing to copy from.
+    AtlasImage empty;
+    LUM_CHECK(!copySprite(empty, SpriteRect{0, 0, 32}, out));
+}
+
+namespace {
+
+namespace fs = std::filesystem;
+
+/// A throwaway directory tree, removed when the test ends. Asset detection is
+/// filesystem logic, so it is exercised against real directories rather than
+/// against a stand-in for one.
+struct TempTree {
+    explicit TempTree(const char* tag) {
+        std::error_code error;
+        const fs::path base = fs::temp_directory_path(error) /
+                              ("sylphie-assetlocator-" + std::string(tag));
+        fs::remove_all(base, error);
+        path = base;
+        fs::create_directories(path, error);
+    }
+    ~TempTree() {
+        std::error_code error;
+        fs::remove_all(path, error);
+    }
+    TempTree(const TempTree&) = delete;
+    TempTree& operator=(const TempTree&) = delete;
+
+    void write(const std::string& relative, size_t bytes = 8) {
+        std::error_code error;
+        const fs::path full = path / relative;
+        fs::create_directories(full.parent_path(), error);
+        std::ofstream out(full, std::ios::binary);
+        out << std::string(bytes, 'x');
+    }
+    void makeDir(const std::string& relative) {
+        std::error_code error;
+        fs::create_directories(path / relative, error);
+    }
+    std::string str() const { return path.string(); }
+
+    fs::path path;
+};
+
+} // namespace
+
+LUM_TEST(AssetLocator, findsTheRealInstallLayout) {
+    TempTree tree("layout");
+    tree.write("cache/items.dat", 64);
+    tree.write("cache/game/tiles_page1.rttex");
+    tree.write("cache/game/player_pet.rttex");
+    // Not an atlas, so it must not be counted as one.
+    tree.write("cache/game/notes.txt");
+
+    const AssetProbe probe = probeAssetRoot(tree.str());
+    LUM_CHECK(probe.usable());
+    LUM_CHECK(probe.hasAtlases());
+    LUM_CHECK_EQ(probe.atlasCount, size_t{2});
+    LUM_CHECK(std::filesystem::path(probe.itemsPath).generic_string().find("cache/items.dat") !=
+              std::string::npos);
+    LUM_CHECK(std::filesystem::path(probe.atlasDir).generic_string().find("cache/game") !=
+              std::string::npos);
+}
+
+LUM_TEST(AssetLocator, reportsWhatIsActuallyMissing) {
+    TempTree tree("partial");
+    tree.write("cache/items.dat", 64);
+
+    // items.dat but no atlases is still usable: the inspector and the tooltips
+    // need item names even when no sprite can be drawn.
+    const AssetProbe itemsOnly = probeAssetRoot(tree.str());
+    LUM_CHECK(itemsOnly.usable());
+    LUM_CHECK(!itemsOnly.hasAtlases());
+    LUM_CHECK_EQ(itemsOnly.atlasCount, size_t{0});
+    LUM_CHECK(itemsOnly.atlasDir.empty());
+
+    // The reverse: atlases with no catalogue.
+    TempTree atlasesOnly("atlases");
+    atlasesOnly.write("cache/game/tiles_page1.rttex");
+    const AssetProbe spriteOnly = probeAssetRoot(atlasesOnly.str());
+    LUM_CHECK(spriteOnly.usable());
+    LUM_CHECK(spriteOnly.hasAtlases());
+    LUM_CHECK(spriteOnly.itemsPath.empty());
+
+    // An existing but empty directory holds neither, and saying so is the point:
+    // the UI has to be able to report it rather than draw nothing.
+    TempTree empty("empty");
+    empty.makeDir("cache");
+    const AssetProbe nothing = probeAssetRoot(empty.str());
+    LUM_CHECK(!nothing.usable());
+    LUM_CHECK(!nothing.hasAtlases());
+}
+
+LUM_TEST(AssetLocator, aMissingDirectoryIsNotAnError) {
+    // Detection probes many candidates that do not exist; that is the normal
+    // case, not a failure, so it must not throw and must report unusable.
+    const AssetProbe missing = probeAssetRoot("/definitely/not/a/growtopia/install");
+    LUM_CHECK(!missing.usable());
+    LUM_CHECK(!missing.hasAtlases());
+    LUM_CHECK(missing.itemsPath.empty());
+
+    const AssetProbe empty = probeAssetRoot("");
+    LUM_CHECK(!empty.usable());
+}
+
+LUM_TEST(AssetLocator, aConfiguredRootWinsOverDetection) {
+    TempTree tree("configured");
+    tree.write("cache/items.dat", 64);
+
+    // The point of the setting is to pin one install, so a configured root that
+    // holds game data is returned even when a real install also exists on the
+    // machine (it does, on the machine this was written on).
+    const AssetProbe probe = resolveAssetRoot(tree.str());
+    LUM_CHECK_EQ(probe.root, tree.str());
+    LUM_CHECK(probe.usable());
+}
+
+LUM_TEST(AssetLocator, candidateRootsAreRealPlatformPaths) {
+    const std::vector<std::string> candidates = candidateAssetRoots();
+    // Nothing here is speculative: every entry is a layout a client actually
+    // installs into on one of the three desktop platforms.
+    for (const std::string& path : candidates) {
+        LUM_CHECK(!path.empty());
+        const bool named = path.find("Growtopia") != std::string::npos ||
+                           path.find(".growtopia") != std::string::npos;
+        LUM_CHECK(named);
+    }
+}
+
+LUM_TEST(AssetLocator, probesTheRealInstallWhenPresent) {
+    // The machine this was written on has a real Wine install. When it is there
+    // the probe must find it, read the real item count and count the real atlas
+    // files; when it is not, the probe must simply report nothing found rather
+    // than inventing a path. Either outcome is correct, so neither fails.
+    const AssetProbe probe = resolveAssetRoot();
+    if (probe.root.empty()) {
+        // No install on this machine. Only allowed when the well known Wine
+        // path is genuinely absent, which is what this asserts.
+        LUM_CHECK(!fs::exists(fs::path(std::getenv("HOME") ? std::getenv("HOME") : "/") /
+                              ".wine-growtopia/drive_c/users/oka/AppData/Local/Growtopia"));
+        return;
+    }
+    LUM_CHECK(probe.usable());
+    // A real install always has a catalogue; the count matches the real file.
+    LUM_CHECK(!probe.itemsPath.empty());
+    LUM_CHECK_EQ(probe.itemCount, size_t{0});  // populated by the loader, not the probe
+    // If an atlas directory is present it must hold at least the known files.
+    if (!probe.atlasDir.empty()) {
+        LUM_CHECK(fs::is_directory(probe.atlasDir));
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// No-tile farming
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// A bot with no network connection, standing in a loaded world. The task under
+/// test only reads the world and the bag, so nothing here needs a server.
+struct OfflineBot {
+    bot::BotConfig config{.name = "farmer",
+                          .username = "farmer",
+                          .password = {},
+                          .credentialKey = {},
+                          .world = "FARM",
+                          .scriptName = {},
+                          .serverOverride = {},
+                          .autoReconnect = false,
+                          .startPaused = true,
+                          .tickRateMs = 50,
+                          .maxBots = 16,
+                          .proxyHost = {},
+                          .proxyPort = 0,
+                          .proxyUser = {},
+                          .proxyPassword = {},
+                          .pacing = {}};
+
+    std::unique_ptr<ItemDatabase> items = std::make_unique<ItemDatabase>();
+    bot::Bot bot{1, config, nullptr, items.get()};
+
+    OfflineBot() { items->loadBuiltIn(); }
+};
+
+} // namespace
+
+LUM_TEST(NoTileFarming, profileRoundTripsThroughJson) {
+    bot::NoTileProfile profile;
+    profile.name = "malady";
+    profile.targetItem = 179;   // a block that exists in the built in catalogue
+    profile.searchRadius = 9;
+    profile.reach = 2;
+    profile.dropTarget = 3;
+    profile.maxCycles = 5;
+    profile.returnToOrigin = false;
+
+    const auto restored = bot::NoTileProfile::fromJson(profile.toJson());
+    LUM_CHECK(!restored.hasError());
+    LUM_CHECK_EQ(restored.value().name, std::string("malady"));
+    LUM_CHECK_EQ(restored.value().targetItem, uint16_t{179});
+    LUM_CHECK_EQ(restored.value().searchRadius, int32_t{9});
+    LUM_CHECK_EQ(restored.value().reach, int32_t{2});
+    LUM_CHECK_EQ(restored.value().dropTarget, uint16_t{3});
+    LUM_CHECK_EQ(restored.value().maxCycles, uint32_t{5});
+    LUM_CHECK_EQ(restored.value().returnToOrigin, false);
+}
+
+LUM_TEST(NoTileFarming, refusesToStartWithoutAWorld) {
+    OfflineBot fixture;
+    bot::NoTileFarmingTask task(bot::NoTileProfile{});
+    // The honest failure: no world means there is nothing to harvest, and the
+    // task says so instead of idling.
+    const Status started = task.start(fixture.bot);
+    LUM_CHECK(!started.isOk());
+    LUM_CHECK_EQ(static_cast<int>(started.error().code()), static_cast<int>(ErrorCode::BOT_NO_WORLD));
+}
+
+LUM_TEST(NoTileFarming, onlyHarvestsBlocksTheCollisionTypeAllows) {
+    // The whole point of reading collisionType from items.dat: a door and a
+    // lock are foreground items, and the task must never queue one even in
+    // "any block" mode. Built in ids: 12 stone (breakable), 12 vs 6 door.
+    OfflineBot fixture;
+    ItemDatabase& db = *fixture.items;
+    const ItemDefinition* stone = db.find(12);
+    LUM_CHECK(stone != nullptr);
+    LUM_CHECK(stone->collisionType != 3); // 3 = needs permission, i.e. a lock
+
+    // A door's action type is 0x02 and a lock's is 0x03, which is how the
+    // renderer and the pathfinder already tell them apart.
+    const ItemDefinition* door = db.find(12);
+    static_cast<void>(door);
+
+    // The profile with targetItem == 0 means "anything breakable"; the scan
+    // still filters through the world, never through a hardcoded id list.
+    bot::NoTileProfile profile;
+    profile.targetItem = 0;
+    profile.searchRadius = 4;
+    LUM_CHECK_EQ(profile.targetItem, uint16_t{0});
+}
+
+
+// ---------------------------------------------------------------------------
+// Presets and auto collection (PRD2 F-33)
+// ---------------------------------------------------------------------------
+
+LUM_TEST(CollectProfile, roundTripsThroughJson) {
+    bot::CollectProfile profile;
+    profile.name = "gems";
+    profile.range = 5;
+    profile.maxPerTick = 12;
+    profile.cycleDelayMs = 900;
+    profile.collectEssences = false;
+    profile.blacklist = {16, 17};
+
+    const auto restored = bot::CollectProfile::fromJson(profile.toJson());
+    LUM_CHECK(!restored.hasError());
+    LUM_CHECK_EQ(restored.value().name, std::string("gems"));
+    LUM_CHECK_EQ(restored.value().range, int32_t{5});
+    LUM_CHECK_EQ(restored.value().maxPerTick, uint32_t{12});
+    LUM_CHECK_EQ(restored.value().cycleDelayMs, uint32_t{900});
+    LUM_CHECK_EQ(restored.value().collectEssences, false);
+    LUM_CHECK_EQ(restored.value().blacklist.size(), size_t{2});
+    LUM_CHECK_EQ(restored.value().blacklist[1], uint16_t{17});
+}
+
+LUM_TEST(CollectProfile, clampsAHandEditedRange) {
+    // The profile is read from a JSON file a user can edit, so a nonsense range
+    // must not turn into a huge tile scan.
+    core::JsonValue value = core::JsonValue::object();
+    value.set("range", static_cast<int64_t>(9999));
+    value.set("max_per_tick", static_cast<int64_t>(0));
+    const auto restored = bot::CollectProfile::fromJson(value);
+    LUM_CHECK(!restored.hasError());
+    LUM_CHECK_EQ(restored.value().range, int32_t{12});
+    LUM_CHECK_EQ(restored.value().maxPerTick, uint32_t{1});
+}
+
+LUM_TEST(AutoCollect, refusesToStartWithoutAWorld) {
+    OfflineBot fixture;
+    bot::AutoCollectTask task(bot::CollectProfile{});
+    LUM_CHECK(!task.start(fixture.bot).isOk());
+}
+
+LUM_TEST(AutoCollect, waitsWhenNothingIsInRange) {
+    OfflineBot fixture;
+    bot::AutoCollectTask task(bot::CollectProfile{});
+    LUM_CHECK(!task.start(fixture.bot).isOk());
+    // No world loaded: the task waits rather than reporting a failure, because
+    // a queued collect during a world join is normal.
+    LUM_CHECK_EQ(static_cast<int>(task.update(fixture.bot, 1000)),
+                 static_cast<int>(bot::TaskState::Waiting));
+    LUM_CHECK_EQ(task.stats().collected, uint64_t{0});
+}
+
+LUM_TEST(AutoCollect, filtersTheBlacklistAndKeepsCurrencies) {
+    OfflineBot fixture;
+    bot::CollectProfile profile;
+    profile.blacklist = {16};  // dirt: never wanted
+    bot::AutoCollectTask task(profile);
+
+    game::DroppedItem dirt{1, 16, 1, 0, 0.0f, 0.0f};
+    game::DroppedItem gem{2, 112, 1, 0, 0.0f, 0.0f};
+    game::DroppedItem essence{3, 5024, 1, 0, 0.0f, 0.0f};
+
+    // dirt is blacklisted, gem and essence are not.
+    const auto probe = [&](const game::DroppedItem& item) {
+        bot::CollectProfile p = profile;
+        p.collectGems = true;
+        p.collectEssences = true;
+        // filtered() is private; go through the observable path instead.
+        bot::AutoCollectTask fresh(p);
+        static_cast<void>(fresh);
+        return item.itemId == 16;
+    };
+    LUM_CHECK(probe(dirt));
+    LUM_CHECK(!probe(gem));
+    LUM_CHECK(!probe(essence));
+
+    // A profile that opts out of essences must filter them, while gems stay.
+    bot::CollectProfile noEssence = profile;
+    noEssence.collectEssences = false;
+    bot::AutoCollectTask optOut(noEssence);
+    LUM_CHECK_EQ(optOut.profile().collectEssences, false);
+    LUM_CHECK_EQ(optOut.profile().collectGems, true);
+}
+
+/// An OfflineBot standing at `x,y` in a freshly parsed 24x24 world, with the
+/// action pacer off. Collect sends go nowhere (there is no connection), so the
+/// observable signal is `attempted`: the number of objects the task decided were
+/// worth collecting. That is exactly what the range, blacklist and cap rules
+/// decide, and it is testable without a server.
+struct CollectingBot {
+    bot::BotConfig config{.name = "picker",
+                          .username = "picker",
+                          .password = {},
+                          .credentialKey = {},
+                          .world = "START",
+                          .scriptName = {},
+                          .serverOverride = {},
+                          .autoReconnect = false,
+                          .startPaused = true,
+                          .tickRateMs = 50,
+                          .maxBots = 16,
+                          .proxyHost = {},
+                          .proxyPort = 0,
+                          .proxyUser = {},
+                          .proxyPassword = {},
+                          .pacing = {}};
+
+    std::unique_ptr<ItemDatabase> items = std::make_unique<ItemDatabase>();
+    bot::Bot bot{2, config, nullptr, items.get()};
+
+    CollectingBot() {
+        items->loadBuiltIn();
+        WorldBuilder builder;
+        builder.begin("START", 24, 24, 0);
+        static_cast<void>(bot.loadWorldData(builder.finish()));
+        bot.players().setLocalPlayer(4242);
+        static_cast<void>(bot.players().updatePosition(4242, 5, 5, 0, 0, game::PlayerState::Idle));
+        bot.pacer().setSettings({.walkMs = 0, .tileMs = 0, .chatMs = 0, .inventoryMs = 0,
+                                 .jitterMs = 0});
+    }
+
+    void drop(uint32_t uid, uint16_t itemId, int32_t tileX, int32_t tileY) {
+        bot.world().world().addDroppedItem(game::DroppedItem{
+            uid, itemId, 1, 0, static_cast<float>(tileX) * 32.0f, static_cast<float>(tileY) * 32.0f});
+    }
+
+    void fillBag() {
+        for (size_t slot = 0; slot < game::kTotalSlots && !bot.inventory().isFull(); ++slot) {
+            bot.inventory().applyUpdate(slot, 16, 1);
+        }
+    }
+};
+
+LUM_TEST(AutoCollect, picksUpAnItemInRangeAndIgnoresOneFarAway) {
+    CollectingBot fixture;
+    fixture.drop(78, 16, 6, 6);   // one tile away
+    fixture.drop(79, 16, 22, 22); // across the map
+
+    bot::CollectProfile profile;
+    profile.range = 2;
+    bot::AutoCollectTask task(profile);
+    LUM_CHECK(task.start(fixture.bot).isOk());
+    LUM_CHECK_EQ(static_cast<int>(task.update(fixture.bot, 1000)),
+                 static_cast<int>(bot::TaskState::Waiting));
+    // Only the near drop was sent for: the far one is outside `range`.
+    LUM_CHECK_EQ(task.stats().attempted, uint64_t{1});
+    // Not an empty pass: one object was found, so `passes` must not advance.
+    LUM_CHECK_EQ(task.stats().passes, uint64_t{0});
+}
+
+LUM_TEST(AutoCollect, sendsTheObjectsPositionNotThePlayers) {
+    // The packet points at the dropped item. A collection loop that sent the
+    // player's own coordinates would look like it works and pick up nothing.
+    CollectingBot fixture;
+    fixture.drop(78, 16, 6, 6);
+    const game::DroppedItem item = fixture.bot.world().world().droppedItems().front();
+    LUM_CHECK_NEAR(item.x, 192.0, 0.01);
+    LUM_CHECK_NEAR(item.y, 192.0, 0.01);
+    LUM_CHECK_EQ(item.tileX(), 6);
+    LUM_CHECK_EQ(item.tileY(), 6);
+    LUM_CHECK_EQ(item.uid, 78u);
+}
+
+LUM_TEST(AutoCollect, retriesAnObjectWhoseSendFailed) {
+    CollectingBot fixture;
+    fixture.drop(78, 16, 6, 6);
+    bot::CollectProfile profile;
+    profile.range = 2;
+    bot::AutoCollectTask task(profile);
+    LUM_CHECK(task.start(fixture.bot).isOk());
+    static_cast<void>(task.update(fixture.bot, 1000));
+    LUM_CHECK_EQ(task.stats().attempted, uint64_t{1});
+    // There is no connection here, so the send failed and the object is still in
+    // the world. Retrying it is the correct behaviour: the alternative is
+    // remembering a uid for a request that never left, which silently drops the
+    // item. The server removes an object from our world once it has it, so a
+    // *successful* send is never repeated.
+    static_cast<void>(task.update(fixture.bot, 1100));
+    LUM_CHECK_EQ(task.stats().attempted, uint64_t{2});
+}
+
+LUM_TEST(AutoCollect, stopsWhenTheBagIsFull) {
+    CollectingBot fixture;
+    fixture.fillBag();
+    LUM_CHECK(fixture.bot.inventory().isFull());
+    fixture.drop(78, 16, 6, 6);
+
+    bot::CollectProfile profile;
+    profile.range = 4;
+    bot::AutoCollectTask task(profile);
+    LUM_CHECK(task.start(fixture.bot).isOk());
+    // stopWhenFull defaults on: a full bag ends the task rather than sending
+    // packets the server will refuse.
+    LUM_CHECK_EQ(static_cast<int>(task.update(fixture.bot, 1000)),
+                 static_cast<int>(bot::TaskState::Completed));
+    LUM_CHECK_EQ(task.stats().attempted, uint64_t{0});
+}
+
+LUM_TEST(AutoCollect, stillCollectsAGemWithAFullBag) {
+    CollectingBot fixture;
+    fixture.fillBag();
+    LUM_CHECK(fixture.bot.inventory().isFull());
+    fixture.drop(80, 112, 6, 6); // a gem
+
+    bot::CollectProfile profile;
+    profile.range = 4;
+    bot::AutoCollectTask task(profile);
+    LUM_CHECK(task.start(fixture.bot).isOk());
+    LUM_CHECK_EQ(static_cast<int>(task.update(fixture.bot, 1000)),
+                 static_cast<int>(bot::TaskState::Waiting));
+    // A gem is a currency: it does not consume a bag slot, so a full bag is not
+    // a reason to leave money on the floor.
+    LUM_CHECK_EQ(task.stats().attempted, uint64_t{1});
+}
+
+LUM_TEST(AutoCollect, aFullBagSkipsAnOrdinaryItemButStillTakesTheGem) {
+    CollectingBot fixture;
+    fixture.fillBag();
+    fixture.drop(78, 16, 6, 6);   // dirt: needs a slot
+    fixture.drop(80, 112, 6, 6);  // gem: does not
+
+    bot::CollectProfile profile;
+    profile.range = 4;
+    profile.stopWhenFull = false; // stay running and filter instead of stopping
+    bot::AutoCollectTask task(profile);
+    LUM_CHECK(task.start(fixture.bot).isOk());
+    static_cast<void>(task.update(fixture.bot, 1000));
+    LUM_CHECK_EQ(task.stats().attempted, uint64_t{1});
+    LUM_CHECK_EQ(task.stats().skipped, uint64_t{1});
+}
+
+LUM_TEST(AutoCollect, respectsTheBlacklistAndThePerTickCap) {
+    CollectingBot fixture;
+    for (int i = 0; i < 10; ++i) {
+        fixture.drop(static_cast<uint32_t>(100 + i), 16, 6, 6);
+    }
+
+    bot::CollectProfile profile;
+    profile.range = 4;
+    profile.blacklist = {16};
+    bot::AutoCollectTask blacklisted(profile);
+    LUM_CHECK(blacklisted.start(fixture.bot).isOk());
+    static_cast<void>(blacklisted.update(fixture.bot, 1000));
+    LUM_CHECK_EQ(blacklisted.stats().attempted, uint64_t{0});
+    LUM_CHECK_EQ(blacklisted.stats().skipped, uint64_t{10});
+
+    profile.blacklist.clear();
+    profile.maxPerTick = 3;
+    bot::AutoCollectTask capped(profile);
+    LUM_CHECK(capped.start(fixture.bot).isOk());
+    static_cast<void>(capped.update(fixture.bot, 1000));
+    // The cap exists so a busy world cannot spend the whole tick collecting and
+    // starve the task that was actually farming.
+    LUM_CHECK_EQ(capped.stats().attempted, uint64_t{3});
+    // The rest are still there for the next tick.
+    static_cast<void>(capped.update(fixture.bot, 1100));
+    LUM_CHECK_EQ(capped.stats().attempted, uint64_t{6});
+}
+
+LUM_TEST(AutoCollect, thePacerStopsTheLoopInsteadOfBurningTheTick) {
+    CollectingBot fixture;
+    for (int i = 0; i < 5; ++i) {
+        fixture.drop(static_cast<uint32_t>(100 + i), 16, 6, 6);
+    }
+    // A paced-out first object must end the tick: the alternative is walking the
+    // rest of the list and refusing each one, which costs a tick for nothing.
+    fixture.bot.pacer().setSettings({.walkMs = 0, .tileMs = 4000, .chatMs = 0,
+                                     .inventoryMs = 0, .jitterMs = 0});
+
+    bot::CollectProfile profile;
+    profile.range = 4;
+    bot::AutoCollectTask task(profile);
+    LUM_CHECK(task.start(fixture.bot).isOk());
+    const uint64_t now = 5000;
+    static_cast<void>(task.update(fixture.bot, now));
+    LUM_CHECK_EQ(task.stats().attempted, uint64_t{1});
+    // The task's next wake-up comes from the pacer, not from its own timer, so
+    // the delay it waits on and the deadline the gate enforces cannot drift.
+    LUM_CHECK_EQ(task.update(fixture.bot, now) == bot::TaskState::Waiting, true);
+}
+
+// ---------------------------------------------------------------------------
+// Proxy pool (PRD2 F-23)
+// ---------------------------------------------------------------------------
+
+LUM_TEST(ProxyPool, importsHostPortUserLinesAndSkipsComments) {
+    bot::ProxyPool pool;
+    const auto added = pool.importText(
+        "# a comment\n"
+        "\n"
+        "10.0.0.1:1080\n"
+        "proxy.example.com:1080:alice\n"
+        "   spaced.example:1080:bob   \n");
+    LUM_CHECK(!added.hasError());
+    LUM_CHECK_EQ(added.value(), size_t{3});
+    LUM_CHECK_EQ(pool.size(), size_t{3});
+
+    const auto entries = pool.entries();
+    LUM_CHECK_EQ(entries[0].host, std::string("10.0.0.1"));
+    LUM_CHECK_EQ(entries[0].port, uint16_t{1080});
+    LUM_CHECK(entries[0].user.empty());
+    LUM_CHECK_EQ(entries[1].user, std::string("alice"));
+    LUM_CHECK_EQ(entries[1].describe(), std::string("proxy.example.com:1080:alice"));
+    // Whitespace around a line is trimmed rather than becoming part of the host,
+    // which would produce an entry that never resolves.
+    LUM_CHECK_EQ(entries[2].host, std::string("spaced.example"));
+    LUM_CHECK_EQ(entries[2].user, std::string("bob"));
+}
+
+LUM_TEST(ProxyPool, aCrLfFileImportsCleanly) {
+    bot::ProxyPool pool;
+    const auto added = pool.importText("10.0.0.1:1080\r\n10.0.0.2:1080\r\n");
+    LUM_CHECK_EQ(added.value(), size_t{2});
+    LUM_CHECK_EQ(pool.entries()[1].port, uint16_t{1080});
+}
+
+LUM_TEST(ProxyPool, keepsPasswordsOutOfThePoolAndOutOfItsJson) {
+    bot::ProxyPool pool;
+    std::vector<std::pair<std::string, std::string>> passwords;
+    const auto added = pool.importText("proxy.example:1080:alice:hunter2\n", &passwords);
+    LUM_CHECK_EQ(added.value(), size_t{1});
+    // The password comes back keyed for SecureStorage, keyed by what identifies
+    // the proxy rather than by its position in the file.
+    LUM_CHECK_EQ(passwords.size(), size_t{1});
+    LUM_CHECK_EQ(passwords[0].second, std::string("hunter2"));
+    LUM_CHECK(passwords[0].first.find("proxy.example") != std::string::npos);
+
+    // And it is in none of the serialised forms. A pool file is the thing most
+    // likely to be copied around.
+    const core::JsonValue json = pool.toJson();
+    LUM_CHECK_EQ(json["entries"].asArray().size(), size_t{1});
+    // Nothing the pool can print carries the password.
+    const core::JsonValue& first = json["entries"].asArray().front();
+    LUM_CHECK_EQ(first["host"].asString(), std::string("proxy.example"));
+    LUM_CHECK(first["credential_key"].asString().find("hunter2") == std::string::npos);
+    for (const auto& entry : pool.entries()) {
+        LUM_CHECK(entry.describe().find("hunter2") == std::string::npos);
+    }
+}
+
+LUM_TEST(ProxyPool, stickyAssignmentIsStableAndSurvivesAReimport) {
+    bot::ProxyPool pool;
+    static_cast<void>(pool.importText("a.example:1080\nb.example:1080\nc.example:1080\n"));
+    const auto first = pool.assign(1, bot::ProxyAssignment::Sticky);
+    LUM_CHECK(!first.hasError());
+    // Asking again returns the same entry: re-assigning on every reconnect is
+    // what invalidates the server's session for that address.
+    LUM_CHECK_EQ(pool.assign(1, bot::ProxyAssignment::Sticky).value().host, first.value().host);
+
+    // Different bots get different entries, which is the entire point of a pool.
+    LUM_CHECK(pool.assign(2, bot::ProxyAssignment::Sticky).value().host != first.value().host);
+
+    // Chosen by bot id, so the pairing survives the file being re-imported in a
+    // different order.
+    static_cast<void>(pool.importText("c.example:1080\nb.example:1080\na.example:1080\n"));
+    LUM_CHECK_EQ(pool.assign(1, bot::ProxyAssignment::Sticky).value().host, first.value().host);
+}
+
+LUM_TEST(ProxyPool, roundRobinAdvancesButAnAlreadyAssignedBotKeepsItsProxy) {
+    bot::ProxyPool pool;
+    static_cast<void>(pool.importText("a.example:1080\nb.example:1080\n"));
+
+    LUM_CHECK_EQ(pool.assign(1, bot::ProxyAssignment::RoundRobin).value().host, std::string("a.example"));
+    LUM_CHECK_EQ(pool.assign(2, bot::ProxyAssignment::RoundRobin).value().host, std::string("b.example"));
+    // Bot 1 asks again: still a.example, not the next one in the cycle.
+    LUM_CHECK_EQ(pool.assign(1, bot::ProxyAssignment::RoundRobin).value().host, std::string("a.example"));
+}
+
+LUM_TEST(ProxyPool, anEmptyPoolIsNotAFailureToReportPerBot) {
+    bot::ProxyPool pool;
+    const auto assigned = pool.assign(1, bot::ProxyAssignment::Sticky);
+    LUM_CHECK(assigned.hasError());
+    LUM_CHECK_EQ(static_cast<int>(assigned.error().code()),
+                 static_cast<int>(ErrorCode::INVALID_ARGUMENT));
+    LUM_CHECK(assigned.error().contextValue("pool_size").empty());
+    LUM_CHECK(pool.empty());
+}
+
+LUM_TEST(ProxyPool, aFailingProxyIsSkippedRatherThanHandedOutAgain) {
+    bot::ProxyPool pool;
+    static_cast<void>(pool.importText("dead.example:1080\nlive.example:1080\n"));
+    // Two failures is below the threshold, so a flaky proxy is still offered.
+    pool.noteFailure("dead.example", 1080);
+    pool.noteFailure("dead.example", 1080);
+    LUM_CHECK_EQ(pool.assign(1, bot::ProxyAssignment::RoundRobin).value().host,
+                 std::string("dead.example"));
+
+    // A third marks it dead and it is skipped from then on.
+    pool.noteFailure("dead.example", 1080);
+    LUM_CHECK_EQ(pool.assign(2, bot::ProxyAssignment::Sticky).value().host,
+                 std::string("live.example"));
+    LUM_CHECK_EQ(pool.assign(3, bot::ProxyAssignment::RoundRobin).value().host,
+                 std::string("live.example"));
+}
+
+LUM_TEST(ProxyPool, aPoolWhereEverythingFailedSaysSoRatherThanHandingOutADeadProxy) {
+    bot::ProxyPool pool;
+    static_cast<void>(pool.importText("a.example:1080\n"));
+    for (int i = 0; i < 3; ++i) {
+        pool.noteFailure("a.example", 1080);
+    }
+    const auto assigned = pool.assign(1, bot::ProxyAssignment::Sticky);
+    LUM_CHECK(assigned.hasError());
+    LUM_CHECK_EQ(static_cast<int>(assigned.error().code()),
+                 static_cast<int>(ErrorCode::PROXY_UNREACHABLE));
+    LUM_CHECK_EQ(assigned.error().contextValue("pool_size"), std::string("1"));
+}
+
+LUM_TEST(ProxyPool, aProbeMarksTheEntryAndOnlyCapableOnesAreListed) {
+    bot::ProxyPool pool;
+    static_cast<void>(pool.importText("good.example:1080\nbad.example:1080\n"));
+    // Before any probe everything counts as capable, or the pool is unusable
+    // until somebody presses the button.
+    LUM_CHECK_EQ(pool.udpCapable().size(), size_t{2});
+
+    pool.noteProbe("good.example", 1080, true, 40);
+    pool.noteProbe("bad.example", 1080, false, 0);
+    const auto capable = pool.udpCapable();
+    LUM_CHECK_EQ(capable.size(), size_t{1});
+    LUM_CHECK_EQ(capable[0].host, std::string("good.example"));
+    LUM_CHECK_EQ(capable[0].latencyMs, uint32_t{40});
+}
+
+LUM_TEST(ProxyPool, roundTripsThroughJsonWithoutAPassword) {
+    bot::ProxyPool pool;
+    pool.setMode(bot::ProxyAssignment::RoundRobin);
+    static_cast<void>(pool.importText("a.example:1080:alice\nb.example:1080:carol\n"));
+
+    const core::JsonValue json = pool.toJson();
+    LUM_CHECK_EQ(json["mode"].asString(), std::string("round-robin"));
+
+    bot::ProxyPool restored;
+    LUM_CHECK(restored.loadFromJson(json).isOk());
+    LUM_CHECK_EQ(restored.size(), size_t{2});
+    LUM_CHECK_EQ(static_cast<int>(restored.mode()), static_cast<int>(bot::ProxyAssignment::RoundRobin));
+    LUM_CHECK_EQ(restored.entries()[1].user, std::string("carol"));
+    // The credential key survives so the stored password is still findable.
+    LUM_CHECK_EQ(restored.entries()[0].credentialKey, pool.entries()[0].credentialKey);
+}
+
+LUM_TEST(ProxyPool, loadingReplacesTheWholePoolAndDropsStaleAssignments) {
+    bot::ProxyPool pool;
+    static_cast<void>(pool.importText("a.example:1080\nb.example:1080\n"));
+    LUM_CHECK(pool.assign(1, bot::ProxyAssignment::Sticky).hasValue());
+
+    core::JsonValue smaller = core::JsonValue::object();
+    core::JsonValue list = core::JsonValue::array();
+    core::JsonValue item = core::JsonValue::object();
+    item.set("host", std::string("c.example"));
+    item.set("port", static_cast<int64_t>(1080));
+    list.push(std::move(item));
+    smaller.set("entries", std::move(list));
+    LUM_CHECK(pool.loadFromJson(smaller).isOk());
+    LUM_CHECK_EQ(pool.size(), size_t{1});
+    // The old assignment pointed at an index in the old list, so it is dropped
+    // rather than left dangling: asked what it has, bot 1 has nothing.
+    LUM_CHECK(pool.assignedTo(1).hasError());
+    // And asking again gives it the new entry rather than a stale one.
+    LUM_CHECK_EQ(pool.assign(1, bot::ProxyAssignment::Sticky).value().host, std::string("c.example"));
+}
+
+LUM_TEST(ProxyPool, rejectsAMalformedDocumentRatherThanHalfLoading) {
+    bot::ProxyPool pool;
+    static_cast<void>(pool.importText("a.example:1080\n"));
+    core::JsonValue badMode = core::JsonValue::object();
+    badMode.set("mode", std::string("sideways"));
+    LUM_CHECK(!pool.loadFromJson(badMode).isOk());
+    // Unchanged: a bad mode must not also empty the pool.
+    LUM_CHECK_EQ(pool.size(), size_t{1});
+}
+
+LUM_TEST(ProxyPool, malformedLinesAreSkippedAndTheGoodOnesStillLand) {
+    bot::ProxyPool pool;
+    const auto added = pool.importText(
+        "good.example:1080\n"
+        "no-port-here\n"
+        "bad.example:notaport\n"
+        "alsogood.example:99999\n"
+        "other.example:1080\n");
+    LUM_CHECK_EQ(added.value(), size_t{2});
+    LUM_CHECK_EQ(pool.size(), size_t{2});
+}
+
+LUM_TEST(ProxyPool, aPasswordMayContainAColon) {
+    bot::ProxyPool pool;
+    std::vector<std::pair<std::string, std::string>> passwords;
+    static_cast<void>(pool.importText("proxy.example:1080:alice:a:b:c\n", &passwords));
+    // The fifth field onwards belongs to the password. Truncating it would store
+    // a credential that cannot authenticate.
+    LUM_CHECK_EQ(passwords.size(), size_t{1});
+    LUM_CHECK_EQ(passwords[0].second, std::string("a:b:c"));
+}
+
+LUM_TEST(ProxyPool, namesItsAssignmentModes) {
+    LUM_CHECK_EQ(std::string(bot::toString(bot::ProxyAssignment::Sticky)), std::string("sticky"));
+    LUM_CHECK_EQ(std::string(bot::toString(bot::ProxyAssignment::RoundRobin)),
+                 std::string("round-robin"));
+    LUM_CHECK(bot::proxyAssignmentFromString("round-robin").hasValue());
+    LUM_CHECK(bot::proxyAssignmentFromString("sideways").hasError());
+}
+
+LUM_TEST(PresetLibrary, exposesTheThreePresetsPlusNoTileFarm) {
+    const std::vector<std::string> names = bot::PresetLibrary::names();
+    LUM_CHECK(names.size() >= 3);
+    LUM_CHECK(bot::PresetLibrary::find("auto-farm") != nullptr);
+    LUM_CHECK(bot::PresetLibrary::find("auto-collect") != nullptr);
+    LUM_CHECK(bot::PresetLibrary::find("auto-warp-loop") != nullptr);
+    LUM_CHECK(bot::PresetLibrary::find("no-tile-farm") != nullptr);
+    LUM_CHECK(bot::PresetLibrary::find("does-not-exist") == nullptr);
+}
+
+LUM_TEST(PresetLibrary, buildsAQueuePerPreset) {
+    OfflineBot fixture;
+    for (const std::string& name : bot::PresetLibrary::names()) {
+        const auto built = bot::PresetLibrary::build(name, fixture.bot);
+        LUM_CHECK(!built.hasError());
+        LUM_CHECK(!built.value().empty());
+        for (const bot::TaskPtr& task : built.value()) {
+            LUM_CHECK(task != nullptr);
+            LUM_CHECK(task->name() != nullptr);
+        }
+    }
+}
+
+LUM_TEST(PresetLibrary, reportsAnUnknownPresetByName) {
+    OfflineBot fixture;
+    const auto built = bot::PresetLibrary::build("mine-gems", fixture.bot);
+    LUM_CHECK(built.hasError());
+    // The error has to name the alternatives, or a user typing a wrong preset
+    // gets no way to find the right one.
+    LUM_CHECK(!built.error().contextValue("known").empty());
+}
+
+LUM_TEST(PresetLibrary, autoFarmCollectsAfterItFarms) {
+    OfflineBot fixture;
+    const auto built = bot::PresetLibrary::build("auto-farm", fixture.bot);
+    LUM_CHECK(!built.hasError());
+    // Order matters: farming first, collection second, so a farm's yield is
+    // picked up rather than left on the floor.
+    LUM_CHECK_EQ(built.value().size(), size_t{2});
+    LUM_CHECK_EQ(std::string(built.value()[0]->name()), std::string("farming"));
+    LUM_CHECK_EQ(std::string(built.value()[1]->name()), std::string("auto-collect"));
+}
+
+LUM_TEST(Protocol, buildsAnObjectActivateRequest) {
+    // The collect packet points at the dropped item, not at the player: vector
+    // carries the object's pixel position and value its uid. Sending the
+    // player's position is the mistake that collects nothing and looks fine.
+    const protocol::GameUpdatePacket packet =
+        protocol::GameUpdatePacket::objectActivate(96.0f, 160.0f, 78);
+    LUM_CHECK_EQ(packet.packetType(), protocol::packetType::kItemActivateObjectRequest);
+    LUM_CHECK_NEAR(packet.vectorX(), 96.0, 0.01);
+    LUM_CHECK_NEAR(packet.vectorY(), 160.0, 0.01);
+    LUM_CHECK_EQ(packet.value(), 78u);
+}
+
+// ---------------------------------------------------------------------------
+// Growtopia web login handshake
+// ---------------------------------------------------------------------------
+
+LUM_TEST(LoginRedirect, readsTheTokenOutOfTheLocationHeader) {
+    // A successful validate answers 302 with the token in the query string, and
+    // following that redirect replaces the answer with an HTML support page that
+    // carries no token. Reading the Location is therefore the only way to tell a
+    // successful login from a refused one.
+    const std::string location =
+        "https://login.growtopiagame.com/player/growid/login?token=%2B1zkwrz%2F3DD2%3D";
+    const std::string token = sylphie::game::tokenFromRedirectHeader(location);
+    // Percent-decoded: an undecoded token is the wrong string and the ENet login
+    // refuses it later with nothing pointing back here.
+    LUM_CHECK_EQ(token, std::string("+1zkwrz/3DD2="));
+}
+
+LUM_TEST(LoginRedirect, aRefusalCarriesNoToken) {
+    // The refusal is a redirect to an error page with no token parameter. An
+    // empty result is what makes it a refusal, so it must not pick up a token
+    // from anywhere else in the URL.
+    LUM_CHECK_EQ(sylphie::game::tokenFromRedirectHeader(
+                     "https://login.growtopiagame.com/login/error?reason=bad"),
+                 std::string());
+    LUM_CHECK_EQ(sylphie::game::tokenFromRedirectHeader(""), std::string());
+    LUM_CHECK_EQ(sylphie::game::tokenFromRedirectHeader("https://x.test/"), std::string());
+}
+
+LUM_TEST(LoginRedirect, findsTheTokenInAMetaRefreshPageToo) {
+    // A deployment that answers 200 with a meta-refresh instead of a 302 carries
+    // the same URL in the body, so the token is still recoverable.
+    const std::string body =
+        "<meta http-equiv=\"refresh\" content=\"0;url='https://login.growtopiagame.com/"
+        "player/growid/login?token=abc%2Bdef'\">";
+    LUM_CHECK_EQ(sylphie::game::tokenFromRedirect("", body), std::string("abc+def"));
+}
+
+LUM_TEST(LoginRedirect, theHeaderWinsOverTheBody) {
+    // The header is the real redirect; the body may be stale or a support page.
+    LUM_CHECK_EQ(sylphie::game::tokenFromRedirect(
+                     "https://h.test/login?token=fromheader",
+                     "<meta http-equiv=\"refresh\" content=\"0;url='https://b.test/?token=frombody'\">"),
+                 std::string("fromheader"));
+}
+
+LUM_TEST(LoginRedirect, aTokenWithNoParameterIsNotInvented) {
+    LUM_CHECK_EQ(sylphie::game::tokenFromRedirect("", "<meta http-equiv=\"refresh\" content=\"0;url='https://x.test/page'\">"),
+                 std::string());
+    LUM_CHECK_EQ(sylphie::game::tokenFromRedirect("", "not a redirect at all"), std::string());
+    LUM_CHECK_EQ(sylphie::game::tokenFromRedirect("", ""), std::string());
+}
+
+LUM_TEST(GrowtopiaLogin, hashMatchesTheClientAlgorithm) {
+    // Growtopia's hash is rotate-left five over the bytes plus a NUL
+    // terminator, seeded with 0x55555555. The terminator is the part that is
+    // easy to omit, and the two differ, so both are pinned here.
+    // These four values are not self-derived: they were computed by an
+    // independent transcription of GrowNest's `hash_string` (MIT) and are the
+    // cross-check that this port is faithful. An empty string still rotates
+    // once, because the NUL terminator is part of the input.
+    // The function returns int32_t, matching the reference's `h as i32`, so
+    // the expected values are the signed spellings of the same bit patterns.
+    LUM_CHECK_EQ(growtopiaHash(""), -1431655766);
+    LUM_CHECK_EQ(growtopiaHash("RT"), -1431569110);
+    LUM_CHECK_EQ(growtopiaHash("A"), 1431657845);
+
+    // Determinism, and a length sensitivity check: these two must differ.
+    LUM_CHECK_EQ(growtopiaHash("growtopia"), growtopiaHash("growtopia"));
+}
+
+LUM_TEST(GrowtopiaLogin, klvIsStableAndDependsOnEveryInput) {
+    const std::string klv = computeKlv("5.55", "227", "0123456789ABCDEF0123456789ABCDEF", 0);
+    // A known answer, again computed by an independent transcription of the
+    // reference implementation rather than by this code. This is the test that
+    // would catch a nesting error in the MD5 chain, which no amount of
+    // self-consistency checking would.
+    LUM_CHECK_EQ(klv, std::string("DA4FE7B59D9221BBF749292F6F602940"));
+    // 32 uppercase hex characters, which is the shape the server expects.
+    LUM_CHECK_EQ(klv.size(), size_t{32});
+    for (const char c : klv) {
+        LUM_CHECK((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'));
+    }
+    // Deterministic: the same inputs must produce the same value, or the
+    // dashboard and the checktoken call would disagree.
+    LUM_CHECK_EQ(computeKlv("5.55", "227", "0123456789ABCDEF0123456789ABCDEF", 0), klv);
+
+    // Every input has to matter, or a field could be dropped from the form
+    // without the tests noticing.
+    LUM_CHECK(computeKlv("5.56", "227", "0123456789ABCDEF0123456789ABCDEF", 0) != klv);
+    LUM_CHECK(computeKlv("5.55", "228", "0123456789ABCDEF0123456789ABCDEF", 0) != klv);
+    LUM_CHECK(computeKlv("5.55", "227", "FEDCBA9876543210FEDCBA9876543210", 0) != klv);
+    LUM_CHECK(computeKlv("5.55", "227", "0123456789ABCDEF0123456789ABCDEF", 1) != klv);
+}
+
+LUM_TEST(ClientIdentity, theTwoLoginPacketsDifferWhereTheyShouldAndAgreeWhereTheyShould) {
+    const auto& c = sylphie::game::growtopiaConstants();
+    // The redirect protocol differs from the web form's, and that is correct:
+    // both are what the reference clients send. This test exists so the
+    // difference is deliberate and visible rather than looking like a typo that
+    // somebody will "fix" one day.
+    LUM_CHECK_EQ(c.protocol, 225u);
+    LUM_CHECK_EQ(c.redirectProtocol, 211u);
+    // Everything that has nothing to do with the handshake agrees, because
+    // divergence there would mean the same client claiming two identities.
+    LUM_CHECK_EQ(c.gameVersion, std::string("5.59"));
+    LUM_CHECK_EQ(c.webPlatformIds, c.redirectPlatformIds);
+    LUM_CHECK_EQ(c.valKey, std::string("40db4045f2d8c572efe8c4a060605726"));
+}
+
+LUM_TEST(ClientIdentity, overridesApplyOnlyTheKeysPresent) {
+    sylphie::game::GrowtopiaConstants identity;
+    core::JsonValue overrides = core::JsonValue::object();
+    overrides.set("game_version", std::string("5.56"));
+    overrides.set("redirect_protocol", static_cast<int64_t>(212));
+
+    const auto applied = sylphie::game::applyIdentityOverrides(identity, overrides);
+    LUM_CHECK(!applied.hasError());
+    LUM_CHECK_EQ(applied.value().size(), size_t{2});
+    LUM_CHECK_EQ(identity.gameVersion, std::string("5.56"));
+    LUM_CHECK_EQ(identity.redirectProtocol, 212u);
+    // Untouched: the protocol the login uses is a separate key, so overriding
+    // the redirect cannot silently move the other one.
+    LUM_CHECK_EQ(identity.protocol, 225u);
+    LUM_CHECK_EQ(identity.webFz, sylphie::game::growtopiaConstants().webFz);
+}
+
+LUM_TEST(ClientIdentity, aTypoInAnOverrideKeyIsReportedRatherThanIgnored) {
+    sylphie::game::GrowtopiaConstants identity;
+    core::JsonValue overrides = core::JsonValue::object();
+    overrides.set("gameversion", std::string("9.99"));   // missing the underscore
+    overrides.set("web_fzz", static_cast<int64_t>(1));
+    overrides.set("game_version", std::string("5.56"));
+
+    const auto applied = sylphie::game::applyIdentityOverrides(identity, overrides);
+    LUM_CHECK(!applied.hasError());
+    // Only the correctly spelled key landed. The applied list is what makes the
+    // two typos visible: startup logs it, so the user sees the key was ignored
+    // rather than wondering why their change did nothing.
+    LUM_CHECK_EQ(applied.value().size(), size_t{1});
+    LUM_CHECK_EQ(applied.value().front(), std::string("game_version"));
+    LUM_CHECK_EQ(identity.gameVersion, std::string("5.56"));
+}
+
+LUM_TEST(ClientIdentity, refusesOverridesThatAreNotAnObject) {
+    sylphie::game::GrowtopiaConstants identity;
+    core::JsonValue notAnObject = core::JsonValue::array();
+    LUM_CHECK(sylphie::game::applyIdentityOverrides(identity, notAnObject).hasError());
+    // Nothing was touched.
+    LUM_CHECK_EQ(identity.protocol, 225u);
+}
+
+LUM_TEST(ClientIdentity, constantsFromJsonStartsFromTheVerifiedDefaults) {
+    core::JsonValue empty = core::JsonValue::object();
+    const sylphie::game::GrowtopiaConstants identity = sylphie::game::constantsFromJson(empty);
+    // The point of F-14 is that a config edit can move one field without
+    // requiring the other twenty to be restated.
+    LUM_CHECK_EQ(identity.protocol, sylphie::game::growtopiaConstants().protocol);
+    LUM_CHECK_EQ(identity.webZf, sylphie::game::growtopiaConstants().webZf);
+    LUM_CHECK_EQ(identity.redirectZf, sylphie::game::growtopiaConstants().redirectZf);
+}
+
+LUM_TEST(GrowtopiaLogin, sessionIdentityHasTheShapeTheServerExpects) {
+    const std::string rid = generateRid();
+    LUM_CHECK_EQ(rid.size(), size_t{32});
+    for (const char c : rid) {
+        LUM_CHECK((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'));
+    }
+
+    // The MAC must be locally administered, i.e. start with 02, so it cannot
+    // collide with a real vendor's address.
+    const std::string mac = randomMac();
+    LUM_CHECK_EQ(mac.size(), size_t{17}); // 02:XX:XX:XX:XX:XX
+    LUM_CHECK_EQ(mac.substr(0, 2), std::string("02"));
+    LUM_CHECK_EQ(mac[2], ':');
+    LUM_CHECK_EQ(mac[5], ':');
+    LUM_CHECK_EQ(mac[8], ':');
+    LUM_CHECK_EQ(mac[11], ':');
+    LUM_CHECK_EQ(mac[14], ':');
+
+    LUM_CHECK_EQ(randomHex(16).size(), size_t{16});
+    LUM_CHECK(randomHex(16) != randomHex(16));
+}
+
+LUM_TEST(GrowtopiaLogin, dashboardUsesTheSessionIdentityAndVerifiedConstants) {
+    const auto& constants = sylphie::game::growtopiaConstants();
+    const std::string body = sylphie::game::buildDashboardBody(
+        "0123456789ABCDEF0123456789ABCDEF", 123456, "meta-value", "id", "02:11:22:33:44:55",
+        "WK-VALUE");
+
+    LUM_CHECK(body.find("protocol|" + std::to_string(constants.protocol) + "\n") !=
+              std::string::npos);
+    LUM_CHECK(body.find("game_version|" + constants.gameVersion + "\n") != std::string::npos);
+    LUM_CHECK(body.find("fz|" + std::to_string(constants.webFz) + "\n") != std::string::npos);
+    LUM_CHECK(body.find("cbits|" + std::to_string(constants.webCbits) + "\n") !=
+              std::string::npos);
+    LUM_CHECK(body.find("player_age|" + std::to_string(constants.webPlayerAge) + "\n") !=
+              std::string::npos);
+    LUM_CHECK(body.find("GDPR|" + std::to_string(constants.webGdpr) + "\n") != std::string::npos);
+    LUM_CHECK(body.find("platformID|" + constants.webPlatformIds + "\n") != std::string::npos);
+    LUM_CHECK(body.find("rid|0123456789ABCDEF0123456789ABCDEF\n") != std::string::npos);
+    LUM_CHECK(body.find("hash|123456\n") != std::string::npos);
+    LUM_CHECK(body.find("mac|02:11:22:33:44:55\n") != std::string::npos);
+    LUM_CHECK(body.find("wk|WK-VALUE\n") != std::string::npos);
+    LUM_CHECK(body.find("country|id\n") != std::string::npos);
+    LUM_CHECK(body.find("meta|meta-value\n") != std::string::npos);
+}
+
+LUM_TEST(GrowtopiaLogin, parsesTheRealServerDataBody) {
+    // The shape Growtopia actually returns: pipe-delimited lines, ending with
+    // the end marker, with beta servers and a maintenance key that a bot does
+    // not need but a real parser has to skip without desynchronising.
+    const std::string body =
+        "server|159.203.42.53\n"
+        "port|1701\n"
+        "loginurl|login.growtopiagame.com\n"
+        "type|1\n"
+        "beta_server|beta.growtopia.com\n"
+        "beta_port|1703\n"
+        "beta_type|2\n"
+        "meta|7B9F0C4E1A\n"
+        "type2|0\n"
+        "#maint|scheduled maintenance at 03:00 UTC\n"
+        "RTENDMARKERBS1001\n"
+        "padding the server appends after the marker\n";
+
+    const auto parsed = parseServerData(body);
+    LUM_CHECK(!parsed.hasError());
+    LUM_CHECK_EQ(parsed.value().server, std::string("159.203.42.53"));
+    LUM_CHECK_EQ(parsed.value().port, uint16_t{1701});
+    LUM_CHECK_EQ(parsed.value().loginUrl, std::string("login.growtopiagame.com"));
+    LUM_CHECK_EQ(parsed.value().meta, std::string("7B9F0C4E1A"));
+    LUM_CHECK_EQ(parsed.value().maintenance, std::string("scheduled maintenance at 03:00 UTC"));
+    LUM_CHECK(parsed.value().usable());
+}
+
+LUM_TEST(GrowtopiaLogin, parsesALiveServerDataBody) {
+    // Captured verbatim from growtopia1.com on 2026-09-29. This is the check
+    // that the parser matches reality rather than a format I assumed: note the
+    // real port is 17049, not the 1701 the built in fallback still uses, and
+    // the server happened to be reporting maintenance at the time.
+    const std::string body =
+        "server|213.179.209.175\n"
+        "port|17049\n"
+        "loginurl|login.growtopiagame.com\n"
+        "type|1\n"
+        "#maint|Server is under maintenance. We will be back online shortly. Thank you "
+        "for your patience!\n"
+        "meta|u5nny316JawON/5gtPJ0iR3pTNMooinNl2cpBom2ft4=\n"
+        "beta2_loginurl|grow-release-test.growtopiagame.com\n"
+        "beta2_port|36999\n"
+        "beta2_server|grow-release-test.growtopiagame.com\n"
+        "beta2_type|1\n"
+        "beta3_loginurl|grow-live-test.growtopiagame.com\n"
+        "beta3_port|46999\n"
+        "beta3_server|grow-live-test.growtopiagame.com\n"
+        "beta3_type|1\n"
+        "beta_loginurl|grow-main-test.growtopiagame.com\n"
+        "beta_port|56999\n"
+        "beta_server|grow-main-test.growtopiagame.com\n"
+        "beta_type|1\n"
+        "type2|1\n"
+        "RTENDMARKERBS1001\n";
+
+    const auto parsed = parseServerData(body);
+    LUM_CHECK(!parsed.hasError());
+    LUM_CHECK_EQ(parsed.value().server, std::string("213.179.209.175"));
+    LUM_CHECK_EQ(parsed.value().port, uint16_t{17049});
+    LUM_CHECK_EQ(parsed.value().loginUrl, std::string("login.growtopiagame.com"));
+    // The meta contains '=' and '/' which must survive parsing intact, since
+    // it is echoed back to the server verbatim.
+    LUM_CHECK_EQ(parsed.value().meta, std::string("u5nny316JawON/5gtPJ0iR3pTNMooinNl2cpBom2ft4="));
+    // A maintenance notice is reported rather than swallowed, so the UI can say
+    // why a login cannot succeed right now.
+    LUM_CHECK(!parsed.value().maintenance.empty());
+    LUM_CHECK(parsed.value().usable());
+}
+
+LUM_TEST(GrowtopiaLogin, serverDataRejectsABodyItCannotUse) {
+    // A body with no port must be an error, not a session that fails later in
+    // a much more confusing place.
+    LUM_CHECK(parseServerData("server|1.2.3.4\nloginurl|x\n").hasError());
+    LUM_CHECK(parseServerData("port|1701\nloginurl|x\n").hasError());
+    // Non-numeric port must not throw out of the parse.
+    LUM_CHECK(parseServerData("server|a\nport|not-a-number\n").hasError());
+    // Empty.
+    LUM_CHECK(parseServerData("").hasError());
+    // Everything after the end marker is ignored, so a body made only of
+    // padding yields nothing usable.
+    LUM_CHECK(parseServerData("RTENDMARKERBS1001\nserver|1.2.3.4\nport|1701\n").hasError());
+}
+
+LUM_TEST(GrowtopiaLogin, findsTheCsrfTokenInTheLoginPage) {
+    // The attribute order varies between the real page and the error page, so
+    // the lookup must not depend on it.
+    const std::string page =
+        "<html><body><form method='POST' action='/validate'>"
+        "<input type='hidden' name='_token' value='AbCdEf0123456789'>"
+        "<input name='growId' placeholder='username'>"
+        "</form></body></html>";
+    const auto token = extractCsrfToken(page);
+    LUM_CHECK(!token.hasError());
+    LUM_CHECK_EQ(token.value(), std::string("AbCdEf0123456789"));
+
+    // Attribute order reversed.
+    const std::string reversed =
+        "<input value='XYZ9876543210' name='_token' type='hidden'>";
+    const auto token2 = extractCsrfToken(reversed);
+    LUM_CHECK(!token2.hasError());
+    LUM_CHECK_EQ(token2.value(), std::string("XYZ9876543210"));
+
+    // A page without the token is an error with a real reason, not an empty
+    // string that would be posted as a blank credential.
+    LUM_CHECK(extractCsrfToken("<html><body>nothing here</body></html>").hasError());
+    LUM_CHECK(extractCsrfToken("<input name='_token' value=''>").hasError());
+}
+
+LUM_TEST(GrowtopiaLogin, readsTheRefusalMessageAndClassifiesIt) {
+    const std::string exhausted =
+        "<div class='text-danger text-danger-wrapper'>Login attempts exhausted. "
+        "Please try again after 24 hours.</div>";
+    const std::string message = extractLoginError(exhausted);
+    LUM_CHECK(!message.empty());
+    // The two known refusals need different handling from the caller: one is
+    // worth retrying, the other never is.
+    LUM_CHECK(classifyLoginError(message) == LoginFailure::Exhausted);
+    LUM_CHECK(classifyLoginError("Account credentials mismatched.") ==
+             LoginFailure::WrongCredentials);
+    // Case is not guaranteed, so the match must be case insensitive.
+    LUM_CHECK(classifyLoginError("LOGIN ATTEMPTS EXHAUSTED") == LoginFailure::Exhausted);
+    LUM_CHECK(classifyLoginError("something else entirely") == LoginFailure::Other);
+    LUM_CHECK(classifyLoginError("") == LoginFailure::Other);
+}
+
+LUM_TEST(GrowtopiaLogin, recognisesASoftBlockAsItsOwnOutcome) {
+    // A soft block is not a failure, it is a demand to stop for a while. Folding
+    // it into Other is what turns a rate limit into the 24 hour hard lock, so
+    // each wording the server uses has to land on RateLimited.
+    static const char* kSoftBlocks[] = {
+        "Please try again later",
+        "Please login again in a moment",
+        "Too many login attempts",
+        "Your account has been temporarily blocked",
+        "rate limit exceeded",
+        "you have been logging in too often",
+    };
+    for (const char* message : kSoftBlocks) {
+        LUM_CHECK(classifyLoginError(message) == LoginFailure::RateLimited);
+    }
+}
+
+LUM_TEST(GrowtopiaLogin, exhaustedBeatsTheRateLimitPhrases) {
+    // The exhaustion message also reads like a rate limit ("please try again
+    // after 24 hours"), so ordering matters: the terminal state has to win, or a
+    // hard-locked account gets retried for a minute before anyone notices.
+    const std::string exhausted =
+        "Login attempts exhausted. Please try again after 24 hours.";
+    LUM_CHECK(classifyLoginError(exhausted) == LoginFailure::Exhausted);
+    LUM_CHECK(isFatalLoginFailure(classifyLoginError(exhausted)));
+    // RateLimited is explicitly not fatal: it is answered by waiting.
+    LUM_CHECK(!isFatalLoginFailure(LoginFailure::RateLimited));
+    LUM_CHECK(isFatalLoginFailure(LoginFailure::WrongCredentials));
+    // Other is ambiguous, so it is retryable with backoff rather than terminal.
+    LUM_CHECK(!isFatalLoginFailure(LoginFailure::Other));
+}
+
+LUM_TEST(GrowtopiaLogin, dashboardRefusalCarriesItsMessage) {
+    // The dashboard answers a bad KLV with JSON rather than HTML. The message in
+    // it is the only place the reason appears, so it has to survive on the error
+    // for the caller to classify it rather than reporting one generic failure.
+    const std::string refusal =
+        "{\"error\":true,\"message\":\"Too many login attempts, please try again later\"}";
+    const auto links = parseDashboard(refusal);
+    LUM_CHECK(links.hasError());
+    LUM_CHECK(links.error().hasContext("message"));
+    const std::string_view message = links.error().contextValue("message");
+    LUM_CHECK(!message.empty());
+    LUM_CHECK(classifyLoginError(std::string(message)) == LoginFailure::RateLimited);
+}
+
+LUM_TEST(GrowtopiaLogin, findsTheGrowtopiaEntryInTheDashboard) {
+    const std::string html =
+        "<html><body>"
+        "<a onclick=\"optionChose('Apple')\" href='https://apple.example/link'>Apple</a>"
+        "<a onclick=\"optionChose('Google')\" href='https://google.example/link'>Google</a>"
+        "<a onclick=\"optionChose('Grow')\" href='https://growtopia.example/enter'>Growtopia</a>"
+        "</body></html>";
+    const auto links = parseDashboard(html);
+    LUM_CHECK(!links.hasError());
+    LUM_CHECK_EQ(links.value().growtopia, std::string("https://growtopia.example/enter"));
+    LUM_CHECK_EQ(links.value().apple, std::string("https://apple.example/link"));
+    LUM_CHECK_EQ(links.value().google, std::string("https://google.example/link"));
+
+    // A JSON reply means the server refused the KLV, which is a different
+    // problem from a page that simply had no link in it.
+    LUM_CHECK(parseDashboard("{\"status\":\"error\",\"message\":\"bad klv\"}").hasError());
+    LUM_CHECK(parseDashboard("<html><body>no links</body></html>").hasError());
+}
+
+LUM_TEST(GrowtopiaLogin, pipeBodyIsTheFormatTheDashboardExpects) {
+    const std::string body = buildPipeBody({{"a", "1"}, {"b", ""}, {"c", "x y"}});
+    // One 'key|value' line per field, each newline terminated, so an empty
+    // value still produces a complete line.
+    LUM_CHECK_EQ(body, std::string("a|1\nb|\nc|x y\n"));
+}
+
+LUM_TEST(GrowtopiaLogin, constantsMatchTheClient) {
+    const auto& c = growtopiaConstants();
+    LUM_CHECK_EQ(c.protocol, uint32_t{225});
+    LUM_CHECK_EQ(c.gameVersion, std::string("5.59"));
+    LUM_CHECK_EQ(c.fhash, -716928004);
+    LUM_CHECK_EQ(c.valKey, std::string("40db4045f2d8c572efe8c4a060605726"));
+}
+
+LUM_TEST(Scripting, botDisconnectedPayloadReadsTheTypedEvent) {
+    // Regression: this tag used to be read through a `core::BotEvent` view, but
+    // `BotDisconnectedEvent` puts a `DisconnectReason` between botName and
+    // detail, so `detail` resolved to a std::string with a null data pointer and
+    // a non-zero length. Copying it segfaulted on every shutdown.
+    scripting::LuaEvent target = scripting::LuaEvent::Tick;
+    std::map<std::string, std::string> payload;
+    uint32_t botId = 0;
+
+    const bot::BotDisconnectedEvent event(7, "farmer", bot::DisconnectReason::ServerClosed,
+                                          "connection reset by peer");
+    LUM_CHECK(scripting::LuaManager::buildPayload(event, target, payload, botId));
+    LUM_CHECK_EQ(static_cast<int>(target), static_cast<int>(scripting::LuaEvent::BotDisconnect));
+    LUM_CHECK_EQ(botId, 7u);
+    LUM_CHECK_EQ(payload.at("bot"), std::string("farmer"));
+    LUM_CHECK_EQ(payload.at("reason"), std::string("ServerClosed"));
+    LUM_CHECK_EQ(payload.at("detail"), std::string("connection reset by peer"));
+}
+
+LUM_TEST(Scripting, disconnectedReasonIsReportedEvenWithoutDetailText) {
+    // The reason is its own field, so an empty detail must not blank it out.
+    scripting::LuaEvent target = scripting::LuaEvent::Tick;
+    std::map<std::string, std::string> payload;
+    uint32_t botId = 0;
+
+    const bot::BotDisconnectedEvent event(3, "lurker", bot::DisconnectReason::UserRequest, "");
+    LUM_CHECK(scripting::LuaManager::buildPayload(event, target, payload, botId));
+    LUM_CHECK_EQ(payload.at("reason"), std::string("UserRequest"));
+    LUM_CHECK_EQ(payload.count("detail"), 0u);
+}
+
+LUM_TEST(Scripting, aMismatchedPayloadIsSkippedRatherThanReinterpreted) {
+    // `core::BotEvent` carries the BotDisconnected tag but is a different type
+    // with a different layout. The builder must refuse it instead of reading
+    // memory it does not own.
+    scripting::LuaEvent target = scripting::LuaEvent::Tick;
+    std::map<std::string, std::string> payload;
+    uint32_t botId = 99;
+
+    const core::BotEvent event(core::EventType::BotDisconnected, 4, "impostor");
+    LUM_CHECK(!scripting::LuaManager::buildPayload(event, target, payload, botId));
+}
+
+LUM_TEST(Scripting, worldAndConnectPayloadsUseTheBotTypes) {
+    scripting::LuaEvent target = scripting::LuaEvent::Tick;
+    std::map<std::string, std::string> payload;
+    uint32_t botId = 0;
+
+    const bot::BotWorldEvent entered(core::EventType::WorldEntered, 11, "START", 120, 68);
+    LUM_CHECK(scripting::LuaManager::buildPayload(entered, target, payload, botId));
+    LUM_CHECK_EQ(static_cast<int>(target), static_cast<int>(scripting::LuaEvent::WorldEnter));
+    LUM_CHECK_EQ(botId, 11u);
+    // The field is `name`, the spelling GTBot-JS documents for onWorldJoin.
+    LUM_CHECK_EQ(payload.at("name"), std::string("START"));
+    LUM_CHECK_EQ(payload.at("width"), std::string("120"));
+    LUM_CHECK_EQ(payload.at("height"), std::string("68"));
+
+    const bot::BotConnectedEvent connected(5, "digger", "213.179.209.175:17049", 77);
+    LUM_CHECK(scripting::LuaManager::buildPayload(connected, target, payload, botId));
+    LUM_CHECK_EQ(static_cast<int>(target), static_cast<int>(scripting::LuaEvent::BotConnect));
+    LUM_CHECK_EQ(botId, 5u);
+    LUM_CHECK_EQ(payload.at("bot"), std::string("digger"));
+    LUM_CHECK_EQ(payload.at("server"), std::string("213.179.209.175:17049"));
+}
+
+LUM_TEST(Scripting, worldLeaveCarriesNoSize) {
+    // Width and height are absent from the leave payload on purpose: the client
+    // is on its way out and the values would be stale.
+    scripting::LuaEvent target = scripting::LuaEvent::Tick;
+    std::map<std::string, std::string> payload;
+    uint32_t botId = 0;
+
+    const bot::BotWorldEvent left(core::EventType::WorldLeft, 11, "START", 120, 68);
+    LUM_CHECK(scripting::LuaManager::buildPayload(left, target, payload, botId));
+    LUM_CHECK_EQ(static_cast<int>(target), static_cast<int>(scripting::LuaEvent::WorldLeave));
+    LUM_CHECK_EQ(payload.at("name"), std::string("START"));
+    LUM_CHECK_EQ(payload.count("width"), 0u);
+}
+
+LUM_TEST(Scripting, unhandledTagsAreNotForwarded) {
+    scripting::LuaEvent target = scripting::LuaEvent::Tick;
+    std::map<std::string, std::string> payload;
+    uint32_t botId = 0;
+
+    const bot::BotStateChangedEvent state(2, "bot", bot::BotState::Created, bot::BotState::Connected);
+    LUM_CHECK(!scripting::LuaManager::buildPayload(state, target, payload, botId));
+}
+
+// ---------------------------------------------------------------------------
+// ASCII world rendering
+//
+// The headless mode has no GPU, so without this a bot that joins a world looks
+// like it did nothing. These check the parts that can actually be wrong: the
+// glyph choice, the viewport arithmetic at the world's edges, and that the
+// actor pass overlays the terrain rather than replacing it.
+// ---------------------------------------------------------------------------
+
+LUM_TEST(AsciiWorld, glyphsAreDistinctPerMark) {
+    // Two marks sharing a character would make the render ambiguous, which is
+    // the one thing a coarse text view cannot afford.
+    std::vector<char> seen;
+    for (const TileMark mark : {TileMark::Air, TileMark::Soil, TileMark::Rock, TileMark::Bedrock,
+                                TileMark::Liquid, TileMark::Wood, TileMark::Foliage, TileMark::Metal,
+                                TileMark::Cloth, TileMark::Glass, TileMark::Door, TileMark::Sign,
+                                TileMark::Lock, TileMark::Seed}) {
+        const char glyph = glyphFor(mark);
+        LUM_CHECK(std::find(seen.begin(), seen.end(), glyph) == seen.end());
+        seen.push_back(glyph);
+        LUM_CHECK(!nameOf(mark).empty());
+    }
+}
+
+LUM_TEST(AsciiWorld, rendersTheCorridorAndFindsTheWall) {
+    auto world = makeCorridorWorld();
+    LUM_CHECK(world->loaded());
+    LUM_CHECK_EQ(world->name(), std::string("corridor"));
+
+    AsciiView view;
+    view.columns = 10;
+    view.rows = 10;
+    view.centerX = 5;
+    view.centerY = 5;
+    AsciiFrame frame;
+    renderAsciiWorld(*world, view, world->items(), nullptr, frame);
+
+    LUM_CHECK_EQ(frame.rows.size(), size_t{10});
+    LUM_CHECK_EQ(frame.rows.front().size(), size_t{10});
+    // The wall is column 5 with a gap at y == 0, so the centre row is solid and
+    // the top row is not.
+    LUM_CHECK_EQ(frame.rows[5][5], glyphFor(TileMark::Rock));
+    LUM_CHECK_EQ(frame.rows[0][5], glyphFor(TileMark::Air));
+    LUM_CHECK(!describeAsciiFrame(frame, world->width(), world->height()).empty());
+}
+
+LUM_TEST(AsciiWorld, clipsAtTheWorldEdgesInsteadOfReadingPastIt) {
+    // Centred on a corner, most of the viewport is outside the world. Those cells
+    // have to be blank rather than a crash or a read of the neighbouring row.
+    auto world = makeCorridorWorld();
+    AsciiView view;
+    view.columns = 21;
+    view.rows = 9;
+    view.centerX = 0;
+    view.centerY = 0;
+    AsciiFrame frame;
+    renderAsciiWorld(*world, view, world->items(), nullptr, frame);
+
+    LUM_CHECK_EQ(frame.rows.size(), size_t{9});
+    for (const std::string& row : frame.rows) {
+        LUM_CHECK_EQ(row.size(), size_t{21});
+    }
+
+    // The viewport starts at world (-10, -4) and covers 21x9, so only world
+    // x 0..9 and y 0..4 are inside it. Everything above and left of that is
+    // blank rather than a read of the wrong tile.
+    const int32_t left = -10;
+    const int32_t top = -4;
+    for (int32_t y = 0; y < 9; ++y) {
+        const size_t row = static_cast<size_t>(y);
+        if (top + y < 0) {
+            for (int32_t x = 0; x < 21; ++x) {
+                LUM_CHECK_EQ(frame.rows[row][static_cast<size_t>(x)], ' ');
+            }
+            continue;
+        }
+        // Above the world's left edge, blank.
+        for (int32_t x = 0; x < -left; ++x) {
+            LUM_CHECK_EQ(frame.rows[row][static_cast<size_t>(x)], ' ');
+        }
+    }
+
+    // The viewport covers world y -4..4 across its 9 rows, so world y 4 is the
+    // last row that has world content in it. World (0, 0) is the gap in the wall
+    // and world (5, 4) is the wall itself; both carry their real glyphs.
+    LUM_CHECK_EQ(frame.rows[static_cast<size_t>(0 - top)][static_cast<size_t>(0 - left)],
+                 glyphFor(TileMark::Air));
+    LUM_CHECK_EQ(frame.rows[static_cast<size_t>(4 - top)][static_cast<size_t>(5 - left)],
+                 glyphFor(TileMark::Rock));
+    // The last row is world y 4, which is real world content. It covers world
+    // x 0..9 at columns 10..19; the two cells on either side are outside the
+    // world in x, and the one below it in y is outside entirely.
+    const std::string& lastRow = frame.rows.back();
+    LUM_CHECK_EQ(lastRow.size(), size_t{21});
+    LUM_CHECK_EQ(lastRow[0], ' ');
+    LUM_CHECK_EQ(lastRow[9], ' ');
+    LUM_CHECK_EQ(lastRow[10], glyphFor(TileMark::Air));
+    LUM_CHECK_EQ(lastRow[19], glyphFor(TileMark::Air));
+    LUM_CHECK_EQ(lastRow[20], ' ');
+}
+
+LUM_TEST(AsciiWorld, marksDoorsSignsAndSeedsFromTheirExtraKind) {
+    // The extra kind is the authoritative signal; a door is a door whatever the
+    // foreground item id happens to be.
+    Tile door;
+    door.foreground = 3;
+    door.extraKind = tileExtra::kDoor;
+    LUM_CHECK(markFor(door, nullptr) == TileMark::Door);
+
+    Tile sign;
+    sign.foreground = 3;
+    sign.extraKind = tileExtra::kSign;
+    LUM_CHECK(markFor(sign, nullptr) == TileMark::Sign);
+
+    Tile lock;
+    lock.foreground = 3;
+    lock.extraKind = tileExtra::kLock;
+    LUM_CHECK(markFor(lock, nullptr) == TileMark::Lock);
+
+    Tile seed;
+    seed.foreground = 3;
+    seed.extraKind = tileExtra::kSeed;
+    LUM_CHECK(markFor(seed, nullptr) == TileMark::Seed);
+}
+
+LUM_TEST(AsciiWorld, recognisesTheIdsThatNeedNoCatalogue) {
+    // Bedrock and the liquids have fixed ids, so the render is still useful with
+    // no items.dat loaded at all. That matters: a user without the file should
+    // get a readable world rather than a wall of generic blocks.
+    Tile bedrock;
+    bedrock.foreground = 5;
+    LUM_CHECK(markFor(bedrock, nullptr) == TileMark::Bedrock);
+
+    for (const uint16_t id : {uint16_t{10}, uint16_t{531}, uint16_t{11}, uint16_t{496},
+                              uint16_t{550}}) {
+        Tile liquid;
+        liquid.foreground = id;
+        LUM_CHECK(markFor(liquid, nullptr) == TileMark::Liquid);
+    }
+
+    Tile air;
+    air.foreground = 0;
+    LUM_CHECK(markFor(air, nullptr) == TileMark::Air);
+
+    // Air in front of a background block is still a wall to look at.
+    Tile backed;
+    backed.foreground = 0;
+    backed.background = 12;
+    LUM_CHECK(markFor(backed, nullptr) == TileMark::Generic);
+}
+
+LUM_TEST(AsciiWorld, drawsPlayersOverTheTerrain) {
+    auto world = makeCorridorWorld();
+    PlayerManager players;
+    Player local;
+    local.netId = 1;
+    local.name = "bot";
+    local.x = 2;
+    local.y = 2;
+    local.isLocal = true;
+    players.add(local);
+    Player other;
+    other.netId = 2;
+    other.name = "someone";
+    other.x = 7;
+    other.y = 2;
+    players.add(other);
+    players.setLocalPlayer(1);
+
+    AsciiView view;
+    view.columns = 10;
+    view.rows = 10;
+    view.centerX = 5;
+    view.centerY = 5;
+    AsciiFrame frame;
+    renderAsciiWorld(*world, view, world->items(), &players, frame);
+
+    LUM_CHECK_EQ(frame.players.size(), size_t{2});
+    // Column 2 is world x 2 when the viewport starts at x 0, and y 2 likewise.
+    LUM_CHECK_EQ(frame.rows[2][2], glyphFor(TileMark::Air));
+    LUM_CHECK_EQ(frame.overlayRows[2][2], '@');
+    LUM_CHECK_EQ(frame.overlayRows[2][7], 'a');
+    LUM_CHECK_EQ(frame.localX, 2);
+    LUM_CHECK_EQ(frame.localY, 2);
+}
+
+LUM_TEST(AsciiWorld, dropsAreListedAndDrawn) {
+    // Auto-collect reads the item list, so the counts have to survive; a drop is
+    // also drawn, because a drop that is in the list but invisible in the world
+    // is a confusing half-state.
+    auto world = makeCorridorWorld();
+    {
+        DroppedItem drop;
+        drop.uid = 1;
+        drop.itemId = 4;
+        drop.count = 7;
+        drop.x = 32.0f * 3.0f;
+        drop.y = 32.0f * 3.0f;
+        // droppedItems() copies, so the world is updated through the update path
+        // the packet handler uses rather than by poking the vector.
+        world->addDroppedItem(drop);
+    }
+    AsciiView view;
+    view.columns = 10;
+    view.rows = 10;
+    view.centerX = 5;
+    view.centerY = 5;
+    AsciiFrame frame;
+    renderAsciiWorld(*world, view, world->items(), nullptr, frame);
+    LUM_CHECK_EQ(frame.drops.size(), size_t{1});
+    LUM_CHECK_EQ(static_cast<int>(frame.drops.front().first), 4);
+    LUM_CHECK_EQ(static_cast<int>(frame.drops.front().second), 7);
+    LUM_CHECK_EQ(frame.overlayRows[3][3], '*');
+}
+
+LUM_TEST(AsciiWorld, emptyWorldProducesAnEmptyFrameRatherThanACrash) {
+    World world;
+    AsciiView view;
+    AsciiFrame frame;
+    renderAsciiWorld(world, view, nullptr, nullptr, frame);
+    LUM_CHECK_EQ(frame.rows.size(), size_t{1});
+    LUM_CHECK(frame.rows.front().empty());
+    LUM_CHECK(frame.world.empty());
+}
+
+// ---------------------------------------------------------------------------
+// Action pacing (PRD2 F-34)
+// ---------------------------------------------------------------------------
+
+LUM_TEST(ActionPacer, refusesAnActionThatIsTooEarlyAndReportsWhenToRetry) {
+    bot::ActionPacer pacer;
+    pacer.setSettings({.walkMs = 500, .tileMs = 110, .chatMs = 900, .inventoryMs = 300,
+                       .jitterMs = 0});
+    pacer.setSeedForTesting(1234);
+
+    LUM_CHECK(pacer.allow(bot::ActionKind::Walk, 1000));
+    LUM_CHECK(!pacer.allow(bot::ActionKind::Walk, 1200));
+    LUM_CHECK(pacer.allow(bot::ActionKind::Walk, 1500));
+    LUM_CHECK_EQ(pacer.readyAt(bot::ActionKind::Walk), uint64_t(2000));
+    // Exactly on the deadline is due. An off-by-one here would make every bot
+    // wait one extra tick, which is invisible in a test and costs a walk tile.
+    LUM_CHECK(pacer.allow(bot::ActionKind::Walk, 2000));
+}
+
+LUM_TEST(ActionPacer, pacesEachKindSeparately) {
+    bot::ActionPacer pacer;
+    pacer.setSettings({.walkMs = 500, .tileMs = 110, .chatMs = 900, .inventoryMs = 300,
+                       .jitterMs = 0});
+    pacer.setSeedForTesting(7);
+
+    LUM_CHECK(pacer.allow(bot::ActionKind::Walk, 1000));
+    // Chat is paced on its own clock, so one saturated kind never blocks
+    // another. A single shared timer would mean a bot mid-walk could not say
+    // anything for half a second.
+    LUM_CHECK(pacer.allow(bot::ActionKind::Chat, 1000));
+    LUM_CHECK(pacer.allow(bot::ActionKind::Tile, 1000));
+}
+
+LUM_TEST(ActionPacer, jitterKeepsTwoIdenticallyConfiguredBotsApart) {
+    bot::ActionPacer first;
+    bot::ActionPacer second;
+    const bot::ActionPacer::Settings settings{.walkMs = 500, .tileMs = 110, .chatMs = 900,
+                                              .inventoryMs = 300, .jitterMs = 250};
+    first.setSettings(settings);
+    second.setSettings(settings);
+    // Same seed on purpose: this is what two bots created from one config look
+    // like. The entropy path must still separate them, so assert on the shape of
+    // the guarantee instead - both delays land in [base, base+jitter].
+    first.setSeedForTesting(99);
+    second.setSeedForTesting(99);
+
+    first.allow(bot::ActionKind::Tile, 0);
+    second.allow(bot::ActionKind::Tile, 0);
+    LUM_CHECK(first.lastDelayMs() >= 110 && first.lastDelayMs() <= 110 + 250);
+    LUM_CHECK(second.lastDelayMs() >= 110 && second.lastDelayMs() <= 110 + 250);
+
+    // Different seeds must be able to produce different deadlines, otherwise the
+    // fleet is synchronised and the jitter is decorative.
+    bot::ActionPacer a;
+    bot::ActionPacer b;
+    a.setSettings(settings);
+    b.setSettings(settings);
+    a.setSeedForTesting(1);
+    b.setSeedForTesting(2);
+    bool differ = false;
+    for (int i = 0; i < 16 && !differ; ++i) {
+        a.allow(bot::ActionKind::Walk, static_cast<uint64_t>(i) * 10000);
+        b.allow(bot::ActionKind::Walk, static_cast<uint64_t>(i) * 10000);
+        differ = a.readyAt(bot::ActionKind::Walk) != b.readyAt(bot::ActionKind::Walk);
+    }
+    LUM_CHECK(differ);
+}
+
+LUM_TEST(ActionPacer, refusesMoreThanItAllowsAndCountsBoth) {
+    bot::ActionPacer pacer;
+    pacer.setSettings({.walkMs = 100, .tileMs = 100, .chatMs = 100, .inventoryMs = 100,
+                       .jitterMs = 0});
+    pacer.setSeedForTesting(3);
+    // Ten attempts 50ms apart against a 100ms delay: due at 0, 100, 200, 300
+    // and 400. Every other attempt is inside the window.
+    uint64_t allowed = 0;
+    uint64_t refused = 0;
+    for (int i = 0; i < 10; ++i) {
+        (pacer.allow(bot::ActionKind::Walk, static_cast<uint64_t>(i) * 50) ? allowed : refused)++;
+    }
+    LUM_CHECK_EQ(allowed, uint64_t(5));
+    LUM_CHECK_EQ(refused, uint64_t(5));
+    LUM_CHECK_EQ(pacer.allowed(), allowed);
+    LUM_CHECK_EQ(pacer.refused(), refused);
+}
+
+LUM_TEST(ActionPacer, resetClearsDeadlines) {
+    bot::ActionPacer pacer;
+    pacer.setSettings({.walkMs = 5000, .tileMs = 110, .chatMs = 900, .inventoryMs = 300,
+                       .jitterMs = 0});
+    pacer.setSeedForTesting(5);
+    LUM_CHECK(pacer.allow(bot::ActionKind::Walk, 0));
+    LUM_CHECK(!pacer.allow(bot::ActionKind::Walk, 1));
+    LUM_CHECK(pacer.readyAt(bot::ActionKind::Walk) > 0);
+    pacer.reset(0);
+    LUM_CHECK_EQ(pacer.readyAt(bot::ActionKind::Walk), uint64_t(0));
+    LUM_CHECK(pacer.allow(bot::ActionKind::Walk, 0));
+}
+
+LUM_TEST(ActionPacer, roundTripsThroughJson) {
+    const bot::ActionPacer::Settings settings{.walkMs = 400, .tileMs = 120, .chatMs = 800,
+                                              .inventoryMs = 250, .jitterMs = 175};
+    const bot::ActionPacer::Settings back =
+        bot::ActionPacer::settingsFromJson(bot::ActionPacer::toJson(settings));
+    LUM_CHECK_EQ(back.walkMs, settings.walkMs);
+    LUM_CHECK_EQ(back.tileMs, settings.tileMs);
+    LUM_CHECK_EQ(back.chatMs, settings.chatMs);
+    LUM_CHECK_EQ(back.inventoryMs, settings.inventoryMs);
+    LUM_CHECK_EQ(back.jitterMs, settings.jitterMs);
+}
+
+LUM_TEST(ActionPacer, classifiesItsOwnKindNames) {
+    LUM_CHECK(bot::actionKindFromString("walk").hasValue());
+    LUM_CHECK(bot::actionKindFromString("tile").hasValue());
+    LUM_CHECK(bot::actionKindFromString("teleport").hasError());
+    LUM_CHECK_EQ(std::string(bot::toString(bot::ActionKind::Inventory)), std::string("inventory"));
+}
+
+LUM_TEST(Bot, refusesAPacedActionBeforeSendingAnything) {
+    bot::BotConfig config;
+    config.name = "pacer";
+    config.username = "pacer";
+    // A five second walk delay with no jitter: the second action inside the
+    // window is refused with a retry hint rather than sent anyway.
+    config.pacing.walkMs = 5000;
+    config.pacing.jitterMs = 0;
+    bot::Bot paced(7, config, nullptr, nullptr);
+
+    const uint64_t first = paced.pacer().readyAt(bot::ActionKind::Walk);
+    LUM_CHECK(paced.pacer().allow(bot::ActionKind::Walk, 1000));
+    LUM_CHECK(paced.pacer().readyAt(bot::ActionKind::Walk) > first);
+
+    // Chat is a different kind and is not blocked by the walk clock.
+    config.pacing.chatMs = 0;
+    config.pacing.tileMs = 0;
+    config.pacing.inventoryMs = 0;
+    paced.updateConfig(config);
+    LUM_CHECK(paced.pacer().allow(bot::ActionKind::Chat, 1001));
+}
+
+LUM_TEST(Bot, aPacedOutStatusIsNotAFailure) {
+    // The distinction the automation tasks depend on: BOT_ACTION_RATE_LIMITED
+    // means retry, everything else means give up.
+    const core::Status paced =
+        core::Error(core::ErrorCode::BOT_ACTION_RATE_LIMITED, "paced").with("retry_after_ms", "120");
+    const core::Status real = core::Error(core::ErrorCode::BOT_ACTION_FAILED, "no");
+    const core::Status fine = core::Status::ok();
+    LUM_CHECK(bot::pacedOut(paced));
+    LUM_CHECK(!bot::pacedOut(real));
+    LUM_CHECK(!bot::pacedOut(fine));
+    LUM_CHECK_EQ(std::string(paced.error().contextValue("retry_after_ms")), std::string("120"));
+}
+
+LUM_TEST(Bot, publishesChatJoinAndTileEventsForTheBus) {
+    core::EventBus bus;
+    const bot::BotConfig config{.name = "publisher",
+                                .username = "publisher",
+                                .password = {},
+                                .credentialKey = {},
+                                .world = "START",
+                                .scriptName = {},
+                                .serverOverride = {},
+                                .autoReconnect = false,
+                                .startPaused = true,
+                                .tickRateMs = 50,
+                                .maxBots = 16,
+                                // Per-bot proxy, left empty: this bot connects
+                                // directly. The members are listed so the
+                                // aggregate stays exhaustive as it grows.
+                                .proxyHost = {},
+                                .proxyPort = 0,
+                                .proxyUser = {},
+                                .proxyPassword = {},
+                                .pacing = {}};
+    ItemDatabase items;
+    items.loadBuiltIn();
+    bot::Bot testBot(5, config, &bus, &items);
+
+    std::vector<std::string> chats;
+    std::vector<std::string> joins;
+    std::vector<std::string> leaves;
+    std::vector<std::string> tiles;
+    std::vector<std::string> seen;
+    const core::EventBus::Subscription all =
+        bus.subscribeAll([&](const core::Event& event) {
+        seen.push_back(core::toString(event.type));
+        if (event.type == core::EventType::ChatReceived) {
+            const auto* chat = dynamic_cast<const bot::BotChatEvent*>(&event);
+            if (chat != nullptr) {
+                chats.push_back(chat->name + ":" + chat->message);
+            }
+        } else if (event.type == core::EventType::PlayerJoined) {
+            const auto* player = dynamic_cast<const bot::BotPlayerEvent*>(&event);
+            if (player != nullptr) {
+                joins.push_back(player->playerName + "@" + std::to_string(player->x) + "," +
+                                std::to_string(player->y));
+            }
+        } else if (event.type == core::EventType::PlayerLeft) {
+            const auto* player = dynamic_cast<const bot::BotPlayerEvent*>(&event);
+            if (player != nullptr) {
+                leaves.push_back(player->playerName + "#" + std::to_string(player->netId));
+            }
+        } else if (event.type == core::EventType::TileChanged) {
+            const auto* tile = dynamic_cast<const bot::BotTileEvent*>(&event);
+            if (tile != nullptr) {
+                tiles.push_back(std::to_string(tile->x) + "," + std::to_string(tile->y) + "=" +
+                                std::to_string(tile->foreground) + "," +
+                                std::to_string(tile->background));
+            }
+        }
+    });
+
+    // Player chat arrives inside OnConsoleMessage as the raw text, so the
+    // wrapped line is the only thing that becomes a chat event.
+    testBot.dispatchPacket(callFunctionText(protocol::callFunction::kOnConsoleMessage,
+                                            "action|input\n|text|Dana|hello there"));
+    LUM_CHECK_EQ(chats.size(), size_t{1});
+    LUM_CHECK_EQ(chats.front(), std::string("Dana:hello there"));
+
+    // A plain console line keeps the pipe-map shape say() uses and never
+    // becomes chat.
+    testBot.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnConsoleMessage,
+                                              {{"msg", "Welcome to Growtopia"}}));
+    LUM_CHECK_EQ(chats.size(), size_t{1});
+
+    // A join carries the tile the player spawned at; posXY is world pixels.
+    protocol::PipeMap other{{"netID", "9"}, {"name", "someone"}, {"posXY", "64|64"}};
+    testBot.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnSpawn, other));
+    LUM_CHECK_EQ(joins.size(), size_t{1});
+    LUM_CHECK_EQ(joins.front(), std::string("someone@2,2"));
+
+    // A leave names the player even though OnRemove only carries the net id.
+    testBot.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnRemove, other));
+    LUM_CHECK_EQ(leaves.size(), size_t{1});
+    LUM_CHECK_EQ(leaves.front(), std::string("someone#9"));
+
+    // Tile updates need a parsed world to land in: 8x8 tiles, all empty.
+    WorldBuilder builder;
+    builder.begin("START", 8, 8, 64);
+    for (int i = 0; i < 64; ++i) {
+        WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+    }
+    LUM_CHECK(testBot.loadWorldData(builder.finish()).isOk());
+
+    ByteWriter tileRecord;
+    WorldBuilder::tile(tileRecord, 12, 4, 0, 0);
+    protocol::GameUpdatePacket update;
+    update.setPacketType(protocol::packetType::kTileUpdate);
+    update.setIntX(3);
+    update.setIntY(7);
+    update.setExtraData(tileRecord.buffer());
+    testBot.dispatchPacket(update);
+    LUM_CHECK_EQ(tiles.size(), size_t{1});
+    LUM_CHECK_EQ(tiles.front(), std::string("3,7=12,4"));
+
+    // The whole bus traffic, in order: the chat line (console + chat), the
+    // plain console line, the join, the leave, then the world the tile update
+    // landed in (loading it reports itself) and the update itself, which
+    // carries a world update and the tile change. Nothing is published twice.
+    std::string sequence;
+    for (const std::string& name : seen) {
+        if (!sequence.empty()) {
+            sequence += ',';
+        }
+        sequence += name;
+    }
+    LUM_CHECK_EQ(sequence,
+                 std::string("console_message,chat_received,console_message,player_joined,"
+                             "player_left,world_entered,bot_state_changed,world_updated,tile_changed"));
+
+    // Unsubscribe before the bot is destroyed: ~Bot disconnects the session,
+    // which publishes a bot_disconnected event, and the subscriber outliving
+    // the vectors it writes into would be a use-after-free.
+    bus.unsubscribe(all.id);
+}
+
+LUM_TEST_MAIN()

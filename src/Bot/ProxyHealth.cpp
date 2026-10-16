@@ -1,0 +1,260 @@
+#include "Bot/ProxyHealth.hpp"
+
+#include <chrono>
+#include <string>
+
+#include "Core/Logger.hpp"
+#include "Core/TaskManager.hpp"
+#include "Network/HttpClient.hpp"
+#include "Network/Socks5.hpp"
+#include "Network/Socks5UdpRelay.hpp"
+
+namespace sylphie::bot {
+
+using core::TaskManager;
+
+namespace {
+constexpr const char* kSubsystem = "bot.proxyhealth";
+
+/// The documented floor (PRD2 §7.6: "default 15 s, minimum 5 s"). A floor on
+/// the setting as well as the panel, because a value of 0 would probe every
+/// frame and a value of 1 would be a flood.
+constexpr uint32_t kMinIntervalSeconds = 5;
+
+/// A neutral HTTPS endpoint for the "does this proxy carry HTTP at all" check.
+/// It must be a host Growtopia does not sit behind, so a 403 here means the
+/// proxy is broken rather than the exit being blocked by Growtopia's edge.
+constexpr const char* kHttpProbeUrl = "https://example.com/";
+
+std::string keyFor(const ProxyEntry& entry) {
+    return entry.host + ":" + std::to_string(entry.port);
+}
+
+int64_t unixSecondsNow() {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+/// Runs the HTTP and Growtopia reachability probes through the proxy, filling
+/// `outcome.httpOk`, `outcome.gtOk` and the detail line. Separate from the
+/// SOCKS5/UDP probe because these are the slow part and a caller may want the
+/// fast answer first.
+void probeHttpAndGrowtopia(const net::Socks5Options& options, ProxyCheckOutcome& outcome) {
+    net::HttpClient client;
+    client.setProxy(options);
+
+    // A longer per-request budget than the SOCKS5 handshake: two full HTTP
+    // round trips through a slow proxy need room, and a 4 s timeout made a slow
+    // but working proxy read as "http: no" which is the wrong verdict.
+    constexpr uint32_t kHttpProbeTimeoutMs = 10000;
+
+    // 1. Neutral host: proves the tunnel forwards HTTP(S), independent of
+    //    anything Growtopia does with the exit IP.
+    {
+        net::HttpRequest request;
+        request.method = net::HttpRequest::Method::Get;
+        request.url = kHttpProbeUrl;
+        request.timeoutMs = kHttpProbeTimeoutMs;
+        const core::Result<net::HttpResponse> response = client.perform(request);
+        outcome.httpOk = response.hasValue() && response.value().ok();
+        if (response.hasError()) {
+            outcome.detail = "http: " + response.error().toString();
+        } else if (!outcome.httpOk) {
+            outcome.detail = "http: status " + std::to_string(response.value().statusCode);
+        }
+    }
+
+    // 2. Growtopia server_data. A usable exit answers the pipe-delimited server
+    //    list; a shadowbanned one gets a 403 from the edge, which is exactly the
+    //    case this check exists to expose -- so a 403 is named, not left as a
+    //    bare status number.
+    {
+        net::HttpRequest request;
+        request.method = net::HttpRequest::Method::Post;
+        request.url = "https://www.growtopia1.com/growtopia/server_data.php";
+        request.timeoutMs = kHttpProbeTimeoutMs;
+        request.formFields = {{"platform", "0"}, {"protocol", "225"}, {"version", "5.59"}};
+        const core::Result<net::HttpResponse> response = client.perform(request);
+        if (response.hasValue() && response.value().ok()) {
+            const std::string& body = response.value().body;
+            outcome.gtOk = body.find("server|") != std::string::npos &&
+                           body.find("port|") != std::string::npos;
+            if (!outcome.gtOk) {
+                outcome.detail = "growtopia: unexpected body";
+            }
+        } else if (response.hasError()) {
+            outcome.detail = "growtopia: " + response.error().toString();
+        } else if (response.value().statusCode == 403) {
+            outcome.detail = "growtopia: 403 - this exit IP is blocked by Growtopia";
+        } else {
+            outcome.detail = "growtopia: status " + std::to_string(response.value().statusCode);
+        }
+    }
+}
+} // namespace
+
+void ProxyHealth::setIntervalSeconds(uint32_t seconds) {
+    intervalSeconds_ = seconds < kMinIntervalSeconds ? kMinIntervalSeconds : seconds;
+}
+
+bool ProxyHealth::inFlight(const std::string& host, uint16_t port) const {
+    const std::string key = host + ":" + std::to_string(port);
+    for (const std::string& entry : inFlight_) {
+        if (entry == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ProxyHealth::noteStarted(const std::string& host, uint16_t port) {
+    std::lock_guard lock(mutex_);
+    inFlight_.push_back(host + ":" + std::to_string(port));
+}
+
+void ProxyHealth::noteFinished(const std::string& host, uint16_t port) {
+    std::lock_guard lock(mutex_);
+    const std::string key = host + ":" + std::to_string(port);
+    for (auto it = inFlight_.begin(); it != inFlight_.end(); ++it) {
+        if (*it == key) {
+            inFlight_.erase(it);
+            return;
+        }
+    }
+}
+
+ProxyCheckOutcome ProxyHealth::checkOne(const ProxyEntry& entry, const std::string& password) {
+    ProxyCheckOutcome outcome;
+    outcome.host = entry.host;
+    outcome.port = entry.port;
+
+    net::Socks5Options options;
+    options.host = entry.host;
+    options.port = entry.port;
+    options.username = entry.user;
+    options.password = password;
+    // Bounded: a health check on an unreachable proxy must not hold a worker
+    // for the default connect timeout, or a pool of dead entries starves the
+    // scheduler. Bounded but not tiny: 4 s misjudged a slow-but-alive proxy.
+    options.timeoutMs = 6000;
+
+    const auto started = std::chrono::steady_clock::now();
+    // The probe performs the TCP SOCKS5 handshake (so it also proves the proxy
+    // is alive) and asks for a UDP ASSOCIATE. It reaches no further than
+    // loopback, so it is harmless.
+    const net::ProxyProbeResult probe = net::probeProxyUdp(options);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - started)
+                             .count();
+    outcome.latencyMs = static_cast<uint32_t>(elapsed < 0 ? 0 : elapsed);
+    outcome.detail = probe.detail;
+
+    switch (probe.capability) {
+    case net::ProxyCapability::UdpCapable:
+        // A granted association means the TCP handshake also succeeded.
+        outcome.tcpOk = true;
+        outcome.udpOk = true;
+        break;
+    case net::ProxyCapability::NoUdpAssociation:
+        // Alive but cannot carry the game. Capable=false, tcpOk=true: the
+        // columns have to say "up but no UDP", not "down".
+        outcome.tcpOk = true;
+        outcome.udpOk = false;
+        break;
+    case net::ProxyCapability::AuthenticationFailed:
+        // The proxy answered, so it is up; the credentials are wrong.
+        outcome.tcpOk = true;
+        outcome.udpOk = false;
+        break;
+    case net::ProxyCapability::Unreachable:
+    case net::ProxyCapability::Unknown:
+        outcome.tcpOk = false;
+        outcome.udpOk = false;
+        break;
+    }
+
+    // Only probe HTTP/Growtopia when the handshake got through: a dead proxy
+    // cannot carry HTTP either, and probing would just add three timeouts to
+    // every dead entry's check.
+    if (outcome.tcpOk) {
+        probeHttpAndGrowtopia(options, outcome);
+    }
+    return outcome;
+}
+
+void ProxyHealth::tick(ProxyPool& pool, TaskManager& tasks, uint64_t nowMs,
+                       const PasswordLookup& passwords) {
+    if (!enabled_) {
+        return;
+    }
+
+    {
+        std::lock_guard lock(mutex_);
+        const uint64_t intervalMs = static_cast<uint64_t>(intervalSeconds_) * 1000ULL;
+        if (lastSweepMs_ != 0 && nowMs >= lastSweepMs_ && nowMs - lastSweepMs_ < intervalMs) {
+            return;
+        }
+    }
+
+    // Snapshot outside the lock the check-in takes later; this is a copy of the
+    // pool, so a concurrent import cannot invalidate it mid-loop.
+    const std::vector<ProxyEntry> entries = pool.entries();
+
+    uint32_t submitted = 0;
+    for (const ProxyEntry& entry : entries) {
+        {
+            std::lock_guard lock(mutex_);
+            if (inFlight_.size() >= maxConcurrent_) {
+                break;
+            }
+        }
+        if (inFlight(entry.host, entry.port)) {
+            continue;
+        }
+
+        const std::string password =
+            entry.credentialKey.empty()
+                ? std::string()
+                : (passwords ? passwords(entry.credentialKey) : std::string());
+
+        noteStarted(entry.host, entry.port);
+        const ProxyEntry captured = entry;
+        // The pool pointer is captured by value (the object outlives the
+        // worker: it is owned by the shared BotManager, which the task pool is
+        // drained before destroying). `this` likewise: ProxyHealth lives on the
+        // AppContext, which outlives the drain.
+        ProxyPool* poolPtr = &pool;
+        const core::Status scheduled = tasks.submit([this, poolPtr, captured, password] {
+            const ProxyCheckOutcome outcome = checkOne(captured, password);
+            poolPtr->recordCheck(outcome.host, outcome.port, outcome.tcpOk, outcome.udpOk,
+                                 outcome.latencyMs, unixSecondsNow(), outcome.httpOk, outcome.gtOk);
+            {
+                std::lock_guard lock(mutex_);
+                ++checksRun_;
+            }
+            noteFinished(outcome.host, outcome.port);
+        });
+        if (!scheduled.isOk()) {
+            noteFinished(entry.host, entry.port);
+            // The queue is saturated; try again next tick rather than spinning.
+            LUM_WARN(kSubsystem, "could not schedule a proxy probe: %s",
+                     scheduled.error().toString().c_str());
+            break;
+        }
+        ++submitted;
+    }
+
+    {
+        std::lock_guard lock(mutex_);
+        // Only advance the sweep clock when at least one probe went out, so a
+        // saturated queue retries next frame instead of waiting a whole
+        // interval having checked nothing.
+        if (submitted > 0) {
+            lastSweepMs_ = nowMs;
+            lastSweepUnix_ = unixSecondsNow();
+        }
+    }
+}
+
+} // namespace sylphie::bot

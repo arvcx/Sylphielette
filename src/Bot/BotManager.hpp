@@ -1,0 +1,159 @@
+#pragma once
+
+// Bot manager: owns every bot instance and the shared services they need.
+//
+// The manager is the only entry point the UI (and Lua) uses to create, start and
+// inspect bots, which keeps the UI free of engine details.
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "Bot/Bot.hpp"
+#include "Bot/FleetState.hpp"
+#include "Bot/ProxyPool.hpp"
+#include "Core/Config.hpp"
+#include "Core/Error.hpp"
+#include "Core/EventBus.hpp"
+#include "Core/Features.hpp"
+#include "Core/License.hpp"
+#include "Core/Storage.hpp"
+#include "Game/Items/ItemDatabase.hpp"
+
+namespace sylphie::bot {
+
+struct ManagerStats {
+    size_t total = 0;
+    size_t online = 0;
+    size_t inWorld = 0;
+    size_t runningTasks = 0;
+    /// Bytes every bot has sent to the game servers since launch, summed across
+    /// the fleet. This is the "out traffic to Growtopia" number the dashboard
+    /// shows; it is the ENet wire bytes, not the web-login bytes.
+    uint64_t bytesSentTotal = 0;
+    uint64_t ticks = 0;
+};
+
+class BotManager {
+public:
+    BotManager(core::EventBus* bus, core::Config* config, const game::ItemDatabase* items);
+    ~BotManager();
+
+    BotManager(const BotManager&) = delete;
+    BotManager& operator=(const BotManager&) = delete;
+
+    /// Creates a bot instance. Duplicate names are rejected.
+    core::Result<uint32_t> create(const BotConfig& config);
+
+    /// Creates a bot that logs in with a pre-obtained ltoken instead of a
+    /// password: the token is stored in SecureStorage under the bot's own key and
+    /// the config is pointed at it. This is the path a browser sign-in and a Lua
+    /// `addBot` with a token both take, so the token never touches a config file
+    /// and the two entry points cannot drift apart.
+    ///
+    /// `username` names the bot (Grow ID); an empty one is refused, because the
+    /// stored token's key is derived from it and an anonymous token could not be
+    /// re-found on restart.
+    core::Result<uint32_t> createFromToken(std::string username, const std::string& ltoken,
+                                           BotConfig config = {});
+    core::Status remove(uint32_t botId);
+    core::Status removeAll();
+
+    /// The shared fleet registry, so the UI (and any caller) can read the fleet
+    /// snapshot, toggle automation modules, and inspect claims.
+    [[nodiscard]] const FleetHandle& fleet() const noexcept { return fleet_; }
+
+    [[nodiscard]] Bot* find(uint32_t botId) const;
+    [[nodiscard]] Bot* find(std::string_view name) const;
+    [[nodiscard]] std::vector<Bot*> all() const;
+    [[nodiscard]] size_t count() const;
+
+    core::Status start(uint32_t botId);
+    core::Status stop(uint32_t botId);
+    core::Status stopAll();
+    core::Status startAll();
+    core::Status reconnect(uint32_t botId);
+
+    /// Warps one bot to another world. Thin on purpose: the checks that matter
+    /// (online, not already there, paced) all live in Bot::warp, so the UI, the
+    /// command and a Lua script all get the same refusal for the same reason.
+    core::Status warp(uint32_t botId, std::string_view worldName, bool remember = true);
+
+    /// Warps every bot to the same world, in id order.
+    ///
+    /// Sequentially and paced per bot, which is the point: warping a fleet on
+    /// one tick is a burst of world loads from one account, and the login gate
+    /// exists because that traffic pattern is what gets an account locked. Each
+    /// bot is asked through Bot::warp, so one bot refusing (already there, or
+    /// paced) does not stop the others — the result reports the first failure
+    /// and the run continues.
+    core::Status warpAll(std::string_view worldName);
+
+    /// Starts the tick thread. Safe to call once.
+    // -- proxy pool (PRD2 F-23) ---------------------------------------------
+    /// The pool bots draw from. Owned here rather than globally because it holds
+    /// SecureStorage credentials and the assignments, both of which are per
+    /// installation.
+    [[nodiscard]] ProxyPool& proxyPool() { return proxyPool_; }
+    [[nodiscard]] const ProxyPool& proxyPool() const { return proxyPool_; }
+    /// Loads the pool from config (`proxy.pool`) and SecureStorage. Safe to call
+    /// more than once; a pool file that does not exist is not an error.
+    core::Status loadProxyPool();
+    /// Saves the pool to `proxy.pool`. Addresses only: passwords stay in
+    /// SecureStorage.
+    core::Status saveProxyPool() const;
+
+    void startTicking();
+    void stopTicking();
+    void tickOnce();
+
+    [[nodiscard]] std::vector<BotSnapshot> snapshots() const;
+    [[nodiscard]] ManagerStats stats() const;
+    [[nodiscard]] core::JsonValue toJson() const;
+
+    void setFeatures(const core::FeatureFlags* features) { features_ = features; }
+    /// The license decides how many bots this install may run. Set once at
+    /// startup, after the stored license has been verified; null means the app
+    /// has no license at all, in which case only the config cap applies.
+    void setLicense(const core::LicenseManager* license) { license_ = license; }
+    void setSecureStorage(core::SecureStorage* storage);
+
+    /// Persists bot definitions to the storage tree.
+    core::Status save() const;
+    core::Status load();
+
+private:
+    void attach(Bot& bot);
+
+    /// Moves a bot to a healthy pool proxy when the failover policy is on and
+    /// its current proxy is down (PRD2 §7.6). A no-op under the default "stop"
+    /// policy.
+    void failoverIfNeeded(Bot& bot);
+
+    core::EventBus* bus_ = nullptr;
+    core::Config* config_ = nullptr;
+    const game::ItemDatabase* items_ = nullptr;
+    const core::FeatureFlags* features_ = nullptr;
+    const core::LicenseManager* license_ = nullptr;
+    core::SecureStorage* secureStorage_ = nullptr;
+
+    ProxyPool proxyPool_;
+
+    /// The shared fleet registry every bot is handed, so they can see each other.
+    /// One instance for the whole manager, created eagerly.
+    FleetHandle fleet_ = std::make_shared<FleetState>();
+
+    mutable std::mutex mutex_;
+    std::vector<BotPtr> bots_;
+    std::atomic<uint32_t> nextId_{1};
+    std::thread ticker_;
+    std::atomic<bool> ticking_{false};
+    std::atomic<uint64_t> ticks_{0};
+    std::atomic<bool> stopTicking_{false};
+};
+
+} // namespace sylphie::bot

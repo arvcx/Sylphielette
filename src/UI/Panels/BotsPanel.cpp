@@ -1,0 +1,1074 @@
+#include "UI/Panels/BotsPanel.hpp"
+#include "UI/UIAsync.hpp"
+#include "UI/UITheme.hpp"
+#include "UI/UIChrome.hpp"
+#include "UI/UIWidgets.hpp"
+#include "UI/UINotify.hpp"
+
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <imgui.h>
+
+#include "Bot/BotManager.hpp"
+#include "Bot/GrowtopiaAuthenticator.hpp"
+#include "Core/Application.hpp"
+#include "Core/Logger.hpp"
+#include "Core/TaskManager.hpp"
+#include "Game/Net/GrowtopiaLogin.hpp"
+#include "UI/Components/DataTable.hpp"
+#include "UI/UIIcons.hpp"
+
+namespace sylphie::ui {
+
+namespace {
+
+/// Column indices into the bots table, shared by the sort below and the row
+/// drawing. Kept as constants because a sort that disagrees with the cell order
+/// sorts the wrong field, which is invisible until a user notices Id sorted by
+/// name.
+enum BotColumn {
+    kColId = 0,
+    kColName,
+    kColStatus,
+    kColWorld,
+    kColPing,
+    kColScript,
+    kColTask,
+    kColActions,
+};
+
+/// What ImGui adds on top of a declared fixed column width. A column is never
+/// narrower than its own cell padding plus its border, so each one comes out
+/// about 11px wider than the number in the column list. Measured on this table
+/// at a 930px window: 36 -> 47, 92 -> 103, 70 -> 81, 48 -> 59, 60 -> 71, 72 -> 83.
+constexpr float kColumnOverhead = 11.0f;
+/// What the table costs with every column shown. A split that leaves the list
+/// narrower than this clips the last columns away, and they are not reachable by
+/// scrolling (DataTable strips ScrollX on purpose, G-4/G-11), so below it the
+/// create form goes under the list instead of beside it. Keep in step with the
+/// widths in drawTable().
+constexpr float kBotTableFullCost = (36.0f + 170.0f + 92.0f + 70.0f + 48.0f + 60.0f + 72.0f +
+                                     116.0f) +
+                                    8.0f * kColumnOverhead;
+
+/// Orders the rows for the column the shared table header is sorted by
+/// (PRD G-5). The component owns *which* column; this owns what comparing two
+/// rows means, because only here is it known that Ping sorts numerically and
+/// State sorts by lifecycle position rather than alphabetically.
+///
+/// An unsorted column (`-1`) leaves the order alone. That matters: the snapshot
+/// order is id order, which is what a user expects to see by default, and
+/// re-sorting it by name just because a column is clickable would be noise.
+void sortBots(std::vector<sylphie::bot::BotSnapshot>& rows, int column, bool ascending) {
+    if (column < 0 || column == kColActions) {
+        return;
+    }
+    // A string compare on a bot name is case insensitive: "alice" and "Alice"
+    // next to each other is noise, and Growtopia names are mixed case.
+    const auto byText = [ascending](const std::string& a, const std::string& b) {
+        int result = 0;
+        const int compared = _stricmp(a.c_str(), b.c_str());
+        result = compared;
+        return ascending ? result < 0 : result > 0;
+    };
+    std::stable_sort(rows.begin(), rows.end(), [&](const auto& a, const auto& b) {
+        switch (column) {
+        case kColId:
+            return ascending ? a.id < b.id : a.id > b.id;
+        case kColName:
+            return byText(a.name, b.name);
+        case kColStatus:
+            // Lifecycle order, not the enum's numeric order: a user sorting by
+            // status wants the broken ones together, and "Connecting" sorting
+            // before "Disconnected" alphabetically is the wrong answer.
+            return ascending ? static_cast<int>(a.state) < static_cast<int>(b.state)
+                             : static_cast<int>(a.state) > static_cast<int>(b.state);
+        case kColWorld:
+            return byText(a.worldName, b.worldName);
+        case kColPing:
+            return ascending ? a.pingMs < b.pingMs : a.pingMs > b.pingMs;
+        case kColScript:
+            return byText(a.scriptName, b.scriptName);
+        case kColTask:
+            return byText(a.taskName, b.taskName);
+        default:
+            return false;
+        }
+    });
+}
+
+StatusKind stateKind(sylphie::bot::BotState state) {
+    using sylphie::bot::BotState;
+    switch (state) {
+    case BotState::InWorld:
+    case BotState::Connected:
+        return StatusKind::Running;
+    case BotState::Connecting:
+    case BotState::Authenticating:
+    case BotState::JoiningServer:
+    case BotState::EnteringWorld:
+    case BotState::Reconnecting:
+        return StatusKind::Warning;
+    case BotState::Error:
+        return StatusKind::Error;
+    case BotState::Created:
+    case BotState::Disconnected:
+        return StatusKind::Idle;
+    default:
+        return StatusKind::Neutral;
+    }
+}
+
+/// A short label for a login hold, or empty when the bot is not held. The token
+/// comes from `BotSnapshot::loginHoldKind`; the label is what the Status column
+/// shows instead of a bare "error".
+std::string loginHoldLabel(const sylphie::bot::BotSnapshot& snapshot) {
+    const std::string& kind = snapshot.loginHoldKind;
+    if (kind.empty()) {
+        return {};
+    }
+    auto withCountdown = [&snapshot](const char* label) {
+        if (snapshot.loginHoldUntilMs == 0) {
+            return std::string(label);
+        }
+        const auto now = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        if (snapshot.loginHoldUntilMs <= now) {
+            return std::string(label);
+        }
+        const uint64_t secs = (snapshot.loginHoldUntilMs - now) / 1000;
+        return std::string(label) + " " + std::to_string(secs) + "s";
+    };
+    if (kind == "banned") {
+        return "banned";
+    }
+    if (kind == "wrong_credentials") {
+        return "wrong password";
+    }
+    if (kind == "update_required") {
+        return "update required";
+    }
+    if (kind == "two_factor") {
+        return withCountdown("2FA wait");
+    }
+    if (kind == "maintenance") {
+        return withCountdown("maintenance");
+    }
+    if (kind == "server_overload") {
+        return withCountdown("server busy");
+    }
+    if (kind == "too_many_logins") {
+        return withCountdown("too many logins");
+    }
+    if (kind == "proxy") {
+        return "proxy down";
+    }
+    if (kind == "network") {
+        return withCountdown("no connection");
+    }
+    if (kind == "rate_limited") {
+        return withCountdown("rate limited");
+    }
+    return kind;
+}
+
+} // namespace
+
+void BotsPanel::draw(PanelContext& context) {
+    // The page child is sized to exactly the space left under the section tabs
+    // and the stat tiles, and it does not scroll. A 0-height scrolling child
+    // would grow to its content (the toolbar plus the whole create form) and
+    // push a scrollbar onto the tab; sized and non-scrolling, only the bot table
+    // scrolls, and only when it has more rows than fit. The height is read from
+    // GetContentRegionAvail(), so it follows the window size and DPI instead of
+    // a hardcoded number.
+    beginPanelPage("bots");
+    core::AppContext& app = *context.app;
+    if (app.bots == nullptr) {
+        emptyState("bot manager unavailable");
+        endPanelPage();
+        return;
+    }
+
+    if (beginToolbarRow("bots_toolbar")) {
+        // The counts live in the toolbar rather than on a line of their own:
+        // it was a whole row of vertical space for one short sentence.
+        const sylphie::bot::ManagerStats toolbarStats = app.bots->stats();
+        mutedText(std::to_string(toolbarStats.total) + " bot(s), " +
+                  std::to_string(toolbarStats.online) + " online, " +
+                  std::to_string(toolbarStats.inWorld) + " in world");
+        ImGui::SameLine();
+        if (ImGui::Button("Start all", ImVec2(84.0f, 0.0f))) {
+            static_cast<void>(startAllBotsAsync(app));
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Stop all", ImVec2(74.0f, 0.0f))) {
+            static_cast<void>(app.bots->stopAll());
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Save", ImVec2(62.0f, 0.0f))) {
+            const core::Status status = app.bots->save();
+            if (!status.isOk()) {
+                context.runCommand("status");
+            }
+        }
+        ImGui::SameLine();
+        searchInput("bots_filter", filter_, "Filter bots by name or world");
+    }
+    endToolbarRow();
+
+    sectionHeader("Your bots", "select a bot to view details, or use its row actions");
+
+    // Split: list on the left, the selected bot and the create form on the
+    // right. The create form has to be reachable or there is no way to make a
+    // bot from the UI at all.
+    //
+    // The split is sized to the remaining page height, and NoHostExtendY keeps
+    // it from growing past that. Without the explicit size the table sized to
+    // its content, the sidebar (create form + selected bot) pushed it taller
+    // than the window, and the whole page grew a scrollbar — so scrolling down
+    // scrolled the sidebar away and the task list lost its header. Fixed here,
+    // the page never scrolls; only the sidebar's own child scrolls, and only
+    // when the window is genuinely too short for the form.
+    // The split always gets a usable minimum height. The stat tiles and toolbar
+    // above are charged for their real space, but at a short window their sum
+    // once left the split with almost nothing, and the whole right column —
+    // including Add bot — collapsed to a sliver that read as "missing". A
+    // minimum keeps the form visible; the page child scrolls if the window is
+    // genuinely too small to hold everything, which is the escape hatch instead
+    // of an invisible layout.
+    // The split gets a usable height and the page child scrolls if the window
+    // cannot hold it. The page child used to be sized to the exact remainder,
+    // which shrank the split to nothing and clipped the table and the sidebar
+    // away; an auto-filling, scrollable page keeps both reachable at any window
+    // size.
+    const float splitHeight =
+        std::max(ImGui::GetContentRegionAvail().y - 4.0f, ImGui::GetTextLineHeightWithSpacing() * 16.0f);
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float totalWidth = ImGui::GetContentRegionAvail().x;
+
+    // The bot table needs kBotTableFullCost to show every column. A split that
+    // leaves the list narrower than that clips the table's last columns behind
+    // the form, which is the one thing this layout must never do: the columns are
+    // not reachable by scrolling either, because DataTable strips ScrollX on
+    // purpose (G-4/G-11). So below that width the form moves under the list and
+    // the table gets the whole page.
+    const float sidebarWidth = std::min(totalWidth * 0.45f, 300.0f);
+    const bool sideBySide =
+        totalWidth - sidebarWidth - style.ItemSpacing.x >= kBotTableFullCost;
+    const float minPaneHeight = ImGui::GetTextLineHeightWithSpacing() * 8.0f;
+
+    if (sideBySide) {
+        // The split is a single-row table, not two stacked children. Two
+        // full-height children in the page child do not work: the first consumes
+        // the whole height, and after EndChild the cursor sits at the bottom, so
+        // the second child of full height is off-screen and ImGui clips it away
+        // -- which is what made the sidebar, Add bot and all, invisible. A
+        // single-row table owns the height itself and each cell gets a child
+        // sized to the table, so neither can clip the other.
+        //
+        // The widths leave room for the gap between the two columns. Without it
+        // the right child starts a few pixels past the region and ImGui clips it
+        // away entirely -- BeginChild returns false and its whole body, Add bot
+        // included, is skipped.
+        const float listWidth = std::max(totalWidth - sidebarWidth - style.ItemSpacing.x, 100.0f);
+        const bool splitVisible = ImGui::BeginTable(
+            "##botssplit", 2, ImGuiTableFlags_SizingStretchProp, ImVec2(totalWidth, splitHeight));
+        if (splitVisible) {
+            ImGui::TableSetupColumn("##list", ImGuiTableColumnFlags_WidthFixed, listWidth);
+            ImGui::TableSetupColumn("##side", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableNextRow();
+
+            ImGui::TableNextColumn();
+            if (ImGui::BeginChild("##botlist_pane", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None)) {
+                drawTable(context);
+            }
+            ImGui::EndChild();
+
+            ImGui::TableNextColumn();
+            if (ImGui::BeginChild("##botside", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None)) {
+                drawCreateForm(context);
+                drawSelectedBot(context);
+            }
+            ImGui::EndChild();
+            ImGui::EndTable();
+        }
+    } else {
+        // Narrow: the list on top, the form under it. Both heights are explicit
+        // so the pair adds up to the same total as the split above and the page
+        // height does not change with the breakpoint. The list gets the smaller
+        // share on purpose: it is the thing that can scroll, and a form the user
+        // cannot see is worse than a table showing eight rows instead of twelve.
+        const float listHeight = std::max(splitHeight * 0.4f, minPaneHeight);
+        const float sideHeight =
+            std::max(splitHeight - listHeight - style.ItemSpacing.y, minPaneHeight);
+        if (ImGui::BeginChild("##botlist_pane", ImVec2(0.0f, listHeight), ImGuiChildFlags_None)) {
+            drawTable(context);
+        }
+        ImGui::EndChild();
+        if (ImGui::BeginChild("##botside", ImVec2(0.0f, sideHeight), ImGuiChildFlags_None)) {
+            drawCreateForm(context);
+            drawSelectedBot(context);
+        }
+        ImGui::EndChild();
+    }
+
+    endPanelPage();
+}
+
+void BotsPanel::drawTable(PanelContext& context) {
+    core::AppContext& app = *context.app;
+
+    // The shared table (PRD G-4). Every list in the app goes through this, so
+    // the fixed-column rules and the ellipsising are the same everywhere
+    // instead of being re-remembered per panel.
+    //
+    // Only the actions column stretches, and it is the last one: ImGui's own
+    // documentation calls trailing stretch the layout that behaves predictably,
+    // where a stretch column in the middle has side effects on how the fixed ones
+    // react. The widths are deliberately tight, on top of the ~11px per column
+    // ImGui adds by itself (kColumnOverhead); the actions column is the widest of
+    // them because three small buttons ("Start", "Stop", "Log") are its content
+    // and a column too narrow for them reads as a button that is missing.
+    //
+    // Long bot names ellipsise at 170px with the full name in the tooltip, which
+    // is what the table component does for every cell.
+    DataTable table("##botlist",
+                    {{"Id", 36.0f, false, true, true, false},
+                     {"Name", 170.0f, false, true, false, false},
+                     {"Status", 92.0f, false, true, false, false},
+                     {"World", 70.0f, false, true, false, false},
+                     {"Ping", 48.0f, false, true, true, false},
+                     {"Script", 60.0f, false, true, false, false},
+                     {"Task", 72.0f, false, true, false, false},
+                     {"", 116.0f, true, false, false, true}},
+                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY);
+    // Sort before begin(): the header click that changed the order happened last
+    // frame, so reading sortedColumn() now is what makes this frame's rows come
+    // out in the order the user just asked for.
+    std::vector<sylphie::bot::BotSnapshot> rows = app.bots->snapshots();
+    const std::size_t totalBots = rows.size();
+    if (!filter_.empty()) {
+        std::erase_if(rows, [&](const sylphie::bot::BotSnapshot& snapshot) {
+            const std::string haystack =
+                snapshot.name + ' ' + snapshot.username + ' ' + snapshot.worldName;
+            return haystack.find(filter_) == std::string::npos;
+        });
+    }
+    sortBots(rows, table.sortedColumn(), table.ascending());
+
+    // With nothing to list the columns say nothing, and a table with ScrollY
+    // takes every pixel of height it is handed: an empty state drawn *after*
+    // it lands past this pane's bottom edge and is clipped away completely, so
+    // the list appeared to have no empty state at all. An empty list therefore
+    // shows the empty state alone, in the space the table would have used.
+    // The two reasons for an empty list are different events and are said
+    // differently -- a filter that matches nothing is not an empty fleet.
+    if (rows.empty()) {
+        if (totalBots == 0) {
+            emptyState("no bots yet", "use Add bot to create one");
+        } else {
+            emptyState("no bots match the filter",
+                       "clear the search box to see all " + std::to_string(totalBots) + " bots");
+        }
+        return;
+    }
+
+    const bool tableVisible = table.begin(ImVec2(0.0f, ImGui::GetContentRegionAvail().y));
+    if (tableVisible) {
+        for (const sylphie::bot::BotSnapshot& snapshot : rows) {
+            ImGui::PushID(static_cast<int>(snapshot.id));
+            if (table.nextRow()) {
+                table.textCell(kColId, "#" + std::to_string(snapshot.id), StatusKind::Idle);
+
+                const float nameWidth = table.nextColumn(kColName);
+                const bool isSelected = context.selectedBotId == snapshot.id;
+                // Ellipsize a long name and surface the full one on hover: a
+                // Selectable clips silently, so a bot whose name overflows the
+                // column would otherwise be unreadable with no way to see it
+                // (PRD §6.3).
+                const std::string shownName = ellipsize(snapshot.name, nameWidth);
+                if (ImGui::Selectable(shownName.c_str(), isSelected,
+                                      ImGuiSelectableFlags_SpanAllColumns,
+                                      ImVec2(nameWidth, 0.0f))) {
+                    context.selectedBotId = snapshot.id;
+                }
+                if (shownName != snapshot.name && ImGui::IsItemHovered()) {
+                    setTooltip(snapshot.name);
+                }
+
+                static_cast<void>(table.nextColumn(kColStatus));
+                // A login hold (banned, 2FA, rate limited, …) is what the user
+                // actually needs to see: a bare "error" hides why the bot will
+                // not come up. The hold's own label wins over the state name.
+                const std::string hold = loginHoldLabel(snapshot);
+                const bool held = !hold.empty();
+                statusDotSmall(held ? StatusKind::Warning : stateKind(snapshot.state),
+                               held ? hold : sylphie::bot::toString(snapshot.state));
+                ImGui::SameLine(0.0f, 4.0f);
+                textEllipsized(held ? hold : sylphie::bot::toString(snapshot.state),
+                               ImGui::GetContentRegionAvail().x);
+                if (held && ImGui::IsItemHovered()) {
+                    setTooltip(snapshot.loginHoldReason);
+                }
+
+                if (snapshot.worldName.empty()) {
+                    table.emptyCell(kColWorld);
+                } else {
+                    table.textCell(kColWorld, snapshot.worldName);
+                }
+
+                if (snapshot.pingMs == 0) {
+                    table.emptyCell(kColPing);
+                } else {
+                    table.textCell(kColPing, std::to_string(snapshot.pingMs) + " ms");
+                }
+
+                if (snapshot.scriptName.empty()) {
+                    table.emptyCell(kColScript);
+                } else {
+                    table.textCell(kColScript, snapshot.scriptName);
+                }
+
+                if (snapshot.taskName.empty()) {
+                    table.emptyCell(kColTask, "idle");
+                } else {
+                    table.textCell(kColTask, snapshot.taskName + " (" +
+                                             sylphie::bot::toString(snapshot.taskState) + ")");
+                }
+
+                static_cast<void>(table.nextColumn(kColActions));
+                // The login (web handshake + ENet, and any login-gate wait) runs
+                // on the task pool, not here: this thread owns the frame, and a
+                // bot connect can take tens of seconds and would freeze the GUI.
+                // The button is disabled while a transition is in flight so a
+                // second click cannot queue a second login for the same bot.
+                const bool busy = botIsBusy(snapshot.state);
+                ImGui::BeginDisabled(busy);
+                if (ImGui::SmallButton("Start")) {
+                    static_cast<void>(startBotAsync(app, snapshot.id));
+                }
+                if (ImGui::IsItemHovered() && busy) {
+                    setTooltip(std::string("the bot is ") + sylphie::bot::toString(snapshot.state));
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Stop")) {
+                    static_cast<void>(app.bots->stop(snapshot.id));
+                }
+                ImGui::SameLine();
+                // PRD C-4: Open console jumps to the Console page already
+                // filtered to this bot. It sets a request rather than navigating,
+                // because a panel cannot move the nav itself.
+                if (ImGui::SmallButton("Log")) {
+                    context.openConsoleForBot = snapshot.id;
+                    context.consoleBotName = snapshot.name;
+                }
+                setTooltip("Open the Console filtered to this bot");
+            }
+            ImGui::PopID();
+        }
+    }
+    // End the table before anything else is drawn. When begin() returned false
+    // the table is clipped away and ImGui requires EndTable() immediately —
+    // drawing a widget in between corrupts the table's internal cursor state,
+    // which is a crash rather than a layout glitch.
+    table.end();
+}
+void BotsPanel::drawSelectedBot(PanelContext& context) {
+    core::AppContext& app = *context.app;
+    sylphie::bot::Bot* bot = app.bots->find(context.selectedBotId);
+    if (bot == nullptr) {
+        mutedText("select a bot");
+        return;
+    }
+    const sylphie::bot::BotSnapshot snapshot = bot->snapshot();
+
+    sectionHeader(snapshot.name, "id " + std::to_string(snapshot.id));
+    propertyRow("state", sylphie::bot::toString(snapshot.state));
+    propertyRow("activity", sylphie::bot::toString(snapshot.activity));
+    propertyRow("world", snapshot.worldName.empty() ? "-" : snapshot.worldName);
+    propertyRow("position", std::to_string(snapshot.x) + ", " + std::to_string(snapshot.y));
+    propertyRow("ping", std::to_string(snapshot.pingMs) + " ms");
+    propertyRow("uptime", formatDuration(snapshot.uptimeMs));
+    propertyRow("players", std::to_string(snapshot.playersInWorld));
+    propertyRow("inventory", std::to_string(snapshot.inventoryUsed) + " / 200");
+    propertyRow("packets", formatCount(snapshot.packetsSent) + " up / " +
+                              formatCount(snapshot.packetsReceived) + " down");
+    if (!snapshot.lastError.empty()) {
+        propertyRow("last error", snapshot.lastError);
+        coloredText(snapshot.lastError, StatusKind::Error);
+    }
+
+    ImGui::Separator();
+    if (beginToolbarRow("bot_actions")) {
+        if (ImGui::Button("Reconnect")) {
+            static_cast<void>(reconnectBotAsync(app, snapshot.id));
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("World")) {
+            // The World page follows selectedBotId, so selecting the bot and
+            // asking for the tab is the whole of "show me this bot's world".
+            context.selectedBotId = snapshot.id;
+            context.requestWorldPage = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Remove")) {
+            static_cast<void>(app.bots->remove(snapshot.id));
+            context.selectedBotId = 0;
+        }
+    }
+    endToolbarRow();
+}
+
+void BotsPanel::drawCreateForm(PanelContext& context) {
+    core::AppContext& app = *context.app;
+    ImGui::Separator();
+    sectionHeader("Add bot");
+
+    // Three ways to sign in, picked from a dropdown. A radio row was too wide
+    // for the sidebar and its labels clipped; a combo shows the current choice
+    // in full and opens the rest on demand. Only the fields for the chosen mode
+    // are shown, which keeps a form that offers three flows from looking like a
+    // wall.
+    ImGui::SeparatorText("Login method");
+    const char* kLoginModes[] = {"Legacy (Grow ID + password)", "Google (browser)",
+                                 "Apple (browser)", "Token (paste ltoken)"};
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::BeginCombo("##login_method", kLoginModes[loginMode_])) {
+        for (int i = 0; i < 4; ++i) {
+            const bool selected = loginMode_ == i;
+            if (ImGui::Selectable(kLoginModes[i], selected)) {
+                loginMode_ = i;
+                // A method change clears the pending browser token: it belonged
+                // to the previous choice and attaching it to a different one
+                // would be the exact mix-up the token's own keying avoids.
+                pendingLtokenKey_.clear();
+                pendingLtokenUser_.clear();
+                googleTokenStored_ = false;
+                googleStatus_.clear();
+            }
+            if (selected) {
+                ImGui::SetItemDefaultFocus();
+            }
+        }
+        ImGui::EndCombo();
+    }
+
+    if (loginMode_ == static_cast<int>(LoginMode::Legacy)) {
+        // Legacy: the Grow ID and password the web handshake uses.
+        textField("growid", username_, "Grow ID");
+        // Masking is a flag on the same widget rather than a different one, so
+        // Show reveals what was actually typed instead of swapping in a second
+        // field with its own (empty) buffer.
+        textField("password", password_, "Password",
+                  showPassword_ ? 0 : ImGuiInputTextFlags_Password);
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::SmallButton(showPassword_ ? "Hide" : "Show")) {
+            showPassword_ = !showPassword_;
+        }
+    } else if (loginMode_ == static_cast<int>(LoginMode::Google) ||
+               loginMode_ == static_cast<int>(LoginMode::Apple)) {
+        // Google / Apple: the account's email and password are held only to type
+        // them into the browser's sign-in form, then wiped. The Grow ID is still
+        // wanted, because it names the bot and keys its stored token.
+        const bool apple = loginMode_ == static_cast<int>(LoginMode::Apple);
+        textField("google_email", googleEmail_, apple ? "Apple ID (email)" : "Google email");
+        textField("google_password", googlePassword_, apple ? "Apple password" : "Google password",
+                  showGooglePassword_ ? 0 : ImGuiInputTextFlags_Password);
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::SmallButton(showGooglePassword_ ? "Hide" : "Show")) {
+            showGooglePassword_ = !showGooglePassword_;
+        }
+        textField("growid_google", username_, "Grow ID (the account signed into)");
+    } else {
+        // Token: an ltoken obtained elsewhere (a browser, another tool). Two
+        // shapes are accepted: a bare ltoken, or the four-field
+        // `token|rid|mac|wk` an export carries. The identity fields are used to
+        // refresh the token; only the bare token rides the wire. The Grow ID
+        // names the bot.
+        textField("growid_token", username_, "Grow ID");
+        textField("manual_ltoken", manualLtoken_, "ltoken  |  token|rid|mac|wk  |  token:..|rid:..");
+    }
+
+    if (ImGui::CollapsingHeader("Options", &showOptions_)) {
+        // The display name is optional and `BotManager::create` already falls
+        // back to the grow id when it is empty, so it only earns a field for
+        // the handful of people who run two accounts off one grow id.
+        textField("name", name_, "Display name (optional)");
+        textField("world", world_, "World");
+        textField("server", serverOverride_, "Server override");
+
+        // Per-bot proxy. Both halves of the game traffic and of the web login
+        // go through it, so this is what "one bot, one address" means here.
+        ImGui::SeparatorText("Proxy");
+        textField("proxyHost", proxyHost_, "SOCKS5 host (blank = direct)");
+        ImGui::SetNextItemWidth(-1.0f);
+        char portBuffer[16] = {};
+        std::snprintf(portBuffer, sizeof(portBuffer), "%u",
+                      static_cast<unsigned>(proxyPort_));
+        if (ImGui::InputText("##proxyPort", portBuffer, sizeof(portBuffer), ImGuiInputTextFlags_EnterReturnsTrue)) {
+            proxyPort_ = static_cast<uint16_t>(std::strtoul(portBuffer, nullptr, 10));
+        }
+        textField("proxyUser", proxyUser_, "Proxy user (optional)");
+        passwordField("proxyPass", proxyPass_, "Proxy password (optional)");
+
+        if (!proxyHost_.empty() && ImGui::Button("Test proxy")) {
+            startProxyProbe(app);
+        }
+        {
+            const auto [ok, detail] = proxyProbeResult();
+            if (detail.empty()) {
+                // Nothing to say until a probe has run.
+            } else if (ok) {
+                coloredText(detail, StatusKind::Success);
+            } else {
+                // Fail-closed is the point of the check, so an unusable proxy is
+                // reported as an error rather than a warning: creating the bot
+                // anyway would make it connect from the real address.
+                coloredText(detail, StatusKind::Error);
+            }
+        }
+    }
+
+    ImGui::Checkbox("Remember credentials", &rememberCredentials_);
+
+    // The Google pane and its state only matter in Google mode, but the object
+    // is kept anyway so a finished sign-in is not lost when the user clicks away
+    // to another mode and back.
+    if (googleSignIn_ == nullptr) {
+        googleSignIn_ = std::make_unique<GoogleSignIn>();
+    }
+    const bool browserMode = loginMode_ == static_cast<int>(LoginMode::Google) ||
+                             loginMode_ == static_cast<int>(LoginMode::Apple);
+    const BrowserProvider provider = loginMode_ == static_cast<int>(LoginMode::Apple)
+                                         ? BrowserProvider::Apple
+                                         : BrowserProvider::Google;
+    if (browserMode) {
+        // The worker that fetched the dashboard URL has finished: start the pane,
+        // typing the email and password the user entered above.
+        std::string url;
+        {
+            const std::lock_guard lock(googleUrlMutex_);
+            if (!pendingGoogleUrl_.empty()) {
+                url = pendingGoogleUrl_;
+                pendingGoogleUrl_.clear();
+            }
+        }
+        if (!url.empty()) {
+            {
+                // The fetch is done and the pane is taking over, so the "asking
+                // the server where sign-in starts" line has to go: it stayed on
+                // the form for the rest of the session otherwise, saying nothing
+                // was happening while the browser was right there.
+                const std::lock_guard lock(googleUrlMutex_);
+                googleStatus_.clear();
+            }
+            googleSignIn_->start(url, googleEmail_, googlePassword_, provider);
+        }
+    }
+    GoogleSignInResult signIn = googleSignIn_->result();
+    // A fresh success is consumed exactly once: the token goes to SecureStorage
+    // under the bot's key, and the panel remembers the key rather than the token.
+    if (signIn.state == GoogleSignInState::Success && !signIn.ltoken.empty() &&
+        !googleTokenStored_) {
+        const std::string key =
+            username_.empty() ? std::string("ltoken.pending") : ("ltoken.bot." + username_);
+        const core::Status stored = app.secrets.store(key, signIn.ltoken);
+        if (stored.isOk()) {
+            googleTokenStored_ = true;
+            pendingLtokenKey_ = key;
+            pendingLtokenUser_ = username_;
+            googleStatus_ = username_.empty()
+                                ? "captured -- type the Grow ID of the account signed into"
+                                : std::string();
+        } else {
+            const std::string message = "could not store the token: " + stored.error().toString();
+            googleStatus_ = message;
+            notify(message, StatusKind::Error);
+        }
+    }
+
+    // A Google sign-in that the user gave an email for creates the bot on the
+    // spot: the pane has already proved the account, so a second button press
+    // is a needless step. It runs once per sign-in. Without an email there is
+    // no stable name to key the bot on, so the form asks for the Grow ID first.
+    if (signIn.state == GoogleSignInState::Success && googleTokenStored_ &&
+        !pendingLtokenKey_.empty() && !googleEmail_.empty() && !googleAutoCreated_) {
+        googleAutoCreated_ = true;
+        performCreate(app, context);
+    }
+
+    if (browserMode) {
+        if (!googleStatus_.empty()) {
+            coloredText(googleStatus_, StatusKind::Warning);
+        }
+        if (signIn.state == GoogleSignInState::Running) {
+            ImGui::BeginDisabled(true);
+            ImGui::Button(icon::label(icon::User, "Signing in..."), ImVec2(-1.0f, 0.0f));
+            ImGui::EndDisabled();
+            coloredText("finish any captcha or 2FA in the browser window", StatusKind::Idle);
+        } else {
+            const char* buttonLabel =
+                provider == BrowserProvider::Apple ? "Sign in with Apple" : "Sign in with Google";
+            // Which path the URL fetch will take, said plainly before the click:
+            // the Add-bot proxy field, then the proxy pool, then direct. A user
+            // should not have to read the log to know what "proxied" means here.
+            {
+                const bool haveForm = !proxyHost_.empty() && proxyPort_ != 0;
+                const char* path = googleUseDirect_ ? "direct"
+                                    : haveForm       ? "Add-bot proxy"
+                                                     : "proxy pool (or direct)";
+                coloredText(std::string("sign-in fetch will use: ") + path, StatusKind::Idle);
+            }
+            ImGui::Checkbox("Force direct (ignore proxy)", &googleUseDirect_);
+            if (ImGui::Button(icon::label(icon::User, buttonLabel), ImVec2(-1.0f, 0.0f))) {
+                googleTokenStored_ = false;
+                googleAutoCreated_ = false;
+                pendingLtokenKey_.clear();
+                pendingLtokenUser_.clear();
+                googleStatus_.clear();
+                googleReportedFailure_.clear();
+                startGoogleSignIn(app, provider);
+            }
+            const char* brand = provider == BrowserProvider::Apple ? "Apple" : "Google";
+            if (signIn.state == GoogleSignInState::Success && !googleEmail_.empty() &&
+                !pendingLtokenKey_.empty()) {
+                coloredText(std::string(brand) + " sign-in captured; creating the bot...",
+                            StatusKind::Success);
+            } else if (signIn.state == GoogleSignInState::Success && !pendingLtokenKey_.empty()) {
+                coloredText(std::string(brand) + " sign-in captured; press Create bot",
+                            StatusKind::Success);
+            } else if (signIn.state == GoogleSignInState::Failed && !signIn.detail.empty()) {
+                coloredText(std::string(brand) + " sign-in: " + signIn.detail, StatusKind::Warning);
+                // Once per failure, not once per frame: this used to notify on
+                // every frame the failure stood, so one closed window produced a
+                // wall of identical toasts.
+                if (googleReportedFailure_ != signIn.detail) {
+                    googleReportedFailure_ = signIn.detail;
+                    notify(std::string(brand) + (signIn.cancelled ? " sign-in cancelled"
+                                                                  : " sign-in failed: " + signIn.detail),
+                           signIn.cancelled ? StatusKind::Warning : StatusKind::Error);
+                }
+            }
+        }
+    }
+
+    // Whether Create is allowed depends on the mode. Legacy needs id+password.
+    // Google needs only a captured token: the Grow ID is optional and falls back
+    // to the account email, because the sign-in has already proved who the
+    // account is and making the user type the name too is a needless step.
+    // Token mode needs the pasted token; its Grow ID is likewise optional.
+    const bool haveCredentials =
+        (loginMode_ == static_cast<int>(LoginMode::Legacy) && !username_.empty() &&
+         !password_.empty()) ||
+        (browserMode && !pendingLtokenKey_.empty()) ||
+        (loginMode_ == static_cast<int>(LoginMode::Token) && !manualLtoken_.empty());
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(palette().accent[0], palette().accent[1],
+                                                  palette().accent[2], 0.85f));
+    ImGui::BeginDisabled(!haveCredentials);
+    const bool create = ImGui::Button("Create bot", ImVec2(-1.0f, 0.0f));
+    ImGui::EndDisabled();
+    ImGui::PopStyleColor();
+
+    if (!haveCredentials) {
+        if (loginMode_ == static_cast<int>(LoginMode::Legacy)) {
+            coloredText("Enter a Grow ID and a password.", StatusKind::Warning);
+        } else if (browserMode) {
+            coloredText(provider == BrowserProvider::Apple ? "Sign in with Apple first."
+                                                           : "Sign in with Google first.",
+                        StatusKind::Warning);
+        } else {
+            coloredText("Paste an ltoken.", StatusKind::Warning);
+        }
+    }
+
+    // The last create failure stays under the button until the next attempt, so
+    // it is readable on a form a user may have scrolled away from the toast.
+    if (!createError_.empty()) {
+        coloredText(createError_, StatusKind::Error);
+    }
+
+    if (create) {
+        createError_.clear();
+        performCreate(app, context);
+    }
+}
+
+core::Status BotsPanel::performCreate(core::AppContext& app, PanelContext& context) {
+    // A bot needs a name and a key for its stored token. In Google and Token
+    // modes the Grow ID is optional, so when it is blank the account email is
+    // used (Google) or a generic name is derived from the token's key. The email
+    // is unique per account, which is what the name and the token key need.
+    std::string effectiveUser = username_;
+    if (effectiveUser.empty()) {
+        if ((loginMode_ == static_cast<int>(LoginMode::Google) ||
+             loginMode_ == static_cast<int>(LoginMode::Apple)) &&
+            !googleEmail_.empty()) {
+            effectiveUser = googleEmail_;
+        } else if (loginMode_ == static_cast<int>(LoginMode::Token)) {
+            effectiveUser = "token_bot";
+        }
+    }
+
+    sylphie::bot::BotConfig config;
+    config.name = name_.empty() ? effectiveUser : name_;
+    config.username = effectiveUser;
+    config.password = password_;
+    config.world = world_;
+    config.serverOverride = serverOverride_;
+    config.credentialKey = "bot." + effectiveUser;
+    config.proxyHost = proxyHost_;
+    config.proxyPort = proxyPort_;
+    config.proxyUser = proxyUser_;
+    config.proxyPassword = proxyPass_;
+    // A captured browser token rides its own credential key. The token itself
+    // never enters a config file, only SecureStorage.
+    if ((loginMode_ == static_cast<int>(LoginMode::Google) ||
+         loginMode_ == static_cast<int>(LoginMode::Apple)) &&
+        !pendingLtokenKey_.empty()) {
+        config.ltokenKey = pendingLtokenKey_;
+    }
+    // A manually pasted token is stored the same way.
+    if (loginMode_ == static_cast<int>(LoginMode::Token) && !manualLtoken_.empty()) {
+        const std::string key = "ltoken.bot." + effectiveUser;
+        const core::Status stored = app.secrets.store(key, manualLtoken_);
+        if (stored.isOk()) {
+            config.ltokenKey = key;
+        } else {
+            const std::string message = "could not store the token: " + stored.error().toString();
+            coloredText(message, StatusKind::Warning);
+            notify(message, StatusKind::Error);
+        }
+    }
+
+    if (rememberCredentials_ && !username_.empty() && !password_.empty()) {
+        const core::Status stored = app.secrets.store(config.credentialKey, password_);
+        if (!stored.isOk()) {
+            const std::string message = "credential store failed: " + stored.error().toString();
+            coloredText(message, StatusKind::Warning);
+            notify(message, StatusKind::Error);
+        }
+    }
+    // The Google account password, when the user asked for auto-fill, lives in
+    // SecureStorage under its own key. Nothing reads it back for display; only
+    // the sign-in flow needs it, when it is re-fetched from storage on demand.
+    if (rememberCredentials_ && !googleEmail_.empty() && !googlePassword_.empty()) {
+        const core::Status stored =
+            app.secrets.store("google." + config.credentialKey, googlePassword_);
+        if (!stored.isOk()) {
+            const std::string message =
+                "google credential store failed: " + stored.error().toString();
+            coloredText(message, StatusKind::Warning);
+            notify(message, StatusKind::Error);
+        }
+    }
+    // The proxy password gets its own key rather than sharing the credential one,
+    // so the two can be rotated independently and a proxy change does not
+    // overwrite the grow id password.
+    if (rememberCredentials_ && !proxyHost_.empty() && !proxyPass_.empty()) {
+        const core::Status stored = app.secrets.store("proxy." + config.credentialKey, proxyPass_);
+        if (!stored.isOk()) {
+            const std::string message = "proxy password store failed: " + stored.error().toString();
+            coloredText(message, StatusKind::Warning);
+            notify(message, StatusKind::Error);
+        }
+    }
+
+    const core::Result<uint32_t> id = app.bots->create(config);
+    if (id.hasError()) {
+        // A bot that cannot be created says so on the form, where the field the
+        // user just filled in is, and in a toast, for the case where they have
+        // scrolled the form away. The inline line persists (createError_) rather
+        // than flashing for one frame.
+        createError_ = id.error().toString();
+        notify(createError_,
+               id.error().code() == core::ErrorCode::LICENSE_BOT_LIMIT_EXCEEDED
+                   ? StatusKind::Warning
+                   : StatusKind::Error);
+        return id.error();
+    }
+    createError_.clear();
+    context.selectedBotId = id.value();
+    notify("created bot " + config.name, StatusKind::Success);
+    name_.clear();
+    username_.clear();
+    password_.clear();
+    serverOverride_.clear();
+    proxyHost_.clear();
+    proxyUser_.clear();
+    proxyPass_.clear();
+    proxyPort_ = 0;
+    proxyProbeDetail_.clear();
+    proxyProbePending_ = false;
+    // The credentials of the just-created bot leave the form: a password shown
+    // after it was already consumed is a leak waiting for a screenshot.
+    googleEmail_.clear();
+    googlePassword_.clear();
+    manualLtoken_.clear();
+    pendingLtokenKey_.clear();
+    pendingLtokenUser_.clear();
+    googleTokenStored_ = false;
+    googleStatus_.clear();
+    return core::Status::ok();
+}
+
+/// Asks the task pool whether the proxy can carry ENet.
+///
+/// Deliberately not inline: the handshake is a TCP round trip plus a DNS
+/// resolve, and doing it in the draw call would stall the frame for as long as
+/// the proxy takes to answer or time out. The result is handed back through the
+/// bus, which is what the frame loop already services.
+void BotsPanel::startProxyProbe(core::AppContext& app) {
+    net::Socks5Options options;
+    options.host = proxyHost_;
+    options.port = proxyPort_;
+    options.username = proxyUser_;
+    options.password = proxyPass_;
+    // Bounded: a probe that waits on an unreachable proxy must not leave the
+    // button spinning for the default connect timeout.
+    options.timeoutMs = 3000;
+
+    {
+        const std::lock_guard lock(probeMutex_);
+        proxyProbePending_ = true;
+        proxyProbeOk_ = false;
+        proxyProbeDetail_.clear();
+    }
+
+    const core::Status scheduled = app.tasks.submit([this, options] {
+        const net::ProxyProbeResult probe = net::probeProxyUdp(options);
+        const std::lock_guard lock(probeMutex_);
+        proxyProbeOk_ = probe.usableForEnet();
+        proxyProbeDetail_ =
+            probe.usableForEnet()
+                ? std::string("Proxy is ") + net::toString(probe.capability) + '.'
+                : "Proxy cannot carry the game connection: " + probe.detail;
+        proxyProbePending_ = false;
+    });
+    if (!scheduled.isOk()) {
+        const std::lock_guard lock(probeMutex_);
+        proxyProbePending_ = false;
+        proxyProbeDetail_ = "could not schedule the probe: " + scheduled.error().toString();
+    }
+}
+
+std::pair<bool, std::string> BotsPanel::proxyProbeResult() const {
+    const std::lock_guard lock(probeMutex_);
+    return {proxyProbeOk_, proxyProbeDetail_};
+}
+
+/// Fetches the dashboard's Google entry URL on the task pool.
+///
+/// The URL is live server data wrapped in the dashboard HTML, so it costs one
+/// server_data round trip and one dashboard POST -- seconds on a bad link, which
+/// is exactly why this is not done in the draw call. The result lands in a
+/// mutex-protected slot; the next frame picks it up and opens the browser pane.
+///
+/// The fetch goes through the proxy pool's first entry when one is configured.
+/// The dashboard soft-limits an IP that has been logging in a lot ("Please try
+/// login again."), and a fetcher from the real address is exactly that address;
+/// routing through a pool proxy is what lets the Google pane open for a user
+/// whose own IP is in the cooldown. With no pool it falls back to direct, which
+/// is the previous behaviour.
+void BotsPanel::startGoogleSignIn(core::AppContext& app, BrowserProvider provider) {
+    const char* brand = provider == BrowserProvider::Apple ? "Apple" : "Google";
+
+    // Resolve the proxy on the UI thread, before scheduling: the pool and the
+    // secret store are not touched from the worker. Precedence is deliberate and
+    // matches what the user sees on the form: the per-bot proxy typed into this
+    // Add-bot form wins, then the proxy pool's first entry, then direct.
+    std::optional<net::Socks5Options> proxy;
+    const char* proxySource = "direct";
+    if (googleUseDirect_) {
+        proxySource = "direct (forced)";
+    } else if (!proxyHost_.empty() && proxyPort_ != 0) {
+        net::Socks5Options options;
+        options.host = proxyHost_;
+        options.port = proxyPort_;
+        options.username = proxyUser_;
+        options.password = proxyPass_;
+        proxy = std::move(options);
+        proxySource = "form";
+    } else if (app.bots != nullptr) {
+        const bot::ProxyPool& pool = app.bots->proxyPool();
+        core::Result<bot::ProxyEntry> entry = pool.single();
+        if (entry.hasError()) {
+            const std::vector<bot::ProxyEntry> entries = pool.entries();
+            if (!entries.empty()) {
+                entry = core::Result<bot::ProxyEntry>(entries.front());
+            }
+        }
+        if (!entry.hasError() && entry.value().valid()) {
+            net::Socks5Options options;
+            options.host = entry.value().host;
+            options.port = entry.value().port;
+            options.username = entry.value().user;
+            if (!entry.value().credentialKey.empty()) {
+                const core::Result<std::string> password =
+                    app.secrets.load(entry.value().credentialKey);
+                if (!password.hasError()) {
+                    options.password = password.value();
+                }
+            }
+            proxy = std::move(options);
+            proxySource = "pool";
+        }
+    }
+
+    {
+        const std::lock_guard lock(googleUrlMutex_);
+        googleUrlPending_ = true;
+        pendingGoogleUrl_.clear();
+        googleStatus_ = proxy.has_value()
+                            ? ("asking the server where sign-in starts (via " + proxy->host +
+                               ":" + std::to_string(proxy->port) + ", " + proxySource + ")...")
+                            : "asking the server where sign-in starts (direct)...";
+    }
+    LUM_INFO("ui.bots", "[google] sign-in URL fetch starting, proxy=%s (%s)",
+             proxy.has_value()
+                 ? (proxy->host + ":" + std::to_string(proxy->port)).c_str()
+                 : "direct",
+             proxySource);
+    const core::Status scheduled = app.tasks.submit([this, provider, brand, proxy] {
+        bot::GrowtopiaAuthenticator auth;
+        if (proxy.has_value()) {
+            auth.setProxy(*proxy);
+        }
+        const core::Result<game::DashboardLinks> links = auth.fetchDashboardLinks();
+        const std::lock_guard lock(googleUrlMutex_);
+        googleUrlPending_ = false;
+        if (links.hasError()) {
+            LUM_WARN("ui.bots", "[google] dashboard fetch failed: %s",
+                     links.error().toString().c_str());
+            googleStatus_ = "could not reach the dashboard: " + links.error().toString();
+            return;
+        }
+        const std::string& entry = provider == BrowserProvider::Apple ? links.value().apple
+                                                                      : links.value().google;
+        if (entry.empty()) {
+            LUM_WARN("ui.bots", "[google] dashboard answered but offered no %s entry", brand);
+            googleStatus_ = std::string("the server did not offer a ") + brand + " sign-in";
+            return;
+        }
+        LUM_INFO("ui.bots", "[google] entry URL obtained (%zu chars), opening the pane", entry.size());
+        pendingGoogleUrl_ = entry;
+    });
+    if (!scheduled.isOk()) {
+        const std::lock_guard lock(googleUrlMutex_);
+        googleUrlPending_ = false;
+        googleStatus_ = "could not schedule the task: " + scheduled.error().toString();
+    }
+}
+
+} // namespace sylphie::ui

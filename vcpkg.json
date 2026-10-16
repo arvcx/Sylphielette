@@ -1,0 +1,9 @@
+{
+  "name": "sylphie",
+  "version-string": "0.1.0",
+  "dependencies": [
+    "lua",
+    "openssl",
+    "zlib"
+  ]
+}

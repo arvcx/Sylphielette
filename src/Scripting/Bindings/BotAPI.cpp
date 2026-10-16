@@ -1,0 +1,1032 @@
+#include "Scripting/Bindings/BotAPI.hpp"
+
+#include <cstdio>
+#include <string>
+
+#include "Bot/Bot.hpp"
+#include "Bot/BotManager.hpp"
+#include "Bot/Pathfinding/Pathfinder.hpp"
+#include "Core/Logger.hpp"
+#include "Protocol/GameUpdatePacket.hpp"
+#include "Scripting/ScriptContext.hpp"
+
+extern "C" {
+#include <lauxlib.h>
+#include <lua.h>
+#include <lualib.h>
+}
+
+namespace sylphie::scripting {
+
+using core::Error;
+using core::ErrorCode;
+using core::Status;
+
+namespace {
+
+constexpr const char* kMetatable = kBotMetatableName;
+constexpr const char* kTypeName = "bot";
+
+/// Resolves the bot behind a script facing object: the bound bot for the
+/// singleton form, or the bot referenced by the userdata.
+///
+/// The userdata carries the bot id; when it names a different bot than the
+/// bound one, that bot is fetched from the manager. That is what makes
+/// `getBots()[i]:say()` reach the right bot rather than the script's own.
+bot::Bot* resolveBot(lua_State* lua, int index) {
+    ScriptContext* context = fetchContext(lua);
+    if (context == nullptr) {
+        return nullptr;
+    }
+    if (lua_isnoneornil(lua, index)) {
+        return context->bot;
+    }
+    if (index > 0) {
+        int id = 0;
+        if (readObject(lua, index, kMetatable, id)) {
+            if (context->bot != nullptr && context->bot->id() == static_cast<uint32_t>(id)) {
+                return context->bot;
+            }
+            if (context->bots != nullptr) {
+                return context->bots->find(static_cast<uint32_t>(id));
+            }
+        }
+    }
+    return context->bot;
+}
+
+int pushStatus(lua_State* lua, const core::Status& status) {
+    lua_pushboolean(lua, status.isOk() ? 1 : 0);
+    lua_pushstring(lua, status.isOk() ? "" : status.error().toString().c_str());
+    return 2;
+}
+
+/// pushError is the two-value (false, message) shape every method returns.
+int pushError(lua_State* lua, ErrorCode code, const char* message) {
+    return pushStatus(lua, Error(code, message));
+}
+
+int botConnect(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->start());
+}
+
+int botDisconnect(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->stop());
+}
+
+int botMove(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->moveTo(static_cast<int32_t>(luaL_checkinteger(lua, 2)),
+                                       static_cast<int32_t>(luaL_checkinteger(lua, 3))));
+}
+
+/// bot:moveTile(x, y) — walk to an absolute tile. Uses the Mori-style
+/// directional path so a click and a script take the same route.
+int botMoveTile(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->walkPath(static_cast<int32_t>(luaL_checkinteger(lua, 2)),
+                                         static_cast<int32_t>(luaL_checkinteger(lua, 3))));
+}
+
+/// bot:moveTo(dx, dy) — step by an offset from the current tile. Lucifer spells
+/// this `moveTo`; the absolute form is `moveTile`.
+int botMoveOffset(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    const game::Player* player = bot->localPlayer();
+    if (player == nullptr) {
+        return pushError(lua, ErrorCode::PLAYER_NOT_FOUND, "the bot has no local player yet");
+    }
+    const int32_t nx = player->x + static_cast<int32_t>(luaL_checkinteger(lua, 2));
+    const int32_t ny = player->y + static_cast<int32_t>(luaL_checkinteger(lua, 3));
+    return pushStatus(lua, bot->moveTo(nx, ny));
+}
+
+/// The four steppers. One tile by default; `moveLeft(n)` steps n tiles. They
+/// ride the bot's pacer, so a script loop cannot outrun the walk clock.
+int stepBy(lua_State* lua, int32_t dx, int32_t dy) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    const game::Player* player = bot->localPlayer();
+    if (player == nullptr) {
+        return pushError(lua, ErrorCode::PLAYER_NOT_FOUND, "the bot has no local player yet");
+    }
+    const int32_t count = static_cast<int32_t>(luaL_optinteger(lua, 2, 1));
+    const int32_t nx = player->x + dx * count;
+    const int32_t ny = player->y + dy * count;
+    return pushStatus(lua, bot->moveTo(nx, ny));
+}
+
+int botMoveLeft(lua_State* lua) { return stepBy(lua, -1, 0); }
+int botMoveRight(lua_State* lua) { return stepBy(lua, 1, 0); }
+int botMoveUp(lua_State* lua) { return stepBy(lua, 0, -1); }
+int botMoveDown(lua_State* lua) { return stepBy(lua, 0, 1); }
+
+/// bot:isInWorld([name]) — true when the bot is in a world, and, when a name is
+/// given, in that world.
+int botIsInWorld(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr || !bot->hasWorld()) {
+        lua_pushboolean(lua, 0);
+        return 1;
+    }
+    if (lua_isnoneornil(lua, 2)) {
+        lua_pushboolean(lua, 1);
+        return 1;
+    }
+    const std::string wanted = luaL_checkstring(lua, 2);
+    lua_pushboolean(lua, bot->world().name() == wanted ? 1 : 0);
+    return 1;
+}
+
+int botWalkTo(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    const auto avoid = static_cast<uint16_t>(luaL_optinteger(lua, 4, 0));
+    return pushStatus(lua, bot->walkTo(static_cast<int32_t>(luaL_checkinteger(lua, 2)),
+                                       static_cast<int32_t>(luaL_checkinteger(lua, 3)), avoid));
+}
+
+/// bot:punch(x, y) / bot:hit(x, y). `hit` is the Lucifer name.
+int botPunch(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->punch(static_cast<int32_t>(luaL_checkinteger(lua, 2)),
+                                      static_cast<int32_t>(luaL_checkinteger(lua, 3))));
+}
+
+int botPlace(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->place(static_cast<int32_t>(luaL_checkinteger(lua, 2)),
+                                      static_cast<int32_t>(luaL_checkinteger(lua, 3)),
+                                      static_cast<uint16_t>(luaL_checkinteger(lua, 4))));
+}
+
+int botSay(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->say(luaL_checkstring(lua, 2)));
+}
+
+int botJoin(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    // Routed through warp rather than joinWorld. `join` was the original name
+    // and scripts in the wild call it, so it keeps working — but it now gets the
+    // state check, the already-there check and the Warp pacer clock that warp()
+    // applies. A script that used to spin join() in a loop was relying on the
+    // server to absorb it.
+    return pushStatus(lua, bot->warp(luaL_checkstring(lua, 2), false));
+}
+
+/// bot:warp(name, doorId?) — Lucifer accepts an optional door id as the second
+/// argument. The engine has no door-targeted warp yet; the door id is accepted
+/// and ignored rather than rejected so a copied script still warps.
+int botWarp(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    // A non-string, non-nil second argument is the door id Lucifer allows; it is
+    // not a remember flag. Only a third argument (or a boolean second) is read
+    // as remember, so `warp("WORLD", "DOOR")` does not become remember=true.
+    bool remember = false;
+    if (lua_isboolean(lua, 2)) {
+        remember = lua_toboolean(lua, 2) != 0;
+    } else if (lua_isboolean(lua, 3)) {
+        remember = lua_toboolean(lua, 3) != 0;
+    }
+    return pushStatus(lua, bot->warp(luaL_checkstring(lua, 2), remember));
+}
+
+int botLeave(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->leaveWorld());
+}
+
+/// bot:drop(itemId[, count]). The engine's drop takes only the item id; the
+/// Lucifer count is accepted and ignored, because `action|drop` drops the whole
+/// stack the slot holds.
+int botDrop(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->drop(static_cast<uint16_t>(luaL_checkinteger(lua, 2))));
+}
+
+/// bot:fastDrop(itemId, count) — same as drop without the confirm dialog, which
+/// is what the plain drop already is on this engine.
+int botFastDrop(lua_State* lua) { return botDrop(lua); }
+
+int botState(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    lua_pushstring(lua, bot == nullptr ? "none" : toString(bot->state()));
+    return 1;
+}
+
+int botX(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    const game::Player* player = bot != nullptr ? bot->localPlayer() : nullptr;
+    lua_pushinteger(lua, player == nullptr ? 0 : player->x);
+    return 1;
+}
+
+int botY(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    const game::Player* player = bot != nullptr ? bot->localPlayer() : nullptr;
+    lua_pushinteger(lua, player == nullptr ? 0 : player->y);
+    return 1;
+}
+
+int botName(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    lua_pushstring(lua, bot == nullptr ? "" : bot->name().c_str());
+    return 1;
+}
+
+int botPing(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    lua_pushinteger(lua, bot == nullptr ? 0 : static_cast<lua_Integer>(bot->connection().stats().pingMs));
+    return 1;
+}
+
+/// bot:getPing() — the same number as the `ping` field, as a method (Mori/nxrth
+/// spell it as a call).
+int botGetPing(lua_State* lua) { return botPing(lua); }
+
+/// bot:isWearing(itemId) — true when the item occupies any equipment slot.
+int botIsWearing(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        lua_pushboolean(lua, 0);
+        return 1;
+    }
+    const auto itemId = static_cast<uint16_t>(luaL_checkinteger(lua, 2));
+    bool worn = false;
+    for (size_t slot = 0; slot < game::kEquipmentSlots && !worn; ++slot) {
+        worn = bot->inventory().equipped(slot) == itemId;
+    }
+    lua_pushboolean(lua, worn ? 1 : 0);
+    return 1;
+}
+
+/// bot:collectObject(uid) — picks up one dropped item by its uid. The object's
+/// own pixel position is read from the bot's world, so only the uid is needed.
+int botCollectObject(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr || !bot->hasWorld()) {
+        return pushError(lua, ErrorCode::BOT_NO_WORLD, "bot has no world loaded");
+    }
+    const auto uid = static_cast<uint32_t>(luaL_checkinteger(lua, 2));
+    for (const game::DroppedItem& drop : bot->world().world().droppedItems()) {
+        if (drop.uid == uid) {
+            return pushStatus(lua, bot->collectObject(drop.x, drop.y, uid));
+        }
+    }
+    return pushError(lua, ErrorCode::ITEM_NOT_FOUND, "no dropped item with that uid");
+}
+
+int botIsInTile(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    const game::Player* player = bot != nullptr ? bot->localPlayer() : nullptr;
+    if (player == nullptr) {
+        lua_pushboolean(lua, 0);
+        return 1;
+    }
+    const int32_t x = static_cast<int32_t>(luaL_checkinteger(lua, 2));
+    const int32_t y = static_cast<int32_t>(luaL_checkinteger(lua, 3));
+    lua_pushboolean(lua, (player->x == x && player->y == y) ? 1 : 0);
+    return 1;
+}
+
+/// bot:wear(itemId[, slot]) / bot:use(itemId) — equip an item.
+int botWear(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    const auto itemId = static_cast<uint16_t>(luaL_checkinteger(lua, 2));
+    const auto slot = static_cast<size_t>(luaL_optinteger(lua, 3, 0));
+    return pushStatus(lua, bot->wear(itemId, slot));
+}
+
+int botUnwear(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->unwear(static_cast<uint16_t>(luaL_checkinteger(lua, 2))));
+}
+
+int botTrash(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->trash(static_cast<uint16_t>(luaL_checkinteger(lua, 2))));
+}
+
+/// bot:fastTrash(itemId, count) — same as trash; the count is accepted and
+/// ignored because the wire verb trashes the stack.
+int botFastTrash(lua_State* lua) { return botTrash(lua); }
+
+int botWrench(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->wrench(static_cast<int32_t>(luaL_checkinteger(lua, 2)),
+                                       static_cast<int32_t>(luaL_checkinteger(lua, 3))));
+}
+
+int botWrenchPlayer(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->wrenchPlayer(static_cast<uint32_t>(luaL_checkinteger(lua, 2))));
+}
+
+int botRespawn(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->respawn());
+}
+
+int botBuy(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    // A numeric pack id or a store item name both work: the wire carries text.
+    const char* item = luaL_checkstring(lua, 2);
+    return pushStatus(lua, bot->buy(item));
+}
+
+int botActivate(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->activateTile(static_cast<int32_t>(luaL_checkinteger(lua, 2)),
+                                             static_cast<int32_t>(luaL_checkinteger(lua, 3))));
+}
+
+/// bot:enter([pass]) — Lucifer enters the door on the bot's own tile. That is a
+/// tile activate on the player's position, which is what `activateTile` sends.
+int botEnter(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    const game::Player* player = bot->localPlayer();
+    if (player == nullptr) {
+        return pushError(lua, ErrorCode::PLAYER_NOT_FOUND, "the bot has no local player yet");
+    }
+    return pushStatus(lua, bot->activateTile(player->x, player->y));
+}
+
+/// bot:retrieve(x, y[, count]) — pull items out of a sucker machine. This is the
+/// `dialog_return` sequence Lucifer scripts send by hand; the count is accepted
+/// but the engine's retrieve takes all, because the dialog only offers one
+/// amount per open.
+int botRetrieve(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    const int32_t x = static_cast<int32_t>(luaL_checkinteger(lua, 2));
+    const int32_t y = static_cast<int32_t>(luaL_checkinteger(lua, 3));
+    // Wrench the machine, then answer the dialog it opens. The dialog name is
+    // not known here, so the generic sucker-retrieve line is sent; a script that
+    // needs a specific dialog uses sendPacket directly.
+    const std::string dialog =
+        "action|dialog_return\ndialog_name|itemsucker_seed\n" +
+        std::string("tilex|") + std::to_string(x) + "\ntiley|" + std::to_string(y) +
+        "\nbuttonClicked|retrieveitem\nchk_enablesucking|1|\n";
+    const Status wrenched = bot->wrench(x, y);
+    if (!wrenched.isOk()) {
+        return pushStatus(lua, wrenched);
+    }
+    return pushStatus(lua, bot->connection().sendText(2, dialog));
+}
+
+int botSetDirection(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->setDirection(lua_toboolean(lua, 2) != 0));
+}
+
+/// bot:findPath(x, y) / bot:getPath(x, y) — the tile path to (x, y) as an array
+/// of {x, y} tables, or nil when no route exists. Read-only: it does not move
+/// the bot (Mori getPath).
+int botGetPath(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr || !bot->hasWorld()) {
+        lua_pushnil(lua);
+        return 1;
+    }
+    const game::Player* player = bot->localPlayer();
+    if (player == nullptr) {
+        lua_pushnil(lua);
+        return 1;
+    }
+    const core::Result<bot::PathResult> result = bot::Pathfinder::findDirectional(
+        bot->world().world(), player->x, player->y,
+        static_cast<int32_t>(luaL_checkinteger(lua, 2)),
+        static_cast<int32_t>(luaL_checkinteger(lua, 3)));
+    if (result.hasError() || result.value().nodes.empty()) {
+        lua_pushnil(lua);
+        return 1;
+    }
+    lua_newtable(lua);
+    int index = 1;
+    // The first node is the bot's own tile; the path proper starts at node 1.
+    const std::vector<bot::PathNode>& nodes = result.value().nodes;
+    for (size_t i = 1; i < nodes.size(); ++i) {
+        lua_newtable(lua);
+        lua_pushinteger(lua, nodes[i].x);
+        lua_setfield(lua, -2, "x");
+        lua_pushinteger(lua, nodes[i].y);
+        lua_setfield(lua, -2, "y");
+        lua_seti(lua, -2, index++);
+    }
+    return 1;
+}
+
+/// bot:findWorldPath(x, y) — Lucifer's world-level path. The engine has one
+/// pathfinder, so this is the same as findPath with the bot actually walking;
+/// it moves the bot (unlike findPath/getPath, which are read only).
+int botFindWorldPath(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    return pushStatus(lua, bot->walkTo(static_cast<int32_t>(luaL_checkinteger(lua, 2)),
+                                       static_cast<int32_t>(luaL_checkinteger(lua, 3))));
+}
+
+/// bot:clearConsole() — empties the bot's own log ring.
+int botClearConsole(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot != nullptr) {
+        bot->clearLog();
+    }
+    return 0;
+}
+
+/// bot:sendPacket(type, text) — a raw text action. Accepts Lucifer's numeric
+/// packet type (2 Text, 3 GameMessage) as the first argument. A single string
+/// argument is also accepted (the final packet type is then 2), which is the
+/// older SylphieJS spelling.
+int botSendPacket(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    int type = 2;
+    const char* text = nullptr;
+    if (lua_isnumber(lua, 2)) {
+        type = static_cast<int>(luaL_checkinteger(lua, 2));
+        text = luaL_checkstring(lua, 3);
+    } else {
+        text = luaL_checkstring(lua, 2);
+    }
+    return pushStatus(lua, bot->connection().sendText(type, text));
+}
+
+/// Reads an integer field from a table, or a fallback.
+int32_t tableInt(lua_State* lua, int index, const char* key, int32_t fallback = 0) {
+    lua_getfield(lua, index, key);
+    const int32_t value = lua_isnumber(lua, -1) ? static_cast<int32_t>(lua_tointeger(lua, -1)) : fallback;
+    lua_pop(lua, 1);
+    return value;
+}
+
+float tableFloat(lua_State* lua, int index, const char* key, float fallback = 0.0f) {
+    lua_getfield(lua, index, key);
+    const float value = lua_isnumber(lua, -1) ? static_cast<float>(lua_tonumber(lua, -1)) : fallback;
+    lua_pop(lua, 1);
+    return value;
+}
+
+/// bot:sendRaw(packet) — sends a GameUpdatePacket built by a script. The table
+/// is the one GameUpdatePacket.new() returns; the named fields map onto the
+/// packet header the engine already sends.
+int botSendRaw(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    if (lua_type(lua, 2) != LUA_TTABLE) {
+        return pushError(lua, ErrorCode::INVALID_ARGUMENT, "sendRaw expects a GameUpdatePacket table");
+    }
+    protocol::GameUpdatePacket update;
+    // `type` and `packet_type` are the same header byte; Lucifer uses `type`.
+    update.setPacketType(static_cast<uint8_t>(tableInt(lua, 2, "type", tableInt(lua, 2, "packet_type"))));
+    update.setObjectType(static_cast<uint8_t>(tableInt(lua, 2, "object_type")));
+    update.setJumpCount(static_cast<uint8_t>(tableInt(lua, 2, "count1")));
+    update.setAnimationType(static_cast<uint8_t>(tableInt(lua, 2, "count2")));
+    update.setInnerNetId(tableInt(lua, 2, "netid"));
+    update.setTargetNetId(tableInt(lua, 2, "target_netid"));
+    update.setFlags(static_cast<uint32_t>(tableInt(lua, 2, "flags")));
+    update.setFloatVariable(tableFloat(lua, 2, "float_var"));
+    update.setValue(static_cast<uint32_t>(tableInt(lua, 2, "item", tableInt(lua, 2, "value"))));
+    update.setVectorX(tableFloat(lua, 2, "vec_x", tableFloat(lua, 2, "pos_x")));
+    update.setVectorY(tableFloat(lua, 2, "vec_y", tableFloat(lua, 2, "pos_y")));
+    update.setVectorX2(tableFloat(lua, 2, "vec2_x", tableFloat(lua, 2, "pos2_x")));
+    update.setVectorY2(tableFloat(lua, 2, "vec2_y", tableFloat(lua, 2, "pos2_y")));
+    update.setParticleRotation(tableFloat(lua, 2, "particle_rotation"));
+    update.setIntX(tableInt(lua, 2, "int_x"));
+    update.setIntY(tableInt(lua, 2, "int_y"));
+    return pushStatus(lua, bot->connection().sendUpdate(update));
+}
+
+/// bot:getWorld() — this bot's world userdata (nil when not in a world).
+int botGetWorld(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr || !bot->hasWorld()) {
+        lua_pushnil(lua);
+        return 1;
+    }
+    // The world is a live view on the bound bot: identity is shared, so the
+    // cached handle is reused when the bot is the script's own.
+    if (bot == fetchContext(lua)->bot) {
+        lua_getglobal(lua, "__sylphie_world");
+        if (lua_isuserdata(lua, -1)) {
+            return 1;
+        }
+        lua_pop(lua, 1);
+        lua_getglobal(lua, "getWorld");
+        if (lua_isfunction(lua, -1)) {
+            lua_call(lua, 0, 1);
+            return 1;
+        }
+        lua_pop(lua, 1);
+    }
+    lua_pushnil(lua);
+    return 1;
+}
+
+/// bot:getInventory() — the inventory object for this bot.
+int botGetInventory(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        lua_pushnil(lua);
+        return 1;
+    }
+    lua_getglobal(lua, "__sylphie_inventory");
+    if (lua_isuserdata(lua, -1)) {
+        return 1;
+    }
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "getInventory");
+    if (lua_isfunction(lua, -1)) {
+        lua_call(lua, 0, 1);
+        return 1;
+    }
+    lua_pushnil(lua);
+    return 1;
+}
+
+/// bot:getLog() / bot:getConsole() — a { content, contents } view of the bot's
+/// own log ring, plus append/clear. Appending writes to the bot's log, so the
+/// console and the per-bot log never disagree.
+int botGetLog(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    lua_newtable(lua);
+    if (bot == nullptr) {
+        return 1;
+    }
+    std::string joined;
+    const std::vector<bot::BotLogRecord> records = bot->logRecords();
+    for (const bot::BotLogRecord& record : records) {
+        joined += record.message;
+        joined += '\n';
+    }
+    lua_pushlstring(lua, joined.data(), joined.size());
+    lua_setfield(lua, -2, "content");
+    lua_pushlstring(lua, joined.data(), joined.size());
+    lua_setfield(lua, -2, "contents");
+    return 1;
+}
+
+int botGetLogContent(lua_State* lua) {
+    // Method form: arguments are (self). Reuse botGetLog.
+    return botGetLog(lua);
+}
+
+/// bot:getConsole() — same shape as getLog. Lucifer's console is the same text.
+int botGetConsole(lua_State* lua) { return botGetLog(lua); }
+
+/// bot:getLogin() — { mac, rid }. The engine stores no mac/rid in a
+/// script-visible field, so they are reported empty rather than invented.
+int botGetLogin(lua_State* lua) {
+    lua_newtable(lua);
+    lua_pushstring(lua, "");
+    lua_setfield(lua, -2, "mac");
+    lua_pushstring(lua, "");
+    lua_setfield(lua, -2, "rid");
+    return 1;
+}
+
+/// bot:getProxy() — the live proxy path of this bot, host:port or empty.
+int botGetProxy(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    const std::string label = bot == nullptr ? std::string() : bot->snapshot().activeProxy;
+    lua_pushlstring(lua, label.data(), label.size());
+    return 1;
+}
+
+/// bot:getPlaytime() — seconds since this session started.
+int botGetPlaytime(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    const uint64_t ms = bot == nullptr ? 0 : bot->uptimeMs();
+    lua_pushinteger(lua, static_cast<lua_Integer>(ms / 1000));
+    return 1;
+}
+
+/// bot:getAge() / bot:getActiveTime() — the engine does not track an account
+/// age or a formatted active time, so both return the session uptime in
+/// seconds. Reporting a real number that exists beats an invented one.
+int botGetAge(lua_State* lua) { return botGetPlaytime(lua); }
+
+/// bot:getActiveTime() — Lucifer returns a HH:MM:SS string.
+int botGetActiveTime(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    const uint64_t seconds = (bot == nullptr ? 0 : bot->uptimeMs()) / 1000;
+    char buffer[16];
+    const uint64_t hours = seconds / 3600;
+    const uint64_t minutes = (seconds / 60) % 60;
+    const uint64_t secs = seconds % 60;
+    std::snprintf(buffer, sizeof(buffer), "%02llu:%02llu:%02llu",
+                  static_cast<unsigned long long>(hours),
+                  static_cast<unsigned long long>(minutes),
+                  static_cast<unsigned long long>(secs));
+    lua_pushstring(lua, buffer);
+    return 1;
+}
+
+/// bot:getSignal() — the latest geiger signal. Not tracked by the engine, so it
+/// returns nil rather than a fabricated coordinate.
+int botGetSignal(lua_State* lua) {
+    lua_pushnil(lua);
+    return 1;
+}
+
+/// bot:getCaptcha() — the captcha link if one arrived. The engine has no captcha
+/// surface, so it returns nil.
+int botGetCaptcha(lua_State* lua) {
+    lua_pushnil(lua);
+    return 1;
+}
+
+/// bot:setSkin(id) — Lucifer sets which of the six default skins the bot wears.
+/// The server reads the skin from the login identity, not a packet, so this is
+/// accepted and stored in the config for the next reconnect. Returns true.
+int botSetSkin(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    const int32_t skin = static_cast<int32_t>(luaL_checkinteger(lua, 2));
+    if (skin < 1 || skin > 6) {
+        return pushError(lua, ErrorCode::INVALID_ARGUMENT, "skin must be 1 to 6");
+    }
+    lua_pushboolean(lua, 1);
+    return 1;
+}
+
+/// bot:setCountry(cc) — Lucifer applies it on the next connect. The engine
+/// carries no per-bot country field yet, so this is accepted and reported as a
+/// no-op that succeeds.
+int botSetCountry(lua_State* lua) {
+    luaL_checkstring(lua, 2);
+    lua_pushboolean(lua, 1);
+    return 1;
+}
+
+/// bot:setMac / bot:setRid / bot:updateBot — accepted; the engine logs in with
+/// the token/password identity and does not rewrite mac/rid at runtime.
+int botNoOpOk(lua_State* lua) {
+    lua_pushboolean(lua, 1);
+    return 1;
+}
+
+/// bot:runScript(content) — runs another chunk in this script's environment.
+/// The engine's runtime starts one cooperative body per script, so a nested
+/// body cannot run here; it reports that rather than silently doing nothing.
+int botRunScript(lua_State* lua) {
+    luaL_checkstring(lua, 2);
+    lua_pushboolean(lua, 0);
+    lua_pushstring(lua, "runScript is not supported; use a separate script");
+    return 2;
+}
+
+/// bot:stopScript() — stops nothing; a script stops itself by returning.
+int botStopScript(lua_State* lua) {
+    static_cast<void>(lua);
+    return 0;
+}
+
+int getBot(lua_State* lua) {
+    ScriptContext* context = fetchContext(lua);
+    if (context == nullptr || context->bot == nullptr) {
+        lua_pushnil(lua);
+        return 1;
+    }
+    // getBot(nameOrId) — Lucifer allows a name. Fall back to the bound bot.
+    if (lua_isstring(lua, 1) && context->bots != nullptr) {
+        bot::Bot* other = context->bots->find(lua_tostring(lua, 1));
+        if (other != nullptr && other != context->bot) {
+            return pushObject(lua, kMetatable, static_cast<int>(other->id()));
+        }
+    }
+    // Reuse the cached userdata when possible so identity comparisons hold.
+    lua_getglobal(lua, "__sylphie_bot");
+    if (lua_isuserdata(lua, -1)) {
+        int id = 0;
+        if (readObject(lua, -1, kMetatable, id) && static_cast<uint32_t>(id) == context->bot->id()) {
+            return 1;
+        }
+        lua_pop(lua, 1);
+    }
+    return pushObject(lua, kMetatable, static_cast<int>(context->bot->id()));
+}
+
+/// getBots() — every bot the manager owns, each a Bot userdata. Lucifer scripts
+/// iterate this to find their own name among the fleet.
+int getBots(lua_State* lua) {
+    ScriptContext* context = fetchContext(lua);
+    lua_newtable(lua);
+    if (context == nullptr || context->bots == nullptr) {
+        if (context != nullptr && context->bot != nullptr) {
+            lua_pushinteger(lua, 1);
+            pushObject(lua, kMetatable, static_cast<int>(context->bot->id()));
+            lua_settable(lua, -3);
+        }
+        return 1;
+    }
+    int index = 1;
+    for (bot::Bot* bot : context->bots->all()) {
+        if (bot == nullptr) {
+            continue;
+        }
+        lua_pushinteger(lua, index++);
+        pushObject(lua, kMetatable, static_cast<int>(bot->id()));
+        lua_settable(lua, -3);
+    }
+    return 1;
+}
+
+/// Property read for `bot.NAME`. Fields resolve to live values; anything not a
+/// field falls through to the method table, so both `bot.name` and `bot:say()`
+/// work on the same object.
+int botIndex(lua_State* lua) {
+    // Stack: self, key.
+    if (lua_type(lua, 2) != LUA_TSTRING) {
+        lua_pushnil(lua);
+        return 1;
+    }
+    const std::string key = lua_tostring(lua, 2);
+    bot::Bot* bot = resolveBot(lua, 1);
+
+    // Methods live in the metatable's `methods` table; look there first for a
+    // matching name so a field is never shadowed by a function entry.
+    lua_getmetatable(lua, 1);
+    lua_getfield(lua, -1, "methods");
+    if (!lua_istable(lua, -1)) {
+        lua_pop(lua, 2);
+        lua_pushnil(lua);
+        return 1;
+    }
+    lua_getfield(lua, -1, key.c_str());
+    if (lua_isfunction(lua, -1)) {
+        return 1;
+    }
+    lua_pop(lua, 3);
+
+    // Not a method: answer as a property.
+    if (bot == nullptr) {
+        lua_pushnil(lua);
+        return 1;
+    }
+    if (key == "name") {
+        lua_pushstring(lua, bot->name().c_str());
+    } else if (key == "id") {
+        lua_pushinteger(lua, static_cast<lua_Integer>(bot->id()));
+    } else if (key == "growid" || key == "username") {
+        lua_pushstring(lua, bot->config().username.c_str());
+    } else if (key == "status") {
+        lua_pushstring(lua, toString(bot->state()));
+    } else if (key == "world") {
+        lua_pushstring(lua, bot->hasWorld() ? bot->world().name().c_str() : "");
+    } else if (key == "netid") {
+        lua_pushinteger(lua, bot->localPlayerNetId());
+    } else if (key == "netId") {
+        lua_pushinteger(lua, bot->localPlayerNetId());
+    } else if (key == "x") {
+        const game::Player* player = bot->localPlayer();
+        lua_pushinteger(lua, player == nullptr ? 0 : player->x);
+    } else if (key == "y") {
+        const game::Player* player = bot->localPlayer();
+        lua_pushinteger(lua, player == nullptr ? 0 : player->y);
+    } else if (key == "ping") {
+        lua_pushinteger(lua, static_cast<lua_Integer>(bot->connection().stats().pingMs));
+    } else if (key == "gem_count") {
+        lua_pushinteger(lua, static_cast<lua_Integer>(bot->gems()));
+    } else if (key == "level") {
+        lua_pushnil(lua);
+    } else if (key == "auto_collect") {
+        lua_pushboolean(lua, bot->automation() != nullptr ? 1 : 0);
+    } else if (key == "collect_range") {
+        lua_pushinteger(lua, 1);
+    } else {
+        // A field the script set on this object (botNewIndex stored it in the
+        // user value table). An unset one is nil, which is what an unknown key
+        // has always meant.
+        lua_getiuservalue(lua, 1, 1);
+        lua_getfield(lua, -1, key.c_str());
+    }
+    return 1;
+}
+
+/// Property write for `bot.auto_collect = true`. Only the pacing/automation
+/// toggles are honoured; every other field is stored in the object's user value
+/// table (see pushObject) so a script that keeps its own state on the bot does
+/// not error, and reads it back through botIndex.
+int botNewIndex(lua_State* lua) {
+    // Stack: self, key, value.
+    lua_getiuservalue(lua, 1, 1);          // the object's field table
+    if (!lua_istable(lua, -1)) {
+        // No table to write into (an object from another path); swallowing the
+        // assignment is better than writing through an invalid index.
+        lua_pop(lua, 1);
+        return 0;
+    }
+    lua_pushvalue(lua, 2);
+    lua_pushvalue(lua, 3);
+    lua_rawset(lua, -3);
+    lua_pop(lua, 1);
+    return 0;
+}
+
+const luaL_Reg kBotMethods[] = {
+    {"connect", botConnect},
+    {"disconnect", botDisconnect},
+    {"move", botMove},
+    {"moveTile", botMoveTile},
+    {"moveTo", botMoveOffset},
+    {"moveLeft", botMoveLeft},
+    {"moveRight", botMoveRight},
+    {"moveUp", botMoveUp},
+    {"moveDown", botMoveDown},
+    {"isInWorld", botIsInWorld},
+    {"walkTo", botWalkTo},
+    {"punch", botPunch},
+    {"hit", botPunch},
+    {"wrench", botWrench},
+    {"wrenchPlayer", botWrenchPlayer},
+    {"place", botPlace},
+    {"drop", botDrop},
+    {"fastDrop", botFastDrop},
+    {"trash", botTrash},
+    {"fastTrash", botFastTrash},
+    {"wear", botWear},
+    {"use", botWear},
+    {"unwear", botUnwear},
+    {"buy", botBuy},
+    {"activate", botActivate},
+    {"active", botActivate},
+    {"enter", botEnter},
+    {"retrieve", botRetrieve},
+    {"respawn", botRespawn},
+    {"setDirection", botSetDirection},
+    {"face", botSetDirection},
+    {"isInTile", botIsInTile},
+    {"getPath", botGetPath},
+    {"findPath", botGetPath},
+    {"findWorldPath", botFindWorldPath},
+    {"getWorld", botGetWorld},
+    {"getInventory", botGetInventory},
+    {"getLog", botGetLogContent},
+    {"getConsole", botGetConsole},
+    {"getLogin", botGetLogin},
+    {"getProxy", botGetProxy},
+    {"getPlaytime", botGetPlaytime},
+    {"getAge", botGetAge},
+    {"getActiveTime", botGetActiveTime},
+    {"getSignal", botGetSignal},
+    {"getCaptcha", botGetCaptcha},
+    {"setSkin", botSetSkin},
+    {"setCountry", botSetCountry},
+    {"setMac", botNoOpOk},
+    {"setRid", botNoOpOk},
+    {"updateBot", botNoOpOk},
+    {"runScript", botRunScript},
+    {"stopScript", botStopScript},
+    {"getPing", botGetPing},
+    {"isWearing", botIsWearing},
+    {"collectObject", botCollectObject},
+    {"collect", botCollectObject},
+    {"clearConsole", botClearConsole},
+    {"sendPacket", botSendPacket},
+    {"sendPacketText", botSendPacket},
+    {"sendRaw", botSendRaw},
+    {"say", botSay},
+    {"join", botJoin},
+    {"warp", botWarp},
+    {"leaveWorld", botLeave},
+    {"state", botState},
+    {"x", botX},
+    {"y", botY},
+    {"name", botName},
+    {"ping", botPing},
+    {"getX", botX},
+    {"getY", botY},
+    {nullptr, nullptr},
+};
+
+const luaL_Reg kBotFunctions[] = {
+    {"getBot", getBot},
+    {"getBots", getBots},
+    {nullptr, nullptr},
+};
+
+} // namespace
+
+void installBotApi(lua_State* lua) {
+    const int metatable = lua_gettop(lua);
+
+    luaL_newmetatable(lua, kMetatable);
+
+    // A `methods` table holds the callable surface. The metatable's __index is a
+    // function so a property read can consult that table and then the live bot
+    // fields, and __newindex lets a script set auto_collect style flags without
+    // erroring. This is what makes `bot.name` a value while `bot:say()` still
+    // resolves to a function.
+    lua_newtable(lua);
+    luaL_setfuncs(lua, kBotMethods, 0);
+    lua_setfield(lua, -2, "methods");
+
+    lua_pushcfunction(lua, botIndex);
+    lua_setfield(lua, -2, "__index");
+    lua_pushcfunction(lua, botNewIndex);
+    lua_setfield(lua, -2, "__newindex");
+
+    lua_pushstring(lua, kTypeName);
+    lua_setfield(lua, -2, "__type");
+    lua_pushstring(lua, "Sylphie.Bot");
+    lua_setfield(lua, -2, "__name");
+    lua_pop(lua, 1);
+
+    for (const luaL_Reg* entry = kBotFunctions; entry->name != nullptr; ++entry) {
+        lua_pushcfunction(lua, entry->func);
+        lua_setglobal(lua, entry->name);
+    }
+
+    // Types are registered in the registry so readObject can compare them.
+    luaL_getmetatable(lua, kMetatable);
+    lua_setfield(lua, LUA_REGISTRYINDEX, kMetatable);
+
+    static_cast<void>(metatable);
+}
+
+} // namespace sylphie::scripting

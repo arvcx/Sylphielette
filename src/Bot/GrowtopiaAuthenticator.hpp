@@ -1,0 +1,169 @@
+#pragma once
+
+// Performs the four web steps that turn a username and password into an ltoken.
+//
+// This is the network half of the login; the pure parts (the KLV, the response
+// parsers) live in Game/Net/GrowtopiaLogin.hpp so they can be tested without a
+// socket. Nothing here touches ImGui and nothing here blocks the frame loop:
+// it is called from the bot's own thread during connect().
+//
+// Reference implementation: GrowNest, MIT licensed (Copyright (c) 2026
+// GrowNest), src/net/{server_data,dashboard,login}.rs. The constants and the
+// request shapes are transcribed from there; see AGENTS.md 5 for what has and
+// has not been verified against a live capture.
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+
+#include "Core/Error.hpp"
+#include "Bot/BotCredentials.hpp"
+#include "Game/Net/GrowtopiaLogin.hpp"
+#include "Network/HttpClient.hpp"
+#include "Network/Socks5.hpp"
+
+namespace sylphie::bot {
+
+/// Runs the handshake.
+///
+/// The steps are, in order:
+///   1. POST server_data.php  -> server, port, login host, meta
+///   2. POST the dashboard    -> the Growtopia entry URL
+///   3. POST growid/validate  -> the ltoken
+///   4. POST checktoken       -> a refreshed ltoken (optional; skipped when the
+///                               token is already fresh, which is what the real
+///                               client does on a first login)
+///
+/// The four steps share one HttpClient, so the session cookie the page fetch in
+/// step 3 sets is carried into the form post of the same step. Without that the
+/// server answers HTTP 419 and the login fails for a reason the response body
+/// never mentions (F-02, PRD2 5.2).
+///
+/// `onStep` is called with a short progress line before each step, so a caller
+/// can report where a slow login is rather than showing nothing for 20 seconds.
+class GrowtopiaAuthenticator {
+public:
+    /// Country code sent in the login packets, e.g. "us".
+    void setCountry(std::string country) { country_ = std::move(country); }
+    [[nodiscard]] const std::string& country() const noexcept { return country_; }
+
+    /// Routes every web request of this bot through a SOCKS5 proxy.
+    ///
+    /// This is the counterpart to the ENet proxy: a bot whose game traffic goes
+    /// through a proxy but whose login traffic does not leaks the real IP to
+    /// Ubisoft's web endpoints, which is the defect PRD2 5.3 records in
+    /// GTBot-JS. A proxy that cannot be reached fails the login; it never falls
+    /// back to a direct connection (F-24).
+    void setProxy(net::Socks5Options options) { proxy_ = std::move(options); }
+    void clearProxy() { proxy_.reset(); }
+    [[nodiscard]] bool hasProxy() const noexcept { return proxy_.has_value(); }
+
+    using ProgressFn = std::function<void(const std::string&)>;
+    void setProgress(ProgressFn fn) { progress_ = std::move(fn); }
+
+    /// Runs steps 1 to 3 and returns the credentials for the ENet login.
+    /// `error` distinguishes the two refusals that need different handling: a
+    /// used-up account and a wrong password.
+    core::Result<game::GameCredentials> authenticate(const std::string& username,
+                                                     const std::string& password,
+                                                     game::LoginFailure& error);
+
+    /// Runs step 1 only. Useful on its own for "is the server up" checks and it
+    /// is the one step that can be verified without credentials.
+    core::Result<game::ServerData> fetchServerData(bool alternate = false);
+
+    /// Runs steps 1 and 2 and returns the three entry links the dashboard hides.
+    /// Used by the Google sign-in, which needs the live Google URL rather than a
+    /// hardcoded one: the server owns where browser sign-in begins, and a stale
+    /// copy of it would navigate the user nowhere.
+    core::Result<game::DashboardLinks> fetchDashboardLinks();
+
+    /// Exchanges an existing ltoken for a fresh one (step 4). Returns the new
+    /// token, or an error when the server will not renew it, in which case the
+    /// caller has to fall back to a full re-login with the password.
+    ///
+    /// `refreshToken` builds the `clientData` from `rid_`, `mac_` and `wk_`. For
+    /// the ltoken-only path those come from the token itself (`token|rid|mac|wk`)
+    /// via `setIdentity`, because the server checks that the checktoken form
+    /// carries the same identity the token was issued with. Without that, the
+    /// form is built from freshly generated values and the refresh is refused.
+    core::Result<std::string> refreshToken(const std::string& ltoken,
+                                            const std::string& meta);
+
+    /// Sets the session identity from an existing token before `refreshToken`,
+    /// so the checktoken form echoes the values the token was issued with. A
+    /// blank `wk` is filled with a random 32-hex value (the field is required but
+    /// not, in practice, checked against the token).
+    void setIdentity(std::string rid, std::string mac, std::string wk);
+
+    /// Validates a *provider* token record through checktoken.
+    ///
+    /// A provider token is a refresh token, not a session token: sending it to
+    /// ENet directly draws "Fail to login. Please try again in 30 seconds." It has
+    /// to be exchanged through `/player/growid/checktoken` with a clientData that
+    /// carries the device (rid/mac/vid) and the real server_data `meta`, with
+    /// `platformID|1` and `hash2 == hash` (the provider shape). On success the
+    /// session ltoken is returned and the identity fields are set so the ENet
+    /// redirect echoes them.
+    ///
+    /// The `meta` must come from a live server_data fetch; a blank meta is
+    /// refused by the endpoint.
+    core::Result<std::string> validateProviderToken(const BotCredentials::ProviderToken& token,
+                                                     const std::string& meta,
+                                                     std::string& outAid);
+
+    /// The per session identity these handshake steps generate. The `OnSendToServer`
+    /// redirect has to echo the same `rid`, `mac`, `wk`, `hash` and `hash2` the
+    /// dashboard and checktoken calls used, so they are exposed rather than kept
+    /// private. The values are empty until `authenticate` or `refreshToken` has
+    /// run at least once, which is why `hasIdentity()` exists.
+    struct SessionIdentity {
+        std::string rid;
+        std::string mac;
+        std::string wk;
+        int32_t hash = 0;
+        int32_t hash2 = 0;
+        std::string country;
+        /// server_data's meta, echoed in every login packet.
+        std::string meta;
+    };
+    [[nodiscard]] bool hasIdentity() const noexcept { return !rid_.empty(); }
+    [[nodiscard]] SessionIdentity identity() const {
+        return SessionIdentity{rid_, mac_, wk_, hash_, hash2_, country_, meta_};
+    }
+
+private:
+    /// One client for the whole handshake. It has to be one: the login page sets
+    /// a session cookie in step 3 and the form post in the same step has to send
+    /// it back, and a fresh client per request would drop it. The cookie jar
+    /// therefore lives on the client, not on the authenticator.
+    net::HttpClient makeClient() const;
+    /// The `clientData` body the checktoken call expects. `hash` and `hash2`
+    /// arrive as strings because that is how they are computed once and reused.
+    std::string buildClientData(const std::string& rid, const std::string& hash,
+                                const std::string& hash2) const;
+
+    /// POSTs the KLV-signed dashboard and parses the entry links, retrying a soft
+    /// limit the way the password login does. Shared by authenticate() and
+    /// fetchDashboardLinks() so both send the identical request and answer a soft
+    /// block the same way.
+    core::Result<game::DashboardLinks> requestDashboard(const std::string& loginUrl,
+                                                        const std::string& meta,
+                                                        game::LoginFailure& failure);
+
+    std::string country_ = "us";
+    ProgressFn progress_;
+    std::optional<net::Socks5Options> proxy_;
+    /// server_data's meta, echoed in every login form.
+    std::string meta_;
+    /// Per session identity, generated once so the dashboard and the checktoken
+    /// call agree with each other.
+    std::string rid_;
+    std::string mac_;
+    std::string wk_;
+    int32_t hash_ = 0;
+    int32_t hash2_ = 0;
+};
+
+} // namespace sylphie::bot

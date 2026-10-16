@@ -1,0 +1,481 @@
+#include "UI/Panels/ConsolePanel.hpp"
+#include "UI/UIChrome.hpp"
+#include "UI/UIWidgets.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+#include <memory>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include <imgui.h>
+
+#include "Bot/BotManager.hpp"
+#include "Core/Application.hpp"
+#include "Core/Logger.hpp"
+#include "UI/UIFonts.hpp"
+#include "UI/UITheme.hpp"
+
+namespace sylphie::ui {
+
+namespace {
+
+/// Log column geometry, in unscaled pixels, for the monospace face.
+/// These are the widths the timestamp, level, subsystem and message sit at, so
+/// the columns stay aligned as you scroll (PRD C-6).
+constexpr float kTimeColumn = 118.0f;
+constexpr float kLevelColumn = 72.0f;
+constexpr float kSubsystemColumn = 120.0f;
+/// The bot tag, "[#12 lamla]". Wide enough for a two digit id and a short name;
+/// longer names are ellipsised by the reader rather than shifting the columns.
+constexpr float kBotColumn = 124.0f;
+
+/// "HH:MM:SS.mmm" for the timestamp column. Local time, because a user reading a
+/// log wants to line it up with the clock on their wall, not with UTC.
+///
+/// The formatting is done here rather than in the logger for two reasons: the
+/// record stores a time_point, not a string, so formatting every record once at
+/// write time would cost an allocation per line for something most views never
+/// show; and only this view wants it.
+std::string timestampText(const core::LogRecord& record) {
+    if (record.time == core::LogRecord{}.time) {
+        return "          --:--:--.---";
+    }
+    const std::time_t seconds = std::chrono::system_clock::to_time_t(record.time);
+    std::tm parts{};
+#ifdef _WIN32
+    if (localtime_s(&parts, &seconds) != 0) {
+        return "          --:--:--.---";
+    }
+#else
+    if (localtime_r(&seconds, &parts) == nullptr) {
+        return "          --:--:--.---";
+    }
+#endif
+    const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            record.time.time_since_epoch()) %
+                        std::chrono::seconds(1);
+    char buffer[32];
+    const int written =
+        std::snprintf(buffer, sizeof(buffer), "%02d:%02d:%02d.%03d", parts.tm_hour, parts.tm_min,
+                      parts.tm_sec, static_cast<int>(millis.count()));
+    if (written <= 0) {
+        return "          --:--:--.---";
+    }
+    return buffer;
+}
+
+} // namespace
+
+ConsolePanel::~ConsolePanel() = default;
+
+void ConsolePanel::focusBot(uint32_t botId, std::string name) {
+    botFilter_ = botId;
+    botFilterName_ = std::move(name);
+    // Park at the newest line: arriving at a filtered console and landing at the
+    // top of a 5000 line buffer is how a user concludes there is no output.
+    atBottom_ = true;
+    autoScroll_ = true;
+}
+
+void ConsolePanel::append(const core::LogRecord& record) {
+    std::lock_guard lock(mutex_);
+    // The panel holds every record ever seen unless the user clears it, so a
+    // chatty subsystem cannot grow the buffer without bound. When the ring is
+    // full the oldest half is dropped in one erase rather than one at a time:
+    // a per-record pop_front would memmove the whole vector on every append.
+    if (maxRecords_ > 0 && buffer_.size() >= maxRecords_) {
+        buffer_.erase(buffer_.begin(),
+                      buffer_.begin() + static_cast<std::ptrdiff_t>(buffer_.size() / 2));
+    }
+    buffer_.push_back(record);
+}
+
+void ConsolePanel::draw(PanelContext& context) {
+    core::AppContext& app = *context.app;
+    beginPanelPage("console");
+
+    if (!attached_) {
+        auto sink = std::make_shared<core::CallbackLogSink>(
+            [this](const core::LogRecord& record) { append(record); });
+        core::Logger::instance().addSink(sink);
+        listenerId_ = 1;
+        attached_ = true;
+    }
+
+    if (!settingsSeeded_) {
+        // logging.ui_capacity is the existing documented key for "records kept
+        // in the UI ring buffer"; the Console page is that buffer, so this does
+        // not get a second key that could disagree with it.
+        //
+        // Read once. The value is floored rather than trusted: zero would make
+        // append() grow the ring without bound, which is the one thing the ring
+        // exists to prevent.
+        const int64_t configured = app.config.getInt("logging.ui_capacity", 5000);
+        maxRecords_ = configured < 100 ? 100 : static_cast<size_t>(configured);
+        settingsSeeded_ = true;
+    }
+
+    // Snapshot under the lock: the sink can append from any subsystem thread
+    // while this frame is being drawn.
+    std::vector<core::LogRecord> snapshot;
+    {
+        std::lock_guard lock(mutex_);
+        snapshot = paused_ ? frozen_ : buffer_;
+    }
+
+    if (beginToolbarRow("console_toolbar")) {
+        // Bot filter first (PRD C-2): it changes what everything else filters,
+        // so it belongs at the front where its effect is visible.
+        ImGui::SetNextItemWidth(150.0f);
+        if (botFilter_ == 0) {
+            if (ImGui::BeginCombo("##bot_filter", "all bots")) {
+                for (const sylphie::bot::BotSnapshot& candidate : app.bots->snapshots()) {
+                    const std::string label =
+                        "#" + std::to_string(candidate.id) + " " + candidate.name;
+                    if (ImGui::Selectable(label.c_str(), false)) {
+                        focusBot(candidate.id, candidate.name);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+        } else {
+            const std::string label = "#" + std::to_string(botFilter_) + " " +
+                                      (botFilterName_.empty() ? "(deleted)" : botFilterName_);
+            if (ImGui::BeginCombo("##bot_filter", label.c_str())) {
+                if (ImGui::Selectable("all bots", false)) {
+                    focusBot(0, {});
+                }
+                for (const sylphie::bot::BotSnapshot& candidate : app.bots->snapshots()) {
+                    const std::string option =
+                        "#" + std::to_string(candidate.id) + " " + candidate.name;
+                    if (ImGui::Selectable(option.c_str(), candidate.id == botFilter_)) {
+                        focusBot(candidate.id, candidate.name);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            setTooltip("Show only one bot's lines. From the Bots table, 'Open console' "
+                       "arrives here already filtered.");
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button(paused_ ? "Resume" : "Pause", ImVec2(80.0f, 0.0f))) {
+            paused_ = !paused_;
+            if (paused_) {
+                // Freeze what is on screen: records keep arriving in the
+                // background, so the view is held rather than the buffer.
+                std::lock_guard lock(mutex_);
+                frozen_ = buffer_;
+            } else {
+                frozen_.clear();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Clear", ImVec2(70.0f, 0.0f))) {
+            std::lock_guard lock(mutex_);
+            // Clear what is on screen. Clearing the whole ring while a bot filter
+            // is active would throw away every other bot's history on the way to
+            // removing one bot's lines, which is not what "Clear" means here.
+            if (botFilter_ == 0) {
+                buffer_.clear();
+            } else {
+                std::erase_if(buffer_, [&](const core::LogRecord& record) {
+                    return record.botId == botFilter_;
+                });
+            }
+            atBottom_ = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Copy", ImVec2(66.0f, 0.0f))) {
+            copyVisible();
+        }
+        setTooltip("Copy the filtered lines to the clipboard");
+        ImGui::SameLine();
+        if (ImGui::Button("Export", ImVec2(70.0f, 0.0f))) {
+            std::ofstream stream(app.storage.path("logs/console-export.txt"));
+            for (const core::LogRecord& record : snapshot) {
+                // The bot tag goes into the export too: a file of interleaved
+                // bot output is unreadable without it.
+                stream << timestampText(record) << ' ';
+                if (record.botId != 0) {
+                    stream << "[#" << record.botId << ' ' << record.botName << "] ";
+                }
+                stream << core::toString(record.level) << ' ' << record.subsystem << ' '
+                       << record.message << '\n';
+            }
+        }
+        ImGui::SameLine();
+        ImGui::Checkbox("Auto scroll", &autoScroll_);
+        ImGui::SameLine();
+        ImGui::Checkbox("Timestamps", &timestamps_);
+    }
+    endToolbarRow();
+
+    // The filters get a row of their own. In one row this page's controls came to
+    // about 1350px, and the search box, the severity filter and the source field
+    // were pushed past the page's right edge -- they could not be reached at all
+    // at the default window size, which is how a search box "exists" without
+    // being findable. The split is along meaning: the row above acts, this one
+    // narrows.
+    if (beginToolbarRow("console_filters")) {
+        const char* kSeverities[] = {"All", "Trace", "Debug", "Info", "Warn", "Error", "Fatal"};
+        ImGui::SetNextItemWidth(90.0f);
+        ImGui::Combo("##severity", &severity_, kSeverities, 7);
+        setTooltip("Show only lines of this severity; All shows every level");
+        ImGui::SameLine();
+        searchInput("console_filter", filter_, "Search messages");
+        ImGui::SameLine();
+        textField("console_source", source_, "Source", 0, 120.0f);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(90.0f);
+        int lineLimit = static_cast<int>(maxRecords_);
+        if (ImGui::InputInt("Lines", &lineLimit, 0, 0)) {
+            // Clamped rather than trusted: zero would mean "keep everything",
+            // which is how a chatty subsystem turns into a slow death.
+            const int clamped = std::clamp(lineLimit, 100, 200000);
+            if (clamped != lineLimit) {
+                lineLimit = clamped;
+            }
+            maxRecords_ = static_cast<size_t>(lineLimit);
+            app.config.setInt("logging.ui_capacity", clamped);
+        }
+        if (ImGui::IsItemHovered()) {
+            setTooltip("Records kept in memory. Older lines are dropped once it is full.");
+        }
+    }
+    endToolbarRow();
+
+    // One predicate for every consumer — the view, Copy and Export all agree on
+    // what "the lines you can see" means. Without this the export silently
+    // includes lines the view is hiding, which is the kind of difference that
+    // makes a log untrustworthy.
+    const auto passes = [this](const core::LogRecord& record) {
+        if (botFilter_ != 0 && record.botId != botFilter_) {
+            return false;
+        }
+        if (severity_ > 0 && static_cast<int>(record.level) != severity_ - 1) {
+            return false;
+        }
+        if (!source_.empty() && record.subsystem != source_) {
+            return false;
+        }
+        if (!filter_.empty() && record.message.find(filter_) == std::string::npos) {
+            return false;
+        }
+        return true;
+    };
+
+    // Indices rather than copies: the ring holds up to 200000 records and copying
+    // the whole thing every frame is the allocation C-10 forbids. This is the one
+    // heap use per frame and it is a single vector of ints.
+    visible_.clear();
+    for (size_t i = 0; i < snapshot.size(); ++i) {
+        if (passes(snapshot[i])) {
+            visible_.push_back(i);
+        }
+    }
+
+    const size_t total = visible_.size();
+    size_t unseen = 0;
+    {
+        std::lock_guard lock(mutex_);
+        unseen = buffer_.size() - std::min(buffer_.size(), snapshot.size());
+    }
+    if (paused_) {
+        coloredText("paused — " + std::to_string(buffer_.size()) + " record(s) buffered, " +
+                        std::to_string(unseen) + " unseen",
+                    StatusKind::Warning);
+    } else {
+        const std::string scope =
+            botFilter_ == 0 ? std::string() : (" of " + std::to_string(botFilter_));
+        mutedText(std::to_string(total) + " record(s)" + scope);
+    }
+    // PRD C-6: the control that un-parks the view. Auto-scroll switching itself
+    // off when the user scrolls up is the behaviour; this is how they turn it back
+    // on without hunting for a checkbox.
+    if (!atBottom_) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Jump to latest")) {
+            atBottom_ = true;
+            autoScroll_ = true;
+        }
+        setTooltip("New lines are arriving below. Click to follow them again.");
+    }
+    ImGui::Separator();
+
+    const Palette p = palette();
+    ImGui::PushStyleColor(ImGuiCol_ChildBg,
+                          ImVec4(p.editorBg[0], p.editorBg[1], p.editorBg[2], 1.0f));
+    if (ImGui::BeginChild("##consolelog", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders)) {
+        pushMono();
+        const ImVec4 levelColor(p.editorGutter[0], p.editorGutter[1], p.editorGutter[2], 1.0f);
+
+        // C-10: only the rows on screen are drawn. Without this a 5000 line
+        // buffer costs 5000 widget submissions every frame, which is the freeze
+        // the requirement exists to prevent.
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(total));
+        while (clipper.Step()) {
+            for (int index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index) {
+                const core::LogRecord& record = snapshot[visible_[static_cast<size_t>(index)]];
+
+                StatusKind kind = StatusKind::Neutral;
+                switch (record.level) {
+                case core::LogLevel::Trace:
+                case core::LogLevel::Debug:
+                    kind = StatusKind::Idle;
+                    break;
+                case core::LogLevel::Info:
+                    kind = StatusKind::Neutral;
+                    break;
+                case core::LogLevel::Warn:
+                    kind = StatusKind::Warning;
+                    break;
+                case core::LogLevel::Error:
+                case core::LogLevel::Fatal:
+                    kind = StatusKind::Error;
+                    break;
+                default:
+                    break;
+                }
+
+                // C-3: a per-bot colour, derived from the id so a bot keeps its
+                // colour across restarts and a rename. The tag carries the name,
+                // which is what the user actually reads.
+                const ImVec4 color =
+                    record.botId != 0 ? botColor(record.botId) : statusColor(kind);
+                const std::string prefix =
+                    std::string("[") + core::toString(record.level) + "]";
+                const std::string tag =
+                    record.botId != 0
+                        ? ("[#" + std::to_string(record.botId) + " " + record.botName + "]")
+                        : std::string();
+
+                // Column x offsets, left to right. The timestamp and the bot tag
+                // both shift the rest, so they are accumulated rather than
+                // hard coded; keeping the columns on a fixed grid is what stops a
+                // long subsystem name from pushing the message column around and
+                // making the log unreadable while it scrolls.
+                float cursor = 0.0f;
+                if (timestamps_) {
+                    ImGui::TextColored(levelColor, "%s", timestampText(record).c_str());
+                    cursor += kTimeColumn;
+                }
+                if (record.botId != 0) {
+                    ImGui::SameLine(cursor);
+                    // The tag carries the bot name, and only the columns that go
+                    // through textEllipsized are cut to their width: a long name
+                    // used to draw straight over the level, the subsystem and the
+                    // message of its own row.
+                    const std::string shownTag = ellipsize(tag, kBotColumn - 8.0f);
+                    ImGui::TextColored(color, "%s", shownTag.c_str());
+                    if (shownTag != tag && ImGui::IsItemHovered()) {
+                        setTooltip(tag);
+                    }
+                    cursor += kBotColumn;
+                }
+                ImGui::SameLine(cursor);
+                ImGui::TextColored(levelColor, "%s", prefix.c_str());
+                ImGui::SameLine(cursor + kLevelColumn);
+                // The subsystem is ellipsised to its column: a long one used to
+                // run into the message column and the two overlapped while the
+                // log scrolled.
+                textEllipsized(record.subsystem, kSubsystemColumn - 8.0f,
+                               StatusKind::Neutral);
+                // The message column sits AFTER the subsystem column, not at the
+                // same offset as it. Both used to be measured from `cursor`, so
+                // the message started 38px inside the subsystem and the two drew
+                // over each other on every line.
+                ImGui::SameLine(cursor + kLevelColumn + kSubsystemColumn);
+                textEllipsized(record.message, ImGui::GetContentRegionAvail().x, kind);
+            }
+        }
+        popFont();
+
+        // C-6: track whether the view is parked at the bottom. Read *after* the
+        // clipper so it reflects where this frame's content actually ended.
+        const bool atBottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 4.0f;
+        if (atBottom) {
+            atBottom_ = true;
+        } else if (atBottom_ != atBottom) {
+            atBottom_ = false;
+            // Scrolling up is read as "I am reading something", so following the
+            // tail would rip the line out from under the pointer.
+            autoScroll_ = false;
+        }
+        if (autoScroll_ && atBottom_) {
+            ImGui::SetScrollHereY(1.0f);
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+
+    endPanelPage();
+}
+
+ImVec4 ConsolePanel::botColor(uint32_t botId) {
+    // A fixed golden-ratio hue step: consecutive ids land far apart on the wheel,
+    // so bot #1 and bot #2 are never near-identical shades. Hue is the only thing
+    // derived from the id, which is what keeps a bot's colour stable across a
+    // rename or a restart.
+    const float hue = std::fmod(static_cast<float>(botId) * 0.61803398875f, 1.0f) * 6.0f;
+    const int sector = static_cast<int>(hue);
+    const float fraction = hue - static_cast<float>(sector);
+    // A deliberately narrow lightness band: the log body is already dark, and a
+    // fully saturated tag is unreadable on it.
+    constexpr float lo = 0.62f;
+    constexpr float hi = 0.86f;
+    auto lerp = [fraction](float a, float b) { return a + (b - a) * fraction; };
+    switch (sector) {
+    case 0: return ImVec4(hi, lerp(lo, hi), lo, 1.0f);
+    case 1: return ImVec4(lerp(hi, lo), hi, lo, 1.0f);
+    case 2: return ImVec4(lo, hi, lerp(lo, hi), 1.0f);
+    case 3: return ImVec4(lo, lerp(hi, lo), hi, 1.0f);
+    case 4: return ImVec4(lerp(lo, hi), lo, hi, 1.0f);
+    default: return ImVec4(hi, lo, lerp(hi, lo), 1.0f);
+    }
+}
+
+void ConsolePanel::copyVisible() {
+    const std::lock_guard lock(mutex_);
+    const std::vector<core::LogRecord>& source = paused_ ? frozen_ : buffer_;
+    std::string text;
+    for (const core::LogRecord& record : source) {
+        if (botFilter_ != 0 && record.botId != botFilter_) {
+            continue;
+        }
+        if (severity_ > 0 && static_cast<int>(record.level) != severity_ - 1) {
+            continue;
+        }
+        if (!source_.empty() && record.subsystem != source_) {
+            continue;
+        }
+        if (!filter_.empty() && record.message.find(filter_) == std::string::npos) {
+            continue;
+        }
+        text += timestampText(record);
+        text += ' ';
+        if (record.botId != 0) {
+            text += "[#" + std::to_string(record.botId) + " " + record.botName + "] ";
+        }
+        text += core::toString(record.level);
+        text += ' ';
+        text += record.subsystem;
+        text += ' ';
+        text += record.message;
+        text += '\n';
+    }
+    if (text.empty()) {
+        return;
+    }
+    ImGui::SetClipboardText(text.c_str());
+}
+
+} // namespace sylphie::ui

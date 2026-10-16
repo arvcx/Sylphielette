@@ -1,0 +1,198 @@
+#pragma once
+
+// Proxy pool and automatic assignment (PRD2 F-23).
+//
+// The reason this exists: running twenty bots through one proxy is the same as
+// running one bot twenty times. Each needs its own address, and a user with a
+// hundred-line proxy list should not have to paste one into twenty forms.
+//
+// Three decisions are load-bearing and each was got wrong first:
+//
+//  1. **Passwords never go in the pool file.** The file holds
+//     `host:port:user` and the password is looked up in SecureStorage under a
+//     key derived from host, port and user. A pool file is the thing most likely
+//     to be shared, screenshotted or pasted into a chat, and a pool of plain
+//     passwords is a credential leak with an extra step.
+//  2. **Sticky is the default.** Round-robin moves a bot's address between
+//     reconnects, which invalidates the server's session for that address and
+//     looks like a ban. Sticky assigns once and keeps the pairing.
+//  3. **An empty pool is not an error.** It means "no proxies configured", and
+//     bots run direct. Only a pool that is populated but exhausted is a failure.
+
+#include <cstdint>
+#include <mutex>
+#include <string_view>
+#include <utility>
+#include <string>
+#include <vector>
+
+#include "Core/Error.hpp"
+#include "Core/Json.hpp"
+
+namespace sylphie::bot {
+
+using core::Result;
+
+class Bot;
+
+/// One proxy in the pool. The password is deliberately not here.
+struct ProxyEntry {
+    std::string host;
+    uint16_t port = 0;
+    std::string user;
+    /// Key under which the password lives in SecureStorage.
+    std::string credentialKey;
+    /// Set by the UDP capability probe (PRD2 F-22). A proxy that cannot carry
+    /// the game must not be handed to a bot that needs the game.
+    bool udpCapable = false;
+    bool probed = false;
+    uint32_t latencyMs = 0;
+    uint32_t consecutiveFailures = 0;
+
+    /// Whether the TCP SOCKS5 handshake succeeded on the last check. This is the
+    /// "is the proxy alive at all" signal, and it is separate from `udpCapable`
+    /// on purpose: a proxy that answers TCP but refuses UDP ASSOCIATE is a
+    /// working HTTP proxy and a useless game proxy, and the table has to show
+    /// both columns to tell those apart (PRD2 §7.6).
+    bool tcpOk = false;
+    /// Set by the proxy check: a neutral HTTPS request went through. Tells a
+    /// proxy that forwards data from one that only completes the handshake.
+    bool httpOk = false;
+    /// Set by the periodic check: Growtopia's `server_data.php` answered through
+    /// the proxy. False with `httpOk` true is exactly a shadowbanned exit IP.
+    bool gtReachableNow = false;
+    /// Unix seconds of the last completed check, or 0 when never checked. The
+    /// table's "Last check" column reads this.
+    int64_t lastCheckUnix = 0;
+    /// Set only by the on-demand GT reachability test: an ENet handshake to the
+    /// game server through the relay. Not run on the periodic health check,
+    /// because doing so for a whole pool every 15 s is the burst login pattern
+    /// the login gate (5.11) exists to avoid.
+    bool gtReachable = false;
+    bool gtProbed = false;
+
+    [[nodiscard]] bool valid() const noexcept { return !host.empty() && port != 0; }
+    /// host:port, or host:port:user when there is one. Never the password.
+    [[nodiscard]] std::string describe() const;
+    [[nodiscard]] std::string toLine() const;
+    /// The SecureStorage key for this proxy's password. Derived from what
+    /// identifies it, so re-importing the same file finds the same password.
+    [[nodiscard]] static std::string makeCredentialKey(const std::string& host, uint16_t port,
+                                                       const std::string& user);
+
+    /// A proxy is offered to a bot only while it is not considered down. An
+    /// entry that has never been checked is not down: requiring a probe first
+    /// would make the pool unusable until somebody pressed the button. Two
+    /// failures is the documented point at which it is treated as down
+    /// (PRD2 §7.6: "down after 2 to 3 consecutive failures").
+    [[nodiscard]] bool isDown() const noexcept { return probed && consecutiveFailures >= 2; }
+};
+
+/// How a bot gets its proxy when it does not name one.
+enum class ProxyAssignment : uint8_t {
+    Sticky = 0,      ///< assigned once, kept until it fails
+    RoundRobin,      ///< next entry each time one is needed
+};
+
+const char* toString(ProxyAssignment mode) noexcept;
+Result<ProxyAssignment> proxyAssignmentFromString(std::string_view value);
+
+/// The three top-level routing modes (PRD2 §7.6). This is a different axis from
+/// ProxyAssignment: ProxyAssignment says *which* entry a bot pulls from the
+/// pool, this says *whether* there is a pool to pull from at all.
+enum class ProxyMode : uint8_t {
+    None = 0,    ///< every bot connects directly
+    Single,      ///< one proxy shared by the whole fleet
+    PerBot,      ///< one proxy per bot from the pool
+};
+
+const char* toString(ProxyMode mode) noexcept;
+Result<ProxyMode> proxyModeFromString(std::string_view value);
+
+class ProxyPool {
+public:
+    ProxyPool() = default;
+
+    /// Parses `host:port[:user[:password]]` lines, ignoring blanks and `#`
+    /// comments. The password, when given, is returned in `passwords` keyed by
+    /// the entry's credential key so the caller can store it in SecureStorage
+    /// rather than in the file.
+    Result<size_t> importText(std::string_view text,
+                              std::vector<std::pair<std::string, std::string>>* passwords = nullptr);
+    /// Adds one entry, replacing an existing one with the same host, port and
+    /// user. Returns false when it was already present.
+    bool add(ProxyEntry entry);
+    void clear() {
+        std::lock_guard lock(mutex_);
+        entries_.clear();
+    }
+    void remove(const std::string& host, uint16_t port, const std::string& user);
+
+    [[nodiscard]] size_t size() const;
+    [[nodiscard]] std::vector<ProxyEntry> entries() const;
+    [[nodiscard]] bool empty() const { return size() == 0; }
+
+    /// Entries that answered a probe and can carry the game. An unprobed entry
+    /// counts as capable: requiring a probe before use would make the pool
+    /// unusable until someone pressed the button, and `probe()` is what the UI
+    /// calls.
+    [[nodiscard]] std::vector<ProxyEntry> udpCapable() const;
+
+    /// Picks a proxy for a bot. `botId` makes sticky assignment stable across
+    /// restarts: the same bot gets the same address again, which is what keeps
+    /// a server session alive.
+    [[nodiscard]] Result<ProxyEntry> assign(uint32_t botId, ProxyAssignment mode);
+    /// The proxy a bot was given, or an error when it has none.
+    [[nodiscard]] Result<ProxyEntry> assignedTo(uint32_t botId) const;
+    void release(uint32_t botId);
+
+    /// Records a probe result.
+    void noteProbe(const std::string& host, uint16_t port, bool udpCapable, uint32_t latencyMs);
+    /// Records a failure, so an entry that has been failing stops being offered.
+    void noteFailure(const std::string& host, uint16_t port);
+
+    /// Records a full health-check outcome: TCP handshake, UDP ASSOCIATE and
+    /// round-trip latency, plus the wall-clock time. A check that reached the
+    /// proxy but failed the association clears `consecutiveFailures` (the proxy
+    /// is alive) while leaving `udpCapable` false, so a TCP-only proxy is not
+    /// marked down -- it is marked incapable, which is a different thing and has
+    /// a different column.
+    void recordCheck(const std::string& host, uint16_t port, bool tcpOk, bool udpOk,
+                     uint32_t latencyMs, int64_t unixSeconds, bool httpOk = false,
+                     bool gtOk = false);
+    /// Records the on-demand GT reachability result.
+    void recordGtProbe(const std::string& host, uint16_t port, bool reachable);
+
+    /// The entry for a host:port, or an error when it is not in the pool.
+    [[nodiscard]] Result<ProxyEntry> find(const std::string& host, uint16_t port) const;
+
+    void setMode(ProxyAssignment mode) { mode_ = mode; }
+    [[nodiscard]] ProxyAssignment mode() const noexcept { return mode_; }
+
+    /// The top-level routing mode (PRD2 §7.6). Persisted with the pool.
+    void setRouting(ProxyMode mode) { routing_ = mode; }
+    [[nodiscard]] ProxyMode routing() const noexcept { return routing_; }
+
+    /// The one proxy shared by the fleet in `ProxyMode::Single`, stored as the
+    /// first entry. Empty when none is set.
+    [[nodiscard]] Result<ProxyEntry> single() const;
+
+    [[nodiscard]] core::JsonValue toJson() const;
+    /// Loads the pool into `out`, replacing its contents. An out-parameter
+    /// rather than a returned pool because this class holds a mutex and is
+    /// therefore neither copyable nor movable, and a `Result<ProxyPool>` return
+    /// would need exactly that.
+    core::Status loadFromJson(const core::JsonValue& value);
+
+private:
+    [[nodiscard]] Result<ProxyEntry> assignLocked(uint32_t botId, ProxyAssignment mode) const;
+
+    mutable std::mutex mutex_;
+    std::vector<ProxyEntry> entries_;
+    std::vector<std::pair<uint32_t, size_t>> assignments_;  ///< botId, index
+    ProxyAssignment mode_ = ProxyAssignment::Sticky;
+    ProxyMode routing_ = ProxyMode::None;
+    uint32_t cursor_ = 0;
+};
+
+} // namespace sylphie::bot

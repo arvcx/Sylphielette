@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+  </PropertyGroup>
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{B1111111-2222-3333-4444-555566667777}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectName>SmokeTests</ProjectName>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <OutDir>$(SylphieRoot)build-vs\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(SylphieRoot)build-vs\obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir>
+    <SylphieRootNoSlash>$(SylphieRoot.TrimEnd('\').Replace('\','/'))</SylphieRootNoSlash>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PreprocessorDefinitions>SYLPHIE_SOURCE_DIR=&quot;$(SylphieRootNoSlash)&quot;;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ForcedIncludeFiles>$(SylphieRoot)src\Bot\ProxyHealth.hpp</ForcedIncludeFiles>
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <AdditionalDependencies>$(SylphieRoot)build-vs\$(Platform)\$(Configuration)\SylphieEngine.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\lua.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\libssl.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\libcrypto.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\zsd.lib;ws2_32.lib;winmm.lib;advapi32.lib;crypt32.lib;shell32.lib;ole32.lib;user32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="$(SylphieRoot)tests\ScriptingTests.cpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

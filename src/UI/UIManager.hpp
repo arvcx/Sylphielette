@@ -1,0 +1,267 @@
+#pragma once
+
+// UI manager: window, renderer, the single fixed host window, the login gate,
+// page routing and the command palette. The UI only reads state and issues
+// commands; every action goes through a manager.
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <vector>
+
+#include <GLFW/glfw3.h>
+#include <imgui.h>
+
+#include "Core/Error.hpp"
+#include "Game/Render/AssetDownloader.hpp"
+#include "Network/LicenseService.hpp"
+#include "UI/Login/LoginController.hpp"
+#include "UI/Login/LoginState.hpp"
+#include "UI/Login/LoginView.hpp"
+#include "UI/PanelContext.hpp"
+#include "UI/Render/AtlasTextures.hpp"
+#include "UI/UIChrome.hpp"
+
+struct ImGuiContext;
+
+namespace sylphie::core {
+class Application;
+} // namespace sylphie::core
+
+namespace sylphie::commands {
+class CommandRegistry;
+} // namespace sylphie::commands
+
+namespace sylphie::ui {
+
+using core::Status;
+
+class DashboardPanel;
+class BotsPanel;
+class BotDetailPanel;
+class ProxyPanel;
+class PacketPanel;
+class WorldPage;
+class PlayerPanel;
+class ItemPanel;
+class ScriptPanel;
+class SwitchPanel;
+class ConsolePanel;
+class LicenseDialog;
+
+class UIManager {
+public:
+    UIManager();
+    ~UIManager();
+
+    UIManager(const UIManager&) = delete;
+    UIManager& operator=(const UIManager&) = delete;
+
+    /// Creates the GLFW window and the ImGui context.
+    Status initialize(core::Application& application);
+
+    /// Builds the command registry used by the palette and the console panel.
+    Status createCommandRegistry();
+
+    /// Renders one frame. Returns false when the window should close.
+    bool renderFrame();
+
+    void shutdown();
+
+    bool shouldClose() const { return windowShouldClose_; }
+    double deltaSeconds() const { return deltaSeconds_; }
+    const char* windowTitle() const;
+    const PanelContext& context() const { return context_; }
+    PanelContext& context() { return context_; }
+
+    void focusPage(Page page);
+    void refreshTheme();
+
+private:
+    bool processInput();
+    void drawPage(Page page);
+    void drawCommandPalette();
+    void closeCommandPalette();
+    void updateDpi();
+    void buildTitle();
+    /// True when the rail should be icons only: an explicit Ctrl+B choice, or
+    /// a window too narrow for the labels.
+    bool navigationIsCompact() const;
+    /// The appearance.animate setting, read per frame so it takes effect on the
+    /// frame it is changed rather than at the next theme rebuild.
+    bool animationEnabled() const;
+    /// Points the sprite cache at whatever install the app resolved, and
+    /// applies the cache size. Called at startup and after the setting changes.
+    void syncAssetRoot();
+    /// Assembles the navigation rail's footer from live state: version/channel,
+    /// the update indicator, the license summary and whether signing out is on
+    /// offer. The rail draws it; nothing else touches those strings.
+    [[nodiscard]] NavFooter buildNavFooter() const;
+    /// Opens a URL in the user's browser via the platform handler. No-op when the
+    /// OS refuses, so a bad URL can never take the app down.
+    void openExternalUrl(const char* url) const;
+    /// Starts an update check if the manifest is configured and no check is
+    /// already running. This is what a click on the footer indicator calls.
+    void requestUpdateCheck();
+
+    // -----------------------------------------------------------------------
+    // Window chrome
+    //
+    // The window is drawn without the OS title bar, so the tracking, the
+    // minimise/maximise/close buttons and the edge grips are all here. The gate
+    // is a small fixed dialog; once a license verifies the window grows to the
+    // working size.
+    // -----------------------------------------------------------------------
+
+    /// The app-painted title bar: the product name on the left and the window
+    /// buttons on the right. Drawn inside whichever host window is current.
+    void drawTitleBar();
+    /// Flips between the maximised and restored state.
+    void toggleMaximize();
+    /// Borderless edge/corner resizing, driven from the raw pointer position
+    /// because an undecorated window has no OS grips of its own.
+    void handleWindowResize();
+    /// Resizes, re-limits and re-centres the window for the gate or for the
+    /// working layout. A no-op when the requested layout is already in place.
+    void setGatedLayout(bool gated);
+    /// Centres a `width` x `height` window in the primary monitor's work area.
+    void centerOnWorkArea(int width, int height, int& x, int& y) const;
+
+    // -----------------------------------------------------------------------
+    // Login gate
+    //
+    // The app refuses to show anything else until a license verifies, so these
+    // own the state the gate draws and the one background job that changes it.
+    // -----------------------------------------------------------------------
+
+    /// Draws the sign in screen in place of the host window. The card itself is
+    /// drawn by LoginView; this only owns the window and the title bar chrome.
+    void drawLicenseGate();
+    /// Reads license.activation_url and pushes it into the service and the login
+    /// controller that shows it.
+    void syncLicenseServer();
+    /// The URL shown on the gate, and the message under the textbox when the
+    /// server has not been reached yet.
+    [[nodiscard]] std::string licenseServerUrl() const;
+
+    /// First-run asset download. Returns true while the splash should be shown
+    /// (assets are being fetched or just failed); false once the sprite set is
+    /// on disk and the app may boot. Draws the splash itself.
+    bool drawAssetDownloadIfNeeded();
+    /// Where downloaded tile atlases are cached: <storageRoot>/assets/game.
+    [[nodiscard]] std::string tileCacheDir() const;
+
+    core::Application* application_ = nullptr;
+    PanelContext context_{};
+
+    /// Download state for the first-run splash. The worker writes into `slot`;
+    /// the UI thread reads it once per frame.
+    struct AssetDownloadSlot {
+        std::mutex mutex;
+        game::AssetProgress progress;
+        bool finished = false;
+        bool ok = false;
+        std::string error;
+    };
+    std::shared_ptr<AssetDownloadSlot> assetSlot_;
+    bool assetDownloadStarted_ = false;
+    bool assetDownloadDone_ = false;
+    bool assetDownloadFailed_ = false;
+    std::string assetDownloadError_;
+    game::AssetProgress assetProgress_;
+
+    /// Borrowed services, so they are constructed after the context is known.
+    /// Shared, not unique: a sign in in flight keeps the service alive even if
+    /// the window closes before the HTTP request comes back.
+    std::shared_ptr<net::LicenseService> licenseService_;
+
+    GLFWwindow* window_ = nullptr;
+    ImGuiContext* imguiContext_ = nullptr;
+
+    /// True while the window is the small fixed gate dialog. Tracked so the
+    /// normal size is only restored once, and so the resize grips can be left
+    /// off while the gate is up.
+    bool gatedLayout_ = false;
+    /// Working geometry, remembered so leaving the gate restores the size the
+    /// app would have opened at rather than a second guess.
+    int workingWidth_ = 0;
+    int workingHeight_ = 0;
+    /// -1 none, 0 left, 1 right, 2 top, 3 bottom, 4 top-left, 5 top-right,
+    /// 6 bottom-left, 7 bottom-right. Non-negative while a grip is being dragged.
+    int resizeEdge_ = -1;
+    double resizeStartX_ = 0.0;
+    double resizeStartY_ = 0.0;
+    int resizeStartWindowWidth_ = 0;
+    int resizeStartWindowHeight_ = 0;
+    int resizeStartWindowX_ = 0;
+    int resizeStartWindowY_ = 0;
+
+    /// Screen-space cursor anchor for the manual title-bar drag, and whether one
+    /// is live. The drag cannot use ImGui's MouseDelta: those coordinates are
+    /// window-relative, so the moment the window moves under the cursor they
+    /// invert and the two fight each other. An absolute anchor does not move
+    /// when the window does, which is the whole point.
+    bool dragAnchorValid_ = false;
+    double dragAnchorScreenX_ = 0.0;
+    double dragAnchorScreenY_ = 0.0;
+
+    std::unique_ptr<commands::CommandRegistry> commands_;
+
+    /// Sprite texture cache. Owned here because the OpenGL context it uploads
+    /// into belongs to this class, and it has to be emptied while that context
+    /// is still current.
+    AtlasTextures atlas_;
+
+    std::unique_ptr<DashboardPanel> dashboard_;
+    std::unique_ptr<BotsPanel> bots_;
+    std::unique_ptr<BotDetailPanel> botDetail_;
+    std::unique_ptr<ProxyPanel> proxy_;
+    std::unique_ptr<PacketPanel> packets_;
+    std::unique_ptr<WorldPage> world_;
+    std::unique_ptr<PlayerPanel> players_;
+    std::unique_ptr<ItemPanel> items_;
+    std::unique_ptr<ScriptPanel> scripts_;
+    std::unique_ptr<SwitchPanel> switcher_;
+    std::unique_ptr<ConsolePanel> console_;
+    /// The license popup the footer's summary line opens. A dialog and not a
+    /// page, because PRD v0.1 §5 removes Settings from the nav and §12 puts
+    /// license information in the footer.
+    std::unique_ptr<LicenseDialog> licenseDialog_;
+
+    std::string title_;
+    std::string commandPaletteQuery_;
+
+    /// True once a license verified, either from the store or from the gate.
+    /// True when a heartbeat refused the license. Read through Application so the
+    /// UI has one path to that answer rather than its own copy of it.
+    bool licenseRefusedByServer() const;
+    /// The server's own message, for the gate.
+    [[nodiscard]] std::string licenseRefusalText() const;
+
+    bool signedIn_ = false;
+    /// The login screen, split into state, controller and view. The controller
+    /// owns the async exchange; the view is a pure function of the state.
+    login::LoginState loginState_{};
+    login::LoginController loginController_{};
+    login::LoginView loginView_{};
+
+    Page page_ = Page::Bots;
+    float dpiScale_ = 1.0f;
+    /// 0 forces the first refreshTheme() to build the atlas.
+    float fontScale_ = 0.0f;
+    /// -1 until Ctrl+B is pressed: the rail then follows the window width.
+    int navigationCompact_ = -1;
+    /// 0..1, the command palette's open amount. Eased, not a flag, so it can
+    /// fade out after the request to close has already been handled.
+    float paletteOpen_ = 0.0f;
+
+    bool windowShouldClose_ = false;
+    bool showCommandPalette_ = false;
+
+    double lastFrameTime_ = 0.0;
+    double deltaSeconds_ = 0.0;
+};
+
+} // namespace sylphie::ui

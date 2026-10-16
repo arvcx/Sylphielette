@@ -1,0 +1,1206 @@
+// Scripting layer: Lua runtime, cooperative sleep, event dispatch, commands.
+
+#include "Commands/CommandRegistry.hpp"
+#include "Bot/BotEvents.hpp"
+#include "Bot/BotManager.hpp"
+#include "Core/AppContext.hpp"
+#include "Game/Net/GrowtopiaLogin.hpp"
+#include "Proxy/ProxyManager.hpp"
+#include "Core/Config.hpp"
+#include "Core/EventBus.hpp"
+#include "Core/Storage.hpp"
+#include "Scripting/LuaManager.hpp"
+#include "Scripting/LuaRuntime.hpp"
+#include "Scripting/LuaScript.hpp"
+#include "TestHarness.hpp"
+
+extern "C" {
+#include <lauxlib.h>
+#include <lua.h>
+}
+
+extern "C" {
+#include <lua.h>
+}
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+
+#ifndef _WIN32
+#include <unistd.h>
+#else
+#include <process.h>
+#define getpid _getpid
+#endif
+
+using namespace sylphie;
+using namespace sylphie::scripting;
+
+namespace {
+
+uint64_t steadyNowMs() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count());
+}
+
+class TempDir {
+public:
+    explicit TempDir(const std::string& name) {
+        path_ = std::filesystem::temp_directory_path() /
+                ("sylphie-scripting-" + name + '-' + std::to_string(::getpid()));
+        std::filesystem::remove_all(path_);
+        std::filesystem::create_directories(path_);
+    }
+
+    ~TempDir() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path_, ignored);
+    }
+
+    [[nodiscard]] std::string path() const { return path_.string(); }
+
+private:
+    std::filesystem::path path_;
+};
+
+} // namespace
+
+LUM_TEST(LuaRuntime, runsChunksAndReportsErrors) {
+    LuaRuntime runtime;
+    LUM_CHECK(runtime.state() != nullptr);
+
+    LUM_CHECK(!runtime.run("return 1 + 1", "ok").hasError());
+    LUM_CHECK(runtime.lastError().empty());
+
+    const Result<std::string> syntax = runtime.run("this is not lua", "broken");
+    LUM_CHECK(syntax.hasError());
+    LUM_CHECK(syntax.error().code() == core::ErrorCode::LUA_SYNTAX_ERROR);
+    LUM_CHECK(!runtime.lastError().empty());
+
+    const Result<std::string> runtimeError = runtime.run("error('boom')", "throws");
+    LUM_CHECK(runtimeError.hasError());
+    LUM_CHECK(runtimeError.error().code() == core::ErrorCode::LUA_RUNTIME_ERROR);
+    LUM_CHECK(runtime.lastError().find("boom") != std::string::npos);
+
+    // A failed chunk must not poison the state.
+    LUM_CHECK(!runtime.run("x = 5", "after").hasError());
+}
+
+LUM_TEST(LuaRuntime, callsGlobalFunctions) {
+    LuaRuntime runtime;
+    // call() discards results, so the function stashes its answer in a global.
+    LUM_CHECK(!runtime.run("function add(a, b) sum = a + b end", "defs").hasError());
+
+    runtime.pushInteger(20);
+    runtime.pushInteger(22);
+    const Result<std::string> called = runtime.call("add", 2);
+    LUM_CHECK(!called.hasError());
+    lua_getglobal(runtime.state(), "sum");
+    LUM_CHECK_EQ(runtime.toInteger(-1), int64_t{42});
+    lua_pop(runtime.state(), 1);
+
+    const Result<std::string> missing = runtime.call("nope", 0);
+    LUM_CHECK(missing.hasError());
+    LUM_CHECK(missing.error().code() == core::ErrorCode::LUA_MODULE_ERROR);
+}
+
+LUM_TEST(LuaRuntime, sandboxRemovesDangerousGlobals) {
+    LuaRuntime runtime;
+    LUM_CHECK(!runtime.run(R"(
+        removed = io or os or package or loadstring or dofile or setmetatable
+        kept = type(string) == "table" and type(table) == "table" and type(math) == "table"
+    )", "sandbox").hasError());
+
+    lua_State* lua = runtime.state();
+    lua_getglobal(lua, "removed");
+    LUM_CHECK(lua_isnil(lua, -1));
+    lua_getglobal(lua, "kept");
+    LUM_CHECK(lua_toboolean(lua, -1) != 0);
+    lua_pop(lua, 2);
+
+    // A script cannot reach the loader either.
+    LUM_CHECK(runtime.run("load('return 1')", "load attempt").hasError());
+}
+
+LUM_TEST(LuaRuntime, enforcesInstructionBudget) {
+    ScriptRuntimeConfig config;
+    config.instructionBudget = 50000;
+    LuaRuntime runtime(config);
+
+    const auto start = std::chrono::steady_clock::now();
+    const Result<std::string> result = runtime.run("while true do end", "spin");
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+    LUM_CHECK(result.hasError());
+    LUM_CHECK(runtime.lastError().find("instruction budget") != std::string::npos);
+    // The budget is formatted, not left as a %llu placeholder.
+    LUM_CHECK(runtime.lastError().find("(50000)") != std::string::npos);
+    LUM_CHECK(runtime.lastError().find('%') == std::string::npos);
+    // A runaway loop is cut off promptly rather than at the end of time.
+    LUM_CHECK(elapsed < 2000);
+
+    // A budget of zero disables the hook.
+    ScriptRuntimeConfig unlimited;
+    unlimited.instructionBudget = 0;
+    LuaRuntime permissive(unlimited);
+    LUM_CHECK(!permissive.run("local t = 0 for i = 1, 200000 do t = t + i end done = t", "loop")
+                   .hasError());
+    lua_getglobal(permissive.state(), "done");
+    LUM_CHECK_EQ(permissive.toInteger(-1), int64_t{20000100000});
+    lua_pop(permissive.state(), 1);
+
+    // A cooperative script gets the same budget: the hook is per thread.
+    ScriptRuntimeConfig cooperative;
+    cooperative.instructionBudget = 50000;
+    LuaRuntime sleeper(cooperative);
+    LUM_CHECK(!sleeper.runCooperative(
+        "function sleep(ms) coroutine.yield(ms) end\nsleep(1)\nwhile true do end", "sleeper")
+                  .hasError());
+    LUM_CHECK(sleeper.suspended());
+    const Result<std::string> resumed = sleeper.resumeCooperative(sleeper.wakeAtMs());
+    LUM_CHECK(resumed.hasError());
+    LUM_CHECK(sleeper.lastError().find("instruction budget") != std::string::npos);
+}
+
+LUM_TEST(LuaRuntime, cooperativeChunkYieldsAndResumes) {
+    LuaRuntime runtime;
+    // A bare runtime has no bindings, so the test supplies the same primitive
+    // the sleep() binding is built on.
+    const Result<std::string> started = runtime.runCooperative(R"(
+        function sleep(ms) coroutine.yield(ms) end
+        before = true
+        sleep(40)
+        after = true
+    )",
+                                                               "sleeper");
+    LUM_CHECK(!started.hasError());
+    LUM_CHECK(runtime.suspended());
+    LUM_CHECK(runtime.cooperativeThread() != runtime.state());
+    LUM_CHECK(runtime.wakeAtMs() >= steadyNowMs() + 30);
+
+    // Too early: the script must stay suspended.
+    LUM_CHECK(!runtime.readyToResume(runtime.wakeAtMs() - 1));
+    LUM_CHECK(runtime.readyToResume(runtime.wakeAtMs()));
+
+    const Result<std::string> resumed = runtime.resumeCooperative(runtime.wakeAtMs());
+    LUM_CHECK(!resumed.hasError());
+    LUM_CHECK(!runtime.suspended());
+    LUM_CHECK(runtime.cooperativeThread() == nullptr);
+
+    lua_State* lua = runtime.state();
+    lua_getglobal(lua, "before");
+    LUM_CHECK(lua_toboolean(lua, -1) != 0);
+    lua_getglobal(lua, "after");
+    LUM_CHECK(lua_toboolean(lua, -1) != 0);
+    lua_pop(lua, 2);
+
+    // Nothing left to resume.
+    LUM_CHECK(!runtime.readyToResume(runtime.wakeAtMs() + 1000));
+    LUM_CHECK(runtime.resumeCooperative(steadyNowMs()).hasError());
+}
+
+LUM_TEST(LuaRuntime, cooperativeChunkPropagatesErrors) {
+    LuaRuntime runtime;
+    LUM_CHECK(!runtime.runCooperative(
+        "function sleep(ms) coroutine.yield(ms) end\nsleep(10)\nerror('late failure')", "late")
+                  .hasError());
+    LUM_CHECK(runtime.suspended());
+
+    const Result<std::string> resumed = runtime.resumeCooperative(runtime.wakeAtMs());
+    LUM_CHECK(resumed.hasError());
+    LUM_CHECK(resumed.error().code() == core::ErrorCode::LUA_RUNTIME_ERROR);
+    LUM_CHECK(runtime.lastError().find("late failure") != std::string::npos);
+    LUM_CHECK(!runtime.suspended());
+}
+
+LUM_TEST(LuaScript, sleepResumesThroughStep) {
+    LuaScript script("stepper", "sleep(5)\nfinished = true", ScriptRuntimeConfig{});
+    ScriptContext context;
+    context.scriptName = "stepper";
+    LUM_CHECK(script.load(context).isOk());
+    LUM_CHECK(script.state() == ScriptState::Running);
+
+    LuaRuntime* runtime = script.runtime();
+    LUM_CHECK(runtime != nullptr);
+    LUM_CHECK(runtime->suspended());
+
+    // A step before the deadline changes nothing.
+    script.step(runtime->wakeAtMs() - 1);
+    LUM_CHECK(runtime->suspended());
+
+    script.step(runtime->wakeAtMs());
+    LUM_CHECK(!runtime->suspended());
+    LUM_CHECK(script.state() == ScriptState::Running);
+    LUM_CHECK_EQ(script.info().runs, uint64_t{1});
+
+    // stop() has to be safe on a script that already finished its body.
+    script.stop();
+    LUM_CHECK(script.state() == ScriptState::Stopped);
+}
+
+LUM_TEST(LuaScript, stopDiscardsSuspendedCoroutine) {
+    LuaScript script("sleeper", "sleep(60000)", ScriptRuntimeConfig{});
+    ScriptContext context;
+    LUM_CHECK(script.load(context).isOk());
+    LUM_CHECK(script.runtime()->suspended());
+
+    script.stop();
+    LUM_CHECK(script.state() == ScriptState::Stopped);
+    LUM_CHECK(script.runtime()->cooperativeThread() == nullptr);
+
+    // Stepping a stopped script must not resurrect it.
+    script.step(steadyNowMs() + 1000);
+    LUM_CHECK(script.state() == ScriptState::Stopped);
+}
+
+LUM_TEST(LuaScript, sleepInsideListenerIsSkipped) {
+    // A listener runs on the main state where a yield is impossible: sleep
+    // must degrade to a no-op instead of raising.
+    LuaScript script("listener", R"(
+        ticks = 0
+        listen("tick", function(event)
+            sleep(5)
+            ticks = ticks + 1
+        end)
+    )",
+                     ScriptRuntimeConfig{});
+    ScriptContext context;
+    LUM_CHECK(script.load(context).isOk());
+    LUM_CHECK(script.state() == ScriptState::Running);
+    LUM_CHECK_EQ(script.events()->listenerCount(LuaEvent::Tick), size_t{1});
+
+    LUM_CHECK_EQ(script.events()->waitingCount(), size_t{0});
+    LUM_CHECK_EQ(script.events()->errorCount(), uint64_t{0});
+
+    script.events()->emit(LuaEvent::Tick, "now", "1");
+    lua_getglobal(script.runtime()->state(), "ticks");
+    LUM_CHECK_EQ(lua_tointeger(script.runtime()->state(), -1), int64_t{1});
+    lua_pop(script.runtime()->state(), 1);
+    LUM_CHECK_EQ(script.events()->errorCount(), uint64_t{0});
+}
+
+LUM_TEST(LuaEvents, parseAndDispatch) {
+    LuaEvent event = LuaEvent::Packet;
+    LUM_CHECK(parseLuaEvent("world_enter", event));
+    LUM_CHECK(event == LuaEvent::WorldEnter);
+    LUM_CHECK(parseLuaEvent("bot_disconnect", event));
+    LUM_CHECK(event == LuaEvent::BotDisconnect);
+    LUM_CHECK(!parseLuaEvent("nonsense", event));
+
+    LUM_CHECK_EQ(std::string(toString(LuaEvent::Console)), std::string("console"));
+
+    // A console listener receives the payload table as its only argument, with
+    // the event name inside it as `type`.
+    LuaScript script("console-listener", R"(
+        seen = {}
+        listen("console", function(event)
+            seen[#seen + 1] = event.type .. ':' .. event.text
+        end)
+    )",
+                     ScriptRuntimeConfig{});
+    ScriptContext context;
+    LUM_CHECK(script.load(context).isOk());
+    LUM_CHECK_EQ(script.events()->listenerCount(LuaEvent::Console), size_t{1});
+
+    script.events()->emit(LuaEvent::Console, "text", "hello");
+    LUM_CHECK_EQ(script.events()->errorCount(), uint64_t{0});
+
+    lua_State* lua = script.runtime()->state();
+    lua_getglobal(lua, "seen");
+    LUM_CHECK(lua_istable(lua, -1));
+    LUM_CHECK_EQ(lua_rawlen(lua, -1), lua_Integer{1});
+    lua_rawgeti(lua, -1, 1);
+    LUM_CHECK_EQ(script.runtime()->toString(-1), std::string("console:hello"));
+    lua_pop(lua, 2);   // the string and the seen table
+
+    // unlisten() drops the callback again.
+    LUM_CHECK(!script.runtime()->run("unlisten('console')").hasError());
+    LUM_CHECK_EQ(script.events()->listenerCount(LuaEvent::Console), size_t{0});
+}
+
+/// The SylphieJS-compatible surface: the names a copied script uses exist and
+/// behave, without a bound bot. Each is checked by evaluating it in the sandbox.
+LUM_TEST(LuaRuntime, sylphieJsCompatibleApiExists) {
+    const char* source = R"(
+        assert(Platform.macos == "macos")
+        assert(Event.game_message == "game_message")
+        assert(BotStatus.online == "online")
+        assert(Proxy.socks5 == "socks5")
+        assert(removeColor("`4hello`w world") == "hello world")
+
+        -- globals that must exist
+        assert(type(addEvent) == "function")
+        assert(type(removeEvent) == "function")
+        assert(type(runThread) == "function")
+        assert(type(getInfo) == "function")
+        assert(type(getInfos) == "function")
+        assert(type(getProxyManager) == "function")
+        assert(type(getWorld) == "function")
+        assert(type(getTile) == "function")
+
+        local pm = getProxyManager()
+        assert(type(pm) == "table" and type(pm.mode) == "string")
+
+        -- Newly imported verbs (Mori / nxrth / SylphieJS / multibot).
+        assert(type(after) == "function")
+        assert(type(every) == "function")
+        assert(type(stopTimer) == "function")
+        assert(type(clearConsole) == "function")
+        assert(type(listenEvents) == "function")
+        assert(type(unlistenEvents) == "function")
+        assert(type(removeEvents) == "function")
+        assert(listenEvents(5) == 5000)
+
+        -- A timer registers and returns a handle.
+        local handle = after(10, function() end)
+        assert(type(handle) == "number")
+        stopTimer(handle)
+
+        called = false
+        runThread(function() called = true end)
+        assert(called == true)
+    )";
+    LuaScript script("sylphiejs-compat", source, ScriptRuntimeConfig{});
+    ScriptContext context;
+    const core::Status loaded = script.load(context);
+    LUM_CHECK(loaded.isOk());
+    if (!loaded.isOk()) {
+        LUM_CHECK_MSG(false, loaded.error().toString().c_str());
+    }
+}
+
+LUM_TEST(LuaRuntime, luciferCompatibleApiExists) {
+    const char* source = R"(
+        -- globals Lucifer scripts expect
+        assert(type(getBot) == "function")
+        assert(type(getBots) == "function")
+        assert(type(getWorld) == "function")
+        assert(type(getTile) == "function")
+        assert(type(getTiles) == "function")
+        assert(type(getTilesSafe) == "function")
+        assert(type(getObject) == "function")
+        assert(type(getObjects) == "function")
+        assert(type(getPlayers) == "function")
+        assert(type(getNPC) == "function")
+        assert(type(getNPCs) == "function")
+        assert(type(getPlayer) == "function")
+        assert(type(getInventory) == "function")
+
+        -- with no bot bound, the bot/world lookups answer nil, not an error
+        assert(getBot() == nil)
+        assert(getWorld() == nil)
+        assert(getInventory() == nil)
+        local bots = getBots()
+        assert(type(bots) == "table" and #bots == 0)
+
+        -- protocol classes exist and build
+        local v = Vector2.new(3, 4)
+        assert(v.x == 3 and v.y == 4)
+        local v3 = Vector3.new(1, 2, 3)
+        assert(v3.x == 1 and v3.y == 2 and v3.z == 3)
+
+        local va = variant.new()
+        va:set(5)
+        assert(va:getInt() == 5)
+        assert(va:getType() == "int32")
+        va:set("hi")
+        assert(va:getString() == "hi")
+
+        local vl = variantlist.new()
+        vl:append("a")
+        assert(type(vl:get(0)) ~= "nil")
+
+        local pkt = GameUpdatePacket.new()
+        assert(pkt.type == 0 and pkt.item == 0 and pkt.netid == 0)
+
+        local rt = RTVAR.new()
+        rt:append("action", "dialog_return", false)
+        assert(rt:size() == 1)
+        assert(rt:get("action") == "dialog_return")
+        assert(rt:contains("action") == true)
+
+        local rt2 = RTVAR.new("action|dialog_return\nx|36")
+        assert(rt2:get("action") == "dialog_return")
+        assert(rt2:getInt("x") == 36)
+    )";
+    LuaScript script("lucifer-compat", source, ScriptRuntimeConfig{});
+    ScriptContext context;
+    const core::Status loaded = script.load(context);
+    if (!loaded.isOk()) {
+        LUM_CHECK_MSG(false, loaded.error().toString().c_str());
+    }
+    LUM_CHECK(loaded.isOk());
+}
+
+LUM_TEST(Examples, allApiRunsWithoutABot) {
+    // examples/lua/all-api.lua is the reference tour of the whole API. It is
+    // loaded and run here with no bound bot: every branch that needs a bot is
+    // inside a nil guard, so the body reaching its end without a Lua error is
+    // the check that no global or method it calls is missing.
+    const std::filesystem::path path =
+        std::filesystem::path(SYLPHIE_SOURCE_DIR) / "examples" / "lua" / "all-api.lua";
+    LUM_CHECK(std::filesystem::is_regular_file(path));
+    std::ifstream file(path);
+    const std::string source((std::istreambuf_iterator<char>(file)),
+                             std::istreambuf_iterator<char>());
+    LUM_CHECK(!source.empty());
+
+    LuaScript script("all-api", source, ScriptRuntimeConfig{});
+    ScriptContext context;
+    const core::Status loaded = script.load(context);
+    if (!loaded.isOk()) {
+        LUM_CHECK_MSG(false, loaded.error().toString().c_str());
+    }
+    LUM_CHECK(loaded.isOk());
+}
+
+LUM_TEST(LuaManager, afterTimerFiresThroughTick) {
+    // after() is exercised through the production path: a manager tick runs the
+    // due timers (LuaRuntime::runDueTimers) and resumes the chunk.
+    LuaManager manager(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    const Result<LuaScriptPtr> script = manager.registerScript(
+        "timer", R"(
+            fired = 0
+            after(0, function() fired = fired + 1 end)
+            sleep(10000)
+        )");
+    LUM_CHECK(!script.hasError());
+    LUM_CHECK(manager.run("timer").isOk());
+    // The clock is monotonic ms; one tick runs the 0ms timer.
+    manager.tick(steadyNowMs() + 1000);
+    LuaRuntime* runtime = script.value()->runtime();
+    lua_State* lua = runtime->state();
+    lua_getglobal(lua, "fired");
+    const int fired = static_cast<int>(lua_tointeger(lua, -1));
+    lua_pop(lua, 1);
+    LUM_CHECK_MSG(fired >= 1, "timer did not fire through the manager tick");
+}
+
+LUM_TEST(LuaManager, registersAndManagesScripts) {
+    LuaManager manager(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+
+    const Result<LuaScriptPtr> first = manager.registerScript("alpha", "return 1", "first");
+    LUM_CHECK(!first.hasError());
+    LUM_CHECK(manager.registerScript("alpha", "return 1").hasError());   // duplicate
+    LUM_CHECK(manager.registerScript("", "return 1").hasError());        // empty name
+
+    LUM_CHECK_EQ(manager.count(), size_t{1});
+    LUM_CHECK(manager.find("alpha") != nullptr);
+    LUM_CHECK(manager.find("missing") == nullptr);
+
+    LUM_CHECK(manager.saveScript("alpha", "return 2").isOk());
+    LUM_CHECK_EQ(manager.find("alpha")->info().source, std::string("return 2"));
+
+    LUM_CHECK(manager.duplicateScript("alpha", "beta").isOk());
+    LUM_CHECK_EQ(manager.count(), size_t{2});
+    LUM_CHECK(manager.duplicateScript("alpha", "beta").isOk() == false);
+    LUM_CHECK(manager.duplicateScript("missing", "gamma").isOk() == false);
+
+    LUM_CHECK(manager.removeScript("beta").isOk());
+    LUM_CHECK(manager.removeScript("beta").isOk() == false);
+    LUM_CHECK_EQ(manager.count(), size_t{1});
+
+    const std::vector<ScriptInfo> infos = manager.infos();
+    LUM_CHECK_EQ(infos.size(), size_t{1});
+    LUM_CHECK_EQ(infos.front().name, std::string("alpha"));
+    LUM_CHECK(manager.toJson()["scripts"].size() == 1);
+}
+
+LUM_TEST(LuaManager, runStopAndTick) {
+    LuaManager manager(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    LUM_CHECK(!manager.registerScript("ticker", R"(
+        ticks = 0
+        listen("tick", function()
+            ticks = ticks + 1
+        end)
+    )").hasError());
+    LUM_CHECK(!manager.registerScript("broken", "this is not lua").hasError());
+    LUM_CHECK(!manager.registerScript("thrower", "error('nope')").hasError());
+
+    LUM_CHECK(manager.run("missing").isOk() == false);
+    LUM_CHECK(manager.run("broken").isOk() == false);
+    LUM_CHECK(manager.find("broken")->state() == ScriptState::Error);
+    LUM_CHECK(!manager.find("broken")->info().lastError.empty());
+
+    LUM_CHECK(manager.run("thrower").isOk() == false);
+    LUM_CHECK(manager.find("thrower")->state() == ScriptState::Error);
+
+    LUM_CHECK(manager.run("ticker").isOk());
+    LUM_CHECK_EQ(manager.runningCount(), size_t{1});
+    LUM_CHECK(manager.find("ticker")->state() == ScriptState::Running);
+
+    manager.tick(1000);
+    manager.tick(2000);
+    lua_State* lua = manager.find("ticker")->runtime()->state();
+    lua_getglobal(lua, "ticks");
+    LUM_CHECK_EQ(lua_tointeger(lua, -1), int64_t{2});
+    lua_pop(lua, 1);
+
+    LUM_CHECK(manager.stop("ticker").isOk());
+    // Stopping twice is reported, not silently accepted.
+    const Status again = manager.stop("ticker");
+    LUM_CHECK(!again.isOk());
+    LUM_CHECK(again.error().code() == core::ErrorCode::LUA_SCRIPT_NOT_RUNNING);
+    LUM_CHECK(manager.stop("missing").isOk() == false);
+    LUM_CHECK_EQ(manager.runningCount(), size_t{0});
+}
+
+LUM_TEST(LuaManager, sleepIsResumedByTheManagerTick) {
+    LuaManager manager(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    LUM_CHECK(!manager.registerScript("sleeper", "sleep(5)\nfinished = true").hasError());
+    LUM_CHECK(manager.run("sleeper").isOk());
+
+    LuaScript* script = manager.find("sleeper");
+    LUM_CHECK(script->runtime()->suspended());
+    LUM_CHECK_EQ(script->events()->waitingCount(), size_t{1});
+
+    // A tick before the deadline keeps the script suspended.
+    manager.tick(0);
+    LUM_CHECK(script->runtime()->suspended());
+
+    // The manager uses its own clock, so waiting for the deadline is enough.
+    const uint64_t deadline = script->runtime()->wakeAtMs();
+    while (steadyNowMs() <= deadline && script->runtime()->suspended()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    manager.tick(0);
+    LUM_CHECK(!script->runtime()->suspended());
+
+    lua_getglobal(script->runtime()->state(), "finished");
+    LUM_CHECK(lua_toboolean(script->runtime()->state(), -1) != 0);
+    lua_pop(script->runtime()->state(), 1);
+
+    // stopAll must not hang on a script that is still suspended.
+    LUM_CHECK(!manager.registerScript("forever", "sleep(60000)").hasError());
+    LUM_CHECK(manager.run("forever").isOk());
+    LUM_CHECK(manager.stopAll().isOk());
+    LUM_CHECK_EQ(manager.runningCount(), size_t{0});
+    LUM_CHECK(!manager.find("forever")->runtime()->suspended());
+}
+
+LUM_TEST(LuaManager, throwingListenerIsDisabledNotFatal) {
+    LuaManager manager(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    LUM_CHECK(!manager.registerScript("bad-listener", R"(
+        listen("tick", function()
+            error("listener blew up")
+        end)
+    )").hasError());
+    LUM_CHECK(manager.run("bad-listener").isOk());
+
+    manager.tick(1);
+    LuaEventDispatcher* events = manager.find("bad-listener")->events();
+    LUM_CHECK(events->errorCount() > 0);
+    LUM_CHECK(!events->lastError().empty());
+    // The engine keeps ticking after a listener fails.
+    LUM_CHECK(manager.find("bad-listener")->state() == ScriptState::Running);
+    manager.tick(2);
+}
+
+LUM_TEST(LuaManager, scanAndLoadScriptsFromDisk) {
+    TempDir dir("scripts");
+    const std::string scriptsDir = dir.path() + "/scripts";
+    std::filesystem::create_directories(scriptsDir);
+    {
+        std::ofstream file(scriptsDir + "/on-disk.lua", std::ios::binary);
+        file << "return 42";
+    }
+
+    core::Storage storage(dir.path());
+    LuaManager manager(nullptr, nullptr, nullptr, nullptr, nullptr, &storage);
+    // The default scripts directory is beside the executable; a caller that owns
+    // a root (this test) pins it explicitly.
+    manager.setScriptsDirectory(scriptsDir);
+    LUM_CHECK_EQ(std::filesystem::path(manager.scriptsDirectory()).generic_string(),
+                 std::filesystem::path(scriptsDir).generic_string());
+
+    LUM_CHECK(manager.scanScriptsDirectory().isOk());
+    LUM_CHECK(manager.count() >= 1);
+    LUM_CHECK(manager.find("on-disk.lua") != nullptr);
+
+    const Result<LuaScriptPtr> missing = manager.loadScript("does-not-exist.lua");
+    LUM_CHECK(missing.hasError());
+    LUM_CHECK(missing.error().code() == core::ErrorCode::LUA_SCRIPT_NOT_FOUND);
+}
+
+LUM_TEST(HotReload, isOffUntilItIsAskedFor) {
+    // Silently restarting a script a user is watching is surprising, so it is
+    // opt-in rather than the default.
+    TempDir dir("hotreload");
+    const std::string scriptsDir = dir.path() + "/scripts";
+    std::filesystem::create_directories(scriptsDir);
+    const std::string path = scriptsDir + "/watched.lua";
+    {
+        std::ofstream file(path, std::ios::binary);
+        file << "local n = 0\nn = n + 1\nreturn n";
+    }
+
+    core::Storage storage(dir.path());
+    LuaManager manager(nullptr, nullptr, nullptr, nullptr, nullptr, &storage);
+    manager.setScriptsDirectory(scriptsDir);
+    LUM_CHECK(manager.scanScriptsDirectory().isOk());
+    LUM_CHECK_EQ(manager.hotReload(), false);
+    LUM_CHECK(manager.run("watched.lua").isOk());
+
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    file << "return 'edited'";
+
+    manager.tick(1000);
+    LUM_CHECK_EQ(manager.hotReloads(), uint64_t{0});
+}
+
+LUM_TEST(HotReload, reloadsARunningScriptWhenItsFileChanges) {
+    TempDir dir("hotreload-changed");
+    const std::string scriptsDir = dir.path() + "/scripts";
+    std::filesystem::create_directories(scriptsDir);
+    const std::string path = scriptsDir + "/watched.lua";
+    {
+        std::ofstream file(path, std::ios::binary);
+        // Stays running: a script that returns immediately is not Running, and
+        // only a running script is a candidate for hot reload.
+        file << "local n = 0\nwhile true do\n  n = n + 1\n  sleep(50)\nend";
+    }
+
+    core::Storage storage(dir.path());
+    LuaManager manager(nullptr, nullptr, nullptr, nullptr, nullptr, &storage);
+    manager.setScriptsDirectory(scriptsDir);
+    LUM_CHECK(manager.scanScriptsDirectory().isOk());
+    manager.setHotReload(true);
+    LUM_CHECK(manager.run("watched.lua").isOk());
+
+    // The first tick records where the file was; it is not an edit yet.
+    manager.tick(1000);
+    LUM_CHECK_EQ(manager.hotReloads(), uint64_t{0});
+
+    // Second resolution, so a change has to be a real change of second rather
+    // than a write inside the same one.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    {
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        file << "local m = 0\nwhile true do\n  m = m + 1\n  sleep(50)\nend";
+    }
+
+    manager.tick(2000);
+    LUM_CHECK_EQ(manager.hotReloads(), uint64_t{1});
+
+    // Once, not every tick: an unchanged file is not an edit.
+    manager.tick(3000);
+    manager.tick(4000);
+    LUM_CHECK_EQ(manager.hotReloads(), uint64_t{1});
+}
+
+LUM_TEST(HotReload, aScriptThatAlreadyFinishedIsNotRestarted) {
+    // A one-shot script ends immediately. Reloading it would leave it in a
+    // permanently re-running loop with nothing on screen to explain why.
+    TempDir dir("hotreload-finished");
+    const std::string scriptsDir = dir.path() + "/scripts";
+    std::filesystem::create_directories(scriptsDir);
+    const std::string path = scriptsDir + "/once.lua";
+    {
+        std::ofstream file(path, std::ios::binary);
+        file << "return 1";
+    }
+
+    core::Storage storage(dir.path());
+    LuaManager manager(nullptr, nullptr, nullptr, nullptr, nullptr, &storage);
+    manager.setScriptsDirectory(scriptsDir);
+    LUM_CHECK(manager.scanScriptsDirectory().isOk());
+    manager.setHotReload(true);
+    LUM_CHECK(manager.run("once.lua").isOk());
+    // A tick or two so it has a chance to finish.
+    manager.tick(1000);
+    manager.tick(1200);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    {
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        file << "return 2";
+    }
+    manager.tick(3000);
+    LUM_CHECK_EQ(manager.hotReloads(), uint64_t{0});
+}
+
+LUM_TEST(Examples, everyShippedScriptParses) {
+    // The point of the examples directory is that someone can copy one and edit
+    // it. A script with a typo in it teaches them nothing except that the
+    // examples are broken, and nothing would otherwise notice.
+    const std::filesystem::path dir = std::filesystem::path(SYLPHIE_SOURCE_DIR) / "examples" / "lua";
+    LUM_CHECK(std::filesystem::is_directory(dir));
+    size_t checked = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.path().extension() != ".lua") {
+            continue;
+        }
+        ++checked;
+        std::ifstream file(entry.path());
+        const std::string source((std::istreambuf_iterator<char>(file)),
+                                 std::istreambuf_iterator<char>());
+        LUM_CHECK(!source.empty());
+        // Compiled, not run: a syntax error is what a user hits first, and
+        // running needs a bound bot and a world, neither of which exists here.
+        // Loading the buffer is exactly the syntax check and nothing more.
+        scripting::LuaRuntime runtime(scripting::ScriptRuntimeConfig{});
+        lua_State* state = runtime.state();
+        LUM_CHECK(state != nullptr);
+        const std::string name = entry.path().filename().string();
+        const int status = luaL_loadbuffer(state, source.data(), source.size(), name.c_str());
+        if (status != LUA_OK) {
+            const char* message = lua_tostring(state, -1);
+            LUM_CHECK_MSG(false, name + ": " + (message != nullptr ? message : "load failed"));
+        }
+        lua_pop(state, 1);
+    }
+    LUM_CHECK(checked >= 3);
+}
+
+LUM_TEST(HotReload, aScriptLoadedFromDiskRemembersWhereItCameFrom) {
+    // The regression this feature was built on top of: loadScript used to pass
+    // the file path as the script's *description*, so info().path stayed empty.
+    // reloadScript and hot reload both read info().path, which is why neither
+    // ever picked up an edit.
+    TempDir dir("script-path");
+    const std::string scriptsDir = dir.path() + "/scripts";
+    std::filesystem::create_directories(scriptsDir);
+    const std::string path = scriptsDir + "/tracked.lua";
+    {
+        std::ofstream file(path, std::ios::binary);
+        file << "return 1";
+    }
+
+    core::Storage storage(dir.path());
+    LuaManager manager(nullptr, nullptr, nullptr, nullptr, nullptr, &storage);
+    manager.setScriptsDirectory(scriptsDir);
+    LUM_CHECK(manager.scanScriptsDirectory().isOk());
+    LuaScript* script = manager.find("tracked.lua");
+    LUM_CHECK(script != nullptr);
+    LUM_CHECK_EQ(std::filesystem::path(script->info().path).generic_string(),
+                 std::filesystem::path(path).generic_string());
+    // And the path is not the description: a user reading the script list was
+    // being shown a filesystem path as if it were the script's blurb.
+    LUM_CHECK(script->info().description != path);
+}
+
+LUM_TEST(CommandRegistry, registersAndSearches) {
+    TempDir dir("commands");
+    core::AppContext context(dir.path());
+    commands::CommandRegistry registry(&context);
+    registry.registerBuiltins();
+
+    LUM_CHECK(registry.has("help"));
+    LUM_CHECK(registry.has("version"));
+    LUM_CHECK(!registry.has("definitely-not-a-command"));
+    LUM_CHECK(registry.names().size() > 5);
+
+    const std::vector<std::string> matches = registry.search("scr");
+    LUM_CHECK(!matches.empty());
+    for (const std::string& name : matches) {
+        LUM_CHECK(registry.has(name));
+    }
+    LUM_CHECK(registry.search("zzzz").empty());
+}
+
+LUM_TEST(CommandRegistry, executesAndReportsFailures) {
+    TempDir dir("execute");
+    core::AppContext context(dir.path());
+    commands::CommandRegistry registry(&context);
+    registry.registerBuiltins();
+
+    const commands::CommandResult version = registry.execute("version");
+    LUM_CHECK(version.ok);
+    LUM_CHECK(!version.output.empty());
+
+    // Leading colons and extra whitespace are tolerated.
+    LUM_CHECK(registry.execute("  :version  ").ok);
+
+    const commands::CommandResult help = registry.execute("help version");
+    LUM_CHECK(help.ok);
+    LUM_CHECK(help.output.find("version") != std::string::npos);
+
+    const commands::CommandResult unknown = registry.execute("frobnicate");
+    LUM_CHECK(!unknown.ok);
+    LUM_CHECK_EQ(unknown.error.code(), core::ErrorCode::INVALID_ARGUMENT);
+    LUM_CHECK(!unknown.output.empty());
+
+    // An empty line is a no-op, not an error.
+    LUM_CHECK(registry.execute("").ok);
+
+    const commands::CommandResult missingArg = registry.execute("help definitely-not-a-command");
+    LUM_CHECK(!missingArg.ok);
+}
+
+LUM_TEST(CommandRegistry, customCommandReceivesArguments) {
+    TempDir dir("custom");
+    core::AppContext context(dir.path());
+    commands::CommandRegistry registry(&context);
+
+    std::string captured;
+    registry.registerCommand({"echo", "echo <text>", "returns its argument", "test",
+                              [&captured](core::AppContext&, const std::vector<std::string>& args) {
+                                  std::string joined;
+                                  for (const std::string& arg : args) {
+                                      if (!joined.empty()) {
+                                          joined += ' ';
+                                      }
+                                      joined += arg;
+                                  }
+                                  captured = joined;
+                                  return commands::CommandResult::success(joined);
+                              }});
+
+    const commands::CommandResult result = registry.execute("echo hello brave world");
+    LUM_CHECK(result.ok);
+    LUM_CHECK_EQ(result.output, std::string("hello brave world"));
+    LUM_CHECK_EQ(captured, std::string("hello brave world"));
+
+    registry.registerCommand({"broken", "broken", "no handler", "test", nullptr});
+    const commands::CommandResult noHandler = registry.execute("broken");
+    LUM_CHECK(!noHandler.ok);
+    LUM_CHECK_EQ(noHandler.error.code(), core::ErrorCode::NOT_IMPLEMENTED);
+}
+
+// ---------------------------------------------------------------------------
+// The PRD's event set (PRD2 F-42)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Reads `table.field` out of the script's state as a string, so a handler can
+/// be checked by what it wrote rather than by a C++ side counter.
+std::string tableField(LuaScript& script, const char* table, const char* field) {
+    lua_State* lua = script.runtime()->state();
+    lua_getglobal(lua, table);
+    std::string value;
+    if (lua_istable(lua, -1)) {
+        lua_getfield(lua, -1, field);
+        if (lua_isstring(lua, -1)) {
+            value.assign(lua_tostring(lua, -1));
+        }
+        lua_pop(lua, 1);
+    }
+    lua_pop(lua, 1);
+    return value;
+}
+
+} // namespace
+
+LUM_TEST(LuaEvents, prdNamesResolveToTheEngineEvents) {
+    struct Case {
+        const char* name;
+        LuaEvent expected;
+    };
+    constexpr Case kCases[] = {
+        {"onWorldJoin", LuaEvent::WorldEnter},   {"onWorldLeave", LuaEvent::WorldLeave},
+        {"onPlayerJoin", LuaEvent::PlayerJoin},  {"onPlayerLeave", LuaEvent::PlayerLeave},
+        {"onChat", LuaEvent::Chat},              {"onTileChange", LuaEvent::TileChange},
+        {"onPacket", LuaEvent::Packet},          {"onConnect", LuaEvent::BotConnect},
+        {"onConsole", LuaEvent::Console},        {"onDisconnect", LuaEvent::BotDisconnect},
+    };
+
+    LuaEvent event = LuaEvent::Tick;
+    for (const Case& item : kCases) {
+        LUM_CHECK_MSG(parseLuaEvent(item.name, event), item.name);
+        LUM_CHECK_MSG(event == item.expected, item.name);
+        // Both spellings land on the same event, so a script may use either.
+        LUM_CHECK(parseLuaEvent(toString(item.expected), event));
+        LUM_CHECK_MSG(event == item.expected, item.name);
+    }
+
+    // The engine spelling is what toString() reports, which is also what
+    // listeners() enumerates: one canonical name per event.
+    LUM_CHECK_EQ(std::string(toString(LuaEvent::Chat)), std::string("chat"));
+    LUM_CHECK_EQ(std::string(toString(LuaEvent::TileChange)), std::string("tile_change"));
+    LUM_CHECK_EQ(std::string(globalHandlerName(LuaEvent::WorldEnter)), std::string("onWorldJoin"));
+    LUM_CHECK_EQ(std::string(globalHandlerName(LuaEvent::Chat)), std::string("onChat"));
+    LUM_CHECK_EQ(std::string(globalHandlerName(LuaEvent::TileChange)), std::string("onTileChange"));
+    // tick has no reference handler and must not grow one by accident.
+    LUM_CHECK(globalHandlerName(LuaEvent::Tick) == nullptr);
+    // `onLogin` has no event behind it yet, so it stays a loud error rather
+    // than a subscription that silently never fires.
+    LUM_CHECK(!parseLuaEvent("onLogin", event));
+    LUM_CHECK(!parseLuaEvent("nonsense", event));
+}
+
+LUM_TEST(LuaEvents, globalHandlersGetTheGtBotJsShapes) {
+    LuaScript script("handlers", R"(
+        calls = {}
+        function onWorldJoin(world)
+            calls.world = world.name .. " " .. world.width .. "x" .. world.height
+        end
+        function onPlayerJoin(player)
+            calls.join = player.name .. "@" .. player.x .. "," .. player.y
+        end
+        function onPlayerLeave(player)
+            calls.leave = player.name .. "#" .. player.netId
+        end
+        function onChat(player, message)
+            calls.chat = player.name .. ":" .. message
+        end
+        function onTileChange(tile)
+            calls.tile = tile.x .. "," .. tile.y .. "=" .. tile.foreground
+        end
+        function onDisconnect()
+            calls.disconnect = "yes"
+        end
+        function onConsole()
+            error("handler blew up")
+        end
+    )",
+                     ScriptRuntimeConfig{});
+    ScriptContext context;
+    LUM_CHECK(script.load(context).isOk());
+
+    LuaEventDispatcher* events = script.events();
+    // The script never calls listen(): the globals are the whole subscription,
+    // which is how a GTBot-JS script is written.
+    LUM_CHECK_EQ(events->totalListeners(), size_t{0});
+    LUM_CHECK(events->hasGlobalHandler(LuaEvent::WorldEnter));
+    LUM_CHECK(events->hasGlobalHandler(LuaEvent::Chat));
+    LUM_CHECK(events->hasGlobalHandler(LuaEvent::Console));
+    LUM_CHECK(!events->hasGlobalHandler(LuaEvent::Tick));
+    LUM_CHECK(!events->hasGlobalHandler(LuaEvent::Packet));
+
+    events->emit(LuaEvent::WorldEnter,
+                 {{"name", "FARM"}, {"width", "100"}, {"height", "50"}});
+    events->emit(LuaEvent::PlayerJoin,
+                 {{"name", "Dana"}, {"netId", "9"}, {"x", "10"}, {"y", "20"}});
+    events->emit(LuaEvent::PlayerLeave, {{"name", "Dana"}, {"netId", "9"}});
+    events->emit(LuaEvent::Chat, {{"name", "Dana"}, {"text", "hello there"}});
+    events->emit(LuaEvent::TileChange,
+                 {{"x", "4"}, {"y", "5"}, {"foreground", "12"}, {"background", "4"}});
+    events->emit(LuaEvent::BotDisconnect, {});
+
+    LUM_CHECK_MSG(events->errorCount() == 0, events->lastError());
+    LUM_CHECK_EQ(tableField(script, "calls", "world"), std::string("FARM 100x50"));
+    LUM_CHECK_EQ(tableField(script, "calls", "join"), std::string("Dana@10,20"));
+    LUM_CHECK_EQ(tableField(script, "calls", "leave"), std::string("Dana#9"));
+    // onChat's message is its own argument, not a field of the table.
+    LUM_CHECK_EQ(tableField(script, "calls", "chat"), std::string("Dana:hello there"));
+    LUM_CHECK_EQ(tableField(script, "calls", "tile"), std::string("4,5=12"));
+    LUM_CHECK_EQ(tableField(script, "calls", "disconnect"), std::string("yes"));
+
+    // A global that throws is reported but not disabled, unlike a listen()
+    // callback: the script defined it, so the script decides when it goes.
+    events->emit(LuaEvent::Console, {{"text", "one"}});
+    LUM_CHECK_EQ(events->errorCount(), uint64_t{1});
+    events->emit(LuaEvent::Console, {{"text", "two"}});
+    LUM_CHECK_EQ(events->errorCount(), uint64_t{2});
+    LUM_CHECK(events->lastError().find("handler blew up") != std::string::npos);
+    // A listener added on top of the handler runs as well.
+    LUM_CHECK(!script.runtime()->run(
+                     R"(listen("console", function(event) got = event.text end))")
+                   .hasError());
+    events->emit(LuaEvent::Console, {{"text", "three"}});
+    LUM_CHECK_EQ(events->errorCount(), uint64_t{3});
+    lua_State* lua = script.runtime()->state();
+    lua_getglobal(lua, "got");
+    LUM_CHECK_EQ(script.runtime()->toString(-1), std::string("three"));
+    lua_pop(lua, 1);
+}
+
+LUM_TEST(LuaManager, buildsPayloadsForThePrdEvents) {
+    std::map<std::string, std::string> payload;
+    LuaEvent target = LuaEvent::Tick;
+    uint32_t botId = 0;
+
+    const bot::BotPlayerEvent join(core::EventType::PlayerJoined, 3, 9, "Dana", 10, 20);
+    LUM_CHECK(LuaManager::buildPayload(join, target, payload, botId));
+    LUM_CHECK(target == LuaEvent::PlayerJoin);
+    LUM_CHECK_EQ(payload.at("name"), std::string("Dana"));
+    LUM_CHECK_EQ(payload.at("netId"), std::string("9"));
+    LUM_CHECK_EQ(payload.at("x"), std::string("10"));
+    LUM_CHECK_EQ(payload.at("y"), std::string("20"));
+    LUM_CHECK_EQ(botId, uint32_t{3});
+
+    payload.clear();
+    const bot::BotPlayerEvent left(core::EventType::PlayerLeft, 3, 9, "Dana");
+    LUM_CHECK(LuaManager::buildPayload(left, target, payload, botId));
+    LUM_CHECK(target == LuaEvent::PlayerLeave);
+    LUM_CHECK(payload.find("x") == payload.end());   // a leave carries no position
+
+    payload.clear();
+    const bot::BotChatEvent chat(3, "Dana", "hello");
+    LUM_CHECK(LuaManager::buildPayload(chat, target, payload, botId));
+    LUM_CHECK(target == LuaEvent::Chat);
+    LUM_CHECK_EQ(payload.at("name"), std::string("Dana"));
+    LUM_CHECK_EQ(payload.at("text"), std::string("hello"));
+
+    payload.clear();
+    const bot::BotTileEvent tile(3, 4, 5, 12, 4);
+    LUM_CHECK(LuaManager::buildPayload(tile, target, payload, botId));
+    LUM_CHECK(target == LuaEvent::TileChange);
+    LUM_CHECK_EQ(payload.at("x"), std::string("4"));
+    LUM_CHECK_EQ(payload.at("y"), std::string("5"));
+    LUM_CHECK_EQ(payload.at("foreground"), std::string("12"));
+    LUM_CHECK_EQ(payload.at("background"), std::string("4"));
+
+    // The tag and the struct have to agree: a chat payload wearing a world tag
+    // is skipped rather than reinterpreted.
+    const bot::BotWorldEvent lying(core::EventType::ChatReceived, 1, "FARM", 100, 50);
+    payload.clear();
+    LUM_CHECK(!LuaManager::buildPayload(lying, target, payload, botId));
+}
+
+LUM_TEST(LuaManager, forwardsThePrdEventsToAScriptThatOnlyDefinesHandlers) {
+    core::EventBus bus;
+    LuaManager manager(&bus, nullptr, nullptr, nullptr, nullptr, nullptr);
+    LUM_CHECK(!manager
+                   .registerScript("watchers", R"(
+        seen = {}
+        function onWorldJoin(world) seen.world = world.name end
+        function onPlayerJoin(player) seen.join = player.name .. "@" .. player.x end
+        function onChat(player, message) seen.chat = player.name .. ":" .. message end
+        function onTileChange(tile) seen.tile = tile.x .. "," .. tile.foreground end
+    )")
+                   .hasError());
+    LUM_CHECK(manager.run("watchers").isOk());
+    manager.attachToBus();
+
+    bus.publish(
+        std::make_shared<bot::BotWorldEvent>(core::EventType::WorldEntered, 1, "FARM", 100, 50));
+    bus.publish(std::make_shared<bot::BotPlayerEvent>(core::EventType::PlayerJoined, 1, 9, "Dana",
+                                                      10, 20));
+    bus.publish(std::make_shared<bot::BotChatEvent>(1, "Dana", "hello"));
+    bus.publish(std::make_shared<bot::BotTileEvent>(1, 4, 5, 12, 4));
+
+    LuaScript* script = manager.find("watchers");
+    LUM_CHECK(script != nullptr);
+    LUM_CHECK_MSG(script->events()->errorCount() == 0, script->events()->lastError());
+    LUM_CHECK_EQ(tableField(*script, "seen", "world"), std::string("FARM"));
+    LUM_CHECK_EQ(tableField(*script, "seen", "join"), std::string("Dana@10"));
+    LUM_CHECK_EQ(tableField(*script, "seen", "chat"), std::string("Dana:hello"));
+    LUM_CHECK_EQ(tableField(*script, "seen", "tile"), std::string("4,12"));
+    LUM_CHECK_EQ(script->events()->errorCount(), uint64_t{0});
+}
+
+// ---------------------------------------------------------------------------
+// FleetState + provider token records (No.1 and No.3 of the Nxrth port)
+// ---------------------------------------------------------------------------
+
+#include "Bot/FleetState.hpp"
+#include "Bot/ProviderToken.hpp"
+
+LUM_TEST(ProviderToken, parsesKeyedAndPositionalRecords) {
+    // Keyed provider record with wk:NONE0, the shape a seller ships.
+    const std::string keyed =
+        "token:abc123|rid:000000000000000018DD01C91ED13830|mac:02:64:B9:9F:89:D6|"
+        "wk:NONE0|platformID:1|name:neja|vid:V1";
+    sylphie::bot::BotCredentials creds;
+    LUM_CHECK(sylphie::bot::looksLikeProviderToken(keyed));
+    LUM_CHECK(sylphie::bot::parseProviderToken(keyed, creds));
+    LUM_CHECK(creds.isProvider());
+    LUM_CHECK_EQ(creds.provider.token, std::string("abc123"));
+    LUM_CHECK_EQ(creds.provider.rid, std::string("000000000000000018DD01C91ED13830"));
+    LUM_CHECK_EQ(creds.provider.mac, std::string("02:64:B9:9F:89:D6"));
+    LUM_CHECK_EQ(creds.provider.wk, std::string("NONE0"));
+    LUM_CHECK_EQ(creds.provider.platform, std::string("1"));
+    LUM_CHECK_EQ(creds.provider.name, std::string("neja"));
+
+    // Positional four-field.
+    sylphie::bot::BotCredentials positional;
+    const std::string four =
+        "tok|000000000000000018DD01C91ED13830|02:64:B9:9F:89:D6|"
+        "0123456789abcdef0123456789abcdef";
+    LUM_CHECK(sylphie::bot::looksLikeProviderToken(four));
+    LUM_CHECK(sylphie::bot::parseProviderToken(four, positional));
+    LUM_CHECK_EQ(positional.provider.token, std::string("tok"));
+    LUM_CHECK_EQ(positional.provider.platform, std::string("1")); // default
+
+    // A bare ltoken is not a provider record, and a short rid is rejected.
+    sylphie::bot::BotCredentials bare;
+    LUM_CHECK(!sylphie::bot::looksLikeProviderToken("just-a-plain-ltoken-string"));
+    LUM_CHECK(!sylphie::bot::parseProviderToken(
+        "token:x|rid:short|mac:m|wk:NONE0", bare));
+}
+
+LUM_TEST(FleetState, publishesViewsClaimsAndScopesModules) {
+    auto fleet = std::make_shared<sylphie::bot::FleetState>();
+
+    sylphie::bot::FleetBotView a;
+    a.id = 1;
+    a.name = "a";
+    a.inWorld = true;
+    a.worldName = "FARM";
+    a.x = 10;
+    a.y = 5;
+    fleet->upsert(a);
+    sylphie::bot::FleetBotView b = a;
+    b.id = 2;
+    b.name = "b";
+    fleet->upsert(b);
+
+    LUM_CHECK_EQ(fleet->size(), size_t{2});
+    LUM_CHECK_EQ(fleet->inWorld("FARM").size(), size_t{2});
+    LUM_CHECK_EQ(fleet->inWorld("OTHER").size(), size_t{0});
+
+    // The first claim wins; the other bot is refused the same key.
+    const std::string key = sylphie::bot::objectClaimKey("FARM", 778);
+    LUM_CHECK(fleet->claim(key, 1));
+    LUM_CHECK(!fleet->claim(key, 2));
+    LUM_CHECK(fleet->claim(key, 1)); // re-claim by the owner is true
+    LUM_CHECK_EQ(fleet->owner(key).value_or(0), uint32_t{1});
+
+    // Erasing a bot releases its claims, so a reaped bot holds nothing.
+    fleet->erase(1);
+    LUM_CHECK(!fleet->owner(key).has_value());
+    LUM_CHECK_EQ(fleet->size(), size_t{1});
+
+    // Module gating: fleet-wide by default, then scoped to one bot.
+    sylphie::bot::AutomationConfig config;
+    config.setEnabled("collect", true);
+    LUM_CHECK(config.isEnabledFor("collect", 2));
+    config.setScope("collect", {7});
+    LUM_CHECK(config.isEnabledFor("collect", 7));
+    LUM_CHECK(!config.isEnabledFor("collect", 2));
+    fleet->setConfig(config);
+    LUM_CHECK(fleet->config().isEnabledFor("collect", 7));
+}
+
+LUM_TEST(LoginCooldown, classifiesGameServerRefusalsLikeMori) {
+    using sylphie::game::classifyGameServerRefusal;
+
+    // The categories and waits mirror Mori bot/core.rs::logon_fail. A test that
+    // pins the numbers is what keeps a "wait longer" edit from silently making
+    // the account hammer the server again.
+    const auto twofa = classifyGameServerRefusal("action|log\nAdvanced Account Protection");
+    LUM_CHECK_EQ(twofa.seconds, uint32_t{120});
+    LUM_CHECK_EQ(twofa.stop, false);
+    LUM_CHECK(twofa.kind == "two_factor");
+
+    const auto overload = classifyGameServerRefusal("action|log\nSERVER OVERLOADED");
+    LUM_CHECK_EQ(overload.seconds, uint32_t{30});
+    LUM_CHECK(overload.kind == "server_overload");
+
+    const auto tooMany = classifyGameServerRefusal("Too many people logging in");
+    LUM_CHECK_EQ(tooMany.seconds, uint32_t{5});
+    LUM_CHECK(tooMany.kind == "too_many_logins");
+
+    const auto maintenance = classifyGameServerRefusal("Server is undergoing maintenance");
+    LUM_CHECK_EQ(maintenance.seconds, uint32_t{600});
+    LUM_CHECK(maintenance.kind == "maintenance");
+
+    const auto update = classifyGameServerRefusal("action|logon_fail\nUPDATE REQUIRED");
+    LUM_CHECK_EQ(update.stop, true);
+    LUM_CHECK(update.kind == "update_required");
+
+    const auto banned = classifyGameServerRefusal("your account has been banned");
+    LUM_CHECK_EQ(banned.stop, true);
+    LUM_CHECK(banned.kind == "banned");
+
+    const auto wrong = classifyGameServerRefusal("Invalid credentials");
+    LUM_CHECK_EQ(wrong.stop, true);
+    LUM_CHECK(wrong.kind == "wrong_credentials");
+
+    const auto generic = classifyGameServerRefusal("action|logon_fail");
+    LUM_CHECK(generic.seconds > 0);
+    LUM_CHECK_EQ(generic.stop, false);
+
+    const auto unknown = classifyGameServerRefusal("something harmless");
+    LUM_CHECK_EQ(unknown.seconds, uint32_t{0});
+    LUM_CHECK_EQ(unknown.stop, false);
+}
+
+LUM_TEST_MAIN()

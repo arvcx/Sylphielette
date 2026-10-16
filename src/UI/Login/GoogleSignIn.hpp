@@ -1,0 +1,103 @@
+#pragma once
+
+// A Google/browser sign-in pane, hosted on WebView2.
+//
+// Why a browser at all: Growtopia offers a "Log in with Google" option on its
+// web login page, and that flow cannot be reproduced with plain HTTP. Google's
+// OAuth is guarded by JavaScript, device fingerprinting and captcha, and the
+// reference tools (gl_server, Lucifer) do exactly this -- drive a real browser,
+// let the human sign in, then lift Growtopia's ltoken out of the resulting
+// session. There is no pure-HTTP shortcut; the honest implementation is a
+// browser the user drives once.
+//
+// This pane is deliberately manual. The user signs in, including any 2FA, in the
+// embedded browser. Sylphie then reads the Growtopia auth cookie from the
+// browser's own cookie store and hands the ltoken to the connection layer. It
+// does not store the Google password, does not attempt TOTP automation, and does
+// not solve captchas -- all three are both fragile and actively fought by Google,
+// and none of them is needed for a sign-in a human is willing to perform.
+//
+// Threading: the whole thing runs on its own std::thread with its own Win32
+// message loop, because WebView2 pumps messages and the GLFW frame loop cannot be
+// blocked by a modal browser. Results are published through a mutex-protected
+// slot the UI polls, the same pattern the license dialog uses.
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <string>
+
+namespace sylphie::ui {
+
+/// What a finished sign-in produced.
+enum class GoogleSignInState {
+    Idle,      ///< nothing has run
+    Running,   ///< the pane is open; the user is signing in
+    Success,   ///< a token was captured
+    Failed,    ///< the pane closed without a token (cancelled or timed out)
+};
+
+/// Which provider's page the pane is driving. The two differ only in the host
+/// the interactions are aimed at and the field selectors; the pane, the token
+/// scrape and the cookie fallback are identical.
+enum class BrowserProvider {
+    Google,
+    Apple,
+};
+
+struct GoogleSignInResult {
+    GoogleSignInState state = GoogleSignInState::Idle;
+    /// The ltoken, when state is Success. Empty otherwise.
+    std::string ltoken;
+    /// A human-readable reason when state is Failed.
+    std::string detail;
+    /// True when the pane was closed without a token: the user cancelled, or the
+    /// app shut the pane down. The caller reports this as a cancellation rather
+    /// than a failure — the pane is manual, so closing it is a normal action.
+    bool cancelled = false;
+};
+
+/// Runs one browser sign-in. Create it, call start(), poll result() from the UI
+/// thread until state is Success or Failed, then read the token.
+///
+/// Only one may run at a time: a second start() while one is running is refused.
+/// The object owns the worker thread and joins it in its destructor, so it must
+/// outlive the sign-in; hold it in the panel that started it.
+class GoogleSignIn {
+public:
+    GoogleSignIn();
+    ~GoogleSignIn();
+
+    GoogleSignIn(const GoogleSignIn&) = delete;
+    GoogleSignIn& operator=(const GoogleSignIn&) = delete;
+
+    /// Opens the pane and begins the flow, on a worker thread.
+    ///
+    /// `startUrl` is the Growtopia "Google" entry URL, scraped from the live
+    /// dashboard by the caller (the same `optionChose('Google')` link the real
+    /// client uses). It is passed in rather than built here because it is a live
+    /// value the server supplies, and hardcoding it would be guessing.
+    ///
+    /// `email` and `password`, when both are non-empty, are typed into the Google
+    /// sign-in form automatically (through CDP input events, not by assigning
+    /// values, so it looks like typing). They are held only for the life of the
+    /// sign-in and never logged. Any captcha or 2FA prompt is still the user's to
+    /// clear: this fills the form, it does not defeat Google's challenges.
+    ///
+    /// Returns false when a sign-in is already running or the browser could not
+    /// be started; `result().detail` explains which.
+    bool start(std::string startUrl, std::string email = {}, std::string password = {},
+               BrowserProvider provider = BrowserProvider::Google);
+
+    /// The current result. Safe to call every frame from the UI thread.
+    [[nodiscard]] GoogleSignInResult result() const;
+
+    /// Asks the worker to close the pane and stop. Idempotent.
+    void cancel();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace sylphie::ui

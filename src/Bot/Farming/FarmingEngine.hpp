@@ -1,0 +1,142 @@
+#pragma once
+
+// Farming automation.
+//
+//   select world → analyse tiles → find target → pathfind → act → verify →
+//   collect / replant → repeat
+//
+// The profile holds every tunable the UI exposes; the task itself only reads it.
+
+#include <cstdint>
+#include <deque>
+#include <string>
+#include <vector>
+
+#include "Bot/Automation/AutomationManager.hpp"
+#include "Core/Json.hpp"
+
+namespace sylphie::bot {
+
+struct FarmProfile {
+    std::string name = "default";
+    std::string world = "FARM";
+
+    uint16_t targetItem = 16;          ///< item the bot collects
+    uint16_t plantItem = 16;           ///< item the bot re-plants
+    uint16_t harvestTool = 0;          ///< pick/shovel id, 0 = bare hand
+    uint16_t dropItem = 0;             ///< where collected items go, 0 = keep
+
+    int32_t searchRadius = 12;         ///< tiles around the bot
+    int32_t maxTargetsPerCycle = 4;    ///< how many tiles to fill per pass
+    uint32_t actionDelayMs = 110;      ///< pacing between server actions
+    uint32_t cycleDelayMs = 600;       ///< pause between passes
+    bool replant = true;
+    bool dropCollected = false;
+    bool followDiagonally = true;
+    uint32_t maxCycles = 0;            ///< 0 = unlimited
+    bool stopWhenFull = true;
+
+    [[nodiscard]] core::JsonValue toJson() const;
+    static Result<FarmProfile> fromJson(const core::JsonValue& value);
+};
+
+struct FarmStats {
+    uint64_t cycles = 0;
+    uint64_t collected = 0;
+    uint64_t planted = 0;
+    uint64_t failed = 0;
+    uint64_t itemsHarvested = 0;
+};
+
+/// Farming task for one bot.
+class FarmingTask final : public AutomationTask {
+public:
+    explicit FarmingTask(FarmProfile profile) : profile_(std::move(profile)) {}
+
+    const char* name() const override { return "farming"; }
+    core::Status start(Bot& bot) override;
+    TaskState update(Bot& bot, uint64_t nowMs) override;
+    void stop(Bot& bot) override;
+    bool restartable() const override { return false; }
+    core::JsonValue toJson() const override;
+
+    [[nodiscard]] const FarmProfile& profile() const noexcept { return profile_; }
+    void setProfile(FarmProfile profile) { profile_ = std::move(profile); }
+    [[nodiscard]] const FarmStats& stats() const noexcept { return stats_; }
+    [[nodiscard]] uint16_t currentTargetItem() const noexcept { return currentItem_; }
+
+private:
+    struct Target {
+        int32_t x = 0;
+        int32_t y = 0;
+    };
+
+    TaskState collectOrHarvest(Bot& bot, const Target& target, uint64_t nowMs);
+    TaskState plant(Bot& bot, const Target& target, uint64_t nowMs);
+
+    FarmProfile profile_;
+    FarmStats stats_{};
+    std::deque<Target> queue_;
+    std::vector<Target> currentPass_;
+    size_t passIndex_ = 0;
+    uint16_t currentItem_ = 0;
+    bool planting_ = false;
+    uint64_t nextActionAtMs_ = 0;
+    bool waiting_ = false;
+};
+
+/// Joins a list of worlds in order, then returns to the first.
+class WorldRotationTask final : public AutomationTask {
+public:
+    explicit WorldRotationTask(std::vector<std::string> worlds, uint32_t dwellMs = 30000);
+
+    const char* name() const override { return "world rotation"; }
+    core::Status start(Bot& bot) override;
+    TaskState update(Bot& bot, uint64_t nowMs) override;
+    bool restartable() const override { return false; }
+    [[nodiscard]] size_t size() const noexcept { return worlds_.size(); }
+    [[nodiscard]] size_t index() const noexcept { return index_; }
+
+private:
+    std::vector<std::string> worlds_;
+    uint32_t dwellMs_;
+    size_t index_ = 0;
+    uint64_t joinedAtMs_ = 0;
+};
+
+/// Replants every empty tile that has a farmable background.
+class ReplantTask final : public AutomationTask {
+public:
+    ReplantTask(uint16_t plantItem, int32_t radius, uint32_t actionDelayMs);
+
+    const char* name() const override { return "replant"; }
+    core::Status start(Bot& bot) override;
+    TaskState update(Bot& bot, uint64_t nowMs) override;
+    bool restartable() const override { return false; }
+    [[nodiscard]] uint32_t planted() const noexcept { return planted_; }
+
+private:
+    uint16_t plantItem_;
+    int32_t radius_;
+    uint32_t actionDelayMs_;
+    std::vector<std::pair<int32_t, int32_t>> tiles_;
+    size_t index_ = 0;
+    uint32_t planted_ = 0;
+    uint64_t nextActionAtMs_ = 0;
+};
+
+/// Waits for a condition (used by scripts and by the reconnect helper).
+class WaitTask final : public AutomationTask {
+public:
+    WaitTask(uint32_t durationMs) : durationMs_(durationMs) {}
+
+    const char* name() const override { return "wait"; }
+    core::Status start(Bot& bot) override;
+    TaskState update(Bot& bot, uint64_t nowMs) override;
+
+private:
+    uint32_t durationMs_;
+    uint64_t startedAtMs_ = 0;
+};
+
+} // namespace sylphie::bot

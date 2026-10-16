@@ -1,0 +1,352 @@
+# Scripting
+
+Sylphie embeds Lua 5.4. Each script gets its own `lua_State`, its own cooperative
+coroutine and its own copy of the API, so two scripts cannot corrupt each other's
+globals.
+
+## Where scripts live
+
+`<exe dir>/scripts`. The folder is created on start. It is next to the executable
+rather than under `%LOCALAPPDATA%\Sylphie`, so dropping Sylphie in a folder gives
+you a `scripts/` folder beside it. If the executable directory cannot be
+resolved, the storage root is the fallback.
+
+The old `%LOCALAPPDATA%\Sylphie\scripts` folder is **not** migrated
+automatically. Move the `.lua` files yourself.
+
+## Running a script
+
+The command line is gone. There is no `--headless` and no `--exec`; start the
+GUI and use the **Scripts** page, or type into the Console page:
+
+```
+script list
+script run <name>
+script stop <name>
+script reload <name>
+```
+
+`scripts.autorun` exists in `config.json` but nothing reads it — a script runs
+when the page or the command says so.
+
+A script **stops by itself when it is finished**: once its chunk returns and it
+has nothing left waiting — no `sleep()` it is suspended in, no `listen()` or
+`onXxx` handler, no live `after()`/`every()` timer — the Executor shows `stopped`
+and the button goes back to *Run*. The example below loops forever, so it stays
+`running` until you press Stop.
+
+```lua
+local bot = getBot()          -- no argument: the bot this script is attached to
+if not bot then
+    log("error", "this script has no bot")
+    return
+end
+
+bot:say("hello")
+
+while true do
+    sleep(200)
+    if bot.status ~= "online" then
+        bot:connect()
+    end
+end
+```
+
+## Scheduler
+
+Scripts do not own a thread. The script body runs as a coroutine and is resumed in
+slices:
+
+- `while true do ... end` yields instead of hanging the process.
+- `sleep(ms)` yields for the requested duration. It only works in the script
+  body: inside a `listen()` callback or a global handler there is no coroutine to
+  yield, so the delay is **skipped** and a warning is logged. Do not sleep in a
+  callback.
+- Each resume runs at most `scripts.instruction_budget` Lua instructions (default
+  `2000000`; `0` disables the hook) before yielding, so a tight loop cannot starve
+  the UI or the network.
+- A script that keeps exceeding its budget is reported as `LUA_TIMEOUT`.
+
+`after()`/`every()` timers fire from the same frame loop, so they are also not a
+second thread.
+
+## Sandboxing
+
+Every state is built by removing the parts of the standard library a bot script
+has no business touching:
+
+```
+io  os  package  loadfile  dofile  load  loadstring  require  collectgarbage
+debug  rawequal  rawget  rawset  rawlen  setmetatable  getmetatable  module
+string.dump  next
+```
+
+`coroutine` stays. `print` and `log` are always present. There is no `console`
+table — `console.log` does not exist, use the global `log`/`print`.
+
+Memory is bounded by a custom allocator: the default limit is 64 MB, set in
+`LuaRuntime.hpp` (`memoryLimitKb`) and **not** a config key. Lua turns a refusal
+into its own out-of-memory error.
+
+Two boundaries are honest about what they cover:
+
+| Thing | Boundary | Where |
+| --- | --- | --- |
+| `file.read` / `file.write` | Path must stay under the script root; anything that escapes it is refused | `HttpAPI.cpp` |
+| `http.get` / `http.post` | Nothing runs while the script is suspended: the request is handed to the task pool and only the *submission* result is returned | `HttpAPI.cpp` |
+
+## Events
+
+An event reaches a script in one of two ways: a `listen()` subscription, or a
+global function the script defines with the reference name — `function
+onChat(player, message)` — which needs no subscription at all, and is how a
+GTBot-JS script is written.
+
+```lua
+local live = true
+listen("chat", function(event)
+    log("info", event.name .. ": " .. event.text)
+end)
+
+unlisten("chat")        -- drop the listeners for one event
+unlisten()              -- drop every listener this script registered
+
+-- The same event as a global handler:
+function onChat(player, message)
+    log("info", player.name .. ": " .. message)
+end
+```
+
+`listen(name, fn)` returns nothing. `listeners()` returns a table of event name to
+listener **count**, not handles — there is no per-listener cancel handle; cancel
+by event name.
+
+Every payload value is a string, including numbers. The event name also rides in
+the table as `type`.
+
+| Event | Aliases | Global handler | Payload |
+| --- | --- | --- | --- |
+| `packet` | `onPacket` | `onPacket` | `direction`, `net_id`, `type_name`, `size`, `summary` |
+| `world_enter` | `onWorldJoin`, `world_join` | `onWorldJoin` | `name`, `width`, `height` (width/height on enter only) |
+| `world_leave` | `onWorldLeave` | `onWorldLeave` | `name` |
+| `bot_connect` | `onConnect`, `connect` | `onConnect` | `bot`, `server` |
+| `bot_disconnect` | `onDisconnect`, `disconnect` | `onDisconnect` | `bot`, `reason` (machine token, e.g. `ServerClosed`), `detail` (may be absent) |
+| `console` | `onConsole` | `onConsole` | `severity`, `message` |
+| `player_join` | `onPlayerJoin` | `onPlayerJoin` | `name`, `netId`, `x`, `y` |
+| `player_leave` | `onPlayerLeave` | `onPlayerLeave` | `name`, `netId` |
+| `chat` | `onChat`, `game_message` | `onChat(player, message)` | `name`, `text`; the text is also the second argument |
+| `tile_change` | `onTileChange` | `onTileChange` | `x`, `y`, `foreground`, `background` |
+| `tick` | — | none | `now` (uptime ms) |
+
+Event handlers run on whichever thread published the event, serialised against
+the script's own scheduler by a per-script execution lock. They are called
+through `pcall`: a `listen()` callback that throws is reported and then
+**disabled**, while a global handler that throws is reported and left in place,
+because the script defined it.
+
+`onLogin` is not an event. There is no authenticated event to fire it from, so
+`listen("onLogin")` is rejected rather than subscribing to something that never
+runs. `tick` has no global handler — a per-frame callback would have to be cheap
+enough to be worth it, and no reference dispatches one.
+
+## API
+
+### Utility globals
+
+| Function | Result |
+| --- | --- |
+| `log(level, message)` | Log at an explicit level (`info`, `warn`, `error`, …) and publish to the console buffer |
+| `print(...)` | Tab-joined arguments, logged at `info` |
+| `sleep(ms)` | Yield the script body; ignored with a warning elsewhere |
+| `sylphieVersion()` | The running Sylphie version string |
+| `now()` | A monotonic millisecond clock, **not** Unix seconds |
+| `getBotId()` | Id of the bot this script is attached to, or `0` |
+| `addBot{ name=, ltoken=|token=|secret= }` | Create a bot from an ltoken. Returns the new bot object (`bot.id` is its id), or `nil, error` |
+| `removeColor(text)` | Strip Growtopia colour codes |
+| `runThread(fn, ...)` | Inline `fn(...)`; there is no second thread to run it on |
+| `getProxyManager()` | `{ mode = "socks5"|"none", label = <real connection path> }` |
+| `after(ms, fn)` / `every(ms, fn)` | One-shot / repeating timer. Returns a handle |
+| `stopTimer(handle)` | Cancel a timer |
+| `clearConsole()` | Empty the bound bot's log ring |
+
+`addBot` takes a table. The ltoken may be spelled `ltoken`, `token` or `secret`
+— the token lists in circulation use all three for the same field. `details.token`
+may also be a full SylphieJS/Tempo token line
+(`public_key|token|mac|rid|hash|platform`), and a leading `@name` segment is
+skipped. `name` keys the stored token; when it is blank the token's own segment
+is used.
+
+The bot is added to the fleet immediately, so it appears in the Bots page and is
+saved with the rest on exit; it is **not** logged in by `addBot`. Call
+`bot:connect()` on the returned object (or press Start) to spend the login. A
+token importer therefore looks like:
+
+```lua
+local bot = addBot({ name = "worker1", secret = "token|mac|rid" })
+if bot then bot:connect() end
+```
+
+Enum tables are plain name → string, so `Platform.macos == "macos"` holds:
+`Platform`, `BotStatus`, `Proxy`, `VariantType`, `Event`.
+
+### Bots
+
+`getBot([nameOrId])` returns a bot — with no argument it returns the script's own
+bot, and any argument other than a known name falls back to that same bot.
+`getBots()` returns every bot the manager owns.
+
+A bot object answers both methods (`bot:say(...)`) and properties (`bot.name`). A
+name resolves as a method first, then as a live field. A script may set its own
+fields on the bot object; they are stored in a side table and do not error.
+
+**Properties:** `name`, `growid`/`username`, `status`, `world`, `netid`/`netId`,
+`x`, `y`, `ping`, `gem_count`, `auto_collect`, `collect_range`, and `level`
+(always `nil` — not tracked).
+
+**Methods:** `connect`, `disconnect`, `move`, `moveTile`, `moveTo`,
+`moveLeft`/`moveRight`/`moveUp`/`moveDown`, `isInWorld`, `walkTo`, `punch`,
+`hit`, `wrench`, `wrenchPlayer`, `place`, `drop`, `fastDrop`, `trash`,
+`fastTrash`, `wear`, `use`, `unwear`, `buy`, `activate`, `active`, `enter`,
+`retrieve`, `respawn`, `setDirection`, `face`, `isInTile`, `getPath`,
+`findPath`, `findWorldPath`, `getWorld`, `getInventory`, `getLog`, `getConsole`,
+`getLogin`, `getProxy`, `getPlaytime`, `getAge`, `getActiveTime`, `getSignal`,
+`getCaptcha`, `setSkin`, `setCountry`, `setMac`, `setRid`, `updateBot`,
+`runScript`, `stopScript`, `getPing`, `isWearing`, `collectObject`, `collect`,
+`clearConsole`, `sendPacket`, `sendPacketText`, `sendRaw`, `say`, `join`,
+`warp`, `leaveWorld`, `state`, `x`, `y`, `name`, `ping`, `getX`, `getY`.
+
+### World
+
+| Function | Result |
+| --- | --- |
+| `getWorld()` | The bound bot's world object, or `nil` |
+| `getTile(x, y)` | Tile table, or `nil` |
+| `getTiles()` / `getTilesSafe()` | Array of every loaded tile |
+| `getObjects()` / `getObject(uid)` | Dropped items |
+| `getPlayers()` | Players in the world |
+| `getNPCs()` / `getNPC(id)` | NPCs |
+| `isWalkable(x, y)` | Boolean |
+| `findItem(name)` | Item id, or `nil` |
+| `findPath(sx, sy, tx, ty)` | Array of steps, or `nil` |
+
+World object: fields `name`, `x`/`width`, `y`/`height`, `tile_count`, `version`,
+`objects`, `players`, `npcs`, `tiles`, `public`; methods `getTile`, `getTiles`,
+`getTilesSafe`, `getObject`, `getObjects`, `getPlayer(key)`, `getPlayers`,
+`getNPC(key)`, `getNPCs`, `getLocal`, `getTileParent`, `isValidPosition`,
+`hasAccess`, `hasAdventure` (always false — adventure items are not modelled),
+`getAdventures` (empty), and the aliases `.name()`, `.width()`, `.height()`,
+`.version()`, `.tileCount()`.
+
+**Tile fields:** `fg`/`foreground`, `bg`/`background`, `flags`, `parent` (a tile
+*index*), `object` (the extra-data kind), `foreground_name`.
+**Tile methods:** `hasExtra()`, `getExtra()` (`{ kind = n }` or `nil`),
+`canHarvest()` (true when the extra kind is seed data), `hasFlag(flag)`,
+`getParent()` (the raw index).
+
+**Dropped object fields:** `id`, `count`, `flags`, `oid` (uid), `x`, `y` — world
+pixels, not tiles.
+
+**NPC fields:** `type`, `id`, `x`, `y`, `destx`, `desty`, `var`, `unk`.
+
+### Players
+
+| Function | Result |
+| --- | --- |
+| `getLocal()` | The local player table |
+| `getPlayer(idOrName)` | A player table, or `nil` |
+| `getPlayers()` | Every player in the world |
+| `getPlayerCount()` | How many |
+| `findPlayer(name)` | A player table, or `nil` |
+| `itemName(id)` | An item's name, or `item#<id>` |
+
+**Player fields:** `id`, `netid`, `name`, `country`, `userid`, `x`, `y`,
+`posx`, `posy` (same as `x`/`y` — the model stores tiles), `direction`,
+`isLocalPlayer`. `altName` is always an empty string (not carried on the wire).
+`state` and `local` are present on players from `getLocal`/`getPlayer`/
+`getPlayers`/`findPlayer`.
+
+### Inventory
+
+| Function | Result |
+| --- | --- |
+| `getInventory()` | Inventory handle, or `nil` |
+| `getItem(id)` | `{ id, name, category, slot, count }`, or `nil` |
+| `getItemCount(id)` | Total stack count for an item id |
+| `getItems()` | Array of `{ slot, id, name }` for occupied slots |
+| `selectItem(id)` | Put an item in the active slot |
+| `searchItems(query)` | Up to 64 item ids matching a name |
+| `getInfo(idOrName)` | An item record, or `nil` |
+| `getInfos()` | Every known item record |
+
+Item ids are **numbers**, not names. `getItem` and `getItemCount` take an id.
+
+Inventory handle: `used()`, `free()`, `getItem(id)`, `getItems()`,
+`getItemCount(id)`, `findItem(id)`, `canCollect(id)`; fields `itemcount`,
+`slotcount`, `version`, `items`. `getItemCount` sums across slots, so an item
+split in two reports the combined total.
+
+### Packets
+
+| Function | Result |
+| --- | --- |
+| `sendPacket(netId, fields)` | Send a raw game update packet |
+| `sendAction(kind, x, y, itemId)` | `kind` is `punch`, `place`, `walk` or `drop` |
+| `packetStats()` | Counters per net id |
+| `packetNames()` | Reverse lookup, net id to name |
+
+The same verbs exist on the bot object: `bot:sendPacket(type, text)` and
+`bot:sendRaw(packet)`. Net ids and CallFunction names are part of the wire
+protocol; do not guess one, check `packetNames()`.
+
+### Protocol classes
+
+`Vector2.new(x, y)`, `Vector3.new(x, y, z)`,
+`variant(...)` with `set`/`reset`/`getType`/`getString`/`getInt`/`getFloat`/
+`getVector2`/`getVector3`/`print`/`toString`,
+`variantlist(...)` with `get`/`append`/`print`,
+`GameUpdatePacket.new()` (a mutable packet table accepted by `bot:sendRaw`),
+and `RTVAR` (`new([str])`, `params`, `append`, `contains`, `size`, `get`,
+`getInt`/`getLong`, `erase`, `dump`, `parse`).
+
+## Compatibility and honest no-ops
+
+The Lucifer/SylphieJS spellings are aliases, not a second implementation:
+`addEvent`/`removeEvent`/`removeEvents`/`listenEvents`/`unlistenEvents` for the
+listener registry (`listenEvents(secs)` is a no-op that returns ms, because
+listeners already dispatch every frame), `hit` for `punch`, `use` for `wear`,
+`active` for `activate`, `face` for `setDirection`, `findPath` for `getPath`,
+`collect` for `collectObject`, and `Event`, `BotStatus`, `Platform`, `Proxy`.
+
+Verbs the engine cannot back report honestly rather than pretending:
+
+- `bot:getSignal()` and `bot:getCaptcha()` return `nil`.
+- `bot:runScript(content)` returns `false` plus a reason: one cooperative body
+  per script, so use a separate script.
+- `bot:stopScript()` does nothing; a script stops itself by returning.
+- `bot:getLogin()` reports an empty `mac`/`rid`.
+- `bot:setMac`, `bot:setRid`, `bot:updateBot`, `bot:setCountry` return `true` and
+  change nothing; `bot:setSkin(1..6)` is validated then accepted for the next
+  reconnect, because the skin reaches the server through the login identity, not
+  a packet.
+- `runThread` invokes the callback inline; there is no second thread.
+- `world.hasAdventure()` is always false and `world:getAdventures()` is empty.
+- `bot.level` is always `nil`.
+
+## Config keys
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `scripts.instruction_budget` | `2000000` | Instructions per resume; `0` disables the hook |
+| `scripts.script_root` | `scripts` | The root `file.read`/`file.write` are confined to, under the storage root |
+
+These are read but currently change nothing: `scripts.autorun`,
+`scripts.allow_file_io`, `scripts.allow_http`, `scripts.allow_console`. Write a
+script that needs them to be real rather than trusting the name. Memory is capped
+in code (`LuaRuntime.hpp`), not by a config key.
+
+## Errors
+
+A script error is reported to the console and the log, and the script is stopped
+rather than left in a broken state. The error codes are `LUA_RUNTIME_ERROR`,
+`LUA_SCRIPT_NOT_FOUND`, `LUA_SCRIPT_EXISTS`, `LUA_SYNTAX_ERROR`, `LUA_TIMEOUT`,
+`LUA_SANDBOX_VIOLATION`, `LUA_MODULE_ERROR` and `LUA_SCRIPT_NOT_RUNNING`.

@@ -1,0 +1,122 @@
+#pragma once
+
+// Bot manager panel: creation form, list table and bulk actions.
+
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+
+#include "Network/Socks5UdpRelay.hpp"
+#include "UI/Login/GoogleSignIn.hpp"
+#include "UI/PanelContext.hpp"
+
+namespace sylphie::ui {
+
+class BotsPanel {
+public:
+    void draw(PanelContext& context);
+
+private:
+    void drawCreateForm(PanelContext& context);
+    void drawTable(PanelContext& context);
+    void drawSelectedBot(PanelContext& context);
+
+    /// Asks the task pool whether the configured proxy can carry ENet, and
+    /// records the answer for the frame that follows.
+    void startProxyProbe(core::AppContext& app);
+    /// Reads the probe result. Separate from the worker that writes it, because
+    /// the draw call is on the UI thread and the probe runs on the task pool.
+    [[nodiscard]] std::pair<bool, std::string> proxyProbeResult() const;
+
+    /// Fetches the dashboard's Google/Apple entry URL on the task pool, then
+    /// opens the WebView2 sign-in pane with it. The URL is live server data,
+    /// which is why the fetch and the pane start are two steps.
+    void startGoogleSignIn(core::AppContext& app, BrowserProvider provider);
+
+    /// Creates a bot from the form's current state and clears it on success.
+    /// Shared by the Create button and the automatic Google flow, so the two
+    /// cannot drift. Returns the create status; a failure is toasted here.
+    core::Status performCreate(core::AppContext& app, PanelContext& context);
+
+    std::string name_;
+    std::string username_;
+    std::string password_;
+    std::string world_ = "FARM";
+    std::string serverOverride_;
+
+    /// Which sign-in the form is offering. Legacy is the Grow ID + password web
+    /// handshake; Google drives the embedded browser; Token pastes an ltoken a
+    /// user obtained elsewhere.
+    enum class LoginMode : int { Legacy = 0, Google, Apple, Token };
+    int loginMode_ = 0;
+
+    /// The Google account credentials the user types for auto-fill. Stored in
+    /// SecureStorage when the bot is created, never in bots.json, and cleared
+    /// from this panel as soon as the bot is made.
+    std::string googleEmail_;
+    std::string googlePassword_;
+    bool showGooglePassword_ = false;
+
+    /// A manually pasted ltoken.
+    std::string manualLtoken_;
+
+    // Per-bot proxy. Set on the creation form and copied into BotConfig.
+    std::string proxyHost_;
+    uint16_t proxyPort_ = 0;
+    std::string proxyUser_;
+    std::string proxyPass_;
+
+    /// Probe state. Guarded because the probe runs on a task-pool thread while
+    /// the frame loop reads it.
+    mutable std::mutex probeMutex_;
+    bool proxyProbePending_ = false;
+    bool proxyProbeOk_ = false;
+    std::string proxyProbeDetail_;
+
+    bool showOptions_ = false;
+    bool rememberCredentials_ = true;
+    bool showPassword_ = false;
+    std::string filter_;
+
+    /// The last create failure, kept so it stays on the form instead of flashing
+    /// for the one frame the click was processed on. Cleared on the next
+    /// successful create or a new attempt.
+    std::string createError_;
+
+    /// The Google sign-in. `googleStatus_` is the line the form shows while the
+    /// pane is open or after it finished; the token itself only survives long
+    /// enough to be written to SecureStorage and attached to the bot being
+    /// created or edited, and is never kept in a member.
+    std::unique_ptr<GoogleSignIn> googleSignIn_;
+    std::string googleStatus_;
+    /// Key the captured token was stored under, so a bot created right after a
+    /// sign-in picks it up. Empty when no token is waiting.
+    std::string pendingLtokenKey_;
+    /// Username the pending token belongs to, so it is not attached to a
+    /// different bot by a race between the form and the worker.
+    std::string pendingLtokenUser_;
+    /// Set once the captured token has been written to SecureStorage, so the
+    /// browser's result is not written again on the frames that follow. The
+    /// result object itself stays "Success" until the next sign-in; this flag is
+    /// what makes the store happen once.
+    bool googleTokenStored_ = false;
+    /// Set once the automatic Google create has run for the current sign-in, so
+    /// it happens once rather than every frame the result stays "Success".
+    bool googleAutoCreated_ = false;
+    /// The failure detail already toasted. A failed sign-in stays failed until the
+    /// next one starts, so without this the toast repeated every frame.
+    std::string googleReportedFailure_;
+    /// The dashboard's Google URL, fetched on the task pool and consumed by the
+    /// next frame, which starts the pane. Guarded because the fetch is async.
+    mutable std::mutex googleUrlMutex_;
+    std::string pendingGoogleUrl_;
+    bool googleUrlPending_ = false;
+    /// Forces the Google/Apple URL fetch to go direct, ignoring the Add-bot proxy
+    /// field and the pool. The escape hatch for an IP that the proxies cannot fix
+    /// and a proxy that the form cannot reach.
+    bool googleUseDirect_ = false;
+};
+
+} // namespace sylphie::ui

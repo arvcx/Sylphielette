@@ -1,0 +1,529 @@
+// Protocol layer: variant encoding, packet framing and update parsing.
+
+#include "Protocol/GamePacket.hpp"
+#include "Protocol/GameUpdatePacket.hpp"
+#include "Protocol/Serialization.hpp"
+#include "Protocol/Variant.hpp"
+#include "Protocol/VariantList.hpp"
+#include "TestHarness.hpp"
+
+#include <array>
+
+using namespace sylphie::protocol;
+
+LUM_TEST(Variant, scalarRoundTrip) {
+    const VariantList list{Variant(int32_t{-7}), Variant("hello"), Variant::makeDouble(2.5),
+                           Variant::makeUnsigned(70000), Variant::makeSigned(-70000),
+                           Variant::makeUnsignedWord(1234), Variant::makeSignedWord(-1234)};
+
+    ByteWriter writer;
+    for (const Variant& value : list) {
+        value.serialize(writer);
+    }
+
+    ByteReader reader(writer.buffer());
+    for (const Variant& expected : list) {
+        Result<Variant> parsed = Variant::parse(reader);
+        LUM_CHECK(!parsed.hasError());
+        LUM_CHECK_EQ(parsed.value(), expected);
+    }
+}
+
+LUM_TEST(Variant, typeTags) {
+    // The tags are the game's numbers, agreed by GrowNest and GTPS. Several
+    // local widths collapse onto the same tag because the wire has no width:
+    // 1 float, 2 string, 3 vec2, 4 vec3, 5 u32, 9 i32.
+    LUM_CHECK_EQ(Variant(int32_t{1}).type(), Variant::kInt32);
+    LUM_CHECK_EQ(Variant("x").type(), Variant::kString);
+    LUM_CHECK_EQ(Variant(1.0f).type(), Variant::kFloat32);
+    LUM_CHECK_EQ(Variant(Vec2{1.0f, 2.0f}).type(), Variant::kVector2);
+    LUM_CHECK_EQ(Variant(Vec3{1.0f, 2.0f, 3.0f}).type(), Variant::kVector3);
+    LUM_CHECK_EQ(Variant::makeDouble(1.0).type(), Variant::kFloat32);
+    LUM_CHECK_EQ(Variant::makeUnsigned(1).type(), Variant::kUInt32);
+    LUM_CHECK_EQ(Variant::makeSigned(1).type(), Variant::kInt32);
+    LUM_CHECK_EQ(Variant::makeUnsignedWord(1).type(), Variant::kUInt32);
+    LUM_CHECK_EQ(Variant::makeSignedWord(1).type(), Variant::kInt32);
+    LUM_CHECK_EQ(Variant(uint8_t{3}).type(), Variant::kUInt32);
+
+    // The literal numbers, so a renumbering cannot pass silently.
+    LUM_CHECK_EQ(static_cast<int>(Variant::kFloat32), 1);
+    LUM_CHECK_EQ(static_cast<int>(Variant::kString), 2);
+    LUM_CHECK_EQ(static_cast<int>(Variant::kVector2), 3);
+    LUM_CHECK_EQ(static_cast<int>(Variant::kVector3), 4);
+    LUM_CHECK_EQ(static_cast<int>(Variant::kUInt32), 5);
+    LUM_CHECK_EQ(static_cast<int>(Variant::kInt32), 9);
+}
+
+LUM_TEST(Variant, entryCarriesItsIndexByte) {
+    // Every entry of a list is preceded by its own index byte, and the list
+    // itself is counted in a single byte. Both come from the game's format.
+    VariantList list{Variant("a"), Variant(int32_t{7})};
+    ByteWriter writer;
+    list.serialize(writer);
+    const std::vector<uint8_t> bytes = writer.take();
+
+    LUM_CHECK_EQ(bytes.size(), static_cast<size_t>(1 + (1 + 1 + 4 + 1) + (1 + 1 + 4)));
+    LUM_CHECK_EQ(static_cast<int>(bytes[0]), 2);  // count
+    LUM_CHECK_EQ(static_cast<int>(bytes[1]), 0);  // entry 0 index
+    LUM_CHECK_EQ(static_cast<int>(bytes[2]), Variant::kString);
+    LUM_CHECK_EQ(static_cast<int>(bytes[3]), 1);  // the string's u32 length
+    LUM_CHECK_EQ(static_cast<int>(bytes[7]), 'a');
+    LUM_CHECK_EQ(static_cast<int>(bytes[8]), 1);  // entry 1 index
+    LUM_CHECK_EQ(static_cast<int>(bytes[9]), Variant::kInt32);
+}
+
+LUM_TEST(Variant, vec2AndVec3RoundTrip) {
+    for (const Variant& value :
+         {Variant(Vec2{1.5f, -2.25f}), Variant(Vec3{1.0f, 2.0f, 3.0f})}) {
+        VariantList list{value};
+        ByteWriter writer;
+        list.serialize(writer);
+        ByteReader reader(writer.buffer());
+        const Result<VariantList> parsed = VariantList::parse(reader);
+        LUM_CHECK(!parsed.hasError());
+        LUM_CHECK_EQ(parsed.value().at(0), value);
+    }
+}
+
+LUM_TEST(Variant, nestedList) {
+    VariantList inner{Variant(int32_t{1}), Variant(int32_t{2})};
+    VariantList outer{Variant("tag"), Variant::makeList(inner)};
+
+    ByteWriter writer;
+    Variant::makeList(outer).serialize(writer);
+
+    ByteReader reader(writer.buffer());
+    Result<Variant> parsed = Variant::parse(reader);
+    LUM_CHECK(!parsed.hasError());
+    LUM_CHECK(parsed.value().isList());
+    LUM_CHECK_EQ(parsed.value().asList().size(), size_t{2});
+    LUM_CHECK_EQ(parsed.value().asList()[0], Variant("tag"));
+    LUM_CHECK_EQ(parsed.value().asList()[1].asList().size(), size_t{2});
+}
+
+LUM_TEST(Variant, longStringSurvives) {
+    const std::string text(5000, 'z');
+    ByteWriter writer;
+    Variant(text).serialize(writer);
+    ByteReader reader(writer.buffer());
+    Result<Variant> parsed = Variant::parse(reader);
+    LUM_CHECK(!parsed.hasError());
+    LUM_CHECK_EQ(parsed.value().asString(), text);
+}
+
+LUM_TEST(Variant, rejectsOversizedString) {
+    // A hostile length prefix must not turn into a huge allocation.
+    ByteWriter writer;
+    writer.writeU8(Variant::kString);
+    writer.writeU32(0xFFFFFFFFu);
+    ByteReader reader(writer.buffer());
+    Result<Variant> parsed = Variant::parse(reader);
+    LUM_CHECK(parsed.hasError());
+}
+
+LUM_TEST(GamePacket, buildAndParse) {
+    VariantList payload{Variant("hello"), Variant(int32_t{42})};
+
+    GamePacket packet(netid::ServerHello, {});
+    LUM_CHECK(packet.setVariantList(payload).isOk());
+
+    const std::vector<uint8_t> frame = packet.serialize();
+    // A frame is a u32 message type followed by the payload. The old framing
+    // wrote a length prefix here, which nothing the game sends begins with.
+    LUM_CHECK(frame.size() >= sizeof(uint32_t));
+    LUM_CHECK_EQ(static_cast<uint32_t>(frame[0]), netid::ServerHello);
+
+    Result<GamePacket> parsed = GamePacket::parse(frame);
+    LUM_CHECK(!parsed.hasError());
+    LUM_CHECK_EQ(parsed.value().netId(), netid::ServerHello);
+
+    Result<VariantList> decoded = parsed.value().asVariantList();
+    LUM_CHECK(!decoded.hasError());
+    LUM_CHECK_EQ(decoded.value().size(), size_t{2});
+    LUM_CHECK_EQ(decoded.value()[0], Variant("hello"));
+    LUM_CHECK_EQ(decoded.value()[1], Variant(int32_t{42}));
+}
+
+LUM_TEST(GamePacket, textIsNulTerminated) {
+    // Text frames are a message type, the bytes, and a NUL. The de-framer
+    // measures them by finding that NUL, which is why the length prefix the old
+    // framing relied on is not needed.
+    const GamePacket packet = GamePacket::makeText(netid::Text, "protocol|227");
+    const std::vector<uint8_t> frame = packet.serialize();
+    constexpr size_t kBodyLength = 12;  // "protocol|227"
+    LUM_CHECK_EQ(frame.size(), 4 + kBodyLength + 1);
+    LUM_CHECK_EQ(frame.back(), uint8_t{0});
+    LUM_CHECK_EQ(packet.asText(), std::string("protocol|227"));
+}
+
+LUM_TEST(GamePacket, deframerReassemblesFragments) {
+    // Text frames are self delimiting on the wire, so a byte-at-a-time TCP
+    // stream can be de-framed without any length prefix.
+    const GamePacket first = GamePacket::makeText(netid::Text, "streamed");
+    const GamePacket second = GamePacket::makeText(netid::GameMessage, "second");
+
+    const std::vector<uint8_t> firstBytes = first.serialize();
+    const std::vector<uint8_t> secondBytes = second.serialize();
+
+    GamePacket::Deframer deframer;
+    std::vector<GamePacket> received;
+    const auto drain = [&deframer, &received] {
+        GamePacket out;
+        while (deframer.next(out)) {
+            received.push_back(out);
+        }
+    };
+
+    for (const uint8_t byte : firstBytes) {
+        deframer.append(std::span<const uint8_t>(&byte, 1));
+        drain();
+    }
+    for (const uint8_t byte : secondBytes) {
+        deframer.append(std::span<const uint8_t>(&byte, 1));
+        drain();
+    }
+
+    LUM_CHECK_EQ(received.size(), size_t{2});
+    LUM_CHECK_EQ(received[0].netId(), netid::Text);
+    LUM_CHECK_EQ(received[0].asText(), std::string("streamed"));
+    LUM_CHECK_EQ(received[1].netId(), netid::GameMessage);
+    LUM_CHECK_EQ(received[1].asText(), std::string("second"));
+    LUM_CHECK_EQ(deframer.buffered(), size_t{0});
+}
+
+LUM_TEST(GamePacket, deframerSplitsTwoFramesFromOneRead) {
+    // Both frames arrive in a single read, which is the normal case on a
+    // socket. Without a length prefix this only works if the NUL terminated
+    // text of the first frame is measured correctly.
+    const GamePacket first = GamePacket::makeText(netid::Text, "one");
+    const GamePacket second = GamePacket::makeText(netid::Text, "two");
+
+    std::vector<uint8_t> joined = first.serialize();
+    const std::vector<uint8_t> secondBytes = second.serialize();
+    joined.insert(joined.end(), secondBytes.begin(), secondBytes.end());
+
+    GamePacket::Deframer deframer;
+    deframer.append(joined);
+
+    std::vector<GamePacket> received;
+    GamePacket out;
+    while (deframer.next(out)) {
+        received.push_back(out);
+    }
+    LUM_CHECK_EQ(received.size(), size_t{2});
+    LUM_CHECK_EQ(received[0].asText(), std::string("one"));
+    LUM_CHECK_EQ(received[1].asText(), std::string("two"));
+}
+
+LUM_TEST(GamePacket, deframerMeasuresGameUpdateByItsOwnSizeField) {
+    // A game update declares its extra data size at offset 52 of its 56 byte
+    // header, so the de-framer reads the total frame length from the payload
+    // itself (AGENTS.md 5.5).
+    GameUpdatePacket update;
+    update.setPacketType(packetType::kState);
+    update.setIntX(10);
+    update.setIntY(20);
+    const std::vector<uint8_t> extra{0x01, 0x02, 0x03, 0x04};
+    update.setExtraData(extra);
+    const GamePacket frame = update.toPacket();
+
+    GamePacket::Deframer deframer;
+    deframer.append(frame.serialize());
+    GamePacket out;
+    LUM_CHECK(deframer.next(out));
+    LUM_CHECK_EQ(out.netId(), netid::GameUpdatePacket);
+
+    const Result<GameUpdatePacket> parsed = GameUpdatePacket::fromPacket(out);
+    LUM_CHECK(!parsed.hasError());
+    LUM_CHECK_EQ(parsed.value().packetType(), packetType::kState);
+    LUM_CHECK_EQ(parsed.value().extraData().size(), extra.size());
+    LUM_CHECK(!deframer.next(out));
+    LUM_CHECK_EQ(deframer.buffered(), size_t{0});
+}
+
+LUM_TEST(GamePacket, deframerDropsGarbage) {
+    const GamePacket packet = GamePacket::makeText(netid::Text, "x");
+    const std::vector<uint8_t> bytes = packet.serialize();
+
+    GamePacket::Deframer deframer;
+    // Bytes that cannot be the start of any frame must not cost the frame
+    // behind them: the de-framer resynchronises one byte at a time.
+    const std::array<uint8_t, 3> noise{0xAA, 0xBB, 0xCC};
+    deframer.append(noise);
+
+    GamePacket out;
+    LUM_CHECK(!deframer.next(out));
+
+    deframer.append(bytes);
+    LUM_CHECK(deframer.next(out));
+    LUM_CHECK_EQ(out.netId(), netid::Text);
+    LUM_CHECK_EQ(out.asText(), std::string("x"));
+    LUM_CHECK(deframer.dropped() > 0);
+    LUM_CHECK(!deframer.next(out));
+    LUM_CHECK_EQ(deframer.buffered(), size_t{0});
+}
+
+LUM_TEST(GameUpdate, parsesTheBinaryHeader) {
+    // A GameUpdatePacket is a fixed 56 byte header followed by an extra data
+    // block; this builds one by hand so the layout is checked against the
+    // documented offsets rather than against the serialiser.
+    VariantList data;
+    data.push_back(Variant("OnConsoleMessage"));
+    data.push_back(Variant("action|say\nmsg|hi\n"));
+
+    ByteWriter extra;
+    data.serialize(extra);
+
+    ByteWriter writer;
+    writer.writeU8(packetType::kCallFunction);
+    writer.writeU8(0x2A);        // object type
+    writer.writeU8(0x10);        // jump count
+    writer.writeU8(0x20);        // animation type
+    writer.writeI32(-7);          // net id
+    writer.writeI32(11);          // target net id
+    writer.writeU32(0x00000400);  // flags
+    writer.writeF32(1.5f);        // float variable
+    writer.writeU32(99);          // value
+    writer.writeF32(64.0f);       // vector x
+    writer.writeF32(96.0f);       // vector y
+    writer.writeF32(0.25f);
+    writer.writeF32(0.5f);
+    writer.writeF32(0.75f);       // particle rotation
+    writer.writeI32(4);           // tile x
+    writer.writeI32(5);           // tile y
+    writer.writeU32(static_cast<uint32_t>(extra.size()));
+    writer.writeBytes(extra.buffer());
+
+    Result<GameUpdatePacket> parsed = GameUpdatePacket::parse(writer.buffer());
+    LUM_CHECK(!parsed.hasError());
+    const GameUpdatePacket& value = parsed.value();
+    LUM_CHECK_EQ(value.packetType(), packetType::kCallFunction);
+    LUM_CHECK_EQ(std::string(packetType::name(value.packetType())), std::string("CALL_FUNCTION"));
+    LUM_CHECK_EQ(value.objectType(), uint8_t{0x2A});
+    LUM_CHECK_EQ(value.jumpCount(), uint8_t{0x10});
+    LUM_CHECK_EQ(value.animationType(), uint8_t{0x20});
+    LUM_CHECK_EQ(value.innerNetId(), -7);
+    LUM_CHECK_EQ(value.targetNetId(), 11);
+    LUM_CHECK(value.has(updateFlags::kPlace));
+    LUM_CHECK_EQ(value.value(), 99u);
+    LUM_CHECK_NEAR(value.vectorX(), 64.0, 0.01);
+    LUM_CHECK_NEAR(value.vectorY(), 96.0, 0.01);
+    LUM_CHECK_EQ(value.intX(), 4);
+    LUM_CHECK_EQ(value.intY(), 5);
+    // Positions arrive in world pixels; the tile accessors divide them down.
+    LUM_CHECK_EQ(value.tileX(), 2);
+    LUM_CHECK_EQ(value.tileY(), 3);
+    LUM_CHECK_EQ(value.functionName(), std::string("OnConsoleMessage"));
+    LUM_CHECK_EQ(pipeValue(value.functionPayload(), "msg"), std::string("hi"));
+}
+
+LUM_TEST(GameUpdate, rawExtraDataIsNotDecodedAsAVariantList) {
+    // SendMapData puts the world blob in the extra data block. Reading it as a
+    // variant list must fail quietly rather than produce nonsense.
+    ByteWriter writer;
+    writer.writeU8(packetType::kMapData);
+    for (int i = 1; i < 52; ++i) {
+        writer.writeU8(0);
+    }
+    writer.writeU32(8);
+    writer.writeU32(0x19);   // map version, which is not a valid variant tag
+    writer.writeU32(0);
+    writer.writeU16(0);
+
+    Result<GameUpdatePacket> parsed = GameUpdatePacket::parse(writer.buffer());
+    LUM_CHECK(!parsed.hasError());
+    LUM_CHECK_EQ(parsed.value().extraData().size(), size_t{8});
+    LUM_CHECK(parsed.value().objectData().empty());
+}
+
+LUM_TEST(GameUpdate, rejectsTruncatedPayloads) {
+    // Less than a header.
+    Result<GameUpdatePacket> tiny = GameUpdatePacket::parse(std::span<const uint8_t>{});
+    LUM_CHECK(tiny.hasError());
+    LUM_CHECK_EQ(tiny.error().code(), sylphie::core::ErrorCode::PACKET_TRUNCATED);
+
+    // A header that promises more extra data than the frame carries.
+    ByteWriter writer;
+    for (int i = 0; i < 52; ++i) {
+        writer.writeU8(0);
+    }
+    writer.writeU32(64);   // extra data size
+    Result<GameUpdatePacket> lying = GameUpdatePacket::parse(writer.buffer());
+    LUM_CHECK(lying.hasError());
+    LUM_CHECK_EQ(lying.error().code(), sylphie::core::ErrorCode::PACKET_TRUNCATED);
+}
+
+LUM_TEST(GameUpdate, buildersRoundTripThroughPacket) {
+    const GameUpdatePacket update = GameUpdatePacket::playerUpdate(7, 3200.0f, 6400.0f, 2);
+    const GamePacket packet = update.toPacket();
+    const std::vector<uint8_t> frame = packet.serialize();
+
+    Result<GamePacket> parsedPacket = GamePacket::parse(frame);
+    LUM_CHECK(!parsedPacket.hasError());
+
+    Result<GameUpdatePacket> parsed = GameUpdatePacket::fromPacket(parsedPacket.value());
+    LUM_CHECK(!parsed.hasError());
+    LUM_CHECK_EQ(parsed.value().packetType(), packetType::kState);
+    LUM_CHECK_EQ(parsed.value().actorNetId(), 7);
+    LUM_CHECK_NEAR(parsed.value().vectorX(), 3200.0, 0.01);
+    LUM_CHECK_NEAR(parsed.value().vectorY(), 6400.0, 0.01);
+    LUM_CHECK_EQ(parsed.value().value(), 2u);
+    LUM_CHECK_EQ(parsed.value().tileX(), 100);
+    LUM_CHECK_EQ(parsed.value().tileY(), 200);
+}
+
+LUM_TEST(GameUpdate, tileChangeRequestCarriesNoActionFlags) {
+    // The flags on this half are deliberately clear; the action flags travel on
+    // the State packet that follows. A builder that sets them here is wrong.
+    const GameUpdatePacket request =
+        GameUpdatePacket::tileChangeRequest(320.0f, 640.0f, 10, 20, 258);
+    LUM_CHECK_EQ(request.packetType(), packetType::kTileChangeRequest);
+    LUM_CHECK_EQ(request.flags(), updateFlags::kNone);
+    LUM_CHECK_EQ(request.value(), 258u);
+    LUM_CHECK_EQ(request.intX(), 10);
+    LUM_CHECK_EQ(request.intY(), 20);
+    LUM_CHECK_NEAR(request.vectorX(), 320.0, 0.01);
+    LUM_CHECK_NEAR(request.vectorY(), 640.0, 0.01);
+}
+
+LUM_TEST(GameUpdate, tileActionStateCarriesTheActionFlags) {
+    const GameUpdatePacket place = GameUpdatePacket::tileActionState(320.0f, 640.0f, 10, 20, false, false);
+    LUM_CHECK_EQ(place.packetType(), packetType::kState);
+    LUM_CHECK(place.has(updateFlags::kPlace));
+    LUM_CHECK(place.has(updateFlags::kStanding));
+    LUM_CHECK(!place.has(updateFlags::kPunch));
+    LUM_CHECK(!place.has(updateFlags::kFacingLeft));
+
+    const GameUpdatePacket punch = GameUpdatePacket::tileActionState(640.0f, 640.0f, 5, 20, true, true);
+    LUM_CHECK(punch.has(updateFlags::kPunch));
+    LUM_CHECK(punch.has(updateFlags::kStanding));
+    LUM_CHECK(punch.has(updateFlags::kFacingLeft));
+    LUM_CHECK(!punch.has(updateFlags::kPlace));
+}
+
+LUM_TEST(GameUpdate, tileActionIsTwoPacketsInOrder) {
+    const std::vector<GameUpdatePacket> packets =
+        GameUpdatePacket::tileAction(320.0f, 640.0f, 10, 20, 18, true);
+    LUM_CHECK_EQ(packets.size(), size_t(2));
+    LUM_CHECK_EQ(packets[0].packetType(), packetType::kTileChangeRequest);
+    LUM_CHECK_EQ(packets[1].packetType(), packetType::kState);
+    LUM_CHECK_EQ(packets[0].value(), 18u);
+    LUM_CHECK(packets[1].has(updateFlags::kPunch));
+
+    // Targeting a tile left of the player must set FACING_LEFT, computed from
+    // the player's own tile (10) against the target (5).
+    const std::vector<GameUpdatePacket> left =
+        GameUpdatePacket::tileAction(320.0f, 640.0f, 5, 20, 18, true);
+    LUM_CHECK(left[1].has(updateFlags::kFacingLeft));
+    const std::vector<GameUpdatePacket> right =
+        GameUpdatePacket::tileAction(320.0f, 640.0f, 15, 20, 18, true);
+    LUM_CHECK(!right[1].has(updateFlags::kFacingLeft));
+}
+
+LUM_TEST(GameUpdate, itemActivateIsAPacketNotATextAction) {
+    const GameUpdatePacket wear = GameUpdatePacket::itemActivate(258);
+    LUM_CHECK_EQ(wear.packetType(), packetType::kItemActivateRequest);
+    LUM_CHECK_EQ(wear.value(), 258u);
+}
+
+LUM_TEST(GameUpdate, sayIsACallFunction) {
+    const GameUpdatePacket chat = GameUpdatePacket::say("hello", 3);
+    LUM_CHECK_EQ(chat.packetType(), packetType::kCallFunction);
+    LUM_CHECK_EQ(chat.functionName(), std::string("OnConsoleMessage"));
+    LUM_CHECK_EQ(pipeValue(chat.functionPayload(), "msg"), std::string("hello"));
+}
+
+LUM_TEST(PipeMap, parsesKeysAndValues) {
+    const PipeMap map =
+        parsePipeMap("spawn|avatar\nnetID|42\nname|Arv \ncountry|id\n");
+    LUM_CHECK_EQ(map.size(), size_t{4});
+    LUM_CHECK_EQ(pipeValue(map, "netID"), std::string("42"));
+    LUM_CHECK_EQ(pipeValue(map, "name"), std::string("Arv "));
+    LUM_CHECK_EQ(pipeInt(map, "netID", -1), 42);
+    LUM_CHECK_EQ(pipeUInt(map, "netID", 0), 42u);
+    LUM_CHECK_EQ(pipeInt(map, "missing", -1), -1);
+    // A value that is not a number falls back rather than throwing.
+    LUM_CHECK_EQ(pipeInt(map, "name", -1), -1);
+    // A pipe map with no bars at all is empty, not a crash.
+    LUM_CHECK(parsePipeMap("nothing here").empty());
+    LUM_CHECK(parsePipeMap("").empty());
+}
+
+LUM_TEST(Serialization, zlibRoundTrip) {
+    const std::vector<uint8_t> original(4096, 0x5A);
+    ByteWriter writer;
+    writer.writeZlibCompressed(original);
+
+    ByteReader reader(writer.buffer());
+    const std::vector<uint8_t> restored = reader.readZlibDecompressed();
+    LUM_CHECK_EQ(restored.size(), original.size());
+    LUM_CHECK(restored == original);
+}
+
+LUM_TEST(Serialization, zlibFallsBackForEmptyInput) {
+    ByteWriter writer;
+    writer.writeZlibCompressed({});
+    ByteReader reader(writer.buffer());
+    LUM_CHECK(reader.readZlibDecompressed().empty());
+}
+
+LUM_TEST(Serialization, zlibRoundTripHandlesLargePayload) {
+    // Forces readZlibDecompressed() to grow past its first guess.
+    std::vector<uint8_t> original(3u * 1024u * 1024u);
+    for (size_t i = 0; i < original.size(); ++i) {
+        original[i] = static_cast<uint8_t>(i * 31u);
+    }
+
+    ByteWriter writer;
+    writer.writeZlibCompressed(original);
+    ByteReader reader(writer.buffer());
+    const std::vector<uint8_t> restored = reader.readZlibDecompressed();
+    LUM_CHECK_EQ(restored.size(), original.size());
+    LUM_CHECK(restored == original);
+}
+
+LUM_TEST(Serialization, readerReportsOverflow) {
+    const std::vector<uint8_t> truncated{0x01, 0x02};
+    ByteReader reader(truncated);
+    static_cast<void>(reader.readU32());
+    LUM_CHECK(reader.overflowed());
+}
+
+LUM_TEST(GameUpdate, recognisesPlayerChatInsideAConsoleMessage) {
+    std::string name;
+    std::string message;
+
+    // The shape a chat line arrives in: the game sends `action|input` and the
+    // server adds the speaker, so the second `|text|` field is the name.
+    LUM_CHECK(parseChatInput("action|input\n|text|Dana|hello there", name, message));
+    LUM_CHECK_EQ(name, std::string("Dana"));
+    LUM_CHECK_EQ(message, std::string("hello there"));
+
+    // The pipe map split leaves a newline on the value; it is not the message.
+    LUM_CHECK(parseChatInput("action|input\r\n|text|Dana|hi\r\n", name, message));
+    LUM_CHECK_EQ(name, std::string("Dana"));
+    LUM_CHECK_EQ(message, std::string("hi"));
+
+    // A pipe inside the message does not truncate it: only the speaker is read
+    // up to the next separator.
+    LUM_CHECK(parseChatInput("action|input\n|text|Sam|a|b", name, message));
+    LUM_CHECK_EQ(name, std::string("Sam"));
+    LUM_CHECK_EQ(message, std::string("a|b"));
+
+    // No `|text|` section means there is no speaker to read, and the whole
+    // line is the message (GTBot-JS lands in the same place).
+    LUM_CHECK(parseChatInput("action|input", name, message));
+    LUM_CHECK(name.empty());
+    LUM_CHECK_EQ(message, std::string("action|input"));
+    LUM_CHECK(parseChatInput("action|input\n|text|only-a-name", name, message));
+    LUM_CHECK(name.empty());
+
+    // A plain console line is not chat, and neither is a refusal.
+    LUM_CHECK(!parseChatInput("Welcome to Growtopia", name, message));
+    LUM_CHECK(name.empty());
+    LUM_CHECK(message.empty());
+    LUM_CHECK(!parseChatInput("action|dialog", name, message));
+    LUM_CHECK(message.empty());
+}
+
+LUM_TEST_MAIN()

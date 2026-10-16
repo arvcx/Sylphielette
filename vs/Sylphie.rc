@@ -1,0 +1,15 @@
+// Windows resources for Sylphie.
+//
+// Icons: the GLFW_ICON name is the one GLFW's Win32 backend loads for its window
+// class (see third_party/glfw/src/win32_window.c), so the window picks it up with
+// no runtime glfwSetWindowIcon call. It is the only icon, so Windows still uses
+// it as the executable's main icon.
+GLFW_ICON ICON "Sylphie.ico"
+
+// Fonts: embedded as raw data so the shipped artifact is a single .exe with no
+// assets/fonts folder next to it. UIFonts.cpp reads these by name, so the casing
+// here and there must match.
+FONT_INTER_REGULAR  RCDATA "fonts/Inter-Regular.ttf"
+FONT_INTER_SEMIBOLD RCDATA "fonts/Inter-SemiBold.ttf"
+FONT_CASCADIA_CODE  RCDATA "fonts/CascadiaCode-Medium.ttf"
+FONT_FA_SOLID       RCDATA "fonts/fa-solid-900.ttf"

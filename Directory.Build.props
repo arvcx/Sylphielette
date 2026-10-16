@@ -1,0 +1,75 @@
+﻿<Project>
+  <PropertyGroup Label="Globals">
+    <!-- Auto-imported by MSBuild before each .vcxproj body runs, so resolve the
+         repo root here (the folder that owns this props file). -->
+    <SylphieRoot Condition="'$(SylphieRoot)'==''">$([MSBuild]::GetDirectoryNameOfFileAbove($(MSBuildThisFileDirectory), Directory.Build.props))\</SylphieRoot>
+    <VcpkgEnabled>true</VcpkgEnabled>
+    <VcpkgEnableManifest>true</VcpkgEnableManifest>
+    <VcpkgManifestRoot>$(SylphieRoot)</VcpkgManifestRoot>
+    <VcpkgTriplet Condition="'$(VcpkgTriplet)'==''">x64-windows-static</VcpkgTriplet>
+    <!-- Manifest mode installs into $(SylphieRoot)vcpkg_installed -->
+    <VcpkgInstalledDir Condition="'$(VcpkgInstalledDir)'==''">$(SylphieRoot)vcpkg_installed</VcpkgInstalledDir>
+    <VcpkgUseStatic>true</VcpkgUseStatic>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <!-- Pin the toolset so MSBuild never falls back to the v100 (VS2010) toolset.
+         Override by building with /p:SylphieToolset=v142 (or another version). -->
+    <SylphieToolset Condition="'$(SylphieToolset)'==''">v145</SylphieToolset>
+    <PlatformToolset>$(SylphieToolset)</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <LanguageStandard>stdcpp20</LanguageStandard>
+    <LanguageStandard_C>stdc17</LanguageStandard_C>
+    <ConformanceMode>true</ConformanceMode>
+  </PropertyGroup>
+
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(SylphieRoot)src;$(SylphieRoot)third_party\enet\include;$(SylphieRoot)third_party\enet;$(SylphieRoot)third_party\glfw\include;$(SylphieRoot)third_party\imgui;$(SylphieRoot)third_party\imgui\backends;$(VcpkgInstalledDir)\$(VcpkgTriplet)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>WIN32;_WINDOWS;WINVER=0x0601;_WIN32_WINNT=0x0601;_WIN32_IE=0x0601;NTDDI_VERSION=NTDDI_WIN7;NOMINMAX;WIN32_LEAN_AND_MEAN;_CRT_SECURE_NO_WARNINGS;_WINSOCK_DEPRECATED_NO_WARNINGS;_CRT_NONSTDC_NO_WARNINGS;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <!-- /MT: bundle the MSVC runtime so the exe runs on Windows 7 / Server 2012
+           without needing the VC++ Redistributable installed. -->
+      <RuntimeLibrary Condition="'$(Configuration)'=='Debug'">MultiThreadedDebug</RuntimeLibrary>
+      <RuntimeLibrary Condition="'$(Configuration)'!='Debug'">MultiThreaded</RuntimeLibrary>
+      <!-- NDEBUG is what makes the Release build a Release build: it compiles
+           out assert(), the SYLPHIE_DEV_BYPASS_GATE license-gate skip and the
+           security-integrity dev relax in UIManager.cpp / Application.cpp, and
+           the SYLPHIE_LICENSE_PUBLIC_KEY override in License.cpp. Its absence
+           was a shipped bypass; do not remove it. -->
+      <PreprocessorDefinitions Condition="'$(Configuration)'!='Debug'">NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <AdditionalLibraryDirectories>$(VcpkgInstalledDir)\$(VcpkgTriplet)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+    </Link>
+  </ItemDefinitionGroup>
+
+  <PropertyGroup Condition="'$(Configuration)'=='Debug'">
+    <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+    <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)'!='Debug'">
+    <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+    <DebugInformationFormat>None</DebugInformationFormat>
+  </PropertyGroup>
+
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <AdditionalOptions>/utf-8 /Zc:__cplusplus /permissive- /std:c++20 %(AdditionalOptions)</AdditionalOptions>
+      <SDLCheck>false</SDLCheck>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <TreatWarningAsError Condition="'$(SylphieWarningsAsErrors)'=='true'">true</TreatWarningAsError>
+    </ClCompile>
+    <Link>
+      <!-- No PDB and no embedded debug directory in a Release build: the symbol
+           path in the debug directory leaks the author's source tree, and a
+           shipped PDB hands over every function name and line number for the
+           license and integrity code (SECURITY_AUDIT.md R12). Debug keeps full
+           symbols; Release keeps none. -->
+      <GenerateDebugInformation Condition="'$(Configuration)' == 'Debug'">true</GenerateDebugInformation>
+      <GenerateDebugInformation Condition="'$(Configuration)' != 'Debug'">false</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
+</Project>
+
