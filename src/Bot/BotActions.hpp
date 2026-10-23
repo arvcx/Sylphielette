@@ -7,16 +7,12 @@
 // is observed through the future returned by submit() or through the action's
 // state, so no engine thread ever blocks on the network.
 
-#include <atomic>
-#include <chrono>
-#include <functional>
-#include <mutex>
-#include <memory>
 #include <string>
-#include <vector>
+
+#include <cstdint>
+#include <string>
 
 #include "Core/Error.hpp"
-#include "Core/Json.hpp"
 
 namespace sylphie::bot {
 
@@ -56,15 +52,9 @@ enum class ActionState : uint8_t {
 
 const char* toString(ActionState state) noexcept;
 
-/// True when a status is the action pacer refusing an action, not a real
-/// failure (PRD2 F-34). A caller that checks this should return Waiting and let
-/// the next tick retry the same action: the pacer has already sent nothing, and
-/// the position has not moved, so a retry is safe and a failure is a lie.
-[[nodiscard]] inline bool pacedOut(const core::Status& status) noexcept {
-    return !status.isOk() && status.error().code() == ErrorCode::BOT_ACTION_RATE_LIMITED;
-}
-
-/// Description of a requested action, used for validation and logging.
+/// Description of a requested action. `Bot::executeAction` is the one consumer:
+/// it validates the request, runs it through the pacer and fills the result, and
+/// the synchronous Lua API is the caller. There is no queue.
 struct ActionRequest {
     ActionType type = ActionType::Move;
     int32_t x = 0;
@@ -74,7 +64,7 @@ struct ActionRequest {
     uint32_t timeoutMs = 5000;
 };
 
-/// Result handed back when an action finishes.
+/// Result filled in by `Bot::executeAction`.
 struct ActionResult {
     ActionType type = ActionType::Move;
     ActionState state = ActionState::Completed;
@@ -89,85 +79,14 @@ struct ActionResult {
     [[nodiscard]] std::string describe() const;
 };
 
-using ActionCallback = std::function<void(const ActionResult&)>;
-
-/// A handle used to observe or cancel a submitted action.
-class ActionHandle {
-public:
-    ActionHandle() = default;
-
-    [[nodiscard]] bool valid() const { return state_ != nullptr; }
-    [[nodiscard]] ActionState state() const {
-        return state_ == nullptr ? ActionState::Queued : state_->load();
-    }
-    [[nodiscard]] bool done() const { return isTerminal(state()); }
-
-    void cancel() {
-        if (state_ != nullptr) {
-            state_->store(ActionState::Cancelled);
-        }
-    }
-
-    void attach(std::shared_ptr<std::atomic<ActionState>> state) { state_ = std::move(state); }
-
-private:
-    static bool isTerminal(ActionState value) {
-        return value == ActionState::Completed || value == ActionState::Failed ||
-               value == ActionState::Cancelled || value == ActionState::TimedOut;
-    }
-
-    std::shared_ptr<std::atomic<ActionState>> state_;
-};
-
-/// Validates, queues and executes actions for one bot.
-class ActionQueue {
-public:
-    explicit ActionQueue(Bot* owner) : owner_(owner) {}
-    ~ActionQueue();
-
-    ActionQueue(const ActionQueue&) = delete;
-    ActionQueue& operator=(const ActionQueue&) = delete;
-
-    /// Validates the request without running it (used by the UI and Lua).
-    core::Status validate(const ActionRequest& request) const;
-
-    /// Queues the action. The callback runs on the network thread.
-    core::Status submit(const ActionRequest& request, ActionCallback callback = nullptr);
-
-    /// Cancels every queued or running action.
-    void cancelAll();
-
-    [[nodiscard]] size_t pending() const;
-    [[nodiscard]] uint64_t completed() const { return completed_.load(); }
-    [[nodiscard]] uint64_t failed() const { return failed_.load(); }
-    [[nodiscard]] ActionState lastState() const { return lastState_.load(); }
-
-    /// Called by the bot's tick: validates timeouts and returns the result of
-    /// finished actions to their callbacks.
-    void tick(uint64_t nowMs);
-
-    /// Serialises the queue for the UI.
-    [[nodiscard]] core::JsonValue toJson() const;
-
-    void setPaused(bool paused) { paused_.store(paused); }
-    [[nodiscard]] bool paused() const { return paused_.load(); }
-
-private:
-    struct Entry {
-        ActionRequest request;
-        ActionCallback callback;
-        std::shared_ptr<std::atomic<ActionState>> state;
-        uint64_t queuedAtMs = 0;
-        uint64_t startedAtMs = 0;
-    };
-
-    Bot* owner_ = nullptr;
-    mutable std::mutex mutex_;
-    std::vector<Entry> queue_;
-    std::atomic<bool> paused_{false};
-    std::atomic<uint64_t> completed_{0};
-    std::atomic<uint64_t> failed_{0};
-    std::atomic<ActionState> lastState_{ActionState::Queued};
-};
+/// True when a status is retryable without progress being lost — the action
+/// pacer refusing an action (PRD2 F-34), or a path the server invalidated by
+/// moving the bot (`OnSetPos`). A caller that checks this should return Waiting
+/// and let the next tick retry with fresh state: nothing was sent that moved
+/// the bot, so a retry is safe and a failure is a lie.
+[[nodiscard]] inline bool pacedOut(const core::Status& status) noexcept {
+    return !status.isOk() && (status.error().code() == ErrorCode::BOT_ACTION_RATE_LIMITED ||
+                              status.error().code() == ErrorCode::BOT_PATH_INVALIDATED);
+}
 
 } // namespace sylphie::bot

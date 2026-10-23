@@ -28,6 +28,4 @@ void notify(const std::string& text, StatusKind kind = StatusKind::Neutral);
 void drawNotifications();
 
 /// Drops every queued message. Used when the window is shutting down.
-void clearNotifications();
-
 } // namespace sylphie::ui

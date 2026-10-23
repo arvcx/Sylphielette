@@ -6,15 +6,8 @@
 
 #include "UI/UIIcons.hpp"
 
-#if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#elif defined(__APPLE__)
-#include <climits>
-#include <mach-o/dyld.h>
-#else
-#include <unistd.h>
-#endif
 
 namespace sylphie::ui {
 
@@ -39,25 +32,9 @@ std::string directoryOf(const std::string& path) {
 }
 
 std::string executablePath() {
-#if defined(_WIN32)
     char buffer[MAX_PATH] = {};
     const DWORD length = GetModuleFileNameA(nullptr, buffer, MAX_PATH);
     return std::string(buffer, length);
-#elif defined(__APPLE__)
-    char buffer[PATH_MAX] = {};
-    uint32_t size = sizeof(buffer);
-    if (_NSGetExecutablePath(buffer, &size) != 0) {
-        return {};
-    }
-    return buffer;
-#else
-    char buffer[4096] = {};
-    const ssize_t length = ::readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
-    if (length <= 0) {
-        return {};
-    }
-    return std::string(buffer, static_cast<size_t>(length));
-#endif
 }
 
 bool fileExists(const std::string& path) {
@@ -99,7 +76,6 @@ ImFont* addFaceWithIcons(const std::string& basePath, const std::string& iconPat
     return font;
 }
 
-#if defined(_WIN32)
 /// Borrows the bytes of an embedded RCDATA resource. The pointer lives in the
 /// module's mapped image, so it is valid for the whole process and must never be
 /// freed by the font atlas.
@@ -122,7 +98,6 @@ bool embeddedResource(const wchar_t* name, const void** data, int* size) {
     *size = static_cast<int>(bytes);
     return true;
 }
-#endif
 
 /// The in-memory twin of addFaceWithIcons. FontDataOwnedByAtlas is cleared so the
 /// atlas only borrows the embedded bytes instead of trying to free them at the
@@ -155,7 +130,6 @@ ImFont* addFaceWithIconsMemory(const void* baseData, int baseSize, const void* i
 /// is what makes a lonely Sylphie.exe show the real UI; the disk search above it
 /// stays so a folder can still override the look during development.
 bool loadEmbedded(float scale) {
-#if defined(_WIN32)
     const void* regularData = nullptr;
     int regularBytes = 0;
     if (!embeddedResource(L"FONT_INTER_REGULAR", &regularData, &regularBytes)) {
@@ -195,17 +169,19 @@ bool loadEmbedded(float scale) {
     g_mono = mono != nullptr ? mono : ui;
     g_resolved = "<embedded>";
     return true;
-#else
-    (void)scale;
-    return false;
-#endif
 }
 
 void loadFrom(const std::string& directory, float scale) {
     const std::string uiPath = directory + "/Inter-Regular.ttf";
     const std::string boldPath = directory + "/Inter-SemiBold.ttf";
     const std::string monoPath = directory + "/CascadiaCode-Medium.ttf";
-    const std::string iconPath = directory + "/fa-solid-900.ttf";
+    // Font Awesome 7 Free Solid. The file name is the one shipped in
+    // assets/fonts; the older fa-solid-900.ttf is Font Awesome 6 and its
+    // codepoints differ, so it is only used when the 7 file is absent.
+    std::string iconPath = directory + "/Font Awesome 7 Free-Solid-900.otf";
+    if (!fileExists(iconPath)) {
+        iconPath = directory + "/fa-solid-900.ttf";
+    }
 
     if (!fileExists(uiPath)) {
         return;
@@ -248,33 +224,22 @@ void addFontSearchRoot(std::string root) {
     }
 }
 
-const std::vector<std::string>& fontSearchRoots() { return g_roots; }
 
 const std::string& resolvedFontDirectory() { return g_resolved; }
 
-bool iconsAvailable() { return g_icons; }
 
 ImFont* uiFont() { return g_ui; }
 ImFont* boldFont() { return g_bold; }
 ImFont* titleFont() { return g_title; }
 ImFont* monoFont() { return g_mono; }
-ImFont* monoSmallFont() { return g_mono; }
 
 void pushMono() {
     if (g_mono != nullptr) {
         ImGui::PushFont(g_mono);
     }
 }
-void pushMonoSmall() { pushMono(); }
 void popFont() { ImGui::PopFont(); }
 
-void iconTextCentered(const char* glyph, const char* text) {
-    const char* combined = icon::label(glyph, text);
-    const float width = ImGui::CalcTextSize(combined).x;
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
-                         (ImGui::GetContentRegionAvail().x - width) * 0.5f);
-    ImGui::TextUnformatted(combined);
-}
 
 bool loadFonts(const std::vector<std::string>& searchRoots, float scale) {
     for (const std::string& root : searchRoots) {

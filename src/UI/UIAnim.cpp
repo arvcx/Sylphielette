@@ -77,7 +77,6 @@ float clock() { return g_clock; }
 
 void setEnabled(bool value) { g_enabled = value; }
 
-bool enabled() { return g_enabled; }
 
 float approach(float current, float target, float speed) {
     if (!g_enabled || speed <= 0.0f || g_delta <= 0.0f) {
@@ -115,7 +114,6 @@ float value(const std::string& key, float target, float speed) {
     return it->second.value;
 }
 
-void forget(const std::string& key) { store().erase(key); }
 
 float pulse(const std::string& key, float periodSeconds, float low, float high) {
     if (!g_enabled || periodSeconds <= 0.0f) {

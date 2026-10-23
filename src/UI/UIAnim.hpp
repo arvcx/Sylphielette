@@ -44,9 +44,6 @@ float clock();
 /// frame, so the interface behaves identically with nothing moving. Backs the
 /// appearance.animate setting, which is the reduced-motion escape hatch.
 void setEnabled(bool enabled);
-bool enabled();
-
-/// Exponential approach from `current` to `target`.
 ///
 /// `speed` is in e-folds per second: 14 covers about 95% of a step in 210ms
 /// whatever the frame rate, which is why this is not a fixed per-frame lerp.
@@ -73,9 +70,6 @@ float value(const std::string& key, float target, float speed = 14.0f);
 
 /// Drops a key's stored value, so the next value() call for it snaps again.
 /// For a widget whose identity changed under it, e.g. a recycled list row.
-void forget(const std::string& key);
-
-/// A continuous 0..1 oscillation, for the "something is live" pulse. The phase
 /// comes from the key's hash, so two live dots are never in step and a single
 /// dot never restarts because the frame rate changed.
 float pulse(const std::string& key, float periodSeconds, float low = 0.0f, float high = 1.0f);

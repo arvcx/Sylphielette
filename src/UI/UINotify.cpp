@@ -89,7 +89,6 @@ void notify(const std::string& text, StatusKind kind) {
     toasts.push_back(std::move(toast));
 }
 
-void clearNotifications() { queue().clear(); }
 
 void drawNotifications() {
     std::deque<Toast>& toasts = queue();

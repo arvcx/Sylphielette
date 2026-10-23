@@ -8,6 +8,8 @@
 
 #include <imgui.h>
 
+#include "UI/UIIcons.hpp"
+
 #if defined(_WIN32)
 // windows.h defines min/max macros that collide with std::min/max and with the
 // ImGui headers, and it must come after them; NOMINMAX and WIN32_LEAN_AND_MEAN
@@ -23,6 +25,7 @@
 #include <shobjidl.h>
 #endif
 
+#include "Game/Text/ColorCodes.hpp"
 #include "UI/UIAnim.hpp"
 #include "UI/UITheme.hpp"
 #include "UI/UIFonts.hpp"
@@ -128,91 +131,39 @@ void statusDotSmall(StatusKind kind, const std::string& tooltip) {
                               12);
         ImGui::Dummy(ImVec2(radius * 2.0f, ImGui::GetTextLineHeight()));
     } else {
-        ImGui::TextColored(ImVec4(colorFor(kind)[0], colorFor(kind)[1], colorFor(kind)[2], 1.0f),
-                           "\xe2\x97\x8f");
+        // A Font Awesome 7 mark rather than the Unicode bullet: the bullet is a
+        // text glyph from whichever face the atlas resolved, so it changed shape
+        // with the label font and read as a dot of inconsistent weight. The
+        // mark says what the state is, not just that there is one.
+        const char* mark = icon::Info;
+        switch (kind) {
+        case StatusKind::Success: mark = icon::Ok; break;
+        case StatusKind::Error: mark = icon::Error; break;
+        case StatusKind::Warning: mark = icon::Warning; break;
+        case StatusKind::Running: mark = icon::Spinner; break;
+        case StatusKind::Idle: mark = icon::CircleDot; break;
+        case StatusKind::Neutral: mark = icon::CircleDot; break;
+        }
+        // Small, like a real status LED next to its label. The glyph is drawn at
+        // 0.62em in the status colour so the text beside it stays the loudest
+        // thing on the row.
+        ImFont* font = ImGui::GetFont();
+        const float size = ImGui::GetFontSize() * 0.62f;
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        const float y = pos.y + (ImGui::GetTextLineHeight() - size) * 0.5f;
+        ImGui::GetWindowDrawList()->AddText(
+            font, size, ImVec2(pos.x + 1.0f, y),
+            ImGui::ColorConvertFloat4ToU32(
+                ImVec4(colorFor(kind)[0], colorFor(kind)[1], colorFor(kind)[2], 1.0f)),
+            mark);
+        ImGui::Dummy(ImVec2(ImGui::CalcTextSize(mark).x, ImGui::GetTextLineHeight()));
     }
     if (!tooltip.empty()) {
         setTooltip(tooltip);
     }
 }
 
-bool statusDot(StatusKind kind, const std::string& label, bool interactive) {
-    ImGui::PushID(label.c_str());
-    const bool clicked = interactive && ImGui::SmallButton("##dot");
-    ImGui::SameLine(0.0f, 4.0f);
-    statusDotSmall(kind, label);
-    ImGui::PopID();
-    return clicked;
-}
 
-void statCard(const std::string& label, const std::string& value, const std::string& hint,
-              StatusKind kind) {
-    const Palette p = palette();
-    const ImVec4 background(p.surfaceRaised[0], p.surfaceRaised[1], p.surfaceRaised[2], 1.0f);
-
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, background);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, activeTheme().rounding);
-    // Every card needs its own id: a shared id would make ImGui hand the same
-    // child window to two cards in one frame and corrupt the window stack.
-    ImGui::PushID(label.c_str());
-    ImGui::BeginChild("##card", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders);
-
-    // A left accent rail in the card's status colour. It gives the value a
-    // family at a glance (all the healthy cards share one stripe) and makes a
-    // row of tiles read as a dashboard rather than a grid of plain boxes.
-    {
-        const ImVec2 winMin = ImGui::GetWindowPos();
-        const ImVec2 winSize = ImGui::GetWindowSize();
-        const std::array<float, 4> bar = colorFor(kind);
-        ImGui::GetWindowDrawList()->AddRectFilled(
-            ImVec2(winMin.x + 2.0f, winMin.y + activeTheme().rounding * 0.5f),
-            ImVec2(winMin.x + 2.0f + 3.0f, winMin.y + winSize.y - activeTheme().rounding * 0.5f),
-            ImGui::ColorConvertFloat4ToU32(ImVec4(bar[0], bar[1], bar[2], 0.9f)), 1.5f);
-        ImGui::Dummy(ImVec2(6.0f, 0.0f));
-        ImGui::SameLine(0.0f, 0.0f);
-    }
-
-    coloredText(label, StatusKind::Neutral);
-    // The value is drawn a size up from the label so the number is what the eye
-    // lands on first. The zoom is a per-call PushFont size, so it does not touch
-    // any other text in the frame.
-    ImFont* bold = boldFont();
-    ImFont* valueFont = bold != nullptr ? bold : ImGui::GetFont();
-    const float valueSize = ImGui::GetFontSize() * 1.15f;
-    ImGui::PushStyleColor(ImGuiCol_Text, statusColor(kind));
-    ImGui::PushFont(valueFont, valueSize);
-    ImGui::TextUnformatted(value.c_str());
-    ImGui::PopFont();
-    ImGui::PopStyleColor();
-    if (!hint.empty()) {
-        mutedText(hint);
-    }
-    if (!ImGui::IsItemHovered()) {
-        ImGui::Dummy(ImVec2(0.0f, 0.0f));
-    }
-
-    // A hairline of accent along the foot of the card, growing from the middle
-    // on hover. It is the only part of a card that moves, which is what makes a
-    // row of six of them feel like six things rather than a table of numbers.
-    const ImVec2 cardMin = ImGui::GetWindowPos();
-    const ImVec2 cardSize = ImGui::GetWindowSize();
-    const ImVec2 cardMax(cardMin.x + cardSize.x, cardMin.y + cardSize.y);
-    const float grow = anim::value("card." + label, ImGui::IsWindowHovered() ? 1.0f : 0.0f, 14.0f);
-    if (grow > 0.01f) {
-        const float eased = anim::ease(grow);
-        const float halfWidth = (cardMax.x - cardMin.x) * 0.5f * eased;
-        const float centre = (cardMin.x + cardMax.x) * 0.5f;
-        ImGui::GetWindowDrawList()->AddRectFilled(
-            ImVec2(centre - halfWidth, cardMax.y - 1.5f), ImVec2(centre + halfWidth, cardMax.y),
-            ImGui::ColorConvertFloat4ToU32(ImVec4(p.accent[0], p.accent[1], p.accent[2], eased)),
-            1.0f);
-    }
-
-    ImGui::EndChild();
-    ImGui::PopID();
-    ImGui::PopStyleVar();
-    ImGui::PopStyleColor();
-}
 
 void sectionHeader(const std::string& title, const std::string& hint) {
     const Palette p = palette();
@@ -226,11 +177,6 @@ void sectionHeader(const std::string& title, const std::string& hint) {
     ImGui::Separator();
 }
 
-void keyValue(const std::string& key, const std::string& value, StatusKind kind) {
-    ImGui::TextUnformatted(key.c_str());
-    ImGui::SameLine(140.0f);
-    coloredText(value, kind);
-}
 
 void propertyRow(const std::string& key, const std::string& value) {
     const float width = ImGui::GetContentRegionAvail().x;
@@ -314,9 +260,23 @@ bool searchInput(const std::string& id, std::string& query, const std::string& p
 
 namespace {
 
-/// Buffer size for a text field. 256 covers every field in the app: a Grow ID,
-/// a proxy host, a URL, a script name.
-constexpr size_t kFieldBuffer = 256;
+/// Buffer size for a text field. It has to hold the longest thing anyone pastes
+/// into one: a provider token record (`CODE|TOKEN|MAC|RID|PLATFORM|VID`) is
+/// 500-600 characters, and 256 silently truncated it — the pasted token lost
+/// its last four characters and the bot failed to log in with no clue why.
+/// 4096 is one page of stack per field, which costs nothing and leaves room for
+/// a future record shape without another truncation bug.
+constexpr size_t kFieldBuffer = 4096;
+
+/// Straight linear blend between two colours.
+///
+/// ImGui 1.93 dropped `ImLerp` for `ImVec4` (the only form left is the scalar
+/// one), and a toggle whose track and knob move needs one. Four lines here beat
+/// pulling in `imgui_internal.h` for a maths helper.
+ImVec4 mixColor(const ImVec4& from, const ImVec4& to, float t) {
+    return ImVec4(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t,
+                  from.z + (to.z - from.z) * t, from.w + (to.w - from.w) * t);
+}
 
 } // namespace
 
@@ -369,8 +329,8 @@ bool passwordField(const std::string& id, std::string& value, const std::string&
 bool textArea(const std::string& id, std::string& value, const ImVec2& size,
               ImGuiInputTextFlags flags) {
     ImGui::PushID(id.c_str());
-    // Four times a line: enough for a licence envelope, a URL and a script's
-    // first lines without the field growing to fill the window.
+    // A big stack buffer, not 4x a line: a licence envelope or a pasted token
+    // list can be long, and a truncated paste is silent.
     char buffer[kFieldBuffer * 4];
     seedBuffer(value, buffer);
     const bool edited = ImGui::InputTextMultiline("##area", buffer, sizeof(buffer), size, flags);
@@ -381,26 +341,6 @@ bool textArea(const std::string& id, std::string& value, const ImVec2& size,
     return edited;
 }
 
-bool combo(const std::string& id, std::string& selected, const std::vector<std::string>& options) {
-    ImGui::PushID(id.c_str());
-    bool changed = false;
-    const bool ComboVisible = ImGui::BeginCombo("##combo", selected.c_str());
-    if (ComboVisible) {
-        for (const std::string& option : options) {
-            const bool isSelected = option == selected;
-            if (ImGui::Selectable(option.c_str(), isSelected)) {
-                selected = option;
-                changed = true;
-            }
-            if (isSelected) {
-                ImGui::SetItemDefaultFocus();
-            }
-        }
-        ImGui::EndCombo();
-    }
-    ImGui::PopID();
-    return changed;
-}
 
 std::string ellipsize(std::string_view text, float maxWidth, ImFont* font) {
     std::string out(text);
@@ -475,48 +415,322 @@ void mutedText(const std::string& text) {
     ImGui::TextColored(ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f), "%s", text.c_str());
 }
 
-void codeBlock(const std::string& text) {
+
+
+
+bool growtopiaText(const std::string& text, ImU32 base, float maxWidth) {
+    ImFont* font = ImGui::GetFont();
+    const float fontSize = ImGui::GetFontSize();
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const float lineHeight = ImGui::GetTextLineHeight();
+
+    // Two modes. `maxWidth` > 0 draws one line cut at that width; 0 wraps at the
+    // content width. The console's column grid needs the first — a wrapped
+    // record would push every row below it out of alignment with its timestamp —
+    // while the bot log view wants the second.
+    const bool oneLine = maxWidth > 0.0f;
+    const float right =
+        origin.x + (oneLine ? maxWidth : ImGui::GetContentRegionAvail().x);
+
+    // One line cuts with a trailing "...", so the room for it is reserved up
+    // front: cutting first and adding the dots after would overflow the column
+    // by their width. This is exactly what UIWidgets::ellipsize reserves, so a
+    // long coloured line is as wide as a long plain one.
+    const char* const dots = "...";
+    const float dotsWidth =
+        oneLine ? font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, dots, dots + 3).x : 0.0f;
+
+    float x = origin.x;
+    float y = origin.y;
+    bool cut = false;
+    const auto wrap = [&]() {
+        x = origin.x;
+        y += lineHeight;
+    };
+
+    for (const game::ColorRun& run : game::colorRuns(text)) {
+        if (cut) {
+            break;
+        }
+        const ImU32 colour =
+            run.colored ? IM_COL32((run.rgb >> 16) & 0xFF, (run.rgb >> 8) & 0xFF, run.rgb & 0xFF, 255)
+                        : base;
+        const char* cursor = run.text.data();
+        const char* const runEnd = cursor + run.text.size();
+
+        if (oneLine) {
+            // One slice per run: what fits, then stop. A newline inside a record
+            // ends the row for the same reason a wrap does — one record, one row.
+            const char* const newline =
+                static_cast<const char*>(std::memchr(cursor, '\n', run.text.size()));
+            const char* const segmentEnd = newline != nullptr ? newline : runEnd;
+
+            const char* fits = cursor;
+            if (segmentEnd > cursor) {
+                // CalcTextSizeA's `max_width` is a clipper, not a wrapper: it
+                // stops before the glyph that would reach the limit and reports
+                // where it stopped, which is the cut this mode needs.
+                font->CalcTextSizeA(fontSize, right - x - dotsWidth, 0.0f, cursor, segmentEnd, &fits);
+            }
+            if (fits > cursor) {
+                draw->AddText(font, fontSize, ImVec2(x, y), colour, cursor, fits);
+                x += font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, cursor, fits).x;
+            }
+            if (fits < segmentEnd || newline != nullptr) {
+                cut = true;
+            }
+            continue;
+        }
+
+        while (cursor < runEnd) {
+            // An explicit newline is a hard break; a wrap is a soft one. The
+            // soft break's blank is eaten, which is what ImGui's own wrapper
+            // does with `ImTextCalcWordWrapNextLineStart`.
+            const char* const hardBreak =
+                static_cast<const char*>(std::memchr(cursor, '\n',
+                                                    static_cast<std::size_t>(runEnd - cursor)));
+            const char* const segmentEnd = hardBreak != nullptr ? hardBreak : runEnd;
+
+            while (cursor < segmentEnd) {
+                const char* breakAt =
+                    font->CalcWordWrapPosition(fontSize, cursor, segmentEnd, right - x);
+                if (breakAt <= cursor) {
+                    // Not even one glyph fits: let this segment overflow, which
+                    // is what the font's own wrapper does rather than looping.
+                    breakAt = segmentEnd;
+                }
+                draw->AddText(font, fontSize, ImVec2(x, y), colour, cursor, breakAt);
+                x += font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, cursor, breakAt).x;
+                cursor = breakAt;
+                if (cursor < segmentEnd) {
+                    wrap();
+                    while (cursor < segmentEnd && *cursor == ' ') {
+                        ++cursor;
+                    }
+                }
+            }
+
+            if (hardBreak != nullptr) {
+                wrap();
+                cursor = hardBreak + 1;
+            }
+        }
+    }
+
+    if (cut && x + dotsWidth <= right) {
+        // In `base`, not the last run's colour: the dots are the view saying
+        // "there is more", not part of what the server coloured. Skipped when
+        // the column is too narrow for them, which is what ellipsize() does too.
+        draw->AddText(font, fontSize, ImVec2(x, y), base, dots, dots + 3);
+    }
+
+    // The item's height is what the caller's cursor has to advance by, and its
+    // width is the text's: nothing here goes through ImGui's item system, so a
+    // zero-height dummy would let the next line overlap this one.
+    ImGui::Dummy(ImVec2(0.0f, y - origin.y + lineHeight));
+    return cut;
+}
+
+bool beginCard(const std::string& id, const std::string& title, float width) {
     const Palette p = palette();
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(p.editorBg[0], p.editorBg[1], p.editorBg[2], 1.0f));
-    // Half the control radius: this is an inline block nested inside a panel,
-    // and the full radius on a small inner box reads as a button. Derived from
-    // the one theme value, not a second constant.
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, activeTheme().rounding * 0.5f);
-    ImGui::BeginChild("##code", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders);
-    sylphie::ui::pushMono();
-    ImGui::TextUnformatted(text.c_str());
-    sylphie::ui::popFont();
-    ImGui::EndChild();
-    ImGui::PopStyleVar();
-    ImGui::PopStyleColor();
-}
-
-void monoText(const std::string& text) {
-    sylphie::ui::pushMono();
-    ImGui::TextUnformatted(text.c_str());
-    sylphie::ui::popFont();
-}
-
-void monoColoredText(const std::string& text, StatusKind kind) {
-    const std::array<float, 4> color = colorFor(kind);
-    sylphie::ui::pushMono();
-    ImGui::TextColored(ImVec4(color[0], color[1], color[2], 1.0f), "%s", text.c_str());
-    sylphie::ui::popFont();
-}
-
-bool beginCard(const std::string& id, const std::string& title, ImVec2 size) {
     ImGui::PushID(id.c_str());
-    if (!title.empty()) {
+    ImGui::PushStyleColor(ImGuiCol_ChildBg,
+                          ImVec4(p.surfaceRaised[0], p.surfaceRaised[1], p.surfaceRaised[2], 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Border,
+                          ImVec4(p.border[0], p.border[1], p.border[2], 1.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, activeTheme().rounding);
+
+    // A content-sized child window, not a group with a rect hand-drawn behind it.
+    //
+    // Three properties come out of that which the group version could not have:
+    //
+    //   * GetContentRegionAvail() inside the card is the card's own width, so a
+    //     right-aligned row (propertyRow) lands on the card's edge instead of the
+    //     window's. That is the whole reason a half-width card is possible.
+    //   * A child window is one item, so SameLine() between two cards is a row of
+    //     cards and the shorter one does not drag the taller one around. A group
+    //     is not an item until something is drawn into it, so SameLine() after
+    //     one would have pulled the next card's *title* onto the previous line.
+    //   * AutoResizeY makes the box follow its contents, which is exactly what
+    //     the old group was written for: a zero-height child takes the whole
+    //     remaining panel, so the first card in a column used to come out panel
+    //     tall and every card after it got four pixels.
+    //
+    // It also drops the ChannelsSplit() the group version needed to paint its
+    // fill under its own content. Channels cannot nest on one draw list, and an
+    // ImGui table splits the same draw list, so a card drawn from inside a table
+    // cell used to be an assertion in a debug build. Nothing here splits.
+    //
+    // AlwaysAutoResize alongside AutoResizeY is deliberate: without it the child
+    // keeps last frame's height and a row that just appeared is clipped for a
+    // frame, which inside a scrolling parent reads as a flicker.
+    const bool open =
+        ImGui::BeginChild("##card", ImVec2(width, 0.0f),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY |
+                              ImGuiChildFlags_AlwaysAutoResize);
+    if (open && !title.empty()) {
         sectionHeader(title);
     }
-    // endCard() has to be called whatever this returns, so the child window is
-    // always opened here and the caller only uses the result to skip content.
-    return ImGui::BeginChild("##card", size, ImGuiChildFlags_Borders);
+    return open;
 }
 
 void endCard() {
+    // Unconditional: BeginChild pushes a window whatever it returned, and every
+    // caller calls this even when beginCard() reported the card as clipped.
     ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(2);
     ImGui::PopID();
+}
+
+bool toggleSwitch(const std::string& id, const std::string& label, bool& value) {
+    const Palette p = palette();
+    const float rowHeight = ImGui::GetFrameHeight();
+    const float trackWidth = 34.0f;
+    const float trackHeight = 18.0f;
+    const float trackRadius = trackHeight * 0.5f;
+    const float origin = ImGui::GetCursorScreenPos().x;
+    const float rowWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+
+    ImGui::PushID(id.c_str());
+    // One invisible button over the whole row is what makes the label part of the
+    // control: a user who clicks the words expects the switch to move.
+    const bool pressed = ImGui::InvisibleButton("##row", ImVec2(rowWidth, rowHeight));
+    const bool hovered = ImGui::IsItemHovered();
+    bool changed = false;
+    if (pressed) {
+        value = !value;
+        changed = true;
+    }
+
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const ImVec2 cursor = ImGui::GetItemRectMin();
+    const float textY = cursor.y + (rowHeight - ImGui::GetFontSize()) * 0.5f;
+    // BeginDisabled() multiplies GetStyle().Alpha, and InvisibleButton above
+    // still reports press through the disabled path -- the switch is not
+    // interactive, it is just drawn, so the alpha has to come onto the hand
+    // painted pixels or a disabled row reads as "on" with nothing moved.
+    const float alpha = ImGui::GetStyle().Alpha;
+    draw->AddText(ImVec2(origin, textY),
+                  ImGui::ColorConvertFloat4ToU32(ImVec4(p.text[0], p.text[1], p.text[2], alpha)),
+                  label.c_str());
+
+    // The knob travels and the track brightens on the same tween, so the flip
+    // reads as one movement. anim::value snaps on the first frame it is asked
+    // for a key, so a switch appearing for the first time does not slide in.
+    const float eased = anim::value("toggle." + id, value ? 1.0f : 0.0f, 18.0f);
+    const ImVec2 trackMin(origin + rowWidth - trackWidth,
+                          cursor.y + (rowHeight - trackHeight) * 0.5f);
+    const ImVec2 trackMax(trackMin.x + trackWidth, trackMin.y + trackHeight);
+
+    const ImVec4 trackOff(p.surfaceOverlay[0], p.surfaceOverlay[1], p.surfaceOverlay[2], 1.0f);
+    const ImVec4 trackOn(p.accent[0], p.accent[1], p.accent[2], 1.0f);
+    ImVec4 track = mixColor(trackOff, trackOn, eased);
+    if (hovered) {
+        track = mixColor(track, ImVec4(p.text[0], p.text[1], p.text[2], 1.0f), 0.10f);
+    }
+    track.w *= alpha;
+    draw->AddRectFilled(trackMin, trackMax, ImGui::ColorConvertFloat4ToU32(track), trackRadius);
+
+    const ImVec4 knobOff(p.textDim[0], p.textDim[1], p.textDim[2], 1.0f);
+    const ImVec4 knobOn(p.background[0], p.background[1], p.background[2], 1.0f);
+    const float knobX = trackMin.x + trackRadius + (trackWidth - trackHeight) * eased;
+    ImVec4 knob = mixColor(knobOff, knobOn, eased);
+    knob.w *= alpha;
+    draw->AddCircleFilled(ImVec2(knobX, (trackMin.y + trackMax.y) * 0.5f),
+                          trackRadius - 3.0f, ImGui::ColorConvertFloat4ToU32(knob), 16);
+
+    ImGui::PopID();
+    return changed;
+}
+
+bool reachGrid(const std::string& id, const std::vector<GridCell>& cells, int columns,
+               int& selected, float cellSize) {
+    if (columns <= 0 || cells.empty()) {
+        return false;
+    }
+    const Palette p = palette();
+    // A fraction of the one rounding value, the same way a badge derives its own:
+    // a cell is small, and the full control radius on a square that size reads as
+    // a lozenge.
+    const float rounding = std::max(2.0f, activeTheme().rounding * 0.35f);
+    // A quarter of the row spacing. The cells have to touch for the lit cells to
+    // read as one shape, which is the whole information the grid carries.
+    const float gap = std::max(1.0f, ImGui::GetStyle().ItemSpacing.x * 0.25f);
+    const ImVec4 litFill(p.accent[0], p.accent[1], p.accent[2], 0.35f);
+    const ImVec4 litBorder(p.accent[0], p.accent[1], p.accent[2], 0.55f);
+    const ImVec4 emptyFill(p.surfaceOverlay[0], p.surfaceOverlay[1], p.surfaceOverlay[2], 1.0f);
+    const ImVec4 emptyBorder(p.border[0], p.border[1], p.border[2], 1.0f);
+    const ImVec4 hoverFill(p.surfaceHover[0], p.surfaceHover[1], p.surfaceHover[2], 1.0f);
+    // A glyph on a filled cell has to be darker than the fill, and a glyph on an
+    // empty one lighter than the frame. The accent is light in this theme, so
+    // "on the fill" means the window's own background colour.
+    const ImVec4 onFill(p.background[0], p.background[1], p.background[2], 1.0f);
+    const ImVec4 onEmpty(p.text[0], p.text[1], p.text[2], 1.0f);
+    // BeginDisabled() dims by multiplying GetStyle().Alpha; the cells are drawn
+    // by hand, so the alpha has to be applied here or a disabled ring looks
+    // exactly like an enabled one.
+    const float alpha = ImGui::GetStyle().Alpha;
+
+    bool clicked = false;
+    ImGui::PushID(id.c_str());
+    // One item for whatever follows, so a caption under the grid starts under the
+    // whole grid instead of beside its last cell.
+    ImGui::BeginGroup();
+    for (size_t i = 0; i < cells.size(); ++i) {
+        const GridCell& cell = cells[i];
+        if (i % static_cast<size_t>(columns) != 0) {
+            ImGui::SameLine(0.0f, gap);
+        }
+        ImGui::PushID(static_cast<int>(i));
+        // Invisible, then drawn by hand: a real Button would paint its own frame
+        // over the fill that carries the meaning.
+        ImGui::InvisibleButton("##cell", ImVec2(cellSize, cellSize));
+        // The rect and the hover state are read before the tooltip, which opens a
+        // window of its own: everything this cell is drawn from comes off the
+        // button, and reading it after another window has been opened is asking
+        // for the wrong item.
+        const bool hovered = ImGui::IsItemHovered();
+        const ImVec2 min = ImGui::GetItemRectMin();
+        const ImVec2 max = ImGui::GetItemRectMax();
+        if (cell.enabled && hovered && ImGui::IsItemClicked()) {
+            selected = cell.value;
+            clicked = true;
+        }
+        if (cell.enabled && hovered && !cell.tooltip.empty()) {
+            setTooltip(cell.tooltip);
+        }
+
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        if (cell.lit) {
+            ImVec4 fill = litFill;
+            ImVec4 border = litBorder;
+            fill.w *= alpha;
+            border.w *= alpha;
+            draw->AddRectFilled(min, max, ImGui::ColorConvertFloat4ToU32(fill), rounding);
+            draw->AddRect(min, max, ImGui::ColorConvertFloat4ToU32(border), rounding);
+        } else {
+            ImVec4 fill = cell.enabled && hovered ? hoverFill : emptyFill;
+            ImVec4 border = emptyBorder;
+            fill.w *= alpha;
+            border.w *= alpha;
+            draw->AddRectFilled(min, max, ImGui::ColorConvertFloat4ToU32(fill), rounding);
+            draw->AddRect(min, max, ImGui::ColorConvertFloat4ToU32(border), rounding);
+        }
+        if (cell.anchor) {
+            const ImVec2 glyph = ImGui::CalcTextSize(icon::Bots);
+            ImVec4 glyphColor = cell.lit ? onFill : onEmpty;
+            glyphColor.w *= alpha;
+            draw->AddText(
+                ImVec2(min.x + (cellSize - glyph.x) * 0.5f, min.y + (cellSize - glyph.y) * 0.5f),
+                ImGui::ColorConvertFloat4ToU32(glyphColor), icon::Bots);
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndGroup();
+    ImGui::PopID();
+    return clicked;
 }
 
 void setTooltip(const std::string& text) {
@@ -605,73 +819,5 @@ void emptyState(const std::string& title, const std::string& hint, const char* g
     ImGui::PopStyleVar();
 }
 
-std::string pickFolder() {
-#if defined(_WIN32)
-    // The modern common-item dialog (Vista+) is the folder picker; the old
-    // SHBrowseForFolder has a different, tree-style UI and no way to set the
-    // starting directory cleanly. COM is initialised with COINIT_APARTMENTTHREADED
-    // because this runs on the UI thread, which ImGui owns. A failure to
-    // initialise COM means no picker, not a crash: the caller falls back to the
-    // text field.
-    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    const bool ownCom = SUCCEEDED(com);
-    // RPC_E_CHANGED_MODE means another component already initialised COM in a
-    // different apartment; the dialog can still be created, so that is not fatal.
-    const bool comUsable = ownCom || com == RPC_E_CHANGED_MODE;
-    if (!comUsable) {
-        return {};
-    }
-
-    std::string result;
-    IFileOpenDialog* dialog = nullptr;
-    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
-                                   IID_PPV_ARGS(&dialog)))
-        && dialog != nullptr) {
-        DWORD options = 0;
-        if (SUCCEEDED(dialog->GetOptions(&options))) {
-            dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-        }
-
-        // The picker opens at the shell's default location. Seeding it with a
-        // starting directory needs SHCreateItemFromParsingName, which the SDK
-        // headers gate behind a newer NTDDI_VERSION than this project targets;
-        // that is not worth raising project-wide for one convenience.
-
-        if (SUCCEEDED(dialog->Show(nullptr))) {
-            IShellItem* item = nullptr;
-            if (SUCCEEDED(dialog->GetResult(&item)) && item != nullptr) {
-                PWSTR path = nullptr;
-                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path != nullptr) {
-                    // The path is UTF-16 from the shell; narrow it for the
-                    // std::string the config and the rest of the panel use. The
-                    // narrow conversion is lossy for non-ANSI characters, which
-                    // is acceptable here because the picker's own bytes are what
-                    // the Win32 file APIs consume and the loss is limited to the
-                    // display copy.
-                    const int need = WideCharToMultiByte(CP_UTF8, 0, path, -1, nullptr, 0, nullptr,
-                                                         nullptr);
-                    if (need > 1) {
-                        std::string utf8(static_cast<size_t>(need - 1), '\0');
-                        WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8.data(), need, nullptr,
-                                            nullptr);
-                        result = utf8;
-                    }
-                    CoTaskMemFree(path);
-                }
-                item->Release();
-            }
-        }
-        dialog->Release();
-    }
-
-    if (ownCom) {
-        CoUninitialize();
-    }
-    return result;
-#else
-    // No picker on other platforms; the caller falls back to a text field.
-    return {};
-#endif
-}
 
 } // namespace sylphie::ui

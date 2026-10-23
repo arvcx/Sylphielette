@@ -40,26 +40,15 @@ bool loadFonts(const std::vector<std::string>& searchRoots, float scale);
 void addFontSearchRoot(std::string root);
 
 /// Directories loadFonts() will probe, in order. Exposed for diagnostics.
-const std::vector<std::string>& fontSearchRoots();
-
-/// Resolved on the last successful load; empty when the engine default is used.
 const std::string& resolvedFontDirectory();
 
 /// True when at least one icon range made it into the UI font atlas.
-bool iconsAvailable();
-
 ImFont* uiFont();
 ImFont* boldFont();
 ImFont* titleFont();
 ImFont* monoFont();
-ImFont* monoSmallFont();
-
-/// Pushes a monospace font. Every pop must match one push.
 void pushMono();
-void pushMonoSmall();
 void popFont();
 
 /// "icon + label" text in the UI font, centred in the available width.
-void iconTextCentered(const char* glyph, const char* text);
-
 } // namespace sylphie::ui

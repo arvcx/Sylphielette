@@ -25,20 +25,16 @@ enum class StatusKind : uint8_t {
 };
 
 /// Coloured dot plus optional label. Returns true on click.
-bool statusDot(StatusKind kind, const std::string& label, bool interactive = false);
 
 /// Small coloured dot only.
 void statusDotSmall(StatusKind kind, const std::string& tooltip = {});
 
 /// Dashboard stat tile: label, value, optional hint.
-void statCard(const std::string& label, const std::string& value, const std::string& hint = {},
-              StatusKind kind = StatusKind::Neutral);
 
 /// Section title with a thin rule underneath.
 void sectionHeader(const std::string& title, const std::string& hint = {});
 
 /// Key/value row used in detail panels.
-void keyValue(const std::string& key, const std::string& value, StatusKind kind = StatusKind::Neutral);
 
 /// Left aligned label + right aligned value, like a properties table.
 void propertyRow(const std::string& key, const std::string& value);
@@ -71,9 +67,6 @@ bool passwordField(const std::string& id, std::string& value,
 bool textArea(const std::string& id, std::string& value, const ImVec2& size,
               ImGuiInputTextFlags flags = 0);
 
-/// Filter combo over a string list.
-bool combo(const std::string& id, std::string& selected, const std::vector<std::string>& options);
-
 /// Text with a status colour.
 void coloredText(const std::string& text, StatusKind kind);
 
@@ -105,15 +98,68 @@ ImVec4 statusColor(StatusKind kind);
 void mutedText(const std::string& text);
 
 /// Monospace block (packet hex, script output).
-void codeBlock(const std::string& text);
 
 /// Monospace text, used by the console and the log views.
-void monoText(const std::string& text);
-void monoColoredText(const std::string& text, StatusKind kind);
 
-/// A framed container with a title bar. endCard() must always be called.
-bool beginCard(const std::string& id, const std::string& title = {}, ImVec2 size = ImVec2(0.0f, 0.0f));
+/// Draws text the way the game draws it: `` `x `` switches to one of
+/// Growtopia's own colours, `` `` `` is a literal backtick, and the text wraps
+/// at the content width. `base` is the colour of everything no code coloured,
+/// so a warning line stays warning-coloured where the server said nothing about
+/// a colour.
+///
+/// The wrapping is done here, not by ImGui::TextWrapped, because a colour can
+/// change mid-line and ImGui has no rich text: a run drawn with AddText wraps
+/// against its own start, which would indent every continuation line under it.
+///
+/// `maxWidth` > 0 draws **one line**, cut at that width with a trailing `...`
+/// instead of wrapping — a column grid (the console) needs one row per record.
+/// The return value says whether it had to cut, so a caller can put the full
+/// text in a tooltip; it is always false when wrapping.
+bool growtopiaText(const std::string& text, ImU32 base, float maxWidth = 0.0f);
+
+/// A framed container with a title bar. endCard() must always be called, even
+/// when beginCard() returned false — BeginChild always pushes a window.
+///
+/// The box is exactly as tall as its own contents, and `width` of 0 means "as
+/// wide as the room there is". A card is a whole item, so `SameLine()` between
+/// two of them is a row of cards and a half-width `width` is what makes a two
+/// column grid. See the note on beginCard in UIWidgets.cpp.
+bool beginCard(const std::string& id, const std::string& title = {}, float width = 0.0f);
 void endCard();
+
+/// A labelled on/off switch: the label on the left, the switch on the right,
+/// and the whole row clickable. Returns true on the frame the value was flipped.
+///
+/// The state it edits is the caller's; this only draws it and reports the flip.
+bool toggleSwitch(const std::string& id, const std::string& label, bool& value);
+
+/// One square of a reachGrid().
+struct GridCell {
+    /// Filled with the accent: part of the selection's footprint.
+    bool lit = false;
+    /// Clickable. An inert square floats on the plain surface instead, which is
+    /// what makes the unreachable part of a grid read as "nothing here" rather
+    /// than as a control that does nothing when it is pressed.
+    bool enabled = false;
+    /// Draws the bot glyph in the middle of the square: where the bot stands.
+    bool anchor = false;
+    /// What a click on this square selects.
+    int value = 0;
+    /// Hover tooltip.
+    std::string tooltip;
+};
+
+/// A clickable square grid: the place-and-break position picker (a 3x3 square
+/// around the bot, one cell selected).
+///
+/// `cells` is row major and `columns` is the row width, so the caller describes
+/// the geometry. The drawing, the hit test and the theme stay here so any grid
+/// added later cannot drift away visually.
+///
+/// Returns true when a square was clicked, having written its `value` into
+/// `selected`.
+bool reachGrid(const std::string& id, const std::vector<GridCell>& cells, int columns,
+               int& selected, float cellSize = 26.0f);
 
 /// Tooltip helper: call inside the if-block.
 void setTooltip(const std::string& text);
@@ -137,6 +183,5 @@ std::string formatCount(uint64_t value);
 ///
 /// Blocking: it runs its own modal message loop, so call it from a click
 /// handler, never from a hot path.
-std::string pickFolder();
 
 } // namespace sylphie::ui
