@@ -174,6 +174,10 @@ struct Tile {
     std::string signText;
     /// Growth age, for kSeed tiles.
     uint32_t seedAge = 0;
+    /// The user ids a lock grants access to (kLock only). A negative entry on
+    /// the wire is a music tempo on the lock's BPM channel, not a user id, so
+    /// only non-negative entries are kept.
+    std::vector<int32_t> accessUids;
 
     [[nodiscard]] bool has(uint16_t flag) const noexcept { return (flags & flag) != 0; }
     [[nodiscard]] bool hasExtraData() const noexcept { return has(tileFlags::kHasExtraData); }
@@ -190,6 +194,8 @@ struct Tile {
                extraKind == tileExtra::kFriendsEntrance;
     }
     [[nodiscard]] bool isSeed() const noexcept { return extraKind == tileExtra::kSeed; }
+    /// The game's own "this crop is still growing" flag.
+    [[nodiscard]] bool isSeedling() const noexcept { return has(tileFlags::kIsSeedling); }
     [[nodiscard]] const char* extraName() const noexcept { return tileExtra::extraName(extraKind); }
 };
 
@@ -228,11 +234,20 @@ public:
     /// error names the byte offset and tile that failed.
     Status parse(std::span<const uint8_t> data);
 
-    /// Loads from a file on disk.
-    Status loadFile(const std::string& path, std::string_view name = {});
-
     /// Serialises back to the on-disk layout.
     [[nodiscard]] std::vector<uint8_t> serialize() const;
+
+    /// Holds the local bot's own user id, so a permission tile it owns or is
+    /// listed on opens for it. Set from the local `OnSpawn` and again after a
+    /// world load.
+    void setAccessUid(uint32_t uid) noexcept { accessUid_ = uid; }
+    [[nodiscard]] uint32_t accessUid() const noexcept { return accessUid_; }
+
+    /// True when the permission tile at (x, y) opens for `uid`: the tile's
+    /// owning lock is owned by it, or lists it. Resolves the tile's `parent`
+    /// tile index to the lock, which is the only thing `hasParent()` reports
+    /// the existence of.
+    [[nodiscard]] bool hasLockAccess(int32_t x, int32_t y, uint32_t uid) const;
 
     /// JSON export with tile data, used by the world viewer and by tooling.
     [[nodiscard]] core::JsonValue toJson(bool includeTiles = true) const;
@@ -316,20 +331,25 @@ public:
                                        int32_t& outY) const;
 
     // -- Entity mutation, all network thread only -----------------------------
-    void setDroppedItems(std::vector<DroppedItem> items);
     void addDroppedItem(DroppedItem item);
     void removeDroppedItem(uint32_t uid);
     void setDroppedItemCount(uint32_t uid, uint8_t count);
-    void setNpcs(std::vector<Npc> value);
     void setNpc(Npc npc);
     void removeNpc(uint8_t id);
     void setNextDroppedUid(uint32_t uid) { nextDroppedUid_ = uid; }
     [[nodiscard]] uint32_t nextDroppedUid() const { return nextDroppedUid_; }
 
+    /// Lock-free access resolution against an already-held read guard. Split out
+    /// because isWalkable may run under one, and a shared_mutex is not recursive.
+    [[nodiscard]] bool hasLockAccessLocked(const Tile& tile, uint32_t accessUid) const;
+
     static core::Error readExtra(protocol::ByteReader& reader, uint8_t kind, uint16_t foreground,
                                  Tile& out);
 
     mutable std::shared_mutex mutex_;
+    /// The local bot's own user id, for `hasLockAccess`. Zero means "not known
+    /// yet", which never matches a lock's owner or access list.
+    uint32_t accessUid_ = 0;
     const ItemDatabase* items_ = nullptr;
     std::string name_;
     int32_t width_ = 0;

@@ -77,6 +77,7 @@ core::Status NoTileFarmingTask::start(Bot& bot) {
     // keeps a long queue from walking the bot out of its own search radius.
     origin_ = Target{player->x, player->y};
     queue_.clear();
+    growth_.clear();
     returning_ = false;
     warnedFull_ = false;
     passIndex_ = 0;
@@ -88,10 +89,11 @@ core::Status NoTileFarmingTask::start(Bot& bot) {
 void NoTileFarmingTask::stop(Bot& bot) {
     static_cast<void>(bot);
     queue_.clear();
+    growth_.clear();
     returning_ = false;
 }
 
-void NoTileFarmingTask::scan(Bot& bot) {
+void NoTileFarmingTask::scan(Bot& bot, uint64_t nowMs) {
     queue_.clear();
     const game::World& world = bot.world().world();
     const game::Player* player = bot.localPlayer();
@@ -122,6 +124,9 @@ void NoTileFarmingTask::scan(Bot& bot) {
                 }
             } else if (tile->foreground == 0 && tile->background == 0) {
                 continue; // nothing to break here
+            }
+            if (!growth_.cropReady(*tile, bot.items(), x, y, nowMs)) {
+                continue; // a crop that is still growing: leave it alone
             }
             queue_.push_back(Target{x, y});
         }
@@ -195,7 +200,7 @@ TaskState NoTileFarmingTask::update(Bot& bot, uint64_t nowMs) {
         if (nowMs < nextScanAtMs_) {
             return TaskState::Waiting;
         }
-        scan(bot);
+        scan(bot, nowMs);
         if (queue_.empty()) {
             // Nothing in range this pass. Count the cycle and look again after
             // the cycle delay rather than spinning on an empty scan.

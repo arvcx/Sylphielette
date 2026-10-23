@@ -15,15 +15,7 @@ PlatformInfo detectPlatform() {
     info.hostName = net::hostName();
     info.localAddress = net::localAddress();
 
-#if defined(_WIN32)
     info.os = "Windows";
-#elif defined(__APPLE__)
-    info.os = "macOS";
-#elif defined(__linux__)
-    info.os = "Linux";
-#else
-    info.os = "unknown";
-#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
     info.architecture = "x86_64";
@@ -69,46 +61,9 @@ uint64_t Runtime::uptimeMs() const {
 
 uint64_t Runtime::uptimeSeconds() const { return uptimeMs() / 1000; }
 
-void Runtime::addCounter(std::string key, uint64_t delta) {
-    std::lock_guard lock(mutex_);
-    for (auto& [name, value] : counters_) {
-        if (name == key) {
-            value += delta;
-            return;
-        }
-    }
-    counters_.emplace_back(std::move(key), delta);
-}
 
-uint64_t Runtime::counter(const std::string& key) const {
-    std::lock_guard lock(mutex_);
-    for (const auto& [name, value] : counters_) {
-        if (name == key) {
-            return value;
-        }
-    }
-    return 0;
-}
 
-std::vector<std::pair<std::string, uint64_t>> Runtime::counters() const {
-    std::lock_guard lock(mutex_);
-    return counters_;
-}
 
-void Runtime::setStatus(std::string key, std::string value) {
-    std::lock_guard lock(mutex_);
-    for (auto& [name, current] : statuses_) {
-        if (name == key) {
-            current = std::move(value);
-            return;
-        }
-    }
-    statuses_.emplace_back(std::move(key), std::move(value));
-}
 
-std::vector<std::pair<std::string, std::string>> Runtime::statuses() const {
-    std::lock_guard lock(mutex_);
-    return statuses_;
-}
 
 } // namespace sylphie::core

@@ -148,9 +148,14 @@ core::Error World::readExtra(ByteReader& reader, uint8_t kind, uint16_t foregrou
         out.objectData = reader.readU32(); // owner uid
         const uint32_t accessCount = reader.readU32();
         // The access list doubles as a beats per minute channel: a negative
-        // entry is a tempo, not a user id.
+        // entry is a tempo, not a user id, so it never matches an access check
+        // and is not kept.
+        out.accessUids.clear();
         for (uint32_t i = 0; i < accessCount && !reader.overflowed(); ++i) {
-            (void)reader.readI32();
+            const int32_t entry = reader.readI32();
+            if (entry >= 0) {
+                out.accessUids.push_back(entry);
+            }
         }
         (void)reader.readU32(); // minimum level
         (void)reader.readU32(); // world timer
@@ -566,7 +571,11 @@ core::Status World::parse(std::span<const uint8_t> data) {
         return core::Error(core::ErrorCode::WORLD_PARSE_ERROR, "world tile count is out of range")
             .with("tileCount", std::to_string(tileCount));
     }
-    if (tileCount > static_cast<uint32_t>(width) * static_cast<uint32_t>(height)) {
+    // `!=`, not `>`: a count BELOW width*height leaves inBounds() describing
+    // tiles that tiles_ does not hold, so tile(1,1) in a 2x2 world with one
+    // record indexes past the end of the vector. That is a read out of bounds
+    // reachable from a server payload.
+    if (tileCount != static_cast<uint32_t>(width) * static_cast<uint32_t>(height)) {
         return core::Error(core::ErrorCode::WORLD_PARSE_ERROR, "world tile count exceeds its own size")
             .with("tileCount", std::to_string(tileCount))
             .with("width", std::to_string(width))
@@ -640,20 +649,45 @@ core::Status World::parse(std::span<const uint8_t> data) {
     return core::Status::ok();
 }
 
-core::Status World::loadFile(const std::string& path, std::string_view name) {
-    std::ifstream stream(path, std::ios::binary);
-    if (!stream) {
-        return core::Error(core::ErrorCode::WORLD_NOT_LOADED, "world file could not be opened")
-            .with("path", path);
+
+bool World::hasLockAccessLocked(const Tile& tile, uint32_t accessUid) const {
+    if (accessUid == 0) {
+        return false;
     }
-    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(stream)),
-                                    std::istreambuf_iterator<char>());
-    core::Status status = parse(bytes);
-    if (status.isOk() && !name.empty() && name_ != name) {
-        std::unique_lock<std::shared_mutex> guard(mutex_);
-        name_ = std::string(name);
+    // The lock tile answers for itself; a permission tile resolves through its
+    // `parent` index, which points at the lock. One helper for both so the
+    // panel's "is this lock mine" and the walker's "may I pass" cannot disagree.
+    const Tile* lockTile = &tile;
+    if (!tile.isLock()) {
+        if (tile.parent == 0 || static_cast<size_t>(tile.parent) >= tiles_.size()) {
+            return false;
+        }
+        lockTile = &tiles_[tile.parent];
     }
-    return status;
+    const Tile& lock = *lockTile;
+    if (!lock.isLock()) {
+        return false;
+    }
+    if (lock.objectData == accessUid) {
+        return true;
+    }
+    for (const int32_t entry : lock.accessUids) {
+        if (entry >= 0 && static_cast<uint32_t>(entry) == accessUid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool World::hasLockAccess(int32_t x, int32_t y, uint32_t uid) const {
+    if (uid == 0) {
+        return false;
+    }
+    const std::shared_lock<std::shared_mutex> guard(mutex_);
+    if (!inBounds(x, y)) {
+        return false;
+    }
+    return hasLockAccessLocked(tileAt(x, y), uid);
 }
 
 void World::clear() {
@@ -832,10 +866,6 @@ size_t World::droppedItemCount() const {
     return dropped_.size();
 }
 
-void World::setDroppedItems(std::vector<DroppedItem> items) {
-    std::unique_lock<std::shared_mutex> guard(mutex_);
-    dropped_ = std::move(items);
-}
 
 void World::addDroppedItem(DroppedItem item) {
     std::unique_lock<std::shared_mutex> guard(mutex_);
@@ -862,10 +892,6 @@ void World::setDroppedItemCount(uint32_t uid, uint8_t count) {
     }
 }
 
-void World::setNpcs(std::vector<Npc> value) {
-    std::unique_lock<std::shared_mutex> guard(mutex_);
-    npcs_ = std::move(value);
-}
 
 void World::setNpc(Npc npc) {
     std::unique_lock<std::shared_mutex> guard(mutex_);
@@ -893,7 +919,7 @@ namespace {
 
 /// Collision semantics, straight from the item's own collision type. A tile
 /// with no foreground item is always air.
-bool isTilePassable(const Tile& tile, const ItemDatabase* items) {
+bool isTilePassable(const Tile& tile, const ItemDatabase* items, bool lockAccess) {
     if (tile.foreground == 0) {
         return true;
     }
@@ -908,7 +934,11 @@ bool isTilePassable(const Tile& tile, const ItemDatabase* items) {
     case 0: return true;                                   // passable
     case 2: return true;                                   // platform, blocked going down
     case 3: case 10: case 11:                              // needs permission or public
-        return tile.isOpenToPublic() || tile.hasParent();
+        // Additive on purpose: `hasParent()` says a lock exists, not that this
+        // bot is in it, and dropping it would make every world the bot farms
+        // less walkable than it was. `lockAccess` is the one rule that can open
+        // a permission tile for its own owner.
+        return tile.isOpenToPublic() || tile.hasParent() || lockAccess;
     case 4: return tile.isOn();                            // active tile
     case 5: return true;                                   // one way, gated by flippedX
     case 7: return true;                                   // blocked going up
@@ -934,7 +964,20 @@ bool World::isWalkable(int32_t x, int32_t y) const {
     // pathfinding found no route and the bot could not walk or walk to a punch
     // target. With no database the conservative "non-air is solid" default still
     // applies, because isTilePassable returns false for a null database.
-    return isTilePassable(*found, items_);
+    // The permission check needs the lock's access list, which is one more tile
+    // read; do it only for the three collision types that use it, so an ordinary
+    // walk does not pay for a lookup it cannot use.
+    bool lockAccess = false;
+    if (found->hasParent() && accessUid_ != 0) {
+        if (const ItemDefinition* item = items_ != nullptr ? items_->find(found->foreground)
+                                                          : nullptr) {
+            if (item->collisionType == 3 || item->collisionType == 10 ||
+                item->collisionType == 11) {
+                lockAccess = hasLockAccessLocked(*found, accessUid_);
+            }
+        }
+    }
+    return isTilePassable(*found, items_, lockAccess);
 }
 
 bool World::canTraverse(int32_t fromX, int32_t fromY, int32_t toX, int32_t toY) const {

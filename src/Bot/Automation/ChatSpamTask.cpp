@@ -1,0 +1,84 @@
+#include "Bot/Automation/ChatSpamTask.hpp"
+
+#include <algorithm>
+#include <utility>
+
+#include "Bot/Bot.hpp"
+#include "Bot/BotActions.hpp"
+#include "Core/Logger.hpp"
+
+namespace sylphie::bot {
+
+namespace {
+constexpr const char* kSubsystem = "bot.spam";
+/// Backoff when a send fails for a reason that is not the pacer: the bot is not
+/// connected yet or the socket refused it. One second, so a bot left unattended
+/// between worlds retries cheaply instead of spamming the log.
+constexpr uint64_t kRefusedBackoffMs = 1000;
+} // namespace
+
+ChatSpamTask::ChatSpamTask(std::vector<std::string> messages, uint32_t intervalMs)
+    : messages_(std::move(messages)), intervalMs_(intervalMs) {
+    // A blank line is a chat message the server will not carry, and it would
+    // silently consume a turn in the rotation. Dropped once here rather than
+    // checked on every send.
+    messages_.erase(std::remove_if(messages_.begin(), messages_.end(),
+                                   [](const std::string& line) { return line.empty(); }),
+                    messages_.end());
+}
+
+core::Status ChatSpamTask::start(Bot& bot) {
+    if (messages_.empty()) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "the chat spammer has no messages");
+    }
+    if (!bot.hasWorld()) {
+        // The same rule as AutoCollectTask: say so rather than sit in the queue
+        // reporting success. Chat has nowhere to go without a world.
+        return Error(ErrorCode::BOT_NO_WORLD, "the chat spammer needs a world");
+    }
+    // No message content in the log: a user's chat text is not log material.
+    LUM_INFO(kSubsystem, "%s started the chat spammer: %llu line(s), at least %u ms apart",
+             bot.name().c_str(), static_cast<unsigned long long>(messages_.size()),
+             static_cast<unsigned>(intervalMs_));
+    index_ = 0;
+    sent_ = 0;
+    nextSendAtMs_ = 0;
+    return Status::ok();
+}
+
+TaskState ChatSpamTask::update(Bot& bot, uint64_t now) {
+    if (stopRequested_) {
+        return TaskState::Cancelled;
+    }
+    if (!bot.hasWorld()) {
+        // Between worlds. Waiting rather than failing: a warp cancels automation
+        // anyway, so the only way here is a bot that has not joined yet.
+        return TaskState::Waiting;
+    }
+    if (now < nextSendAtMs_) {
+        return TaskState::Waiting;
+    }
+
+    const std::string& line = messages_[index_ % messages_.size()];
+    const core::Status sent = bot.say(line);
+    if (!sent.isOk()) {
+        if (pacedOut(sent)) {
+            // The pacer refused it and nothing was sent. Wait for the Chat clock
+            // rather than the configured interval, and keep the same line.
+            nextSendAtMs_ = std::max(now, bot.pacer().readyAt(ActionKind::Chat));
+            return TaskState::Waiting;
+        }
+        LUM_WARN(kSubsystem, "chat spammer: %s", sent.error().toString().c_str());
+        // A transient refusal (not connected yet, socket closed). Back off and
+        // keep the same line rather than dropping it from the rotation.
+        nextSendAtMs_ = now + kRefusedBackoffMs;
+        return TaskState::Waiting;
+    }
+
+    index_ = (index_ + 1) % messages_.size();
+    ++sent_;
+    nextSendAtMs_ = now + intervalMs_;
+    return TaskState::Waiting;
+}
+
+} // namespace sylphie::bot

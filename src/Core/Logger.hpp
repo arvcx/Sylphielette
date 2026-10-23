@@ -52,6 +52,11 @@ struct LogRecord {
     /// the first time a bot is renamed.
     uint32_t botId = 0;
     std::string botName;
+
+    /// Identity for views that delete individual records (Console per-line
+    /// remove). Assigned by the UI sink when it buffers; the logger leaves it 0.
+    /// Trivially copyable, so it rides along with every buffered copy.
+    uint64_t seq = 0;
 };
 
 /// A destination for log records. Implementations must be thread safe.
@@ -140,15 +145,17 @@ public:
 
     void setLevel(LogLevel level) noexcept { level_.store(static_cast<uint8_t>(level)); }
     [[nodiscard]] LogLevel level() const noexcept { return static_cast<LogLevel>(level_.load()); }
+    /// `level_` is a *floor*, not a ceiling: `logging.level = info` keeps Info and
+    /// everything worse. The old `<=` kept the levels numerically below the floor
+    /// instead, so the default (info) enabled Trace/Debug/Info and silently
+    /// discarded **every** Warn, Error and Fatal record in the process — a failed
+    /// login logged its reason at Warn and nothing anywhere showed it.
     [[nodiscard]] bool isEnabled(LogLevel level) const noexcept {
-        return level <= static_cast<LogLevel>(level_.load()) && static_cast<LogLevel>(level_.load()) != LogLevel::Off;
+        return level >= static_cast<LogLevel>(level_.load());
     }
 
     void addSink(std::shared_ptr<LogSink> sink);
     void removeSink(const std::string& name);
-    void clearSinks();
-    [[nodiscard]] std::vector<std::string> sinkNames() const;
-
     void submit(const LogRecord& record);
 
     void flush();
@@ -158,8 +165,6 @@ public:
     void drain();
 
     /// Number of sinks currently installed.
-    [[nodiscard]] size_t sinkCount() const;
-
 private:
     void writerLoop();
 

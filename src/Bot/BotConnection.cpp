@@ -37,6 +37,32 @@ LoginGate& sharedLoginGate() {
     return gate;
 }
 
+namespace {
+
+/// Holds one login-gate turn for the length of a `connect()` attempt and hands
+/// the outcome back on every exit path, early returns included.
+///
+/// `acquire()` sets the gate busy and only `report()` clears it, so a path that
+/// returns without reporting leaves every later login waiting forever on a turn
+/// that can never come back. Only the password branch used to report, and the
+/// provider and ltoken branches each return from their own body -- so one token
+/// or Google login (success or failure) was enough to strand the gate, and with
+/// it every later Start.
+class LoginGateTurn {
+public:
+    explicit LoginGateTurn(game::LoginFailure& failure) : failure_(failure) {}
+    ~LoginGateTurn() { sharedLoginGate().report(failure_); }
+    LoginGateTurn(const LoginGateTurn&) = delete;
+    LoginGateTurn& operator=(const LoginGateTurn&) = delete;
+    LoginGateTurn(LoginGateTurn&&) = delete;
+    LoginGateTurn& operator=(LoginGateTurn&&) = delete;
+
+private:
+    game::LoginFailure& failure_;
+};
+
+} // namespace
+
 BotConnection::BotConnection(Bot* owner, uint32_t botId)
     : owner_(owner), botId_(botId), settings_(ConnectionSettings{}) {}
 
@@ -47,10 +73,6 @@ void BotConnection::applySettings(const ConnectionSettings& settings) {
     reconnectDelayMs_.store(settings.reconnectDelayMs);
 }
 
-core::Error BotConnection::lastError() const {
-    std::lock_guard lock(mutex_);
-    return lastError_;
-}
 
 ConnectionStats BotConnection::stats() const {
     ConnectionStats out;
@@ -110,6 +132,17 @@ void BotConnection::log(core::LogLevel level, const char* fmt, ...) {
     }
 }
 
+void BotConnection::console(const char* fmt, ...) {
+    if (!consoleSink_) {
+        return;
+    }
+    va_list args;
+    va_start(args, fmt);
+    const std::string message = core::detail::formatMessageV(fmt, args);
+    va_end(args);
+    consoleSink_(core::LogLevel::Info, message);
+}
+
 core::Status BotConnection::connect(const BotCredentials& credentials) {
     connecting_.store(true);
     connected_.store(false);
@@ -139,6 +172,10 @@ core::Status BotConnection::connect(const BotCredentials& credentials) {
         publishError(refused);
         return Status(refused);
     }
+    // The turn is taken; `failure` is what the attempt reports back, and the
+    // guard releases the gate however this function returns.
+    game::LoginFailure failure = game::LoginFailure::None;
+    const LoginGateTurn gateTurn(failure);
 
     // 1. The web handshake. Growtopia does not accept credentials on the game
     //    socket: the client authenticates through four web endpoints first and
@@ -148,6 +185,7 @@ core::Status BotConnection::connect(const BotCredentials& credentials) {
     //    This replaces the old flow, which opened a raw TCP socket to a guessed
     //    login port and posted an invented user/pass/mac packet that the real
     //    server refuses.
+    console("Getting Server Address...");
     GrowtopiaAuthenticator authenticator;
     authenticator.setProgress([this](const std::string& step) {
         log(core::LogLevel::Debug, "bot %u login: %s", botId_, step.c_str());
@@ -158,8 +196,14 @@ core::Status BotConnection::connect(const BotCredentials& credentials) {
     if (settings_.useSocks5) {
         authenticator.setProxy(settings_.socks5);
     }
+    // This bot's own device identity, when it has one. The dashboard, the
+    // checktoken form and the logon all echo rid/mac/wk and the server compares
+    // them across a session, so a bot that reuses one identity is the client it
+    // claims to be rather than a new machine at every login.
+    if (!credentials.rid.empty() && !credentials.mac.empty()) {
+        authenticator.setIdentity(credentials.rid, credentials.mac, credentials.wk);
+    }
 
-    game::LoginFailure failure = game::LoginFailure::None;
     game::GameCredentials handshake;
     if (credentials.isProvider()) {
         // A provider record is a refresh token, not a session token: it has to be
@@ -167,7 +211,7 @@ core::Status BotConnection::connect(const BotCredentials& credentials) {
         // ENet will accept it. The token fetch and the ENet logon must egress from
         // the same IP (the token is bound to the minting IP), which is why the
         // authenticator and the game socket share the same proxy settings.
-        Result<game::ServerData> serverData = authenticator.fetchServerData();
+        Result<game::ServerData> serverData = authenticator.fetchServerDataWithFallback();
         if (serverData.hasError()) {
             connecting_.store(false);
             publishError(serverData.error());
@@ -199,7 +243,7 @@ core::Status BotConnection::connect(const BotCredentials& credentials) {
         // socket needs a host and port, and only the server reports those. The
         // gate is not consulted because no web login is being attempted here --
         // the browser already did that, once, by hand.
-        Result<game::ServerData> serverData = authenticator.fetchServerData();
+        Result<game::ServerData> serverData = authenticator.fetchServerDataWithFallback();
         if (serverData.hasError()) {
             connecting_.store(false);
             publishError(serverData.error());
@@ -275,10 +319,8 @@ core::Status BotConnection::connect(const BotCredentials& credentials) {
     } else {
         Result<game::GameCredentials> credentialsResult =
             authenticator.authenticate(credentials.username, credentials.password, failure);
-        // The gate is told the outcome either way: a login that never reports would
-        // leave the gate thinking an attempt is still in flight and every other bot
-        // would wait on a turn that never comes back.
-        sharedLoginGate().report(failure);
+        // The outcome is handed to the gate by `gateTurn` when this returns,
+        // whichever branch it returns from.
         if (credentialsResult.hasError()) {
             connecting_.store(false);
             publishError(credentialsResult.error());
@@ -313,6 +355,7 @@ core::Status BotConnection::connect(const BotCredentials& credentials) {
     //    association. ENet is unaware of it and still believes it is talking to
     //    the game server, which is what lets the existing EnetSocket be used
     //    unchanged.
+    console("Located server, connecting...");
     net::Endpoint gameEndpoint{session_.serverHost, session_.serverPort};
     if (settings_.useSocks5) {
         if (!relay_.start(settings_.socks5, gameEndpoint)) {
@@ -432,7 +475,14 @@ bool isRefusalText(std::string_view text) {
            lower.find("invalid credentials") != std::string::npos ||
            lower.find("token is invalid") != std::string::npos ||
            lower.find("invalid token") != std::string::npos ||
-           lower.find("banned") != std::string::npos;
+           // The account-state refusals. Growtopia says "this account is
+           // currently banned" / "...suspended" / "...disabled"; all three mean
+           // the same thing and none is retryable. Without these the refusal is
+           // only caught by the generic logon_fail on the next line, which costs
+           // one extra round trip and loses the server's own message.
+           lower.find("banned") != std::string::npos ||
+           lower.find("suspended") != std::string::npos ||
+           lower.find("account is disabled") != std::string::npos;
 }
 
 } // namespace
@@ -694,8 +744,6 @@ core::Status BotConnection::followRedirect(const protocol::VariantList& data) {
 }
 
 core::Status BotConnection::performLogin(const BotCredentials& credentials) {
-    static_cast<void>(credentials);
-
     // The server opens with a ServerHello the moment the ENet connection is
     // up; only then does the client answer, with three NUL terminated
     // `key|value` lines. The answer is not fixed: after an OnSendToServer
@@ -705,6 +753,13 @@ core::Status BotConnection::performLogin(const BotCredentials& credentials) {
     const auto& constants = game::growtopiaConstants();
     std::string answer = "protocol|" + std::to_string(constants.protocol) +
                          "\nltoken|" + session_.token + "\nplatformID|2\n";
+
+    // The client's own words for this step, printed once even though a redirect
+    // makes the login text go out more than once: the account is still the same
+    // account logging on.
+    if (!credentials.username.empty()) {
+        console("Logging on %s...", credentials.username.c_str());
+    }
 
     constexpr int kMaxRedirectHops = 5;
     int hops = 0;
@@ -818,16 +873,22 @@ core::Status BotConnection::performLogin(const BotCredentials& credentials) {
 
                     if (name == protocol::callFunction::kOnConsoleMessage &&
                         call.value().size() > 1) {
-                        const std::string console = call.value().at(1).asString();
+                        // The server's own console text, verbatim. It is what the
+                        // real client prints in its console at this point, so it
+                        // goes to the client-console stream as well as the log --
+                        // this is where "Welcome to Growtopia ..." arrives, and it
+                        // is the server's wording, not ours.
+                        const std::string line = call.value().at(1).asString();
                         log(core::LogLevel::Info, "bot %u server console during login: %s", botId_,
-                            console.c_str());
-                        if (isRefusalText(console)) {
+                            line.c_str());
+                        console("%s", line.c_str());
+                        if (isRefusalText(line)) {
                             {
                                 const std::lock_guard lock(refusalMutex_);
-                                lastRefusal_ = game::classifyGameServerRefusal(console);
+                                lastRefusal_ = game::classifyGameServerRefusal(line);
                             }
                             const Error refused = Error(ErrorCode::BOT_LOGIN_FAILED,
-                                                        "the server refused the login: " + console);
+                                                        "the server refused the login: " + line);
                             publishError(refused);
                             return Status(refused);
                         }
@@ -874,6 +935,10 @@ void BotConnection::start() {
         return;
     }
     stopRequested_.store(false);
+    /// A new session may fail again, and that failure needs its own reconnect.
+    reconnectScheduled_.store(false);
+    sessionLost_.store(false);
+    reconnectDelayMs_.store(settings_.reconnectDelayMs);
     thread_ = std::thread([this] {
         reactor_.addTimer(5, 5, [this] { pumpOnce(); });
         reactor_.run();
@@ -942,9 +1007,28 @@ void BotConnection::pumpOnce() {
     }
 
     gameSocket_.service();
-    if (gameSocket_.state() == net::SocketState::Connected) {
+    const net::SocketState socketState = gameSocket_.state();
+    if (socketState == net::SocketState::Connected) {
         onGameReadable();
-    } else if (gameSocket_.state() == net::SocketState::Failed && settings_.autoReconnect) {
+        return;
+    }
+    // The socket left Connected while this connection still believed it was
+    // connected: the server ended the session. `connected_` used to be cleared
+    // only by disconnect() and the reconnect timer, so a socket the server had
+    // closed left it true and `Bot::tick` saw a healthy session -- a live bot
+    // kept drawing "in world" for ten minutes after its ban (2026-10-22). One
+    // report per loss, because `disconnect()` clears the flag first.
+    if (connected_.exchange(false)) {
+        sessionLost_.store(true);
+        log(core::LogLevel::Warn, "bot %u: the game socket closed (state %s)", botId_,
+            net::toString(socketState));
+        if (bus_ != nullptr && owner_ != nullptr) {
+            bus_->publish(std::make_shared<BotDisconnectedEvent>(
+                botId_, owner_->name(), DisconnectReason::ServerClosed,
+                "the game socket closed"));
+        }
+    }
+    if (socketState == net::SocketState::Failed && settings_.autoReconnect) {
         scheduleReconnect();
     }
 }
@@ -994,7 +1078,38 @@ void BotConnection::onGameReadable() {
     }
 }
 
+void BotConnection::armPacketCapture(std::chrono::milliseconds lease) {
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    captureUntilMs_.store(now + lease.count(), std::memory_order_relaxed);
+}
+
+
+void BotConnection::emitPacket(bool outgoing, const protocol::GamePacket& packet) {
+    if (!packetSink_) {
+        return;
+    }
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    if (now >= captureUntilMs_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    try {
+        packetSink_(outgoing, packet);
+    } catch (const std::exception& error) {
+        log(core::LogLevel::Error, "bot %u wire log formatting threw: %s", botId_, error.what());
+    } catch (...) {
+        log(core::LogLevel::Error, "bot %u wire log formatting threw", botId_);
+    }
+}
+
 bool BotConnection::dispatch(const protocol::GamePacket& packet) {
+    // Logged before it is acted on, so a frame that the handlers refuse still
+    // appears: "the server sent this and we did nothing with it" is exactly the
+    // case the wire view exists for.
+    emitPacket(false, packet);
     switch (packet.netId()) {
     case protocol::netid::GameUpdatePacket: {
         Result<protocol::GameUpdatePacket> update = protocol::GameUpdatePacket::fromPacket(packet);
@@ -1071,7 +1186,14 @@ bool BotConnection::dispatch(const protocol::GamePacket& packet) {
     }
     case protocol::netid::Text:
     case protocol::netid::GameMessage: {
-        log(core::LogLevel::Debug, "bot %u server said: %s", botId_, packet.asText().c_str());
+        const std::string text = packet.asText();
+        log(core::LogLevel::Debug, "bot %u server said: %s", botId_, text.c_str());
+        // Logged above and acted on by the owner, which is the only place that
+        // can end the session safely: this runs on the reactor thread, and a
+        // disconnect here would join the thread it is running on.
+        if (serverTextHandler_) {
+            serverTextHandler_(text);
+        }
         return true;
     }
     case protocol::netid::Track:
@@ -1111,6 +1233,9 @@ core::Status BotConnection::sendPacket(const protocol::GamePacket& packet) {
         }
         ++packetsSent_;
         bytesSent_.fetch_add(packet.serialize().size());
+        // After the send, not before: the view is "what went on the wire", and a
+        // frame the socket refused never did.
+        emitPacket(true, packet);
         return Status::ok();
     }
     return Error(ErrorCode::BOT_DISCONNECTED, "no open socket");
@@ -1155,6 +1280,13 @@ core::Status BotConnection::joinWorld(std::string_view worldName) {
 
 void BotConnection::scheduleReconnect() {
     if (!settings_.autoReconnect) {
+        return;
+    }
+    // pumpOnce runs every 5 ms and the socket stays `Failed` until the timer
+    // below closes it, so one failure used to schedule a timer per pump: the
+    // delay doubled to its cap within a few milliseconds and a pile of timers
+    // all closed the socket afterwards. One schedule per failure.
+    if (reconnectScheduled_.exchange(true)) {
         return;
     }
     uint32_t delay = reconnectDelayMs_.load();

@@ -49,14 +49,6 @@ public:
     void clearExitRequest() { exitRequested_.store(false); }
 
     /// Named counters, e.g. "packets.captured".
-    void addCounter(std::string key, uint64_t delta = 1);
-    [[nodiscard]] uint64_t counter(const std::string& key) const;
-    [[nodiscard]] std::vector<std::pair<std::string, uint64_t>> counters() const;
-
-    /// Records a state label shown in the status bar.
-    void setStatus(std::string key, std::string value);
-    [[nodiscard]] std::vector<std::pair<std::string, std::string>> statuses() const;
-
 private:
     std::chrono::steady_clock::time_point startedAt_{};
     std::atomic<uint64_t> frames_{0};

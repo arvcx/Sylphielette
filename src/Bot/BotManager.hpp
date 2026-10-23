@@ -69,6 +69,9 @@ public:
 
     [[nodiscard]] Bot* find(uint32_t botId) const;
     [[nodiscard]] Bot* find(std::string_view name) const;
+    /// Default name for a token bot created without one: "token_bot", then
+    /// "token_bot2", ... skipping names already taken (see BotManager.cpp).
+    [[nodiscard]] std::string uniqueTokenBotName() const;
     [[nodiscard]] std::vector<Bot*> all() const;
     [[nodiscard]] size_t count() const;
 
@@ -77,6 +80,29 @@ public:
     core::Status stopAll();
     core::Status startAll();
     core::Status reconnect(uint32_t botId);
+
+    /// Sets or clears the SOCKS5 proxy of an existing bot, live.
+    ///
+    /// An empty `host` is an explicit "go direct". That is a choice the user
+    /// made, not a fallback: it is honoured, but no *failure* path ever reaches
+    /// it (F-24), so a dead proxy still fails closed rather than quietly
+    /// connecting from the real address.
+    ///
+    /// A bot that is online is reconnected. Which address a session leaves from
+    /// is fixed when its ENet socket is created, so applying the settings without
+    /// re-establishing would leave the bot talking through the old proxy while
+    /// the UI reported the new one. A bot that is not online is only updated and
+    /// picks the change up the next time it starts — this never *starts* a bot,
+    /// because a button that says "apply" must not spend a login.
+    ///
+    /// `portText` is parsed and range-checked here rather than in the caller: the
+    /// value becomes a `uint16_t`, and a caller that truncated "70000" itself
+    /// would send the bot to port 4464 with nothing reporting it.
+    ///
+    /// The password goes to SecureStorage under the same key `save()` derives, so
+    /// it survives a restart and never enters `bots.json`.
+    core::Status setProxy(uint32_t botId, std::string host, std::string portText, std::string user,
+                          std::string password);
 
     /// Warps one bot to another world. Thin on purpose: the checks that matter
     /// (online, not already there, paced) all live in Bot::warp, so the UI, the
@@ -113,7 +139,6 @@ public:
 
     [[nodiscard]] std::vector<BotSnapshot> snapshots() const;
     [[nodiscard]] ManagerStats stats() const;
-    [[nodiscard]] core::JsonValue toJson() const;
 
     void setFeatures(const core::FeatureFlags* features) { features_ = features; }
     /// The license decides how many bots this install may run. Set once at

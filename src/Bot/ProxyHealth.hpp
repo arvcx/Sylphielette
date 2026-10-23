@@ -80,14 +80,6 @@ public:
     void setMaxConcurrent(uint32_t count) { maxConcurrent_ = count == 0 ? 1 : count; }
     [[nodiscard]] uint32_t maxConcurrent() const noexcept { return maxConcurrent_; }
 
-    /// Seeds the scheduler so the first tick after enabling checks immediately
-    /// rather than after a full interval.
-    void reset() {
-        std::lock_guard lock(mutex_);
-        lastSweepMs_ = 0;
-        inFlight_.clear();
-    }
-
     /// Called once per frame. Submits probes when the interval has elapsed and
     /// there is room under the concurrency cap. Safe to call every frame.
     void tick(ProxyPool& pool, core::TaskManager& tasks, uint64_t nowMs,

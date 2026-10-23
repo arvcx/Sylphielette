@@ -9,15 +9,9 @@
 #include <iostream>
 #include <sstream>
 
-#if defined(_WIN32)
 #include <io.h>
 #define LUM_ISATTY _isatty
 #define LUM_FILENO _fileno
-#else
-#include <unistd.h>
-#define LUM_ISATTY isatty
-#define LUM_FILENO fileno
-#endif
 
 namespace sylphie::core {
 
@@ -72,11 +66,7 @@ std::string formatTime(std::chrono::system_clock::time_point tp) {
     const std::time_t raw = static_cast<std::time_t>(seconds.count());
 
     std::tm tmValue{};
-#if defined(_WIN32)
     localtime_s(&tmValue, &raw);
-#else
-    localtime_r(&raw, &tmValue);
-#endif
 
     char buffer[32];
     std::strftime(buffer, sizeof(buffer), "%H:%M:%S", &tmValue);
@@ -106,14 +96,7 @@ void ConsoleLogSink::write(const LogRecord& record) {
     line << '\n';
 
     const std::string text = line.str();
-#if defined(_WIN32)
     std::fwrite(text.data(), 1, text.size(), stderr);
-#else
-    if (::isatty(LUM_FILENO(stderr)) == 0) {
-        useColor_ = false;
-    }
-    std::fwrite(text.data(), 1, text.size(), stderr);
-#endif
 }
 
 void ConsoleLogSink::flush() {
@@ -282,25 +265,8 @@ void Logger::removeSink(const std::string& name) {
                  sinks_.end());
 }
 
-void Logger::clearSinks() {
-    std::lock_guard lock(sinksMutex_);
-    sinks_.clear();
-}
 
-std::vector<std::string> Logger::sinkNames() const {
-    std::lock_guard lock(sinksMutex_);
-    std::vector<std::string> names;
-    names.reserve(sinks_.size());
-    for (const auto& sink : sinks_) {
-        names.emplace_back(sink->name());
-    }
-    return names;
-}
 
-size_t Logger::sinkCount() const {
-    std::lock_guard lock(sinksMutex_);
-    return sinks_.size();
-}
 
 void Logger::submit(const LogRecord& record) {
     LoggerStats current = stats_.load();

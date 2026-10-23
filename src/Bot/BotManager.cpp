@@ -1,6 +1,7 @@
 #include "Bot/BotManager.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <limits>
 
 #include "Bot/ActionPacer.hpp"
@@ -105,6 +106,10 @@ core::Result<uint32_t> BotManager::create(const BotConfig& config) {
     if (effective.name.empty()) {
         effective.name = effective.username.empty() ? ("bot-" + std::to_string(id)) : effective.username;
     }
+    // One device identity per bot, for the whole life of the bot. Generated here
+    // rather than inside the login so a bot that never logs in still has one to
+    // save, and so a second login of the same bot reuses it.
+    ensureClientIdentity(effective);
 
     // A bot that names no proxy takes one from the pool (PRD2 F-23). An empty
     // pool is not a failure: it means no proxies are configured and the bot runs
@@ -273,6 +278,24 @@ Bot* BotManager::find(std::string_view name) const {
     return nullptr;
 }
 
+std::string BotManager::uniqueTokenBotName() const {
+    // The default name for a token bot whose owner supplied none. The first is
+    // "token_bot", the next "token_bot2", and so on past every name already in
+    // use — including names a user gave their own bots. Before the suffix a
+    // second unnamed token bot also stole the first one's credential key
+    // ("bot.token_bot"), which SecureStorage cannot distinguish.
+    std::lock_guard lock(mutex_);
+    std::string candidate = "token_bot";
+    for (uint32_t n = 2; std::any_of(bots_.begin(), bots_.end(),
+                                     [&candidate](const BotPtr& bot) {
+                                         return bot->name() == candidate;
+                                     });
+         ++n) {
+        candidate = "token_bot" + std::to_string(n);
+    }
+    return candidate;
+}
+
 std::vector<Bot*> BotManager::all() const {
     std::lock_guard lock(mutex_);
     std::vector<Bot*> out;
@@ -346,6 +369,80 @@ void BotManager::failoverIfNeeded(Bot& bot) {
     bot.updateConfig(std::move(updated));
     LUM_INFO(kSubsystem, "bot %u failed over from %s to %s", bot.id(),
              config.proxyHost.c_str(), replacement.value().describe().c_str());
+}
+
+core::Status BotManager::setProxy(uint32_t botId, std::string host, std::string portText,
+                                  std::string user, std::string password) {
+    Bot* bot = find(botId);
+    if (bot == nullptr) {
+        return Error(ErrorCode::BOT_NOT_FOUND, "no bot with that id").with("id", std::to_string(botId));
+    }
+
+    uint16_t port = 0;
+    if (!host.empty()) {
+        const char* first = portText.data();
+        const char* last = first + portText.size();
+        const std::from_chars_result parsed = std::from_chars(first, last, port);
+        if (parsed.ec != std::errc() || parsed.ptr != last || port == 0) {
+            return Error(ErrorCode::INVALID_ARGUMENT, "a proxy needs a host and a port (1-65535)")
+                .with("host", host)
+                .with("port", portText);
+        }
+    }
+
+    BotConfig updated = bot->config();
+    updated.proxyHost = std::move(host);
+    // Going direct clears the whole spec, not just the host: a leftover port or
+    // user would be re-applied the moment a host is typed back in, so the saved
+    // "no proxy" state has to be actually empty.
+    updated.proxyPort = updated.proxyHost.empty() ? 0 : port;
+    updated.proxyUser = updated.proxyHost.empty() ? std::string() : std::move(user);
+    updated.proxyPassword = updated.proxyHost.empty() ? std::string() : std::move(password);
+
+    // Written before the bot is told, so a reconnect that follows cannot land on
+    // credentials that were never stored. The key matches BotManager::save()'s,
+    // which is what makes the change survive a restart.
+    if (!updated.proxyHost.empty() && !updated.proxyPassword.empty() &&
+        secureStorage_ != nullptr) {
+        const std::string key =
+            "proxy." + (updated.credentialKey.empty() ? updated.name : updated.credentialKey);
+        const core::Status stored = secureStorage_->store(key, updated.proxyPassword);
+        if (!stored.isOk()) {
+            return stored;
+        }
+    }
+
+    const bool wasOnline = isOnline(bot->state());
+    // An explicit choice replaces a pool assignment. Leaving the assignment in
+    // place would let failover hand this bot back the address the user just moved
+    // it off.
+    proxyPool_.release(botId);
+    bot->updateConfig(std::move(updated));
+
+    const core::Status saved = save();
+    if (!saved.isOk()) {
+        // The live bot is what the user is watching, so the change stands and the
+        // failed write is reported rather than silently dropping the edit.
+        LUM_WARN(kSubsystem, "bot %u: proxy applied but bots.json could not be written: %s", botId,
+                 saved.error().toString().c_str());
+    }
+
+    if (!wasOnline) {
+        return Status::ok();
+    }
+    LUM_INFO(kSubsystem, "bot %u: proxy changed, reconnecting so the session moves with it", botId);
+    const core::Status reconnected = bot->reconnect();
+    if (!reconnected.isOk()) {
+        // The apply itself worked and is on disk; what failed is the session that
+        // was supposed to move onto it. Reporting the bare reconnect error would
+        // read as "the proxy was not applied", which is the opposite of the
+        // truth, so the message states both facts.
+        return Error(reconnected.error().code(),
+                     "the proxy was changed and saved, but reconnecting failed: " +
+                         reconnected.error().toString())
+            .with("bot", std::to_string(botId));
+    }
+    return Status::ok();
 }
 
 core::Status BotManager::stop(uint32_t botId) {
@@ -487,18 +584,6 @@ ManagerStats BotManager::stats() const {
     return out;
 }
 
-core::JsonValue BotManager::toJson() const {
-    core::JsonArray entries;
-    for (Bot* bot : all()) {
-        entries.push_back(bot->toJson());
-    }
-    core::JsonValue root = core::JsonValue::object();
-    root.set("bots", core::JsonValue::array(std::move(entries)));
-    const ManagerStats snapshot = stats();
-    root.set("total", static_cast<int64_t>(snapshot.total));
-    root.set("online", static_cast<int64_t>(snapshot.online));
-    return root;
-}
 
 core::Status BotManager::save() const {
     core::JsonArray entries;
@@ -512,6 +597,7 @@ core::Status BotManager::save() const {
         entry.set("server_override", config.serverOverride);
         entry.set("auto_reconnect", config.autoReconnect);
         entry.set("start_paused", config.startPaused);
+    entry.set("auto_leave_on_mod", config.autoLeaveOnMod);
         // The password is never written here: it lives in SecureStorage.
         entry.set("credential_key", config.credentialKey);
         // The SecureStorage key for a browser-obtained ltoken, not the token
@@ -527,11 +613,71 @@ core::Status BotManager::save() const {
         // Pacing is per bot: a user who needs one bot slower must not have to
         // slow the rest of the fleet down.
         entry.set("pacing", ActionPacer::toJson(config.pacing));
+        // Chat spammer content is per bot: the lines are the user's text, and a
+        // global key would broadcast one bot's lines onto every other bot.
+        // Whether it is running is not stored — opening the app must not start a
+        // spam loop, the same reason `bots.auto_start` defaults to false.
+        {
+            core::JsonValue spam = core::JsonValue::object();
+            spam.set("interval_ms", static_cast<int64_t>(config.chatSpam.intervalMs));
+            core::JsonValue lines = core::JsonValue::array();
+            for (const std::string& line : config.chatSpam.messages) {
+                lines.push(line);
+            }
+            spam.set("messages", std::move(lines));
+            entry.set("chat_spam", std::move(spam));
+        }
+        // Auto-collect radius in tiles, and the place-and-break cell mask.
+        // Both are stored plainly: neither is a credential.
+        entry.set("collect_range_tiles", static_cast<int64_t>(config.collectRangeTiles));
+        // The AutoFarm switches. One object so the three travel together and a
+        // fourth is additive; whether the farm is *running* is not stored, the
+        // same rule as the chat spammer.
+        {
+            core::JsonValue farm = core::JsonValue::object();
+            farm.set("auto_collect", config.autoFarm.autoCollect);
+            farm.set("ignore_gems", config.autoFarm.ignoreGems);
+            farm.set("ignore_essences", config.autoFarm.ignoreEssences);
+            entry.set("auto_farm", std::move(farm));
+        }
+        // A 9-bit mask replaced the single-cell `place_break_x`/`place_break_y`
+        // pair (and before that the one-number `place_break_up_tiles`). Both old
+        // keys are still read on load so a bots.json written before this change
+        // keeps its bot instead of resetting the selection.
+        entry.set("place_break_mask", static_cast<int64_t>(config.placeBreakMask));
+        // The auto-warp-loop world list. An array because the order is the
+        // rotation order and the names are the user's own.
+        {
+            core::JsonValue worlds = core::JsonValue::array();
+            for (const std::string& name : config.rotationWorlds) {
+                worlds.push(name);
+            }
+            entry.set("rotation_worlds", std::move(worlds));
+        }
+        // Which frames the bot's own wire view keeps. One object so the five
+        // gates travel together and a sixth is additive; a missing object means
+        // every gate keeps its default.
+        {
+            core::JsonValue wire = core::JsonValue::object();
+            wire.set("variant_list", config.packetLog.variantList);
+            wire.set("generic_text", config.packetLog.genericText);
+            wire.set("game_message", config.packetLog.gameMessage);
+            wire.set("update_packet", config.packetLog.updatePacket);
+            wire.set("track_packet", config.packetLog.trackPacket);
+            entry.set("wire_log", std::move(wire));
+        }
         entry.set("proxy_credential_key", config.proxyHost.empty()
                                              ? std::string()
                                              : ("proxy." + (config.credentialKey.empty()
                                                                 ? config.name
                                                                 : config.credentialKey)));
+        // The device identity this bot presents to the web handshake. Plain
+        // values, not a credential: the client owns them, and the server only
+        // compares them. Written so the *same* bot looks like the same machine
+        // at its next login instead of a new one every session.
+        entry.set("client_rid", config.clientRid);
+        entry.set("client_mac", config.clientMac);
+        entry.set("client_wk", config.clientWk);
         entries.push_back(std::move(entry));
     }
     core::JsonValue root = core::JsonValue::object();
@@ -557,6 +703,7 @@ core::Status BotManager::load() {
         return Error(ErrorCode::CONFIG_LOAD_FAILED, "bot file has no 'bots' array").with("path", path);
     }
 
+    bool identitiesMissing = false;
     for (const core::JsonValue& entry : entries.asArray()) {
         BotConfig config;
         config.name = entry.getString("name", "");
@@ -566,12 +713,90 @@ core::Status BotManager::load() {
         config.serverOverride = entry.getString("server_override", "");
         config.credentialKey = entry.getString("credential_key", "");
         config.ltokenKey = entry.getString("ltoken_key", "");
+        // A bots.json written before this existed has none of the three, and the
+        // bot keeps the old behaviour (a fresh identity per login) until `create`
+        // fills them; the identity generated there is saved by the migration pass
+        // at the end of this loop.
+        config.clientRid = entry.getString("client_rid", "");
+        config.clientMac = entry.getString("client_mac", "");
+        config.clientWk = entry.getString("client_wk", "");
+        if (config.clientRid.empty() || config.clientMac.empty() || config.clientWk.empty()) {
+            identitiesMissing = true;
+        }
         config.proxyHost = entry.getString("proxy_host", "");
         config.proxyPort = static_cast<uint16_t>(entry.getInt("proxy_port", 0));
         config.proxyUser = entry.getString("proxy_user", "");
         config.autoReconnect = entry.getBool("auto_reconnect", true);
         config.startPaused = entry.getBool("start_paused", false);
+    config.autoLeaveOnMod = entry.getBool("auto_leave_on_mod", false);
         config.pacing = ActionPacer::settingsFromJson(entry["pacing"]);
+        // The chat spammer. A missing object keeps the defaults, so an old
+        // bots.json loads unchanged; the interval is clamped because a hand-edited
+        // zero would otherwise mean "every tick".
+        if (const core::JsonValue& spam = entry["chat_spam"]; spam.isObject()) {
+            const int64_t interval =
+                spam.getInt("interval_ms", static_cast<int64_t>(config.chatSpam.intervalMs));
+            config.chatSpam.intervalMs = static_cast<uint32_t>(std::clamp<int64_t>(interval, 500, 60000));
+            config.chatSpam.messages.clear();
+            if (const core::JsonValue& lines = spam["messages"]; lines.isArray()) {
+                for (const core::JsonValue& line : lines.asArray()) {
+                    std::string text = line.asString();
+                    // 200 is `Bot::say`'s own ceiling; a longer line would be
+                    // refused at send time, so it is not worth keeping.
+                    if (!text.empty() && text.size() <= 200) {
+                        config.chatSpam.messages.push_back(std::move(text));
+                    }
+                }
+            }
+        }
+        // Defaults (3 and 2) apply when the key is absent, so an old bots.json
+        // loads unchanged. A string or null falls back too; the BotConfig clamp
+        // is the backstop against an out-of-range hand-edit.
+        config.collectRangeTiles = static_cast<int32_t>(entry.getInt("collect_range_tiles", 3));
+        // The AutoFarm switches. A missing object keeps the defaults (collect
+        // gems and essences, no auto-collect), so every bots.json written
+        // before this existed loads unchanged.
+        if (const core::JsonValue& farm = entry["auto_farm"]; farm.isObject()) {
+            config.autoFarm.autoCollect = farm.getBool("auto_collect", false);
+            config.autoFarm.ignoreGems = farm.getBool("ignore_gems", false);
+            config.autoFarm.ignoreEssences = farm.getBool("ignore_essences", false);
+        }
+        // The auto-warp-loop world list. Missing means empty, which is not an
+        // error: the preset then says how many worlds it needs instead of the bot
+        // failing to load.
+        config.rotationWorlds.clear();
+        if (const core::JsonValue& worlds = entry["rotation_worlds"]; worlds.isArray()) {
+            for (const core::JsonValue& name : worlds.asArray()) {
+                const std::string text = name.asString();
+                if (!text.empty()) {
+                    config.rotationWorlds.push_back(text);
+                }
+            }
+        }
+        // The wire gates. A missing object leaves every default in place, so a
+        // bots.json written before this existed loads unchanged.
+        if (const core::JsonValue& wire = entry["wire_log"]; wire.isObject()) {
+            config.packetLog.variantList = wire.getBool("variant_list", true);
+            config.packetLog.genericText = wire.getBool("generic_text", true);
+            config.packetLog.gameMessage = wire.getBool("game_message", true);
+            config.packetLog.updatePacket = wire.getBool("update_packet", true);
+            config.packetLog.trackPacket = wire.getBool("track_packet", true);
+        }
+        // The mask. Older files carry either a single cell (`place_break_x`/`_y`)
+        // or the older still one-number `place_break_up_tiles` reach; both map to
+        // one bit so an existing bot lands on a sensible selection rather than an
+        // empty grid. A new file's key wins when present.
+        if (entry.contains("place_break_mask")) {
+            config.placeBreakMask =
+                static_cast<uint16_t>(entry.getInt("place_break_mask", 0) & BotConfig::kPlaceBreakMaskBits);
+        } else if (entry.contains("place_break_x") || entry.contains("place_break_y")) {
+            const int32_t x = std::clamp(static_cast<int32_t>(entry.getInt("place_break_x", 1)), 0, 2);
+            const int32_t y = std::clamp(static_cast<int32_t>(entry.getInt("place_break_y", 1)), 0, 2);
+            config.placeBreakMask = static_cast<uint16_t>(1u << (y * 3 + x));
+        } else {
+            const int32_t oldReach = std::clamp(static_cast<int32_t>(entry.getInt("place_break_up_tiles", 1)), 0, 2);
+            config.placeBreakMask = static_cast<uint16_t>(1u << ((2 - oldReach) * 3 + 1));
+        }
 
         // The proxy password lives in SecureStorage under its own key, so it is
         // never in bots.json. A missing entry is not an error: a bot with a proxy
@@ -594,6 +819,16 @@ core::Status BotManager::load() {
         if (created.hasError()) {
             LUM_WARN(kSubsystem, "skipping stored bot '%s': %s", config.name.c_str(),
                      created.error().toString().c_str());
+        }
+    }
+    if (identitiesMissing) {
+        // `create` generated the missing identities; write them once so the next
+        // launch reuses them instead of minting a new set per start. A failure is
+        // not fatal: the bots still run, they just keep the old behaviour.
+        const core::Status saved = save();
+        if (!saved.isOk()) {
+            LUM_WARN(kSubsystem, "generated client identities could not be saved: %s",
+                     saved.error().toString().c_str());
         }
     }
     return Status::ok();

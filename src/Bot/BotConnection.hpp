@@ -101,6 +101,18 @@ public:
     }
     void setGameUpdateHandler(GameUpdateHandler handler) { gameUpdateHandler_ = std::move(handler); }
 
+    /// One `netid::Text` / `netid::GameMessage` frame from a live session.
+    ///
+    /// Handed up rather than acted on here because the frames that matter --
+    /// `action|logon_fail` with the `action|log` message that says why, and
+    /// `action|request_token` -- need the state machine, and because ending a
+    /// session from this callback would join the reactor thread it is running
+    /// on. The owner defers the action to its own tick.
+    using ServerTextHandler = std::function<void(const std::string& text)>;
+    void setServerTextHandler(ServerTextHandler handler) {
+        serverTextHandler_ = std::move(handler);
+    }
+
     /// Where this connection's own progress messages go. The owning Bot routes
     /// them into its per-bot log and the shared logger; with no sink set (a bare
     /// connection in a test) they fall back to the shared logger alone. It is a
@@ -108,6 +120,32 @@ public:
     /// owner.
     using LogSink = std::function<void(core::LogLevel, const std::string&)>;
     void setLogSink(LogSink sink) { logSink_ = std::move(sink); }
+
+    /// The *client console* stream: the lines the real Growtopia client prints
+    /// at the same moments this connection performs the same steps ("Getting
+    /// Server Address...", "Located server, connecting...", "Logging on x...").
+    /// Kept apart from the log sink because the audiences differ: the log sink is
+    /// the engine's diagnostic trail, this one is what the game's own console
+    /// would have shown, and the bot detail page shows them as two views.
+    /// Nothing is invented here -- a line is emitted only at the step whose
+    /// client-side wording it is, and a step Sylphie does not perform produces no
+    /// line at all.
+    void setConsoleSink(LogSink sink) { consoleSink_ = std::move(sink); }
+
+    /// Every frame this session reads or sends, for the wire view of the bot's
+    /// own log. A callback rather than a log call because the Bot owns both the
+    /// ring and the per-frame-type gates, and a connection must not know about
+    /// either. `outgoing` is true for a frame this bot sent.
+    using PacketSink = std::function<void(bool outgoing, const protocol::GamePacket&)>;
+    void setPacketSink(PacketSink sink) { packetSink_ = std::move(sink); }
+
+    /// Arms the wire sink for `lease`. A lease rather than a plain flag because
+    /// the viewer re-arms it every frame it is on screen: when it stops drawing
+    /// -- a tab switch, another bot, the window closing -- the lease runs out on
+    /// its own, instead of a flag left on by whichever path forgot to clear it.
+    /// Capture costs a formatted line per frame, so on a fleet that difference is
+    /// the whole point.
+    void armPacketCapture(std::chrono::milliseconds lease);
     void applySettings(const ConnectionSettings& settings);
     [[nodiscard]] const ConnectionSettings& settings() const noexcept { return settings_; }
 
@@ -120,9 +158,11 @@ public:
 
     [[nodiscard]] bool connected() const noexcept { return connected_.load(); }
     [[nodiscard]] bool connecting() const noexcept { return connecting_.load(); }
-    [[nodiscard]] Error lastError() const;
-
-    /// The cooldown the last game-server refusal asked for. Zero when the last
+    /// True once after the reactor saw the game socket leave Connected, i.e. the
+    /// server ended the session. Consumed on the bot's own thread, which is what
+    /// moves the bot's state; a bool that merely mirrored `connected()` would
+    /// fire for a bot that never had a socket at all (a test fixture).
+    [[nodiscard]] bool consumeSessionLoss() noexcept { return sessionLost_.exchange(false); }
     /// connect did not hit a refusal. Bot::start reads this to set its own
     /// category-aware cooldown (Mori bot/core.rs::logon_fail).
     [[nodiscard]] game::LoginCooldown refusalCooldown() const;
@@ -245,15 +285,30 @@ private:
         __attribute__((format(printf, 3, 4)))
 #endif
         ;
+    /// Emits one line on the client-console sink. No level: every one of these
+    /// lines is something the game prints unconditionally at that step.
+    void console(const char* fmt, ...)
+#if defined(__GNUC__)
+        __attribute__((format(printf, 2, 3)))
+#endif
+        ;
     bool dispatch(const protocol::GamePacket& packet);
+    /// Hands one frame to the wire sink when capture is armed. Swallows anything
+    /// the sink throws: a viewer's formatter must never drop a session.
+    void emitPacket(bool outgoing, const protocol::GamePacket& packet);
 
     Bot* owner_ = nullptr;
     uint32_t botId_ = 0;
     core::EventBus* bus_ = nullptr;
     LogSink logSink_;
+    LogSink consoleSink_;
+    PacketSink packetSink_;
+    /// Steady clock the capture lease expires at. 0 means disarmed.
+    std::atomic<int64_t> captureUntilMs_{0};
     uint64_t pumpCount_ = 0;
     CallFunctionHandler callFunctionHandler_;
     GameUpdateHandler gameUpdateHandler_;
+    ServerTextHandler serverTextHandler_;
 
     ConnectionSettings settings_;
     Session session_;
@@ -279,6 +334,9 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> connected_{false};
     std::atomic<bool> connecting_{false};
+    /// Set by `pumpOnce` when the socket leaves Connected, consumed by
+    /// `Bot::tick` through `consumeSessionLoss()`.
+    std::atomic<bool> sessionLost_{false};
     std::atomic<bool> stopRequested_{false};
     /// steady_clock ticks of the session start, 0 when there is no session.
     std::atomic<int64_t> sessionStartTicks_{0};
@@ -306,6 +364,8 @@ private:
     std::atomic<uint64_t> reconnects_{0};
     std::atomic<uint32_t> pingMs_{0};
     std::atomic<uint32_t> reconnectDelayMs_{0};
+    /// One reconnect scheduled per socket failure; see scheduleReconnect.
+    std::atomic<bool> reconnectScheduled_{false};
 };
 
 } // namespace sylphie::bot

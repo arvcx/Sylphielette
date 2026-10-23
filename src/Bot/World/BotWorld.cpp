@@ -48,14 +48,7 @@ void BotWorld::applyTileUpdate(int32_t x, int32_t y, const game::Tile& tile) {
     updateCount_.fetch_add(1);
 }
 
-void BotWorld::noteUpdate() { updateCount_.fetch_add(1); }
 
-std::vector<uint8_t> BotWorld::serialize() const {
-    return world_ ? world_->serialize() : std::vector<uint8_t>{};
-}
 
-core::JsonValue BotWorld::toJson(bool includeTiles) const {
-    return world_ ? world_->toJson(includeTiles) : core::JsonValue::object();
-}
 
 } // namespace sylphie::bot

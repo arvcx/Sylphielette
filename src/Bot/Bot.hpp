@@ -13,6 +13,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,11 @@ struct BotConfig {
     std::string serverOverride;
     bool autoReconnect = true;
     bool startPaused = false;
+    /// Leave the world as soon as a moderator spawns in it. Off by default:
+    /// leaving is visible behaviour, and a false positive (a hidden player who
+    /// is not a moderator) would end a farm for nothing. Mori's
+    /// `auto_leave_on_mod` is the reference.
+    bool autoLeaveOnMod = false;
     uint32_t tickRateMs = 50;
     uint32_t maxBots = 16;
 
@@ -78,14 +84,117 @@ struct BotConfig {
     /// credential, and it expires.
     std::string ltokenKey;
 
+    /// The device identity this bot presents to the web handshake: the `rid`,
+    /// `mac` and `wk` the dashboard body and the checktoken form echo.
+    ///
+    /// Generated once when the bot is created and reused for every session of
+    /// its life, because the server compares these across calls and an account
+    /// that arrives as a different machine at each login is the pattern a
+    /// harvesting ban looks for. Not a credential -- it is the client's own
+    /// self-description -- so it lives in bots.json beside the name.
+    std::string clientRid;
+    std::string clientMac;
+    std::string clientWk;
+
     /// Pacing applied to this bot's server actions (PRD2 F-34). Per bot so a
     /// user can slow one bot down without touching the rest of the fleet.
     ActionPacer::Settings pacing;
 
+    /// Chat spammer: repeat a list of lines on an interval. Values only — whether
+    /// it is *running* is session state, so opening the app never starts one. It
+    /// is the user's own chat content, which is why it lives per bot in
+    /// bots.json and never in a global config key.
+    struct ChatSpamSettings {
+        /// Paced by the per-bot Chat clock too (`Bot::gate(ActionKind::Chat)`),
+        /// so this is an extra floor, not the only rate limit.
+        uint32_t intervalMs = 3000;
+        /// One chat line per entry. Empty lines are skipped on send.
+        std::vector<std::string> messages;
+    };
+    ChatSpamSettings chatSpam;
+
+    /// Which frames this bot's own wire view keeps, one gate per outer frame
+    /// type a session actually carries (`netid` in Protocol/PacketTypes.hpp).
+    ///
+    /// A gate per type rather than one on/off because the volumes differ by
+    /// orders of magnitude: an `OnSpawn` burst or a music Track is noise beside
+    /// the one `GameUpdatePacket` a user is looking for. `ClientLogRequest` rides
+    /// with generic text -- it is the same NUL terminated shape, and a switch for
+    /// a frame the server answers at most once per session is a switch nobody
+    /// flips.
+    ///
+    /// These are *filters*, not the capture switch: capture is armed by the
+    /// panel only while the wire view is open, so a bot nobody is watching costs
+    /// nothing whatever these say.
+    struct PacketLogSettings {
+        bool variantList = true;   ///< netid::ServerHello, and CallFunction arguments
+        bool genericText = true;   ///< netid::Text, netid::ClientLogRequest
+        bool gameMessage = true;   ///< netid::GameMessage
+        bool updatePacket = true;  ///< netid::GameUpdatePacket
+        bool trackPacket = true;   ///< netid::Track (music and sound cues)
+    };
+    PacketLogSettings packetLog;
+
+    /// Auto-collect radius in tiles (1..5). Mori's `collect_radius_tiles`
+    /// (Mori/src/bot/core.rs:168). 1..5 is Mori's own clamp (core.rs:2210);
+    /// above that the bot starts fighting other players for drops.
+    int32_t collectRangeTiles = 3;
+
+    /// The Automation > AutoFarm switches. Whether the farm is *running* is
+    /// session state and is never stored here (the task lives in the queue);
+    /// these are the values the next run reads, and the ones `AutoFarmTask`
+    /// keeps in step while it runs, so a toggle takes effect without queuing
+    /// anything again.
+    struct AutoFarmSettings {
+        bool autoCollect = false;      ///< pick up drops while farming
+        bool ignoreGems = false;       ///< item 112
+        bool ignoreEssences = false;   ///< items 5024/5026/5028/5030
+    };
+    AutoFarmSettings autoFarm;
+    /// Place-and-break target cells in the 3x3 square around the bot, one bit per
+    /// cell, bit index `row * 3 + col` (bit 4 = the centre = the bot's own tile).
+    /// A mask rather than a single cell because a user wants to farm a *shape*,
+    /// not one tile, and nine cells fit in one 16-bit number. Zero means nothing
+    /// selected.
+    uint16_t placeBreakMask = 0;
+    /// The nine bits of the 3x3 grid. Not a tile count: the grid is always 3x3.
+    static constexpr uint16_t kPlaceBreakMaskBits = 0x1FF;
+
+    /// Worlds the `auto-warp-loop` preset cycles through, in order. The preset
+    /// refused to take a list from the user for a while and rotated through three
+    /// names compiled into it ("FARM", "BLAZE", "PENJORY"), which warps a bot into
+    /// worlds nobody configured. At least two are required: a rotation of one
+    /// world asks to join the world the bot is already in.
+    std::vector<std::string> rotationWorlds;
+
     [[nodiscard]] bool hasProxy() const noexcept { return !proxyHost.empty() && proxyPort != 0; }
 };
 
+/// Fills whichever of `config`'s `clientRid`/`clientMac`/`clientWk` are empty.
+/// Idempotent: a bot that already has an identity keeps it, which is the point
+/// -- a fresh identity per login is what makes one account look like a new
+/// machine every session.
+void ensureClientIdentity(BotConfig& config);
+
 /// Per bot view used by the UI (avoids locking the Bot while drawing).
+/// One server dialog, as `OnDialogRequest` sends it.
+///
+/// A dialog is the game's way of asking a question -- a door's passcode, a
+/// lock's access grant, a vending machine's price -- and the only way to answer
+/// one is `action|dialog_return` (Mori core.rs::drop_item / acceptlock /
+/// acceptaccess). Nothing here answers a dialog on its own: a bot never asked
+/// for one, so answering automatically would be a guess.
+struct DialogRequest {
+    struct Button {
+        std::string id;    ///< `button|<id>|...`, usually "1"
+        std::string label; ///< the button's own text, e.g. `acceptlock`
+    };
+
+    std::string name;  ///< `dialog_name|...`
+    std::string text;  ///< the `add_text`/`add_smalltext` lines, colour codes stripped
+    std::vector<Button> buttons;
+};
+
 struct BotSnapshot {
     uint32_t id = 0;
     std::string name;
@@ -105,8 +214,6 @@ struct BotSnapshot {
     uint64_t uptimeMs = 0;
     uint64_t packetsSent = 0;
     uint64_t packetsReceived = 0;
-    uint64_t actionsCompleted = 0;
-    uint64_t actionsFailed = 0;
     std::string lastError;
     size_t playersInWorld = 0;
     size_t inventoryUsed = 0;
@@ -190,11 +297,36 @@ public:
 
     [[nodiscard]] BotConnection& connection() { return connection_; }
     [[nodiscard]] const BotConnection& connection() const { return connection_; }
-    [[nodiscard]] ActionQueue& actions() { return actions_; }
     /// Per-action pacing (PRD2 F-34). Shared with the automation tick so the
     /// delay it waits on and the deadline the gate enforces are one number.
     [[nodiscard]] ActionPacer& pacer() { return pacer_; }
     [[nodiscard]] const ActionPacer& pacer() const { return pacer_; }
+    /// Writes the live pacer and the durable copy in one move. The detail page's
+    /// slider used to feed the pacer only, so the next save() serialized the
+    /// startup pacing and the edit disappeared on the next launch.
+    void setPacing(const ActionPacer::Settings& settings);
+    /// Auto-collect radius in tiles, clamped to 1..5 on read and on write.
+    [[nodiscard]] int32_t collectRangeTiles() const noexcept;
+    void setCollectRangeTiles(int32_t tiles);
+    /// The AutoFarm switches. A plain setter rather than `updateConfig()`,
+    /// because flipping a filter must not clear a login stop or re-run
+    /// `applyConfiguration()` mid-session.
+    void setAutoFarmSettings(const BotConfig::AutoFarmSettings& settings);
+    /// Place-and-break cells in the 3x3 square around the bot, as a 9-bit mask
+    /// (bit `row * 3 + col`). Reading masks off anything above the ninth bit.
+    [[nodiscard]] uint16_t placeBreakMask() const noexcept;
+    void setPlaceBreakMask(uint16_t mask);
+    /// The chat spammer's durable values. Running it is not stored here: the task
+    /// is queued by the Automation tab and cancelled with it. The interval is
+    /// clamped to 500..60000 ms because a zero would fire on every tick.
+    void setChatSpam(const BotConfig::ChatSpamSettings& settings);
+    /// The world list the `auto-warp-loop` preset rotates through. Only the
+    /// values are stored; whether a rotation is running is the task queue's
+    /// business. Empty and blank names are dropped, because a blank name would
+    /// make `warp` refuse every turn of the loop.
+    void setRotationWorlds(const std::vector<std::string>& worlds);
+    /// Toggle one cell on or off. The grid's click handler.
+    void togglePlaceBreakCell(int32_t x, int32_t y);
     [[nodiscard]] AutomationManager* automation() { return automation_.get(); }
     [[nodiscard]] const game::ItemDatabase* items() const noexcept { return items_; }
 
@@ -223,19 +355,54 @@ public:
         ;
     /// A copy of the bot's log, oldest first, safe to read from the UI thread.
     [[nodiscard]] std::vector<BotLogRecord> logRecords() const;
+    /// The in-game text the server sent this bot: broadcasts, chat lines, and
+    /// speech bubbles. Kept apart from `log()` on purpose -- that ring is the
+    /// app side (login steps, proxy, scripts), this one is what the game said.
+    /// The bot detail panel shows them as two sub-tabs.
+    void logGame(const std::string& message);
+    [[nodiscard]] std::vector<BotLogRecord> gameLogRecords() const;
+    /// Clears every ring -- app, game and wire. A Clear press means "forget what
+    /// this bot showed", and splitting it per sub-tab invites a stale half after
+    /// a reconnect.
     void clearLog();
 
+    // -- wire log -----------------------------------------------------------
+    /// Formats one frame from this bot's own session into the wire ring, applying
+    /// the `packetLog` gates and the frame type. Called by the connection for
+    /// everything it reads and everything it sends.
+    void logPacket(bool outgoing, const protocol::GamePacket& packet);
+    /// A copy of the wire ring, oldest first, safe to read from the UI thread.
+    [[nodiscard]] std::vector<BotLogRecord> packetRecords() const;
+    /// Keeps wire capture armed for `lease`. The detail page calls this on every
+    /// frame its wire view is up, and letting the lease lapse is what stops
+    /// capture when nobody is looking at it any more.
+    void armPacketCapture(std::chrono::milliseconds lease);
+    /// The wire view's frame gates. Writes the durable copy and the live atomic
+    /// together, deliberately without the session reconfiguration `updateConfig`
+    /// performs: flipping a filter must not touch a running connection.
+    void setPacketLog(const BotConfig::PacketLogSettings& settings);
+
     // -- actions ------------------------------------------------------------
-    /// Validates and executes an action immediately (used by ActionQueue and by
-    /// the synchronous Lua API).
+    /// Validates and executes an action immediately, riding the pacer. This is
+    /// the only path: there is no queue.
     core::Status executeAction(const ActionRequest& request, ActionResult& result);
     core::Status moveTo(int32_t x, int32_t y);
     core::Status walkTo(int32_t x, int32_t y, uint16_t avoidItem = 0);
     /// Mori-style walk, used by the click-to-walk map: a 4-direction A* where
-    /// every step is allowed only in the direction it is taken, and the path is
-    /// recomputed from the bot's actual position after each step. `walkTo` (the
-    /// 8-direction search the automation uses) is deliberately left alone.
+    /// every step is allowed only in the direction it is taken, re-planned from
+    /// the bot's actual position every step. The target is remembered and one
+    /// step goes out per `tick`, so a single click walks the whole route instead
+    /// of one tile: a synchronous loop cannot, because the walk pacer's own
+    /// interval (500 ms) is longer than the time it needs to ask for step two.
+    /// `walkTo` (the 8-direction search the automation uses, which returns its
+    /// paced-out refusal to the caller) is deliberately left alone.
     core::Status walkPath(int32_t x, int32_t y);
+    /// Forgets a pending walkPath target. Called by walkPath itself once it
+    /// arrives, gives up, or the world changed.
+    void stopWalk();
+    /// True while a walkPath destination is still pending. A paced-out step does
+    /// not clear it; the next tick retries.
+    [[nodiscard]] bool walking() const;
     core::Status punch(int32_t x, int32_t y);
     /// Sends the two packets a tile action needs: the TileChangeRequest and the
     /// State packet that carries PUNCH/PLACE. `fromX/Y` is the player's tile.
@@ -266,6 +433,26 @@ public:
     /// Buy a store item by its pack id: `action|buy\nitem|<item>\n`
     /// (Mori core.rs::buy).
     core::Status buy(std::string_view item);
+    /// The body of an `action|dialog_return`, exposed so the wire form can be
+    /// pinned by a test with no socket. `fields` is the caller's own
+    /// `key|value` lines: every dialog in the game varies in exactly those.
+    static std::string dialogReturnText(std::string_view name, std::string_view fields);
+    /// Answers the dialog on screen:
+    /// `action|dialog_return\ndialog_name|<name>\n<fields>`.
+    ///
+    /// The dialog name and the field lines are the whole contract (Mori
+    /// core.rs: `dialog_name|drop_item` + `itemID|<id>|<count>|`, or
+    /// `dialog_name|popup` + `netID|<id>` + `buttonClicked|acceptlock`). A name
+    /// carrying a newline would arrive as a second action line and hand a script
+    /// arbitrary verbs, so it is refused rather than trimmed.
+    core::Status dialogReturn(std::string_view name, std::string_view fields = {});
+    /// The last OnDialogRequest the server sent, copied under its own lock: the
+    /// network thread writes it and the UI or a script reads it.
+    [[nodiscard]] DialogRequest lastDialog() const;
+
+    /// The GrowID the server reported for this session (`SetHasGrowID`). Empty
+    /// until it does; an ltoken login knows the account name from nowhere else.
+    [[nodiscard]] std::string growId() const;
     /// Activates a tile (door, switch, …): a TileActivateRequest carrying the
     /// player's pixel position and the target tile (Mori core.rs::active_tile).
     core::Status activateTile(int32_t x, int32_t y);
@@ -334,11 +521,19 @@ public:
     /// Same, for the binary game update packets the connection decodes.
     void dispatchGameUpdate(const protocol::GameUpdatePacket& update);
 
+    /// One `netid::Text` / `netid::GameMessage` frame from a live session, as
+    /// the connection received it. The frames that change anything are the ones
+    /// that end the session (`action|logon_fail` preceded by its `action|log`
+    /// message) and `action|request_token`; everything else here is chatter that
+    /// the connection has already logged. Runs on the reactor thread, so it only
+    /// records what to do and `tick` applies it. Public because a test drives it
+    /// without a socket.
+    void handleServerText(const std::string& text);
+
     /// Called from the manager on a fixed cadence. Never blocks.
     void tick(uint64_t nowMs);
 
     [[nodiscard]] BotSnapshot snapshot() const;
-    [[nodiscard]] core::JsonValue toJson() const;
     [[nodiscard]] uint64_t uptimeMs() const;
 
 private:
@@ -348,15 +543,27 @@ private:
     /// and the UI reads it.
     void setLoginHold(std::string kind, std::string reason, uint64_t untilWallMs);
     void clearLoginHold();
+    /// Recomputes the atomic the network thread reads from the gate struct.
+    void applyPacketGates(const BotConfig::PacketLogSettings& settings);
     /// The one pacing gate every rate-limited verb calls before sending
     /// anything. Returns BOT_ACTION_RATE_LIMITED with `retry_after_ms` when the
     /// action is too early, having sent nothing.
     core::Status gate(ActionKind kind);
     void applyTileUpdatePayload(const protocol::GameUpdatePacket& update);
+    void applyTileChangeEcho(const protocol::GameUpdatePacket& update);
     void applyTileUpdatesMultiple(const protocol::GameUpdatePacket& update);
     void applyItemChangeObject(const protocol::GameUpdatePacket& update);
     void applyNpcPacket(const protocol::GameUpdatePacket& update);
     void applyCallFunction(const protocol::GameUpdatePacket& update);
+    /// Advances a walkPath target by at most one step. Runs on the tick thread
+    /// and once from walkPath itself, so the first step is not a tick late.
+    core::Status pumpWalk();
+    /// Parses an OnDialogRequest pipe map into `lastDialog_` and publishes it.
+    void recordDialog(const protocol::PipeMap& payload);
+    /// Applies a refusal `handleServerText` recorded, and honours a pending
+    /// `action|request_token`. Runs on the tick thread because both end the
+    /// session, and the reactor thread must not join itself.
+    void applyServerRefusals(uint64_t now);
     void answerPingRequest(const protocol::GameUpdatePacket& update);
     void updateLocalPosition(float x, float y);
     /// Decodes the `avatar` pipe map of an OnSpawn into clothing slots.
@@ -388,6 +595,23 @@ private:
     static constexpr size_t kMaxLogRecords = 2000;
     mutable std::mutex logMutex_;
     std::deque<BotLogRecord> logRecords_;
+    /// In-game text (broadcasts, chat, bubbles), same policy and same mutex as
+    /// logRecords_: written from the network thread, read from the UI.
+    std::deque<BotLogRecord> gameLogRecords_;
+    /// The wire: every frame read or sent while capture is armed. Its own ring
+    /// and the same mutex, but it never reaches the shared logger -- a wire log
+    /// in the global console would bury every real message under packet dumps.
+    std::deque<BotLogRecord> packetLogRecords_;
+
+    /// One bit per `BotConfig::PacketLogSettings` gate. Read on the network
+    /// thread for every frame, so it is an atomic that `applyConfiguration`
+    /// writes rather than a read of `config_`, which the UI thread rewrites.
+    std::atomic<uint32_t> packetGates_{0};
+    static constexpr uint32_t kGateVariantList = 1u << 0;
+    static constexpr uint32_t kGateGenericText = 1u << 1;
+    static constexpr uint32_t kGateGameMessage = 1u << 2;
+    static constexpr uint32_t kGateUpdatePacket = 1u << 3;
+    static constexpr uint32_t kGateTrackPacket = 1u << 4;
 
     /// Coins and gems as last reported by OnSetBux.
     std::atomic<uint64_t> coins_{0};
@@ -398,6 +622,16 @@ private:
     std::atomic<ActivityState> activity_{ActivityState::Idle};
     std::atomic<DisconnectReason> disconnectReason_{DisconnectReason::None};
     std::string lastError_;
+    /// The last dialog the server sent. Written from the network thread by
+    /// recordDialog, read by lastDialog() on the UI or a script thread, so it
+    /// has its own mutex rather than riding mutex_ behind a world parse.
+    mutable std::mutex dialogMutex_;
+    DialogRequest lastDialog_;
+    /// The GrowID the server reported. Written from the network thread by the
+    /// SetHasGrowID handler, read by the UI through snapshot(), so it has its own
+    /// mutex for the same reason the dialog does.
+    mutable std::mutex identityMutex_;
+    std::string growId_;
     std::atomic<uint64_t> startedAtMs_{0};
     /// Set once acceptLogon has answered the server during connect(), so the
     /// post-connect join in start() does not send a duplicate. A redirected
@@ -426,15 +660,42 @@ private:
     std::string loginHoldKind_;
     std::string loginHoldReason_;
     uint64_t loginHoldUntilMs_ = 0;
+    /// The server's own text channel on a live session, written by
+    /// `handleServerText` on the reactor thread and drained by `tick`.
+    mutable std::mutex serverTextMutex_;
+    std::optional<game::LoginCooldown> pendingRefusal_;
+    /// The last `action|log` body that looked like a refusal. The server sends
+    /// the phrase ("too many people logging in", the ban text with its duration)
+    /// in that frame and `action|logon_fail` in the next one, so the second frame
+    /// alone has nothing to classify.
+    std::string lastServerLog_;
+    /// `action|request_token` asks for a fresh ltoken. Honoured on the tick
+    /// thread, once per session: a second one honoured immediately is a
+    /// reconnect loop, which is the traffic pattern that gets an account held.
+    std::atomic<bool> tokenRefreshRequested_{false};
+    std::atomic<bool> tokenRefreshUsed_{false};
     /// Timestamp when the bot entered the current state. Used to timeout
     /// EnteringWorld if the server never sends the world data.
     std::atomic<uint64_t> stateEnteredAtMs_{0};
+    /// Bumped when the server repositions the bot (`OnSetPos`). Walk loops
+    /// capture it and abort when it changes: a precomputed path belongs to the
+    /// position it was built for, and after a server move the bot is somewhere
+    /// else entirely (Mori's `pathfind_recalc`).
+    std::atomic<uint64_t> positionEpoch_{0};
+    /// A click-to-walk target, advanced one step per tick by pumpWalk. The
+    /// world name is stored with it: every path that drops a world goes through
+    /// BotWorld::reset, and comparing names is what stops a target from outliving
+    /// the world it was clicked in without touching any of those call sites.
+    mutable std::mutex walkMutex_;
+    bool walkActive_ = false;
+    int32_t walkTargetX_ = 0;
+    int32_t walkTargetY_ = 0;
+    std::string walkWorld_;
 
     BotConnection connection_;
     BotWorld world_;
     game::PlayerManager players_;
     game::Inventory inventory_;
-    ActionQueue actions_;
     ActionPacer pacer_;
     std::unique_ptr<AutomationManager> automation_;
 

@@ -80,6 +80,12 @@ Status GamePacket::setVariantList(const VariantList& list) {
 }
 
 std::string GamePacket::asText() const {
+    // An empty payload has a null data() and memchr takes a non-null pointer even
+    // with a zero length, which UBSan flags and the repo's sanitizer pass treats
+    // as a defect. A zero-length Text frame is something the wire can deliver.
+    if (payload_.empty()) {
+        return {};
+    }
     const auto* nul = static_cast<const uint8_t*>(std::memchr(payload_.data(), 0, payload_.size()));
     const size_t length = nul != nullptr ? static_cast<size_t>(nul - payload_.data()) : payload_.size();
     return std::string(reinterpret_cast<const char*>(payload_.data()), length);

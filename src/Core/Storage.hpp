@@ -19,7 +19,7 @@ namespace sylphie::core {
 /// Resolves and creates the Sylphie storage tree:
 ///
 ///   <root>/config   <root>/bots   <root>/scripts   <root>/logs
-///   <root>/cache    <root>/data    <root>/certificates
+///   <root>/cache    <root>/data
 class Storage {
 public:
     explicit Storage(std::string root);
@@ -37,7 +37,6 @@ public:
     [[nodiscard]] std::string logsDir() const;
     [[nodiscard]] std::string cacheDir() const;
     [[nodiscard]] std::string dataDir() const;
-    [[nodiscard]] std::string certificatesDir() const;
 
     [[nodiscard]] std::string path(std::string_view relative) const;
 
@@ -51,7 +50,6 @@ public:
 
     [[nodiscard]] std::vector<std::string> listDirectory(const std::string& path) const;
     [[nodiscard]] bool exists(const std::string& path) const;
-    Status removeFile(const std::string& path) const;
     Status ensureDirectory(const std::string& path) const;
 
     /// Default storage root for the current platform and user.
@@ -102,8 +100,6 @@ public:
     void setPath(std::string secretsPath) { secretsPath_ = std::move(secretsPath); }
 
     /// Describes the protection actually used, surfaced in Settings.
-    [[nodiscard]] std::string describeBackend() const;
-
 private:
     std::string secretsPath_;
     bool available_ = true;

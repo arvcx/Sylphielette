@@ -100,6 +100,9 @@ void ProxyHealth::setIntervalSeconds(uint32_t seconds) {
 
 bool ProxyHealth::inFlight(const std::string& host, uint16_t port) const {
     const std::string key = host + ":" + std::to_string(port);
+    // Locked: noteStarted/noteFinished push and erase this from health workers,
+    // and an unlocked scan during a reallocation is undefined behaviour.
+    std::lock_guard lock(mutex_);
     for (const std::string& entry : inFlight_) {
         if (entry == key) {
             return true;

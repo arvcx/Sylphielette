@@ -83,13 +83,6 @@ std::string ProxyEntry::describe() const {
     return out;
 }
 
-std::string ProxyEntry::toLine() const {
-    std::string out = host + ':' + std::to_string(port);
-    if (!user.empty()) {
-        out += ':' + user;
-    }
-    return out;
-}
 
 Result<size_t> ProxyPool::importText(std::string_view text,
                                       std::vector<std::pair<std::string, std::string>>* passwords) {
@@ -360,12 +353,17 @@ void ProxyPool::recordCheck(const std::string& host, uint16_t port, bool tcpOk, 
     }
 }
 
-void ProxyPool::recordGtProbe(const std::string& host, uint16_t port, bool reachable) {
+
+void ProxyPool::recordCountry(const std::string& host, uint16_t port, const std::string& code) {
+    if (code.empty()) {
+        // A failed lookup must not clear a country that is already known: the
+        // cell would go blank on a transient DNS or service hiccup.
+        return;
+    }
     std::lock_guard lock(mutex_);
     for (ProxyEntry& entry : entries_) {
         if (entry.host == host && entry.port == port) {
-            entry.gtProbed = true;
-            entry.gtReachable = reachable;
+            entry.country = code;
             return;
         }
     }
@@ -404,6 +402,11 @@ core::JsonValue ProxyPool::toJson() const {
             // copied around, so it holds no credential material.
             item.set("credential_key", entry.credentialKey);
         }
+        if (!entry.country.empty()) {
+            // Cached, so the address goes to the geo service once and not on
+            // every start (Bot/ProxyGeo.hpp).
+            item.set("country", entry.country);
+        }
         list.push(std::move(item));
     }
     core::JsonValue root = core::JsonValue::object();
@@ -440,6 +443,9 @@ core::Status ProxyPool::loadFromJson(const core::JsonValue& value) {
             entry.port = static_cast<uint16_t>(item.getInt("port", 0));
             entry.user = item.getString("user", "");
             entry.credentialKey = item.getString("credential_key", "");
+            // Absent in a pool file written before the country column existed,
+            // which is not a problem: it just stays empty until a lookup runs.
+            entry.country = item.getString("country", "");
             if (entry.valid()) {
                 loaded.push_back(std::move(entry));
             }

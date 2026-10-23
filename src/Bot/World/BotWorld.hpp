@@ -43,8 +43,6 @@ public:
     /// Applies a tile update coming from the network.
     void applyTileUpdate(int32_t x, int32_t y, const game::Tile& tile);
     /// Announces an update the network thread applied to the world directly.
-    void noteUpdate();
-
     [[nodiscard]] const std::string& name() const { return name_; }
     [[nodiscard]] bool loaded() const { return world_ && world_->loaded(); }
     [[nodiscard]] int32_t width() const { return world_ ? world_->width() : 0; }
@@ -52,11 +50,18 @@ public:
     [[nodiscard]] uint64_t updateCount() const { return updateCount_.load(); }
 
     /// Serialised world, used by the export command and the UI.
-    [[nodiscard]] std::vector<uint8_t> serialize() const;
-    [[nodiscard]] core::JsonValue toJson(bool includeTiles = true) const;
-
-    [[nodiscard]] const game::Tile* tile(int32_t x, int32_t y) const {
-        return world_ ? world_->tile(x, y) : nullptr;
+    /// the address of guarded storage with no lock, so a caller could read a
+    /// tile while the network thread rewrote it. A copy under a shared guard is
+    /// the only form this class exposes now.
+    [[nodiscard]] game::Tile tile(int32_t x, int32_t y) const {
+        if (!world_) {
+            return {};
+        }
+        auto guard = world_->readGuard();
+        if (const game::Tile* found = world_->tile(x, y); found != nullptr) {
+            return *found;
+        }
+        return {};
     }
     [[nodiscard]] bool isWalkable(int32_t x, int32_t y) const {
         return world_ && world_->isWalkable(x, y);

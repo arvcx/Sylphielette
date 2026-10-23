@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "Bot/Automation/AutomationManager.hpp"
+#include "Bot/Farming/FarmingEngine.hpp"
 #include "Core/Json.hpp"
 
 namespace sylphie::bot {
@@ -80,12 +81,13 @@ private:
     };
 
     /// Fills queue_ with every harvestable block in range, nearest first.
-    void scan(Bot& bot);
+    void scan(Bot& bot, uint64_t nowMs);
     /// Walks back to where the scan started, if returnToOrigin is set.
     TaskState returnToOriginTile(Bot& bot, uint64_t nowMs);
 
     NoTileProfile profile_;
     NoTileStats stats_{};
+    GrowthClock growth_;
     std::deque<Target> queue_;
     Target origin_{};
     size_t passIndex_ = 0;

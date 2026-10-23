@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "Bot/BotState.hpp"
@@ -81,7 +82,11 @@ public:
     /// Clears the queue and stops the running task.
     void cancelAll();
     /// Cancels the running task only; the queue keeps its order.
-    core::Status cancelCurrent();
+    /// page uses it to show whether AutoFarm is on without holding a pointer to
+    /// a task the queue may already have completed and erased.
+    [[nodiscard]] bool hasTaskNamed(std::string_view name) const;
+    /// Removes the first task with this name and stops it if it was running.
+    core::Status cancelTaskNamed(std::string_view name);
 
     /// Runs one iteration. Never blocks.
     void tick(uint64_t nowMs);
@@ -90,7 +95,6 @@ public:
     [[nodiscard]] TaskState currentTaskState() const;
     [[nodiscard]] AutomationStats stats() const;
     [[nodiscard]] core::JsonValue toJson() const;
-    [[nodiscard]] size_t queueSize() const;
     [[nodiscard]] bool idle() const;
 
     /// Per-task execution log, surfaced in the bot detail panel.

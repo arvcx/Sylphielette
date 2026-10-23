@@ -19,6 +19,7 @@ core::Status AutomationManager::enqueue(TaskPtr task, uint32_t maxAttempts) {
     if (!task) {
         return Error(ErrorCode::INVALID_ARGUMENT, "cannot queue a null task");
     }
+    const std::string name = task->name() != nullptr ? std::string(task->name()) : std::string();
     {
         std::lock_guard lock(mutex_);
         if (queue_.size() >= 32) {
@@ -30,8 +31,11 @@ core::Status AutomationManager::enqueue(TaskPtr task, uint32_t maxAttempts) {
         entry.maxAttempts = std::max<uint32_t>(1, maxAttempts);
         queue_.push_back(std::move(entry));
     }
+    // The name is captured before the move: `task` is empty by now, and reading
+    // through a moved-from shared_ptr is a null dereference that fires on the
+    // first Plant/Collect click of anyone running with debug logging on.
     LUM_DEBUG(kSubsystem, "bot %u queued task '%s'", owner_ != nullptr ? owner_->id() : 0,
-              task->name());
+              name.c_str());
     return Status::ok();
 }
 
@@ -50,22 +54,44 @@ void AutomationManager::cancelAll() {
     }
 }
 
-core::Status AutomationManager::cancelCurrent() {
+bool AutomationManager::hasTaskNamed(std::string_view name) const {
+    std::lock_guard lock(mutex_);
+    for (const TaskEntry& entry : queue_) {
+        if (entry.task && entry.task->name() != nullptr && name == entry.task->name()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+core::Status AutomationManager::cancelTaskNamed(std::string_view name) {
     TaskPtr running;
+    std::string taskName;
     {
         std::lock_guard lock(mutex_);
-        if (queue_.empty() || queue_.front().state != TaskState::Running) {
-            return Error(ErrorCode::NOT_RUNNING, "no automation task is running");
+        const auto found = std::find_if(queue_.begin(), queue_.end(), [&](const TaskEntry& entry) {
+            return entry.task && entry.task->name() != nullptr && name == entry.task->name();
+        });
+        if (found == queue_.end()) {
+            return Error(ErrorCode::NOT_RUNNING, "no automation task named " + std::string(name));
         }
-        running = queue_.front().task;
-        queue_.front().state = TaskState::Cancelled;
+        taskName = found->task->name();
+        if (found->state == TaskState::Running) {
+            running = found->task;
+        }
+        queue_.erase(found);
     }
     if (running && owner_ != nullptr) {
         running->stop(*owner_);
     }
     ++cancelled_;
+    {
+        std::lock_guard lock(mutex_);
+        record("cancelled " + taskName);
+    }
     return Status::ok();
 }
+
 
 void AutomationManager::tick(uint64_t now) {
     if (owner_ == nullptr) {
@@ -106,7 +132,19 @@ void AutomationManager::tick(uint64_t now) {
         }
 
         std::lock_guard lock(mutex_);
-        TaskEntry& entry = queue_.front();
+        // The lock was released across update(), and cancelAll() swaps the queue
+        // empty in that window, so front() here was a read past the end of an
+        // empty deque. Re-find the entry this tick owns rather than trusting
+        // front(): a task queued during the window would otherwise be the one
+        // marked Completed and popped.
+        const auto found =
+            std::find_if(queue_.begin(), queue_.end(), [&](const TaskEntry& candidate) {
+                return candidate.task == running;
+            });
+        if (found == queue_.end()) {
+            return;
+        }
+        TaskEntry& entry = *found;
         switch (next) {
         case TaskState::Running:
             break;
@@ -146,7 +184,7 @@ void AutomationManager::tick(uint64_t now) {
                     owner_->eventBus()->publish(std::make_shared<core::TaskEvent>(
                         owner_->id(), running->name(), toString(entry.state)));
                 }
-                queue_.pop_front();
+                queue_.erase(found);
             }
         }
     }
@@ -182,12 +220,11 @@ AutomationStats AutomationManager::stats() const {
     return out;
 }
 
-size_t AutomationManager::queueSize() const {
-    std::lock_guard lock(mutex_);
-    return queue_.size();
-}
 
-bool AutomationManager::idle() const { return queueSize() == 0; }
+bool AutomationManager::idle() const {
+    std::lock_guard lock(mutex_);
+    return queue_.empty();
+}
 
 std::vector<std::string> AutomationManager::history() const {
     std::lock_guard lock(mutex_);

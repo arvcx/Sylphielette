@@ -71,11 +71,16 @@ struct ProxyEntry {
     bool gtReachable = false;
     bool gtProbed = false;
 
+    /// Two letter ISO country code of the proxy's address, from the on-demand
+    /// geo lookup (`Bot/ProxyGeo.hpp`). Empty means "not looked up, or the
+    /// service had no answer" -- the table renders both as an empty cell rather
+    /// than inventing a code, and the lookup is never periodic because it sends
+    /// the address to a third party.
+    std::string country;
+
     [[nodiscard]] bool valid() const noexcept { return !host.empty() && port != 0; }
     /// host:port, or host:port:user when there is one. Never the password.
     [[nodiscard]] std::string describe() const;
-    [[nodiscard]] std::string toLine() const;
-    /// The SecureStorage key for this proxy's password. Derived from what
     /// identifies it, so re-importing the same file finds the same password.
     [[nodiscard]] static std::string makeCredentialKey(const std::string& host, uint16_t port,
                                                        const std::string& user);
@@ -85,7 +90,13 @@ struct ProxyEntry {
     /// would make the pool unusable until somebody pressed the button. Two
     /// failures is the documented point at which it is treated as down
     /// (PRD2 §7.6: "down after 2 to 3 consecutive failures").
-    [[nodiscard]] bool isDown() const noexcept { return probed && consecutiveFailures >= 2; }
+    ///
+    /// The count alone is the test: it only ever rises on a failure, so an entry
+    /// that has never failed is not down whatever else is unknown about it. The
+    /// old `probed &&` guard meant a proxy whose *connection* failed every time
+    /// was still handed out, because `probed` is only set by a health check or a
+    /// probe, and a failed connect is neither.
+    [[nodiscard]] bool isDown() const noexcept { return consecutiveFailures >= 2; }
 };
 
 /// How a bot gets its proxy when it does not name one.
@@ -161,7 +172,9 @@ public:
                      uint32_t latencyMs, int64_t unixSeconds, bool httpOk = false,
                      bool gtOk = false);
     /// Records the on-demand GT reachability result.
-    void recordGtProbe(const std::string& host, uint16_t port, bool reachable);
+    /// code is ignored rather than stored, so a failed lookup never erases a
+    /// country that was already known.
+    void recordCountry(const std::string& host, uint16_t port, const std::string& code);
 
     /// The entry for a host:port, or an error when it is not in the pool.
     [[nodiscard]] Result<ProxyEntry> find(const std::string& host, uint16_t port) const;

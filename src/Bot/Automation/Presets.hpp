@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "Bot/Automation/AutomationManager.hpp"
+#include "Bot/Farming/FarmingEngine.hpp"
 #include "Core/Json.hpp"
 #include "Game/World/World.hpp"
 
@@ -29,9 +30,13 @@ struct CollectProfile {
     std::string name = "auto-collect";
     std::string world;                  ///< empty = wherever the bot already is
 
-    /// Tiles from the player. The server accepts a wider reach than walking is
-    /// convenient for, but collecting from across the map is also how a bot ends
-    /// up fighting for a drop somebody else is standing on.
+    /// Tiles from the player, measured by Chebyshev distance (`max(|dx|,|dy|)`),
+    /// which is exactly what Mori's collect loop checks
+    /// (Mori/src/bot/core.rs:2210). Chebyshev rather than Euclidean because a
+    /// diagonal tile at (r, r) is r tiles away by the game's own reckoning and
+    /// is inside the 5-tile ring the UI draws; Euclidean would call it 1.41r and
+    /// reject tiles the ring lit up. The UI's ring and this number have to agree
+    /// or one of them is lying.
     int32_t range = 3;
     /// The pacer owns the real interval; this is only the fallback used when the
     /// collection runs with pacing disabled.
@@ -91,6 +96,54 @@ private:
     /// same drop twice before the server removes it from our world.
     std::vector<uint32_t> sent_;
     uint64_t nextActionAtMs_ = 0;
+};
+
+/// The AutoFarm composite (one task that runs the farm and, optionally, the
+/// collector side by side).
+///
+/// The AutomationManager runs one task at a time, which is why this exists as
+/// one task rather than two queued ones: a farm is never "finished" (it is a
+/// Waiting loop), so a collector queued after it would never run. Both children
+/// are driven from `update` in the same tick, each with its own pacing gate, so
+/// the two clocks stay independent.
+///
+/// The collector only exists while `BotConfig::autoFarm.autoCollect` is set:
+/// update() re-reads the live config each tick, so turning the switch off
+/// drops the collector and on again re-installs it, and nothing is re-queued.
+/// range is synced the same way, so the ring on the AutoFarm tab and the
+/// collect loop always agree.
+///
+/// Every tick re-reads the profile from the bot's live config
+/// (`BotConfig::autoFarm`, `collectRangeTiles`), so toggling a filter or the
+/// ring takes effect on a running farm with nothing re-queued -- the same trick
+/// the wire-log gates use. `name()` returns "auto-farm" so the toggle on the
+/// AutoFarm tab can find it with hasTaskNamed/cancelTaskNamed.
+class AutoFarmTask final : public AutomationTask {
+public:
+    explicit AutoFarmTask(FarmProfile farmProfile) : farm_(farmProfile) {}
+
+    const char* name() const override { return "auto-farm"; }
+    core::Status start(Bot& bot) override;
+    TaskState update(Bot& bot, uint64_t nowMs) override;
+    void stop(Bot& bot) override;
+    /// Not restartable: the Enqueue path already retries tasks that throw, and
+    /// retrying a farm mid-cycle would double-plant. Matches FarmingTask.
+    bool restartable() const override { return false; }
+    core::JsonValue toJson() const override;
+
+    [[nodiscard]] const FarmingTask& farm() const noexcept { return farm_; }
+    [[nodiscard]] const AutoCollectTask* collector() const noexcept {
+        return collector_ ? &*collector_ : nullptr;
+    }
+    /// Absent when the collector task refused to start (no world), so the UI can
+    /// say the farm runs but collection does not.
+    [[nodiscard]] bool collectionFailed() const noexcept { return !collectionError_.empty(); }
+    [[nodiscard]] const std::string& collectionError() const noexcept { return collectionError_; }
+
+private:
+    FarmingTask farm_;
+    std::shared_ptr<AutoCollectTask> collector_;
+    std::string collectionError_;
 };
 
 /// The named presets (PRD2 F-33). One registry rather than three flags on

@@ -11,24 +11,79 @@ namespace {
 
 constexpr const char* kSubsystem = "bot.farming";
 
-/// Item ids the built in catalogue marks as plantable.
-bool looksLikePlant(uint16_t itemId) {
-    switch (itemId) {
-    case 16:
-    case 17:
-    case 21:
-    case 15:
-    case 39:
-    case 130:
-    case 138:
-    case 144:
-        return true;
-    default:
-        return false;
+/// Whether the catalogue says this id is a seed, which is the only thing worth
+/// putting in the ground: a seed grows back into what is being farmed, while any
+/// other id is a block, a piece of clothing or a tool that gets *placed* and then
+/// never harvested. The rule itself lives in `ItemDefinition::isSeedItem()` (odd
+/// id, `actionType == kSeed`) so there is one definition of "seed" in the tree.
+///
+/// This replaced a hand written eight id whitelist that held 16 (Grass, a
+/// foreground block) and 130/138/144 (Hot Head, Cyclopean Visor, X-Ray Specs --
+/// clothing) next to five real seeds. Auto-farm planted item 16, so it put Grass
+/// blocks in the ground and farmed nothing.
+bool isSeed(const game::ItemDatabase* items, uint16_t itemId) {
+    const game::ItemDefinition* item = items != nullptr ? items->find(itemId) : nullptr;
+    return item != nullptr && item->isSeedItem();
+}
+
+/// The first seed in the bot's bag, or 0 when it is carrying none. This is the
+/// only source of a *real* item id for the farm: the built-in catalogue is a stub
+/// whose ids disagree with the shipped items.dat (16 is Fist there and Grass
+/// here), so a constant would be planting a guess.
+uint16_t firstSeedInBag(const Bot& bot) {
+    const game::ItemDatabase* catalogue = bot.items();
+    if (catalogue == nullptr) {
+        return 0;
     }
+    for (const game::Inventory::Entry& entry : bot.inventory().entries()) {
+        const game::ItemDefinition* definition = catalogue->find(entry.id);
+        if (definition != nullptr && definition->isSeedItem()) {
+            return entry.id;
+        }
+    }
+    return 0;
+}
+
+/// How long an unknown seed is taken to grow. `ItemDefinition::growTime` comes
+/// from items.dat and is real for a real seed; the built-in catalogue is a stub
+/// that leaves it 0, so a minute stands in. It is a deliberate timeout, not a
+/// measurement: long enough to skip a fresh seedling, short enough that a wrong
+/// guess cannot stall a farm.
+constexpr uint32_t kUnknownGrowSeconds = 60;
+
+uint64_t growWindowMs(const game::ItemDatabase* items, uint16_t itemId) {
+    const game::ItemDefinition* item = items != nullptr ? items->find(itemId) : nullptr;
+    const uint32_t seconds =
+        item != nullptr && item->growTime != 0 ? item->growTime : kUnknownGrowSeconds;
+    return static_cast<uint64_t>(seconds) * 1000ULL;
+}
+
+uint32_t tileKey(int32_t x, int32_t y) {
+    return (static_cast<uint32_t>(y) & 0xFFFFu) << 16 | (static_cast<uint32_t>(x) & 0xFFFFu);
 }
 
 } // namespace
+
+bool GrowthClock::cropReady(const game::Tile& tile, const game::ItemDatabase* items, int32_t x,
+                            int32_t y, uint64_t nowMs) {
+    const uint32_t key = tileKey(x, y);
+    const auto tracked = since_.find(key);
+    if (tracked == since_.end()) {
+        if (!tile.isSeedling()) {
+            return true; // nothing on the tile says it is still growing
+        }
+        since_.emplace(key, nowMs);
+        return false;
+    }
+    // The entry exists because the tile is a crop that started growing; the flag
+    // may or may not have cleared since, and only the seed's own grow time ends
+    // the wait.
+    return nowMs >= tracked->second + growWindowMs(items, tile.foreground);
+}
+
+void GrowthClock::markPlanted(int32_t x, int32_t y, uint64_t nowMs) {
+    since_[tileKey(x, y)] = nowMs;
+}
 
 core::JsonValue FarmProfile::toJson() const {
     core::JsonValue root = core::JsonValue::object();
@@ -57,8 +112,8 @@ Result<FarmProfile> FarmProfile::fromJson(const core::JsonValue& value) {
     FarmProfile profile;
     profile.name = value.getString("name", "default");
     profile.world = value.getString("world", "FARM");
-    profile.targetItem = static_cast<uint16_t>(value.getInt("target_item", 16));
-    profile.plantItem = static_cast<uint16_t>(value.getInt("plant_item", 16));
+    profile.targetItem = static_cast<uint16_t>(value.getInt("target_item", 0));
+    profile.plantItem = static_cast<uint16_t>(value.getInt("plant_item", 0));
     profile.harvestTool = static_cast<uint16_t>(value.getInt("harvest_tool", 0));
     profile.dropItem = static_cast<uint16_t>(value.getInt("drop_item", 0));
     profile.searchRadius = static_cast<int32_t>(value.getInt("search_radius", 12));
@@ -78,6 +133,36 @@ Result<FarmProfile> FarmProfile::fromJson(const core::JsonValue& value) {
 // ---------------------------------------------------------------------------
 
 core::Status FarmingTask::start(Bot& bot) {
+    // The seed is resolved once, here, before a single tile is looked at.
+    //
+    //  * an unset id (0) takes the first seed in the bag. Resolved at start
+    //    rather than when the profile is built, so auto-farm can be queued before
+    //    the bot has logged in and received its inventory.
+    //  * an id that the catalogue does not call a seed is refused. The profile
+    //    comes from config, and a block here would be placed on every empty tile
+    //    in range and then never harvested: the farm would look like it worked
+    //    while farming nothing. Refusing rather than substituting keeps a caller's
+    //    explicit choice from being silently ignored.
+    //  * nothing to plant is said out loud instead of farming air.
+    if (profile_.replant) {
+        if (profile_.plantItem == 0) {
+            profile_.plantItem = firstSeedInBag(bot);
+        }
+        if (!isSeed(bot.items(), profile_.plantItem)) {
+            return Error(ErrorCode::INVALID_ARGUMENT,
+                         profile_.plantItem == 0
+                             ? std::string("farming needs a seed in the bag")
+                             : "farming replants seeds only; item " +
+                                   std::to_string(profile_.plantItem) + " is not a seed")
+                .with("item", std::to_string(profile_.plantItem));
+        }
+        if (profile_.targetItem == 0) {
+            // A planted tile keeps the seed in `foreground` while it grows -- that
+            // is what the world renderer draws the tree from -- so the thing to
+            // harvest is the seed that was planted.
+            profile_.targetItem = profile_.plantItem;
+        }
+    }
     if (!bot.hasWorld()) {
         return Error(ErrorCode::BOT_NO_WORLD, "farming needs a loaded world");
     }
@@ -88,6 +173,7 @@ core::Status FarmingTask::start(Bot& bot) {
     }
     queue_.clear();
     currentPass_.clear();
+    growth_.clear();
     passIndex_ = 0;
     stats_ = FarmStats{};
     planting_ = false;
@@ -101,6 +187,7 @@ void FarmingTask::stop(Bot& bot) {
     static_cast<void>(bot);
     queue_.clear();
     currentPass_.clear();
+    growth_.clear();
     passIndex_ = 0;
 }
 
@@ -123,6 +210,9 @@ TaskState FarmingTask::update(Bot& bot, uint64_t now) {
             return TaskState::Waiting;
         }
         const game::World& world = bot.world().world();
+        // Whether a seed is available to plant at all, asked once per pass rather
+        // than once per tile in it.
+        const bool canPlant = isSeed(bot.items(), profile_.plantItem);
         for (int32_t dy = -profile_.searchRadius; dy <= profile_.searchRadius; ++dy) {
             for (int32_t dx = -profile_.searchRadius; dx <= profile_.searchRadius; ++dx) {
                 if (!profile_.followDiagonally && dx != 0 && dy != 0) {
@@ -134,9 +224,11 @@ TaskState FarmingTask::update(Bot& bot, uint64_t now) {
                 if (tile == nullptr) {
                     continue;
                 }
-                const bool isTarget = tile->foreground == profile_.targetItem;
+                const bool isTarget =
+                    profile_.targetItem != 0 && tile->foreground == profile_.targetItem &&
+                    growth_.cropReady(*tile, bot.items(), x, y, now);
                 const bool needsPlant = profile_.replant && tile->foreground == 0 &&
-                                        looksLikePlant(profile_.plantItem) && tile->background != 0;
+                                        canPlant && tile->background != 0;
                 if (isTarget || needsPlant) {
                     currentPass_.push_back(Target{x, y});
                 }
@@ -179,8 +271,14 @@ TaskState FarmingTask::collectOrHarvest(Bot& bot, const Target& target, uint64_t
         if (!profile_.dropCollected || profile_.dropItem == 0) {
             return TaskState::Completed;
         }
-        if (bot.localPlayer() != nullptr && !pacedOut(bot.drop(profile_.dropItem))) {
-            ++stats_.failed;
+        if (bot.localPlayer() != nullptr) {
+            // `pacedOut` is true for a refusal, so the old `!pacedOut(...)` test
+            // counted a *successful* drop as a failure and never counted a
+            // refused one -- the two cases were exactly inverted.
+            const core::Status dropped = bot.drop(profile_.dropItem);
+            if (!pacedOut(dropped) && !dropped.isOk()) {
+                ++stats_.failed;
+            }
         }
     }
 
@@ -229,6 +327,7 @@ TaskState FarmingTask::plant(Bot& bot, const Target& target, uint64_t now) {
         return TaskState::Failed;
     }
     ++stats_.planted;
+    growth_.markPlanted(target.x, target.y, now);
     nextActionAtMs_ = now + profile_.actionDelayMs;
     return TaskState::Waiting;
 }
@@ -322,12 +421,30 @@ TaskState WorldRotationTask::update(Bot& bot, uint64_t now) {
 // ---------------------------------------------------------------------------
 
 ReplantTask::ReplantTask(uint16_t plantItem, int32_t radius, uint32_t actionDelayMs)
-    : plantItem_(plantItem), radius_(radius), actionDelayMs_(actionDelayMs == 0 ? 110 : actionDelayMs) {}
+    : plantItem_(plantItem),
+      // Radius 1 is a 3x3 square around the bot and is the ceiling on purpose:
+      // the loop below is a *square* (-r..+r), so radius 2 is already 5x5 and
+      // radius 6 (what the panel used to pass) was a 13x13 sweep. A bot that
+      // sweeps that far replants tiles it is not standing on and burns actions
+      // the pacer then refuses. Clamping here rather than at the call site means
+      // no caller can reintroduce the wide sweep.
+      radius_(std::clamp(radius, 0, 1)),
+      actionDelayMs_(actionDelayMs == 0 ? 110 : actionDelayMs) {}
 
 core::Status ReplantTask::start(Bot& bot) {
     tiles_.clear();
     index_ = 0;
     planted_ = 0;
+    // A tile is planted, not built: the seed goes into the ground and grows back
+    // into what is being farmed. A block id here would be placed once and never
+    // harvested, so the task would look like it worked while farming nothing --
+    // which is exactly what the panel used to do with item 16 (Grass).
+    if (!isSeed(bot.items(), plantItem_)) {
+        return Error(ErrorCode::INVALID_ARGUMENT,
+                     "replant plants seeds only; item " + std::to_string(plantItem_) +
+                         " is not a seed")
+            .with("item", std::to_string(plantItem_));
+    }
     if (!bot.hasWorld()) {
         return Error(ErrorCode::BOT_NO_WORLD, "replant needs a loaded world");
     }

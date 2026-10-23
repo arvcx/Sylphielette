@@ -10,19 +10,58 @@
 #include <cstdint>
 #include <deque>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "Bot/Automation/AutomationManager.hpp"
 #include "Core/Json.hpp"
 
+namespace sylphie::game {
+class ItemDatabase;
+struct Tile;
+} // namespace sylphie::game
+
 namespace sylphie::bot {
+
+/// Remembers when each crop started growing, so a harvest can wait for it.
+///
+/// The game's own signal is `tileFlags::kIsSeedling`. Two facts make that flag
+/// insufficient on its own, and both are recorded here rather than assumed:
+///
+///  - the clear is not always delivered: this server sends tree state with no
+///    extra data (AGENTS §5.5e), so a flag set when the map arrived can stay set
+///    for the whole session, which would leave the farm harvesting nothing;
+///  - a tile the bot planted comes back through the type 3 echo with no flags at
+///    all, so it would look ripe the instant it went into the ground.
+///
+/// So the first sighting of a growing crop is timed, and once the seed's own
+/// `growTime` (real items.dat data) has passed the crop is harvested whether or
+/// not the flag cleared. A stale flag then costs one grow cycle, not the farm.
+class GrowthClock {
+public:
+    /// True when the crop on this tile may be harvested. Records the tile the
+    /// first time it is seen growing; a later call does not move the deadline.
+    [[nodiscard]] bool cropReady(const game::Tile& tile, const game::ItemDatabase* items,
+                                 int32_t x, int32_t y, uint64_t nowMs);
+
+    /// Starts the grow window of a tile the bot has just planted.
+    void markPlanted(int32_t x, int32_t y, uint64_t nowMs);
+
+    void clear() noexcept { since_.clear(); }
+
+private:
+    std::unordered_map<uint32_t, uint64_t> since_;
+};
 
 struct FarmProfile {
     std::string name = "default";
     std::string world = "FARM";
 
-    uint16_t targetItem = 16;          ///< item the bot collects
-    uint16_t plantItem = 16;           ///< item the bot re-plants
+    uint16_t targetItem = 0;           ///< item the bot collects: a planted tile keeps
+                                       ///< the seed id in `foreground` while it grows,
+                                       ///< so this is normally the seed as well. 0 = none.
+    uint16_t plantItem = 0;            ///< the seed the bot re-plants (see isSeedItem).
+                                       ///< 0 = none chosen; replanting is refused without one.
     uint16_t harvestTool = 0;          ///< pick/shovel id, 0 = bare hand
     uint16_t dropItem = 0;             ///< where collected items go, 0 = keep
 
@@ -76,6 +115,7 @@ private:
 
     FarmProfile profile_;
     FarmStats stats_{};
+    GrowthClock growth_;
     std::deque<Target> queue_;
     std::vector<Target> currentPass_;
     size_t passIndex_ = 0;
