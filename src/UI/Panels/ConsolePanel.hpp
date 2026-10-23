@@ -45,6 +45,10 @@ private:
     /// no export, because it looks authoritative.
     void copyVisible();
 
+    /// Removes one record by its append-time identity, from the live ring and
+    /// the frozen (paused) copy both.
+    void removeRecord(uint64_t seq);
+
     std::string filter_;
     int severity_ = 0;
     std::string source_;
@@ -74,6 +78,10 @@ private:
     mutable std::mutex mutex_;
     std::vector<core::LogRecord> buffer_;
     std::vector<core::LogRecord> frozen_;   ///< shown while paused
+    /// Sequence numbers handed out by append() so a per-line Remove can delete
+    /// the exact record by identity: indices into the buffer do not survive new
+    /// records appended between the snapshot and the click on another thread.
+    uint64_t nextSeq_ = 1;
     /// Indices into the snapshot that pass the filters. Rebuilt per frame and is
     /// the only per-frame allocation; ImGuiListClipper then draws only the rows on
     /// screen (PRD C-10).

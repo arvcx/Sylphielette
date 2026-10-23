@@ -9,9 +9,9 @@
 
 #include <imgui.h>
 
-#include "Bot/BotActions.hpp"
 #include "Bot/BotManager.hpp"
 #include "Core/Application.hpp"
+#include "UI/Render/EmbeddedAtlases.hpp"
 #include "UI/UIIcons.hpp"
 
 namespace sylphie::ui {
@@ -24,11 +24,19 @@ constexpr float kInspectorWidth = 320.0f;
 constexpr float kInspectorMaxFraction = 0.42f;
 constexpr float kMinInspectorWidth = 220.0f;
 
+/// True when the renderer can draw real sprites: either the disk asset root
+/// holds atlases, or the executable carries the embedded set. The two are not the
+/// same question as "is there an install", which is why the page asks this one
+/// before it decides a world is block-only.
+bool spritesAvailable(const AtlasTextures& atlas) {
+    return atlas.assetRootUsable() || embeddedAtlasCount() > 0;
+}
+
 /// A short tag describing the sprite situation, so the toolbar never implies
 /// the world is fully rendered when it is not.
 const char* atlasStateLabel(const AtlasTextures& atlas) {
     if (!atlas.assetRootUsable()) {
-        return "no install";
+        return embeddedAtlasCount() > 0 ? "built-in" : "no install";
     }
     if (atlas.queuedCount() > 0) {
         return "loading";
@@ -41,7 +49,9 @@ const char* atlasStateLabel(const AtlasTextures& atlas) {
 
 StatusKind atlasStateKind(const AtlasTextures& atlas) {
     if (!atlas.assetRootUsable()) {
-        return StatusKind::Error;
+        // No install on disk is only a problem when there is no embedded set to
+        // fall back to.
+        return embeddedAtlasCount() > 0 ? StatusKind::Success : StatusKind::Error;
     }
     if (atlas.queuedCount() > 0) {
         return StatusKind::Running;
@@ -53,10 +63,6 @@ StatusKind atlasStateKind(const AtlasTextures& atlas) {
 }
 
 } // namespace
-
-WorldPage::Camera& WorldPage::cameraFor(uint32_t botId) {
-    return cameras_[botId];
-}
 
 void WorldPage::draw(PanelContext& context) {
     core::AppContext& app = *context.app;
@@ -94,19 +100,24 @@ void WorldPage::draw(PanelContext& context) {
                 const float mapWidth = std::max(120.0f, available - inspectorWidth - 8.0f);
 
                 ImGui::BeginChild("##world_map", ImVec2(mapWidth, 0.0f), ImGuiChildFlags_None);
-                Camera& camera = cameraFor(context.selectedBotId);
-                state_.zoomFactor = camera.zoomFactor;
                 state_.showGrid = showGrid_;
                 state_.showDrops = showDrops_;
                 state_.showPlayers = showPlayers_;
                 state_.showWalkable = showWalkable_;
-                // Block mode is the user's choice, forced on when there is no
-                // usable asset root: with no atlases every tile would be a
-                // placeholder block anyway, and the category-coloured block is
-                // the more readable of the two.
-                const bool noAssets =
-                    context.atlas == nullptr || !context.atlas->assetRootUsable();
-                state_.blocksOnly = blocksOnly_ || noAssets;
+                // Block mode is the user's choice, forced on only when there are
+                // no sprites to draw at all -- neither on disk nor compiled in.
+                // Forcing it on an empty cache was right before the atlases were
+                // embedded; now it would hide the very sprites the exe carries.
+                const bool noSprites =
+                    context.atlas == nullptr || !spritesAvailable(*context.atlas);
+                state_.blocksOnly = blocksOnly_ || noSprites;
+                // This page owns the click: the canvas publishes a tile and the
+                // handler below walks the bot there. Declared every frame because
+                // the bot detail page draws the same canvas read-only.
+                state_.allowClick = true;
+                // Tiles stay readable, so a world bigger than the map scrolls
+                // under the wheel rather than shrinking past legibility.
+                state_.minTilePixels = kMinTilePixels;
 
                 if (context.atlas != nullptr) {
                     const size_t budget = static_cast<size_t>(std::max<int64_t>(
@@ -117,63 +128,28 @@ void WorldPage::draw(PanelContext& context) {
                     emptyState("no sprite cache", "the renderer did not start, so nothing can be drawn");
                 }
 
-                // The canvas mutates the zoom every frame (wheel); writing it
-                // back per bot is what makes the view stick across bots.
-                camera.zoomFactor = state_.zoomFactor;
                 ImGui::EndChild();
 
-                // A direction pad key moves the bot one tile. Held repeats reuse
-                // the same path as a tap; the bot's own pacer keeps the rate.
-                if ((state_.stepDx != 0 || state_.stepDy != 0) && bot->hasWorld()) {
-                    const game::Player* local = bot->localPlayer();
-                    if (local == nullptr) {
-                        walkStatus_ = "the bot has no local player yet";
+                // A left click on a tile is a "walk there" request, and it is the
+                // only way to move a bot from this page. It goes through
+                // Bot::walkPath, which remembers the destination and walks one
+                // step per tick, so one click covers the whole route instead of
+                // one tile. Punch/place/drop stay on the bot detail panel: those
+                // change the world, and nothing here may do that.
+                if (state_.clickedX >= 0) {
+                    state_.selectedX = state_.clickedX;
+                    state_.selectedY = state_.clickedY;
+                    const core::Status status = bot->walkPath(state_.clickedX, state_.clickedY);
+                    if (status.isOk()) {
+                        walkStatus_.clear();
+                    } else if (bot::pacedOut(status)) {
+                        // A refusal sends nothing and loses nothing; the next
+                        // click retries. Reporting it as an error would be a lie.
+                        walkStatus_ = "walk queued behind the pacer";
                         walkStatusKind_ = StatusKind::Warning;
                     } else {
-                        const int32_t nx = local->x + state_.stepDx;
-                        const int32_t ny = local->y + state_.stepDy;
-                        if (!bot->world().canTraverse(local->x, local->y, nx, ny)) {
-                            walkStatus_ = "blocked";
-                            walkStatusKind_ = StatusKind::Warning;
-                        } else {
-                            const core::Status moved = bot->moveTo(nx, ny);
-                            if (moved.isOk()) {
-                                walkStatus_ = "step " + std::to_string(nx) + ", " +
-                                              std::to_string(ny);
-                                walkStatusKind_ = StatusKind::Running;
-                            } else if (bot::pacedOut(moved)) {
-                                walkStatus_ = "movement is paced";
-                                walkStatusKind_ = StatusKind::Neutral;
-                            } else {
-                                walkStatus_ = moved.error().message();
-                                walkStatusKind_ = StatusKind::Error;
-                            }
-                        }
-                    }
-                }
-
-                // A left click on a walkable tile walks the bot there. The path
-                // uses the directional (4-way) search, which obeys the game's
-                // one-way and platform rules, and is recomputed per step.
-                if (state_.clickedX >= 0 && bot->hasWorld()) {
-                    const int32_t cx = state_.clickedX;
-                    const int32_t cy = state_.clickedY;
-                    if (!bot->world().isWalkable(cx, cy)) {
-                        walkStatus_ = "there is a block on that tile";
-                        walkStatusKind_ = StatusKind::Warning;
-                    } else {
-                        const core::Status walked = bot->walkPath(cx, cy);
-                        if (walked.isOk()) {
-                            walkStatus_ = "walking to " + std::to_string(cx) + ", " +
-                                          std::to_string(cy);
-                            walkStatusKind_ = StatusKind::Running;
-                        } else if (bot::pacedOut(walked)) {
-                            walkStatus_ = "movement is paced; the walk will continue";
-                            walkStatusKind_ = StatusKind::Neutral;
-                        } else {
-                            walkStatus_ = walked.error().message();
-                            walkStatusKind_ = StatusKind::Error;
-                        }
+                        walkStatus_ = "cannot walk there: " + std::string(status.error().message());
+                        walkStatusKind_ = StatusKind::Error;
                     }
                 }
 
@@ -187,104 +163,6 @@ void WorldPage::draw(PanelContext& context) {
         }
     }
     endPanelPage();
-}
-
-void WorldPage::drawWarpControl(sylphie::bot::Bot& bot) {
-    const std::vector<std::string> suggestions = bot.warpSuggestions();
-    const std::string current = bot.world().name();
-
-    // The field defaults to the current world, so the control always shows
-    // something meaningful instead of an empty box. An empty field is not
-    // "the current world" though, so it is written back rather than left to a
-    // sentinel — that way the warp button's disabled reason is about the bot,
-    // not about the user having to notice a blank input first.
-    if (warpTarget_.empty()) {
-        warpTarget_ = current.empty() ? bot.config().world : current;
-    }
-
-    ImGui::SameLine();
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(icon::Exchange);
-    setTooltip("Warp this bot to another world");
-
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(120.0f);
-    if (textField("warp_target", warpTarget_, "WORLD", 0, 120.0f)) {
-        warpStatus_.clear();
-    }
-    setTooltip("World to join. Upper case; the server has no such world otherwise.");
-
-    // The suggestions as a dropdown beside the field. A combo on its own could
-    // not reach a world the bot has never visited, and the field on its own
-    // would make the user type names they can see on screen.
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(96.0f);
-    if (suggestions.empty()) {
-        ImGui::BeginDisabled();
-        ImGui::SmallButton("known");
-        ImGui::EndDisabled();
-        setTooltip("No world has been visited yet.");
-    } else if (ImGui::BeginCombo("##warp_suggestions", "known")) {
-        for (const std::string& name : suggestions) {
-            // The current world is in the list on purpose: it is the thing a
-            // user most often wants to go back to after a detour.
-            const bool here = name == current;
-            if (ImGui::Selectable(name.c_str(), warpTarget_ == name)) {
-                warpTarget_ = name;
-                warpStatus_.clear();
-            }
-            if (here) {
-                setTooltip("The world this bot is in now");
-            }
-        }
-        ImGui::EndCombo();
-    }
-    setTooltip("Worlds this bot has been to, plus a few common ones");
-
-    // One refusal reason, computed once, so the tooltip and the enabled state
-    // can never disagree — a disabled button that says nothing is the exact
-    // thing PRD G-9 is about. canWarp sends nothing and takes no pacing slot,
-    // so asking here does not warp the bot or throttle it.
-    const core::Status ready = bot.canWarp(warpTarget_);
-    std::string reason;
-    if (!ready.isOk()) {
-        if (bot::pacedOut(ready)) {
-            const std::string_view wait = ready.error().contextValue("retry_after_ms");
-            reason = "warping is paced: retry in " +
-                     (wait.empty() ? std::string("a moment") : std::string(wait)) + "ms";
-        } else {
-            reason = ready.error().message();
-        }
-    }
-
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!reason.empty());
-    if (ImGui::Button("Warp")) {
-        const core::Status status = bot.warp(warpTarget_, true);
-        if (status.isOk()) {
-            warpStatus_ = "warping to " + warpTarget_;
-            warpStatusKind_ = StatusKind::Running;
-        } else if (bot::pacedOut(status)) {
-            const std::string_view wait = status.error().contextValue("retry_after_ms");
-            warpStatus_ = "paced: retry in " +
-                          (wait.empty() ? std::string("a moment") : std::string(wait)) + "ms";
-            warpStatusKind_ = StatusKind::Neutral;
-        } else {
-            warpStatus_ = status.error().message();
-            warpStatusKind_ = StatusKind::Error;
-        }
-    }
-    ImGui::EndDisabled();
-    if (!reason.empty()) {
-        setTooltip(reason);
-    } else {
-        setTooltip("Join another world. Running automation is cancelled.");
-    }
-
-    if (!warpStatus_.empty()) {
-        ImGui::SameLine();
-        coloredText(warpStatus_, warpStatusKind_);
-    }
 }
 
 void WorldPage::drawToolbar(PanelContext& context, sylphie::bot::Bot& bot) {
@@ -310,10 +188,10 @@ void WorldPage::drawToolbar(PanelContext& context, sylphie::bot::Bot& bot) {
             setTooltip("the local player's tile");
         }
 
-        // The warp control sits on the left, right after the values it replaces.
-        // It is drawn before the right-hand toggles so those can still be pinned
-        // to the far edge.
-        drawWarpControl(bot);
+        // The warp control is deliberately not here: warping is an action on a
+        // live bot and lives on the bot detail panel. Walking is the one action
+        // this page does own -- it is what a left click on the map means -- and
+        // it is not a button. The right hand toggles and Fit are view-only.
 
         // Right hand side: the view toggles and a fit-reset. Sized to their own
         // content rather than actionButton's fixed seventh of the row, which
@@ -349,24 +227,30 @@ void WorldPage::drawToolbar(PanelContext& context, sylphie::bot::Bot& bot) {
             }
             ImGui::SameLine();
             if (ImGui::Button("Fit")) {
-                // The whole world fits by default, so "fit" resets the wheel
-                // zoom and recentres after a pan.
-                state_.zoomFactor = 1.0f;
+                // Recentre after scrolling. The scale is the fit scale already,
+                // so this is the one view state to return to.
                 state_.panX = 0.0f;
                 state_.panY = 0.0f;
             }
-            setTooltip("Show the whole world at the fit scale and recentre");
+            setTooltip("Recentre the map");
         }
     }
     endToolbarRow();
 
+    // The outcome of the last click-to-walk, when there was one. A successful
+    // request says nothing at all: the bot visibly moves, and a line per click
+    // would be noise.
+    if (!walkStatus_.empty()) {
+        coloredText(walkStatus_, walkStatusKind_);
+    }
+
     // Diagnostics, only when there is something true to report.
     if (context.atlas != nullptr) {
         const AtlasTextures& atlas = *context.atlas;
-        if (!atlas.assetRootUsable()) {
-            coloredText(std::string("no Growtopia install found; tiles are drawn as blocks "
-                                    "carrying their real item id. Set the install directory in "
-                                    "Settings > Game assets."),
+        if (!spritesAvailable(atlas)) {
+            coloredText(std::string("no sprite atlases available; tiles are drawn as blocks "
+                                    "carrying their real item id. Set the install directory in the "
+                                    "Database page's Game assets section."),
                          StatusKind::Warning);
         } else {
             badge(atlasStateLabel(atlas), atlasStateKind(atlas));
@@ -403,11 +287,6 @@ void WorldPage::drawInspector(sylphie::bot::Bot& bot) {
     int32_t x = state_.hoverX;
     int32_t y = state_.hoverY;
     bool hovered = world.inBounds(x, y);
-
-    if (!walkStatus_.empty()) {
-        coloredText(walkStatus_, walkStatusKind_);
-        ImGui::Separator();
-    }
 
     if (!hovered) {
         x = state_.selectedX;

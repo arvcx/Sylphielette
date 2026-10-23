@@ -104,7 +104,16 @@ void applyTheme(const Theme& theme) {
 
     // Text
     set(ImGuiCol_Text, theme.text);
-    set(ImGuiCol_TextDisabled, theme.textDim);
+    // Disabled text is a label the user cannot act on yet, not invisible text:
+    // `textDim` (#6A6A75) on the graphite surface was dark enough that a
+    // disabled full-width button read as empty, which is why "Create bot" looked
+    // like it had lost its icon and label. Blended toward the normal text colour
+    // so the words and the glyph stay legible while still reading as off.
+    float disabled[4] = {theme.textDim[0], theme.textDim[1], theme.textDim[2], theme.textDim[3]};
+    for (int channel = 0; channel < 3; ++channel) {
+        disabled[channel] += (theme.text[channel] - disabled[channel]) * 0.45f;
+    }
+    set(ImGuiCol_TextDisabled, disabled);
 
     // Frames (inputs)
     set(ImGuiCol_FrameBg, theme.surfaceOverlay);

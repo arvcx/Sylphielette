@@ -146,11 +146,11 @@ void ScriptPanel::draw(PanelContext& context) {
                 setTooltip("the file list picks the script; Files shows or hides it");
             }
             ImGui::SameLine();
-            if (ImGui::Button(icon::label(icon::Refresh, "Scan"), ImVec2(80.0f, 0.0f))) {
+            if (ImGui::Button("Scan", ImVec2(80.0f, 0.0f))) {
                 static_cast<void>(app.scripts->scanScriptsDirectory());
             }
             ImGui::SameLine();
-            if (ImGui::Button(icon::label(icon::ListUl, showList_ ? "Hide files" : "Files"),
+            if (ImGui::Button((showList_ ? "Hide files" : "Files"),
                               ImVec2(96.0f, 0.0f))) {
                 showList_ = !showList_;
             }
@@ -168,7 +168,7 @@ void ScriptPanel::draw(PanelContext& context) {
             textField("new_script_name", newScriptName_, {}, 0, 120.0f);
             setTooltip("the name for the script Create makes");
             ImGui::SameLine();
-            if (ImGui::Button(icon::label(icon::New, "Create"), ImVec2(90.0f, 0.0f))) {
+            if (ImGui::Button("Create", ImVec2(90.0f, 0.0f))) {
                 createScript(context);
             }
 
@@ -181,7 +181,6 @@ void ScriptPanel::draw(PanelContext& context) {
         }
     }
     endToolbarRow();
-
     // Reserve the action bar so the editor never runs under it.
     const float barHeight = actionBarHeight() + ImGui::GetStyle().ItemSpacing.y;
     const bool pageVisible = beginPanelPage("executor", ImVec2(0.0f, -barHeight));

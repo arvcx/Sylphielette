@@ -3,8 +3,8 @@
 // GPU side atlas cache.
 //
 // The decoder lives in the game layer and is covered by the engine tests; this
-// is only the part that cannot be tested headlessly: uploading decoded pixels
-// as OpenGL textures and handing their identifiers to ImGui.
+// is only the part that cannot be tested headlessly: uploading decoded pixels as
+// D3D11 textures and handing their shader resource views to ImGui.
 //
 // Decoding a 1024x1024 atlas costs a few milliseconds, so a world that touches
 // half a dozen atlases would hitch every frame if they were all loaded at once.
@@ -26,10 +26,18 @@
 #include "Game/Render/Rttex.hpp"
 #include "Game/Render/SpriteAtlas.hpp"
 
+// Forward-declared so a panel including this header does not pull in d3d11.h.
+struct ID3D11Device;
+
 namespace sylphie::ui {
 
 /// One resident texture: the identifier ImGui draws with, plus the decoded
 /// pixels for entries that had to be composited rather than loaded.
+///
+/// `texture` is the shader resource view as an ImTextureID. ImTextureID is a
+/// 64-bit value whose zero means "invalid" (imgui.h), which a null view satisfies
+/// for free -- but the view is owned by the entry, so it is released in clear()
+/// and evictIfNeeded() and never by ImGui.
 struct AtlasEntry {
     ImTextureID texture = ImTextureID_Invalid;
     game::AtlasImage image;
@@ -70,6 +78,9 @@ public:
     AtlasTextures(const AtlasTextures&) = delete;
     AtlasTextures& operator=(const AtlasTextures&) = delete;
 
+    /// The device every texture is created on. Must be set before use.
+    void setDevice(ID3D11Device* device);
+
     /// Directory the .rttex files are read from. Must be set before use.
     void setAssetRoot(std::string root);
     [[nodiscard]] const std::string& assetRoot() const noexcept { return assetRoot_; }
@@ -101,7 +112,7 @@ public:
     /// Decodes at most `budget` queued entries. Call once per frame.
     void pump(size_t budget = 2);
 
-    /// Drops every texture. Must run while the GL context is still current.
+    /// Drops every texture. Must run while the device is still alive.
     void clear();
 
     void setCapacity(size_t entries);
@@ -135,11 +146,14 @@ private:
     void evictIfNeeded();
 
     std::string assetRoot_;
+    /// Not owned: the device outlives this cache, and the cache is emptied before
+    /// the device is released.
+    ID3D11Device* device_ = nullptr;
     std::unordered_map<std::string, AtlasEntry> entries_;
     std::deque<Request> queue_;
     std::vector<std::string> failures_;
     uint64_t clock_ = 0;
-    size_t capacity_ = 24;
+    size_t capacity_ = 512;
 };
 
 } // namespace sylphie::ui

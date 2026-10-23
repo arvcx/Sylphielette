@@ -1,23 +1,15 @@
 #include "UI/Render/AtlasTextures.hpp"
 
+#include <d3d11.h>
+
 #include <algorithm>
 #include <filesystem>
+#include <span>
 #include <utility>
-
-#if defined(_WIN32)
-// WINGDIAPI and APIENTRY come from windows.h; GL/gl.h does not define them.
-#include <windows.h>
-#endif
-#include <GL/gl.h>
-#if defined(_WIN32)
-#ifndef GL_CLAMP_TO_EDGE
-#define GL_CLAMP_TO_EDGE 0x812F
-#endif
-#endif
-#include <imgui.h>
 
 #include "Core/Logger.hpp"
 #include "Game/Render/SpriteAtlas.hpp"
+#include "UI/Render/EmbeddedAtlases.hpp"
 
 namespace sylphie::ui {
 
@@ -25,9 +17,72 @@ namespace {
 constexpr const char* kSubsystem = "ui.atlas";
 /// Subdirectory the client puts downloaded atlases in, relative to the root.
 constexpr const char* kCacheSubdir = "cache/game";
+
+/// Uploads one decoded atlas and returns its shader resource view, or nullptr.
+///
+/// Immutable rather than dynamic: an atlas is written once when it is decoded and
+/// only read afterwards, so this needs no staging copy and no map/unmap
+/// machinery. `DXGI_FORMAT_R8G8B8A8_UNORM` is byte-order RGBA, which is what the
+/// decoder produces (the OpenGL path passed GL_RGBA/GL_UNSIGNED_BYTE for the
+/// same bytes).
+///
+/// Nearest filtering and edge clamping are deliberately absent: they are sampler
+/// state in D3D11, not texture state, so they belong to the caller's draw --
+/// WorldCanvas asks the backend for the nearest sampler around its sprite draw.
+ID3D11ShaderResourceView* uploadAtlas(ID3D11Device* device, const game::AtlasImage& image) {
+    if (device == nullptr || image.empty() || image.width <= 0 || image.height <= 0) {
+        return nullptr;
+    }
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = static_cast<UINT>(image.width);
+    desc.Height = static_cast<UINT>(image.height);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA initial = {};
+    initial.pSysMem = image.rgba.data();
+    initial.SysMemPitch = static_cast<UINT>(image.width) * 4u;
+
+    ID3D11Texture2D* texture = nullptr;
+    if (FAILED(device->CreateTexture2D(&desc, &initial, &texture)) || texture == nullptr) {
+        return nullptr;
+    }
+    ID3D11ShaderResourceView* view = nullptr;
+    const HRESULT created = device->CreateShaderResourceView(texture, nullptr, &view);
+    texture->Release();
+    return SUCCEEDED(created) ? view : nullptr;
+}
+
+/// Releases the view an entry holds. The entry owns it; ImGui only borrows the
+/// identifier while drawing, so nothing else may free it.
+void releaseEntry(AtlasEntry& entry) {
+    if (entry.texture == ImTextureID_Invalid) {
+        return;
+    }
+    auto* view = reinterpret_cast<ID3D11ShaderResourceView*>(
+        static_cast<uintptr_t>(entry.texture));
+    entry.texture = ImTextureID_Invalid;
+    if (view != nullptr) {
+        view->Release();
+    }
+}
+
 } // namespace
 
 AtlasTextures::~AtlasTextures() { clear(); }
+
+void AtlasTextures::setDevice(ID3D11Device* device) {
+    if (device == device_) {
+        return;
+    }
+    // Every resident texture belongs to the old device.
+    clear();
+    device_ = device;
+}
 
 void AtlasTextures::setAssetRoot(std::string root) {
     if (root == assetRoot_) {
@@ -80,6 +135,32 @@ void AtlasTextures::enqueue(Request request) {
     for (const Request& pending : queue_) {
         if (pending.key == request.key) {
             return;
+        }
+    }
+    // A sprite or a tree composite is a cut-out of a decoded file, so the file
+    // request has to sit ahead of it in the queue. Nothing used to put it there:
+    // `acquire()` was the only caller that ever queued an AtlasSource::File
+    // request, and it has no callers, so every sprite found no parent, failed to
+    // decode and was dropped -- which is why every tile in every world drew as a
+    // flat block carrying its item id, no matter how good the atlases on disk
+    // were. It is queued here, once per distinct file, rather than at each call
+    // site, because every caller of acquireSprite/acquireTree needs it and none
+    // of them should have to remember.
+    if (request.source != AtlasSource::File &&
+        entries_.find(request.fileName) == entries_.end()) {
+        bool fileQueued = false;
+        for (const Request& pending : queue_) {
+            if (pending.key == request.fileName) {
+                fileQueued = true;
+                break;
+            }
+        }
+        if (!fileQueued) {
+            Request file;
+            file.key = request.fileName;
+            file.fileName = request.fileName;
+            file.source = AtlasSource::File;
+            queue_.push_back(std::move(file));
         }
     }
     queue_.push_back(std::move(request));
@@ -206,8 +287,9 @@ bool AtlasTextures::decode(Request& request, game::AtlasImage& out) {
             if (request.source == AtlasSource::Tree) {
                 // Trees always come from the one fixed atlas, so a parent that
                 // is not there will never appear: report it instead of
-                // spinning.
-                if (resolvePath(request.fileName).empty()) {
+                // spinning. "Not there" means neither on disk nor compiled in,
+                // because the embedded copy is a real parent too.
+                if (resolvePath(request.fileName).empty() && !isEmbeddedAtlas(request.fileName)) {
                     failures_.push_back(request.fileName);
                     return false;
                 }
@@ -223,6 +305,24 @@ bool AtlasTextures::decode(Request& request, game::AtlasImage& out) {
 
     const std::string path = resolvePath(request.fileName);
     if (path.empty()) {
+        // Nothing on disk. Fall back to an atlas compiled into the executable,
+        // which is what lets a lone Sylphie.exe -- no assets folder, no network
+        // -- draw real tile art instead of id blocks. `resolvePath` stays
+        // disk-only on purpose: it is what tells a user *where* a file was
+        // sought, and a resource has no path. A name that is not one of the
+        // embedded pages still lands in `failures_`, so a genuinely missing
+        // atlas is reported rather than silently blank.
+        std::span<const uint8_t> bytes;
+        if (loadEmbeddedAtlas(request.fileName, bytes)) {
+            const core::Status embedded = game::rttex::decode(bytes, out);
+            if (!embedded.isOk()) {
+                LUM_WARN(kSubsystem, "embedded atlas '%s' could not be decoded: %s",
+                         request.fileName.c_str(), embedded.error().toString().c_str());
+                failures_.push_back(request.fileName);
+                return false;
+            }
+            return true;
+        }
         failures_.push_back(request.fileName);
         return false;
     }
@@ -252,11 +352,18 @@ void AtlasTextures::pump(size_t budget) {
         }
         game::AtlasImage image;
         if (!decode(request, image)) {
-            const bool dependencyMissing =
+            // The parent file may simply not have decoded yet -- composites are
+            // queued behind it -- so put the request back and try it again on a
+            // later pass. The condition used to also require `!image.empty()`,
+            // which a failed decode never fills, so the retry was dead code and
+            // every composite was dropped on its first attempt. Only a parent
+            // that has already been recorded as failed is given up on, which is
+            // what stops an unresolvable name from spinning forever.
+            const bool dependencyFailed =
                 request.source != AtlasSource::File &&
                 std::find(failures_.begin(), failures_.end(), request.fileName) != failures_.end();
-            if (!dependencyMissing && !image.empty()) {
-                queue_.push_back(std::move(request)); // retry once the parent lands
+            if (!dependencyFailed) {
+                queue_.push_back(std::move(request));
             }
             continue;
         }
@@ -268,20 +375,15 @@ void AtlasTextures::pump(size_t budget) {
         AtlasEntry entry;
         entry.image = std::move(image);
         entry.lastUsed = ++clock_;
-        GLuint handle = 0;
-        glGenTextures(1, &handle);
-        if (handle != 0) {
-            glBindTexture(GL_TEXTURE_2D, handle);
-            // Nearest filtering keeps the pixel art crisp, and clamping stops a
-            // sprite at the atlas edge from bleeding in its neighbour.
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, entry.image.width, entry.image.height, 0,
-                         GL_RGBA, GL_UNSIGNED_BYTE, entry.image.rgba.data());
-            glBindTexture(GL_TEXTURE_2D, 0);
-            entry.texture = static_cast<ImTextureID>(handle);
+        if (ID3D11ShaderResourceView* view = uploadAtlas(device_, entry.image); view != nullptr) {
+            entry.texture = static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(view));
+        } else {
+            // No view means no pixels to draw. The entry is still recorded, so the
+            // caller sees a Resident atlas with an invalid texture and reports it
+            // as a missing tile rather than queueing the same work forever.
+            LUM_WARN(kSubsystem, "atlas '%s' could not be uploaded to the device",
+                     request.key.c_str());
+            failures_.push_back(request.fileName);
         }
         entries_.emplace(std::move(request.key), std::move(entry));
         if (attempts >= budget) {
@@ -308,20 +410,14 @@ void AtlasTextures::evictIfNeeded() {
         if (it == entries_.end()) {
             continue;
         }
-        if (it->second.texture != ImTextureID_Invalid) {
-            const GLuint handle = static_cast<GLuint>(it->second.texture);
-            glDeleteTextures(1, &handle);
-        }
+        releaseEntry(it->second);
         entries_.erase(it);
     }
 }
 
 void AtlasTextures::clear() {
     for (auto& [key, entry] : entries_) {
-        if (entry.texture != ImTextureID_Invalid) {
-            const GLuint handle = static_cast<GLuint>(entry.texture);
-            glDeleteTextures(1, &handle);
-        }
+        releaseEntry(entry);
     }
     entries_.clear();
     queue_.clear();

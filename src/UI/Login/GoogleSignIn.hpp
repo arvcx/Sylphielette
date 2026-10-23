@@ -37,14 +37,6 @@ enum class GoogleSignInState {
     Failed,    ///< the pane closed without a token (cancelled or timed out)
 };
 
-/// Which provider's page the pane is driving. The two differ only in the host
-/// the interactions are aimed at and the field selectors; the pane, the token
-/// scrape and the cookie fallback are identical.
-enum class BrowserProvider {
-    Google,
-    Apple,
-};
-
 struct GoogleSignInResult {
     GoogleSignInState state = GoogleSignInState::Idle;
     /// The ltoken, when state is Success. Empty otherwise.
@@ -78,6 +70,23 @@ public:
     /// client uses). It is passed in rather than built here because it is a live
     /// value the server supplies, and hardcoding it would be guessing.
     ///
+    /// **Starting from that URL is load-bearing, not a convenience.** The Google
+    /// callback Growtopia runs its OAuth through
+    /// (`login.growtopiagame.com/google/callback?code=...`) carries a `state`
+    /// parameter that the server validates against a session *it* issued
+    /// (`growtopia_game_session` / `XSRF-TOKEN`). A callback reached from a
+    /// hand-built authorize URL therefore looks fine — Google redirects, the
+    /// page renders — and then the server refuses at the last step with
+    /// `{"status":"failed","message":"Please try login again."}` or
+    /// `"Token is invalid."`. Reaching the pane through the dashboard is what
+    /// makes the server mint a `state` that matches. Measured by lucifer-linux
+    /// (`lucifer/google.py`, 2026-09-30), which had to correct its own earlier
+    /// claim that the value was unchecked.
+    ///
+    /// Consequence for anyone debugging a pane that never yields a token: test
+    /// whether `startUrl` came from the live dashboard before suspecting the
+    /// token probe.
+    ///
     /// `email` and `password`, when both are non-empty, are typed into the Google
     /// sign-in form automatically (through CDP input events, not by assigning
     /// values, so it looks like typing). They are held only for the life of the
@@ -86,8 +95,14 @@ public:
     ///
     /// Returns false when a sign-in is already running or the browser could not
     /// be started; `result().detail` explains which.
+    ///
+    /// `newAccountName`, when non-empty, is submitted to Growtopia's
+    /// "Choose your name" form. A Google account with no Growtopia account does
+    /// not land on the JSON token reply: it lands on that form first, and the
+    /// token only comes out of the POST the form makes. Leaving it empty leaves
+    /// the form to the user, which is what the pane did before this existed.
     bool start(std::string startUrl, std::string email = {}, std::string password = {},
-               BrowserProvider provider = BrowserProvider::Google);
+               std::string newAccountName = {});
 
     /// The current result. Safe to call every frame from the UI thread.
     [[nodiscard]] GoogleSignInResult result() const;

@@ -7,18 +7,25 @@
 // this page is where that pool is managed, checked and assigned.
 //
 // What the page shows, and why each column exists:
-//   * TCP  -- did the SOCKS5 handshake answer. "Is the proxy alive."
-//   * UDP  -- did it grant a UDP ASSOCIATE. A proxy can pass TCP and fail this,
+//   * Password -- the stored secret for the entry, read from SecureStorage (once
+//             per entry, not per frame). It is never in the pool file.
+//   * Country -- from an on-demand geo lookup, cached in the pool file. Third
+//             party data, so never refreshed on a timer.
+//   * Socks5 -- did the SOCKS5 handshake answer. "Is the proxy alive."
+//   * HTTP  -- did an HTTPS request through the proxy actually return.
+//   * UDP   -- did it grant a UDP ASSOCIATE. A proxy can pass TCP and fail this,
 //             and a proxy that fails it cannot carry Growtopia at all, so it is
 //             tagged "No UDP" and cannot be assigned.
-//   * GT   -- on-demand ENet reachability to the game server through the relay.
+//   * GT    -- on-demand ENet reachability to the game server through the relay.
 //             Not periodic: doing this for a whole pool on the health interval
 //             is the burst-login pattern the login gate exists to prevent.
-//   * Latency, Assigned bots, Last check.
+//   * Latency, Count (bots using it), Last check.
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "Bot/ProxyHealth.hpp"
@@ -41,6 +48,21 @@ private:
     /// must not run on the frame thread.
     void startGtProbe(core::AppContext& app, const bot::ProxyEntry& entry, const std::string& password);
 
+    /// Kicks off the geo lookup for one entry. Async: it resolves a name and
+    /// makes an HTTPS request, so it must not run on the frame thread. The
+    /// result goes into the pool and is saved by the frame that notices it.
+    void startCountryLookup(core::AppContext& app, const bot::ProxyEntry& entry);
+
+    /// Runs the lookup for every entry that does not have a country yet. Entries
+    /// already looked up are left alone: the value cannot change, and each
+    /// lookup ships the address to a third party.
+    void lookupMissingCountries(core::AppContext& app);
+
+    /// The stored password for an entry, loaded from SecureStorage on first use
+    /// and cached. Reading the OS keyring once per row per frame is a keyring
+    /// read per frame, and the value cannot change except through this page.
+    [[nodiscard]] std::string passwordFor(core::AppContext& app, const bot::ProxyEntry& entry);
+
     // Add / import scratch state.
     std::string newHost_;
     std::string newPort_;
@@ -49,6 +71,10 @@ private:
     std::string importText_;
     bool showImport_ = false;
     std::string importMessage_;
+
+    /// credential key -> password. Cleared when an entry is added or imported,
+    /// because a new password for the same key must not be shadowed by the old.
+    std::unordered_map<std::string, std::string> passwords_;
 
     // Per-row probe state, keyed by host:port. A vector so the panel does not
     // grow a map it would have to prune; the pool is small.
@@ -62,9 +88,19 @@ private:
     std::vector<RowProbe> probes_;
     std::mutex probeMutex_;
 
+    /// host:port of the entries whose country lookup is still running, plus why
+    /// the last one failed. Kept apart from `probes_` because the two are
+    /// different questions with different progress.
+    std::vector<std::string> geoPending_;
+    mutable std::mutex geoMutex_;
+    std::atomic<bool> geoDirty_{false};
+    std::atomic<int> geoFailed_{0};
+    std::string geoMessage_;
+
     [[nodiscard]] RowProbe* probeFor(const std::string& key);
     void setProbe(const std::string& key, bool pending, bool done, bool reachable,
                   const std::string& detail);
+    [[nodiscard]] bool geoInFlight(const std::string& key) const;
 };
 
 } // namespace sylphie::ui

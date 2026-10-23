@@ -1,5 +1,6 @@
 #include "UI/Panels/SwitchPanel.hpp"
 #include "UI/Components/DataTable.hpp"
+#include "UI/Panels/BotStatusText.hpp"
 #include "UI/UIAsync.hpp"
 #include "UI/UIChrome.hpp"
 #include "UI/UIWidgets.hpp"
@@ -33,28 +34,6 @@ enum SwitchColumn {
     kColProxy,
     kColActions,
 };
-
-StatusKind stateKind(sylphie::bot::BotState state) {
-    using sylphie::bot::BotState;
-    switch (state) {
-    case BotState::InWorld:
-    case BotState::Connected:
-        return StatusKind::Running;
-    case BotState::Connecting:
-    case BotState::Authenticating:
-    case BotState::JoiningServer:
-    case BotState::EnteringWorld:
-    case BotState::Reconnecting:
-        return StatusKind::Warning;
-    case BotState::Error:
-        return StatusKind::Error;
-    case BotState::Created:
-    case BotState::Disconnected:
-        return StatusKind::Idle;
-    default:
-        return StatusKind::Neutral;
-    }
-}
 
 bool online(sylphie::bot::BotState state) {
     using sylphie::bot::BotState;
@@ -278,20 +257,20 @@ void SwitchPanel::draw(PanelContext& context) {
                 // Bot: status dot + name, one line, vertically aligned.
                 const float botWidth = table.nextColumn(kColBot);
                 const float dotWidth = ImGui::GetTextLineHeight() * 0.75f + 4.0f;
-                statusDotSmall(stateKind(snapshot.state), snapshot.name);
+                statusDotSmall(botStateKind(snapshot.state), snapshot.name);
                 ImGui::SameLine(0.0f, 4.0f);
                 textEllipsized(snapshot.name.empty() ? snapshot.username : snapshot.name,
                                std::max(0.0f, botWidth - dotWidth),
-                               stateKind(snapshot.state));
+                               botStateKind(snapshot.state));
 
                 // State: icon-as-dot and label on one line.
                 const float stateWidth = table.nextColumn(kColState);
                 const float glyphWidth = ImGui::CalcTextSize(icon::Ok).x + 4.0f;
-                statusDotSmall(stateKind(snapshot.state), sylphie::bot::toString(snapshot.state));
+                statusDotSmall(botStateKind(snapshot.state), sylphie::bot::toString(snapshot.state));
                 ImGui::SameLine(0.0f, 4.0f);
                 textEllipsized(sylphie::bot::toString(snapshot.state),
                                std::max(0.0f, stateWidth - glyphWidth),
-                               stateKind(snapshot.state));
+                               botStateKind(snapshot.state));
 
                 table.textCell(kColWorld, snapshot.worldName.empty() ? "-" : snapshot.worldName,
                                StatusKind::Idle);
@@ -338,7 +317,7 @@ void SwitchPanel::draw(PanelContext& context) {
                                                 : status.error().toString();
                     }
                     ImGui::SameLine();
-                    if (ImGui::SmallButton(icon::Reload)) {
+                    if (ImGui::SmallButton(icon::Refresh)) {
                         setTooltip("Reconnect this bot");
                         const core::Status status = reconnectBotAsync(app, snapshot.id);
                         status_ = status.isOk() ? "reconnecting " + snapshot.name

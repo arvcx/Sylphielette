@@ -391,7 +391,8 @@ NavResult drawNavigation(Page current, bool compact, const NavFooter& footer) {
     // The brand block sits above the rows, so it comes out of the row budget
     // too; leaving it in would push the last row under the footer on a short
     // window (720x480 is the documented minimum).
-    const float brandBlock = kNavRowHeight + kNavRowGap * 2.0f;
+    // Two lines now (name + byline), so the block is taller than one row.
+    const float brandBlock = kNavRowHeight + ImGui::GetFontSize() * 0.8f + kNavRowGap * 2.0f;
     const float rowsBudget =
         std::max(0.0f, railHeight - footerHeight - kNavTopPadding - brandBlock);
     float rowHeight = kNavRowHeight;
@@ -440,31 +441,36 @@ NavResult drawNavigation(Page current, bool compact, const NavFooter& footer) {
     }
 
 
-    // Brand block above the rows: the app mark and its name, so the rail is
-    // anchored by a header rather than starting straight at a menu list. In the
-    // icons-only rail only the mark fits, and it stays as the one constant.
+    // Brand block above the rows: the name, and under it the author credit in
+    // small muted type. The credit is a byline, not part of the product name, so
+    // it is a second line rather than a suffix -- "Sylphie by Arv" on one line
+    // read as one long title and competed with the page names below it.
     const float brandHeight = rowHeight;
     {
         const float brandY = origin.y + kNavTopPadding * 0.5f;
+        ImFont* font = boldFont() != nullptr ? boldFont() : ImGui::GetFont();
+        const ImU32 textU32 = ImGui::ColorConvertFloat4ToU32(rgba(p.text));
+        const ImU32 dimU32 = ImGui::ColorConvertFloat4ToU32(rgba(p.textMuted));
+        const char* name = "Sylphie";
+        const char* byline = "by Arv";
+        // The byline is deliberately below the name's own size: at the same
+        // weight it read as a second product name.
+        const float bylineSize = ImGui::GetFontSize() * 0.78f;
+
         if (compact) {
-            const float glyphWidth = ImGui::CalcTextSize(icon::Bolt).x;
-            const float bx = left + (right - left - glyphWidth) * 0.5f;
+            // The icons-only rail has room for the name only.
+            const float offset = (right - left - ImGui::CalcTextSize(name).x) * 0.5f;
             const float by = brandY + (brandHeight - ImGui::GetFontSize()) * 0.5f;
-            draw->AddText(boldFont() != nullptr ? boldFont() : ImGui::GetFont(),
-                          ImGui::GetFontSize(), ImVec2(bx, by),
-                          ImGui::ColorConvertFloat4ToU32(rgba(p.accent)), icon::Bolt);
+            draw->AddText(font, ImGui::GetFontSize(), ImVec2(left + offset, by), textU32, name);
         } else {
             const float bx = left + kNavIndent;
-            const float by = brandY + (brandHeight - ImGui::GetFontSize()) * 0.5f;
-            ImFont* font = boldFont() != nullptr ? boldFont() : ImGui::GetFont();
-            ImU32 accentU32 = ImGui::ColorConvertFloat4ToU32(rgba(p.accent));
-            draw->AddText(font, ImGui::GetFontSize(), ImVec2(bx, by), accentU32, icon::Bolt);
-            const float markGap = ImGui::CalcTextSize(icon::Bolt).x + 8.0f;
-            draw->AddText(font, ImGui::GetFontSize(), ImVec2(bx + markGap, by),
-                          ImGui::ColorConvertFloat4ToU32(rgba(p.text)), SYLPHIE_DISPLAY_NAME);
+            const float nameY = brandY + 1.0f;
+            draw->AddText(font, ImGui::GetFontSize(), ImVec2(bx, nameY), textU32, name);
+            draw->AddText(font, bylineSize,
+                          ImVec2(bx, nameY + ImGui::GetFontSize() * 0.98f), dimU32, byline);
         }
     }
-    const float brandAdvance = brandHeight + kNavRowGap * 2.0f;
+    const float brandAdvance = brandHeight + ImGui::GetFontSize() * 0.8f + kNavRowGap * 2.0f;
 
     float y = origin.y + kNavTopPadding + brandAdvance;
     for (int i = 0; i < kPageCount; ++i) {
@@ -485,10 +491,16 @@ NavResult drawNavigation(Page current, bool compact, const NavFooter& footer) {
         if (!compact) {
             x += kNavIndent;
         }
+        // The mark is drawn a touch smaller than the label and optically
+        // centred on it: a Font Awesome solid glyph carries more ink than a
+        // letter at the same point size, so matching the label's size made every
+        // row look bold and the rail read as a row of stickers.
+        const float iconSize = ImGui::GetFontSize() * 0.9f;
         const float baseline = y + (rowHeight - ImGui::GetFontSize()) * 0.5f;
-        draw->AddText(font, ImGui::GetFontSize(), ImVec2(x, baseline), colour, descriptor.glyph);
+        const float iconY = baseline + (ImGui::GetFontSize() - iconSize) * 0.5f;
+        draw->AddText(font, iconSize, ImVec2(x, iconY), colour, descriptor.glyph);
         if (!compact) {
-            draw->AddText(font, ImGui::GetFontSize(), ImVec2(x + glyphWidth + 8.0f, baseline),
+            draw->AddText(font, ImGui::GetFontSize(), ImVec2(x + glyphWidth + 10.0f, baseline),
                           colour, descriptor.label);
         }
         if (hovered) {

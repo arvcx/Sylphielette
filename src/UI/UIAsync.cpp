@@ -21,6 +21,7 @@ bool botIsBusy(bot::BotState state) noexcept {
         case BotState::Created:
         case BotState::Disconnected:
         case BotState::Error:
+        case BotState::Banned:
             return false;
         default:
             // Connecting, Authenticating, JoiningServer, Connected,

@@ -10,14 +10,22 @@
 
 #include <imgui.h>
 
+#include <algorithm>
+#include <vector>
+
+#include "UI/UIIcons.hpp"
+
 #include "Core/License.hpp"
 #include "Core/Storage.hpp"
 #include "Core/TaskManager.hpp"
 #include "Network/HttpClient.hpp"
 #include "Network/LicenseService.hpp"
+#include "Protocol/GameUpdatePacket.hpp"
+#include "UI/Components/WorldCanvas.hpp"
 #include "UI/Login/LoginController.hpp"
 #include "UI/Login/LoginState.hpp"
 #include "UI/Login/LoginView.hpp"
+#include "UI/Panels/BotStatusText.hpp"
 #include "UI/UIWidgets.hpp"
 
 // Widget tests, driven through a real ImGui context with no window.
@@ -172,18 +180,27 @@ LUM_TEST(TextField, clearingTheFieldClearsTheString) {
 
 LUM_TEST(TextField, aValueLongerThanTheBufferIsTruncatedOnEdit) {
     ImGuiFixture imgui;
-    // Longer than the 256 byte field buffer. ImGui clamps to the buffer it was
-    // given; what must never happen is a write past it, which is what a
-    // hand-rolled version of this did. Editing forces the clamp to run, since an
-    // untouched field is never written back.
+    // Longer than the field buffer. ImGui clamps to the buffer it was given; what
+    // must never happen is a write past it, which is what a hand-rolled version of
+    // this did. Editing forces the clamp to run, since an untouched field is never
+    // written back.
+    //
+    // The bound is `kFieldBuffer - 1` because ImGui keeps a NUL in the last byte.
+    // The buffer was raised from 256 to 4096 when a pasted provider token record
+    // (500-600 characters) started being silently truncated, so the length here
+    // has to follow that constant rather than the old number: a test pinned to 256
+    // asserts the wrong contract and fails on a correct implementation.
+    constexpr size_t kFieldBufferBound = 4095;
+    LUM_CHECK_MSG(kFieldBufferBound > 400, "this case must exceed the old 256 byte buffer");
+
     std::string value;
     imgui.run(focusing([&] { textField("growid", value, "Grow ID"); }));
-    std::string typed(400, 'x');
+    std::string typed(kFieldBufferBound + 500, 'x');
     imgui.typeAndSettle(typed.c_str(), [&] { textField("growid", value, "Grow ID"); });
 
-    LUM_CHECK_MSG(value.size() <= 255, "the field kept more than its buffer holds");
+    LUM_CHECK_MSG(value.size() <= kFieldBufferBound, "the field kept more than its buffer holds");
     LUM_CHECK_MSG(value.size() >= 200, "the field dropped most of what was typed");
-    LUM_CHECK_EQ(value, std::string(255, 'x'));
+    LUM_CHECK_EQ(value, std::string(kFieldBufferBound, 'x'));
 }
 
 LUM_TEST(PasswordField, typingIsMaskedButTheValueIsNot) {
@@ -286,6 +303,440 @@ LUM_TEST(LoginView, aClickOnTheLoginButtonStartsASignIn) {
 
     tasks.shutdown();
     std::filesystem::remove_all(root);
+}
+
+// A card is what the bot detail page is built out of, and the two properties
+// that page depends on are not obvious from the code: two cards on one line must
+// end up side by side, and a card must survive being drawn inside an ImGui table
+// cell. The second one is the regression that matters — the previous
+// implementation painted its box with ChannelsSplit(), which cannot nest, and an
+// ImGui table splits the same draw list. That combination asserted in a debug
+// build, and a debug build is the only way this repo has ever been run.
+LUM_TEST(Card, twoCardsOnOneLineLayOutSideBySide) {
+    ImGuiFixture imgui;
+
+    float firstMinX = 0.0f;
+    float firstMinY = 0.0f;
+    float firstMaxX = 0.0f;
+    float secondMinX = 0.0f;
+    float secondMinY = 0.0f;
+    float halfWidth = 0.0f;
+
+    imgui.run(
+        [&] {
+            const float spacing = ImGui::GetStyle().ItemSpacing.x;
+            halfWidth = (ImGui::GetContentRegionAvail().x - spacing) * 0.5f;
+
+            if (beginCard("left", "Left", halfWidth)) {
+                // A table inside a card is the shape that used to assert. It is
+                // kept here precisely because it is the thing that must not.
+                if (ImGui::BeginTable("##inside", 2)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted("a");
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted("b");
+                    ImGui::EndTable();
+                }
+            }
+            endCard();
+            firstMinX = ImGui::GetItemRectMin().x;
+            firstMinY = ImGui::GetItemRectMin().y;
+            firstMaxX = ImGui::GetItemRectMax().x;
+
+            ImGui::SameLine();
+            if (beginCard("right", "Right", halfWidth)) {
+                ImGui::TextUnformatted("second");
+            }
+            endCard();
+            secondMinX = ImGui::GetItemRectMin().x;
+            secondMinY = ImGui::GetItemRectMin().y;
+        },
+        3);
+
+    LUM_CHECK_MSG(secondMinY == firstMinY, "the second card is not on the first card's line");
+    LUM_CHECK_MSG(secondMinX > firstMaxX, "the second card overlaps the first");
+    LUM_CHECK_NEAR(firstMaxX - firstMinX, halfWidth, 1.0);
+}
+
+// The bot detail page is a two-by-two grid. ImGui's rule that makes that work —
+// only the card opening a row is followed by SameLine, and the card that closes
+// it leaves the next one on a fresh line by itself — is not obvious, and getting
+// it wrong puts all four cards on one line where the last two run past the edge.
+// This pins the layout the panel relies on.
+LUM_TEST(Card, aFourCardGridMakesTwoRowsAndTwoColumns) {
+    ImGuiFixture imgui;
+
+    struct Box {
+        float minX = 0.0f;
+        float minY = 0.0f;
+        float maxX = 0.0f;
+        float maxY = 0.0f;
+    };
+    Box box[4];
+
+    imgui.run(
+        [&] {
+            const float spacing = ImGui::GetStyle().ItemSpacing.x;
+            const float width = (ImGui::GetContentRegionAvail().x - spacing) * 0.5f;
+            const char* ids[4] = {"c0", "c1", "c2", "c3"};
+            const char* titles[4] = {"A", "B", "C", "D"};
+            for (int i = 0; i < 4; ++i) {
+                if (beginCard(ids[i], titles[i], width)) {
+                    ImGui::TextUnformatted("x");
+                }
+                endCard();
+                box[i] = Box{ImGui::GetItemRectMin().x, ImGui::GetItemRectMin().y,
+                             ImGui::GetItemRectMax().x, ImGui::GetItemRectMax().y};
+                if (i % 2 == 0) {
+                    ImGui::SameLine();
+                }
+            }
+        },
+        3);
+
+    LUM_CHECK_MSG(box[1].minY == box[0].minY, "the second card is not on the first card's line");
+    LUM_CHECK_MSG(box[1].minX > box[0].maxX, "the second card overlaps the first");
+    LUM_CHECK_MSG(box[2].minY >= box[0].maxY, "the third card did not start a new row");
+    LUM_CHECK_MSG(box[2].minX == box[0].minX, "the third card is not under the first");
+    LUM_CHECK_MSG(box[3].minY == box[2].minY, "the fourth card is not on the third card's line");
+}
+
+LUM_TEST(Card, aCardInsideATableCellDoesNotCollideWithTheTableDrawChannels) {
+    ImGuiFixture imgui;
+
+    float leftMinX = 0.0f;
+    float leftMaxX = 0.0f;
+    float rightMinX = 0.0f;
+
+    imgui.run(
+        [&] {
+            if (ImGui::BeginTable("##grid", 2, ImGuiTableFlags_SizingStretchSame)) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                if (beginCard("cell_left", "Left")) {
+                    ImGui::TextUnformatted("a");
+                }
+                endCard();
+                leftMinX = ImGui::GetItemRectMin().x;
+                leftMaxX = ImGui::GetItemRectMax().x;
+
+                ImGui::TableNextColumn();
+                if (beginCard("cell_right", "Right")) {
+                    ImGui::TextUnformatted("b");
+                }
+                endCard();
+                rightMinX = ImGui::GetItemRectMin().x;
+
+                ImGui::EndTable();
+            }
+        },
+        3);
+
+    LUM_CHECK_MSG(rightMinX > leftMaxX, "the two table cells did not stay in their columns");
+}
+
+LUM_TEST(ToggleSwitch, clickingAnywhereOnTheRowFlipsTheValue) {
+    ImGuiFixture imgui;
+    bool value = false;
+    auto draw = [&] { toggleSwitch("switch", "Auto Reconnect", value); };
+
+    imgui.run(draw, 1);
+    LUM_CHECK(!value);
+
+    // The hit area is the whole row, label included: a user who clicks the words
+    // expects the switch to move. (12, 12) is over the text, not the switch.
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(12.0f, 12.0f);
+    imgui.run(draw, 1);                       // hover
+    io.AddMouseButtonEvent(0, true);
+    imgui.run(draw, 1);                       // press
+    io.AddMouseButtonEvent(0, false);
+    imgui.run(draw, 1);                       // release: where the flip happens
+    LUM_CHECK_MSG(value, "clicking the switch row did not flip it");
+
+    io.AddMouseButtonEvent(0, true);
+    imgui.run(draw, 1);
+    io.AddMouseButtonEvent(0, false);
+    imgui.run(draw, 1);
+    LUM_CHECK_MSG(!value, "a second click did not flip it back");
+}
+
+// A bot sitting in `error` with a hold on its login is the reason its page gets
+// opened, so the three panels that show a state share one vocabulary. The two
+// that matter: a raw token never reaches the screen, and a banned hold shows the
+// server's own sentence rather than the word "banned".
+LUM_TEST(BotStatusText, aHoldTokenBecomesAReadableLabel) {
+    sylphie::bot::BotSnapshot snapshot;
+    LUM_CHECK_MSG(loginHoldLabel(snapshot).empty(), "a bot with no hold claimed one");
+
+    snapshot.loginHoldKind = "rate_limited";
+    LUM_CHECK_EQ(loginHoldLabel(snapshot), std::string("rate limited"));
+
+    snapshot.loginHoldKind = "wrong_credentials";
+    LUM_CHECK_EQ(loginHoldLabel(snapshot), std::string("wrong password"));
+
+    snapshot.loginHoldKind = "banned";
+    snapshot.loginHoldReason = "You are banned for 3 days";
+    LUM_CHECK_EQ(loginHoldLabel(snapshot), std::string("You are banned for 3 days"));
+
+    // An unrecognised token is still more useful than an empty chip.
+    snapshot.loginHoldKind = "some_new_hold";
+    snapshot.loginHoldReason.clear();
+    LUM_CHECK_EQ(loginHoldLabel(snapshot), std::string("some_new_hold"));
+
+    LUM_CHECK_EQ(botStateKind(sylphie::bot::BotState::Error), StatusKind::Error);
+    LUM_CHECK_EQ(botStateKind(sylphie::bot::BotState::InWorld), StatusKind::Running);
+}
+
+// The wire view of a bot's own log. Its two contracts: a frame is recorded only
+// when its gate is on (and with the direction it travelled), and a CallFunction
+// shows its arguments, which is the half a packet view exists for. Both are
+// asserted through a real Bot because the gates are an atomic the network thread
+// reads, not a field the caller can poke.
+LUM_TEST(WireLog, aFrameIsRecordedOnlyWhenItsGateIsOn) {
+    sylphie::core::EventBus bus;
+    sylphie::game::ItemDatabase items;
+    sylphie::bot::Bot bot(1, sylphie::bot::BotConfig{}, &bus, &items);
+
+    const sylphie::protocol::GamePacket packet = sylphie::protocol::GamePacket::makeText(
+        sylphie::protocol::netid::GameMessage, "action|hello");
+
+    bot.logPacket(false, packet);
+    std::vector<sylphie::bot::BotLogRecord> records = bot.packetRecords();
+    LUM_CHECK_EQ(records.size(), std::size_t{1});
+    LUM_CHECK_MSG(records[0].message.rfind("<< ", 0) == 0, "an incoming frame was not marked as such");
+    LUM_CHECK_MSG(records[0].message.find("action|hello") != std::string::npos,
+                  "a text frame lost its text");
+
+    // Same frame, its gate off.
+    sylphie::bot::BotConfig::PacketLogSettings gates = bot.config().packetLog;
+    gates.gameMessage = false;
+    bot.setPacketLog(gates);
+    bot.logPacket(false, packet);
+    LUM_CHECK_EQ(bot.packetRecords().size(), std::size_t{1});
+
+    // Back on: the gate is not one-way.
+    gates.gameMessage = true;
+    bot.setPacketLog(gates);
+    bot.logPacket(true, packet);
+    records = bot.packetRecords();
+    LUM_CHECK_EQ(records.size(), std::size_t{2});
+    LUM_CHECK_MSG(records[1].message.rfind(">> ", 0) == 0, "a sent frame was not marked as such");
+
+    // A frame with no gate at all never reaches the ring whatever the settings.
+    const sylphie::protocol::GamePacket unknown(99, std::vector<uint8_t>{1, 2, 3});
+    bot.logPacket(false, unknown);
+    LUM_CHECK_EQ(bot.packetRecords().size(), std::size_t{2});
+
+    bot.clearLog();
+    LUM_CHECK_MSG(bot.packetRecords().empty(), "Clear left wire lines behind");
+}
+
+LUM_TEST(WireLog, aCallFunctionShowsItsArgumentsNumbered) {
+    sylphie::core::EventBus bus;
+    sylphie::game::ItemDatabase items;
+    sylphie::bot::Bot bot(1, sylphie::bot::BotConfig{}, &bus, &items);
+
+    sylphie::protocol::VariantList arguments;
+    arguments.push_back(sylphie::protocol::Variant("OnTalkBubble"));
+    arguments.push_back(sylphie::protocol::Variant(static_cast<int32_t>(51)));
+    const sylphie::protocol::GameUpdatePacket update =
+        sylphie::protocol::GameUpdatePacket::callFunction("OnTalkBubble", arguments);
+
+    bot.logPacket(false, update.toPacket());
+    const std::vector<sylphie::bot::BotLogRecord> records = bot.packetRecords();
+    LUM_CHECK_EQ(records.size(), std::size_t{1});
+    LUM_CHECK_MSG(records[0].message.find("OnTalkBubble") != std::string::npos,
+                  "the CallFunction line did not name the function");
+    LUM_CHECK_MSG(records[0].message.find("\n   0: ") != std::string::npos,
+                  "the first argument was not dumped");
+    LUM_CHECK_MSG(records[0].message.find("\n   1: 51") != std::string::npos,
+                  "the second argument lost its value");
+
+    // The arguments ride the variant list gate, not the frame's: a reader who
+    // turned the list off still gets the header line.
+    sylphie::bot::BotConfig::PacketLogSettings gates = bot.config().packetLog;
+    gates.variantList = false;
+    bot.setPacketLog(gates);
+    bot.clearLog();
+    bot.logPacket(false, update.toPacket());
+    const std::vector<sylphie::bot::BotLogRecord> headerOnly = bot.packetRecords();
+    LUM_CHECK_EQ(headerOnly.size(), std::size_t{1});
+    LUM_CHECK_MSG(headerOnly[0].message.find("\n   0: ") == std::string::npos,
+                  "the argument dump ignored the variant list gate");
+    LUM_CHECK_MSG(headerOnly[0].message.find("GUP(") != std::string::npos,
+                  "turning the list off also dropped the header");
+}
+
+LUM_TEST(WorldCanvas, theScrollOffsetStopsAtTheWorldEdge) {
+    // A world exactly as big as the view has nothing to scroll to, so the offset
+    // stays centred -- this is the case the bot detail picture is built on, and a
+    // stale offset here would push rows off the bottom of its box.
+    LUM_CHECK_EQ(WorldCanvas::scrolledOffset(0.0f, 40.0f, 700.0f, 700.0f), 0.0f);
+    LUM_CHECK_EQ(WorldCanvas::scrolledOffset(-80.0f, 0.0f, 700.0f, 700.0f), 0.0f);
+    // A world taller or wider than the view scrolls, and the range is half the
+    // overhang each way, so neither edge can be scrolled past.
+    LUM_CHECK_EQ(WorldCanvas::scrolledOffset(0.0f, 10.0f, 900.0f, 700.0f), 10.0f);
+    LUM_CHECK_EQ(WorldCanvas::scrolledOffset(0.0f, 500.0f, 900.0f, 700.0f), 100.0f);
+    LUM_CHECK_EQ(WorldCanvas::scrolledOffset(0.0f, -500.0f, 900.0f, 700.0f), -100.0f);
+    // One axis only: a tall world does not move sideways.
+    LUM_CHECK_EQ(WorldCanvas::scrolledOffset(0.0f, 30.0f, 700.0f, 900.0f), 0.0f);
+}
+
+LUM_TEST(GrowtopiaText, aClippedMessageStaysOneRowAndReportsTheCut) {
+    ImGuiFixture imgui;
+
+    float lineHeight = 0.0f;
+    float clippedHeight = 0.0f;
+    float wrappedHeight = 0.0f;
+    bool longCut = false;
+    bool shortCut = true;
+    bool wrappedCut = true;
+
+    imgui.run([&] {
+        lineHeight = ImGui::GetTextLineHeight();
+        const ImU32 base = IM_COL32(255, 255, 255, 255);
+
+        // A message far wider than its column, with a code in it. The console
+        // draws one record per row, so this must not wrap: a wrapped record
+        // pushes every row below it out of alignment with its own timestamp.
+        const std::string longMessage = "`4" + std::string(200, 'W') + "`9tail";
+        longCut = growtopiaText(longMessage, base, lineHeight * 6.0f);
+        clippedHeight = ImGui::GetItemRectSize().y;
+
+        // Short text, with a code: nothing to cut, so no ellipsis and no claim
+        // that there was more.
+        shortCut = growtopiaText("`2short", base, lineHeight * 6.0f);
+
+        // The wrap mode the bot Logs view uses is unchanged: the same long
+        // message wraps (grows taller than one line) and never reports a cut,
+        // because there is no column for it to stay inside.
+        wrappedCut = growtopiaText(std::string(600, 'W'), base);
+        wrappedHeight = ImGui::GetItemRectSize().y;
+    });
+
+    LUM_CHECK_MSG(longCut, "a message too wide for its column did not report the cut");
+    LUM_CHECK_MSG(clippedHeight <= lineHeight * 1.5f,
+                  "the clipped message wrapped; the console grid needs one row per record");
+    LUM_CHECK_MSG(!shortCut, "a message that fits claimed to be cut");
+    LUM_CHECK_MSG(!wrappedCut, "the wrapping mode reported a cut it cannot make");
+    LUM_CHECK_MSG(wrappedHeight > lineHeight * 1.5f,
+                  "the wrapping mode stopped wrapping, which is what the bot log view draws with");
+}
+
+// Every icon constant must be one valid UTF-8 codepoint AND must appear in the
+// glyph range table the font merge uses. Both halves fail silently otherwise:
+// a wrong encoding draws a box, and a missing range draws nothing at all, with
+// no compile error and no log line. This is the check that would have caught
+// `CircleDot` being written as a four-byte sequence for a three-byte codepoint.
+LUM_TEST(Icons, everyGlyphIsOneCodepointAndIsLoaded) {
+    struct Entry {
+        const char* glyph;
+        const char* name;
+    };
+    const Entry entries[] = {
+#define SYLPHIE_ICON(name) {icon::name, #name},
+        SYLPHIE_ICON(Bots)
+        SYLPHIE_ICON(User)
+        SYLPHIE_ICON(UserGroup)
+        SYLPHIE_ICON(List)
+        SYLPHIE_ICON(ListCheck)
+        SYLPHIE_ICON(Console)
+        SYLPHIE_ICON(Executor)
+        SYLPHIE_ICON(Proxy)
+        SYLPHIE_ICON(Switch)
+        SYLPHIE_ICON(Database)
+        SYLPHIE_ICON(World)
+        SYLPHIE_ICON(Settings)
+        SYLPHIE_ICON(Run)
+        SYLPHIE_ICON(RunCircle)
+        SYLPHIE_ICON(Stop)
+        SYLPHIE_ICON(StopCircle)
+        SYLPHIE_ICON(Save)
+        SYLPHIE_ICON(New)
+        SYLPHIE_ICON(Delete)
+        SYLPHIE_ICON(Warning)
+        SYLPHIE_ICON(Info)
+        SYLPHIE_ICON(Error)
+        SYLPHIE_ICON(Ok)
+        SYLPHIE_ICON(Shield)
+        SYLPHIE_ICON(ViewError)
+        SYLPHIE_ICON(Refresh)
+        SYLPHIE_ICON(Chart)
+        SYLPHIE_ICON(Wrench)
+        SYLPHIE_ICON(Copy)
+        SYLPHIE_ICON(Clock)
+        SYLPHIE_ICON(CaretDown)
+        SYLPHIE_ICON(CaretUp)
+        SYLPHIE_ICON(Spinner)
+        SYLPHIE_ICON(Layers)
+        SYLPHIE_ICON(SignOut)
+        SYLPHIE_ICON(WindowMinimize)
+        SYLPHIE_ICON(WindowMaximize)
+        SYLPHIE_ICON(WindowRestore)
+        SYLPHIE_ICON(CircleDot)
+#undef SYLPHIE_ICON
+    };
+
+    const ImWchar* ranges = icon::glyphRanges();
+    std::vector<unsigned> loaded;
+    for (const ImWchar* r = ranges; *r != 0; r += 2) {
+        for (unsigned cp = r[0]; cp <= r[1]; ++cp) {
+            loaded.push_back(cp);
+        }
+    }
+
+    int codepoints = 0;
+    int missing = 0;
+    for (const Entry& entry : entries) {
+        const unsigned char* bytes = reinterpret_cast<const unsigned char*>(entry.glyph);
+        unsigned codepoint = 0;
+        int length = 0;
+        if (bytes[0] < 0x80) {
+            codepoint = bytes[0];
+            length = 1;
+        } else if ((bytes[0] & 0xE0) == 0xC0) {
+            codepoint = bytes[0] & 0x1F;
+            length = 2;
+        } else if ((bytes[0] & 0xF0) == 0xE0) {
+            codepoint = bytes[0] & 0x0F;
+            length = 3;
+        } else if ((bytes[0] & 0xF8) == 0xF0) {
+            codepoint = bytes[0] & 0x07;
+            length = 4;
+        } else {
+            LUM_CHECK_MSG(false, entry.name);
+            continue;
+        }
+        bool valid = true;
+        for (int i = 1; i < length; ++i) {
+            if ((bytes[i] & 0xC0) != 0x80) {
+                valid = false;
+                break;
+            }
+            codepoint = (codepoint << 6) | (bytes[i] & 0x3F);
+        }
+        // The next byte must be the terminator: a constant that holds two
+        // codepoints would render both, so the assertion is that it is exactly
+        // one glyph.
+        const bool oneCodepoint = valid && length > 0 && bytes[length] == 0;
+        LUM_CHECK_MSG(oneCodepoint, entry.name);
+        ++codepoints;
+        if (std::find(loaded.begin(), loaded.end(), codepoint) == loaded.end()) {
+            ++missing;
+            LUM_CHECK_MSG(false, entry.name);
+        }
+    }
+
+    // The list above is the table: every entry was checked, so a constant that
+    // is declared and not listed here is a gap in the test, not a pass. The
+    // count is the literal's own length, not a magic number that has to be
+    // updated whenever one icon is added or removed.
+    LUM_CHECK_MSG(codepoints == static_cast<int>(sizeof(entries) / sizeof(entries[0])),
+                  "an icon entry failed to decode");
+    LUM_CHECK_MSG(codepoints > 30, "the icon table lost most of its entries");
+    LUM_CHECK_MSG(missing == 0, "an icon constant has no glyph range, so it draws nothing");
 }
 
 LUM_TEST_MAIN()

@@ -16,12 +16,6 @@ namespace sylphie::ui {
 
 namespace {
 
-/// Tile size limits, in screen pixels.
-constexpr float kMinTilePixels = 4.0f;
-constexpr float kMaxTilePixels = 160.0f;
-/// The direction pad's square footprint, in screen pixels.
-constexpr float kPadSize = 108.0f;
-
 ImU32 toU32(const float* color, float alpha) {
     return ImGui::ColorConvertFloat4ToU32(ImVec4(color[0], color[1], color[2], alpha));
 }
@@ -114,6 +108,14 @@ uint32_t WorldCanvas::playerColor(const std::string& name, uint32_t netId, bool 
     return hsv(hue, 0.70f, 0.95f);
 }
 
+float WorldCanvas::scrolledOffset(float offset, float delta, float drawn, float view) {
+    // Half the overhang each way: the world's edge stops at the view's edge, and
+    // a world that fits (or a view wider than the world) has no range at all, so
+    // a stale offset from a bigger world snaps back to centred.
+    const float limit = std::max(0.0f, (drawn - view) * 0.5f);
+    return std::clamp(offset + delta, -limit, limit);
+}
+
 void WorldCanvas::addCategoryBlock(ImDrawList* drawList, uint16_t itemId, uint8_t actionType,
                                    const ImVec2& topLeft, float size, bool showId) {
     const ImU32 fill = blockColor(itemId, actionType);
@@ -132,80 +134,6 @@ void WorldCanvas::addCategoryBlock(ImDrawList* drawList, uint16_t itemId, uint8_
     }
 }
 
-int WorldCanvas::drawDpad(const ImVec2& origin, const ImVec2& size, int32_t& outDx, int32_t& outDy,
-                          bool& held) const {
-    // A cross of four buttons. Each tap is one tile; holding repeats after a
-    // short delay so a long press walks, and the repeat is reported as `held`
-    // so the caller does not treat every repeat as a fresh command.
-    const ImGuiStyle& style = ImGui::GetStyle();
-    const float button = (size.x - style.ItemSpacing.x) * 0.5f;
-    const float delay = 0.35f;   // before a hold starts repeating
-    const float period = 0.12f;  // repeat interval
-
-    ImDrawList* drawList = ImGui::GetWindowDrawList();
-    const ImU32 bg = toU32(palette().surfaceRaised, 0.92f);
-
-    outDx = 0;
-    outDy = 0;
-    held = false;
-    int steps = 0;
-
-    const ImVec2 saved = ImGui::GetCursorScreenPos();
-
-    struct Key {
-        const char* id;
-        const char* glyph;
-        int32_t dx;
-        int32_t dy;
-        ImVec2 pos;
-    };
-    const ImVec2 up(origin.x + button + style.ItemSpacing.x, origin.y);
-    const ImVec2 left(origin.x, origin.y + button + style.ItemSpacing.y);
-    const ImVec2 right(origin.x + size.x - button, origin.y + button + style.ItemSpacing.y);
-    const ImVec2 down(origin.x + button + style.ItemSpacing.x, origin.y + size.y - button);
-    const Key keys[4] = {
-        {"##pad_up", "^", 0, -1, up},
-        {"##pad_left", "<", -1, 0, left},
-        {"##pad_right", ">", 1, 0, right},
-        {"##pad_down", "v", 0, 1, down},
-    };
-
-    // Frame behind the pad so it reads as one control over the map.
-    drawList->AddRectFilled(ImVec2(origin.x - 4.0f, origin.y - 4.0f),
-                            ImVec2(origin.x + size.x + 4.0f, origin.y + size.y + 4.0f), bg, 6.0f);
-
-    for (const Key& key : keys) {
-        ImGui::SetCursorScreenPos(key.pos);
-        ImGui::PushID(key.id);
-        ImGui::Button(key.glyph, ImVec2(button, button));
-        const bool active = ImGui::IsItemActive();
-        const bool activated = ImGui::IsItemActivated();
-        const bool deactivated = ImGui::IsItemDeactivated();
-        ImGui::PopID();
-        if (activated) {
-            steps = 1;
-            outDx = key.dx;
-            outDy = key.dy;
-            holdAccumulator_ = 0.0f;
-        } else if (active) {
-            holdAccumulator_ += ImGui::GetIO().DeltaTime;
-            const float threshold = (holdAccumulator_ >= delay) ? period : delay;
-            if (holdAccumulator_ >= threshold) {
-                holdAccumulator_ = 0.0f;
-                steps = 1;
-                outDx = key.dx;
-                outDy = key.dy;
-                held = true;
-            }
-        } else if (deactivated) {
-            holdAccumulator_ = 0.0f;
-        }
-    }
-
-    ImGui::SetCursorScreenPos(saved);
-    return steps;
-}
-
 void WorldCanvas::drawEmpty(const std::string& hint) {
     const ImVec2 available = ImGui::GetContentRegionAvail();
     ImGui::Dummy(ImVec2(0.0f, available.y * 0.25f));
@@ -214,15 +142,23 @@ void WorldCanvas::drawEmpty(const std::string& hint) {
     coloredText(hint, StatusKind::Idle);
 }
 
-void WorldCanvas::addSprite(ImDrawList* drawList, const AtlasRef& atlas, const game::SpriteRect& rect,
-                            const ImVec2& topLeft, float size, ImU32 tint, bool flipX) {
-    if (!atlas.ready() || !rect.valid(atlas.width, atlas.height)) {
+void WorldCanvas::addSprite(ImDrawList* drawList, const AtlasRef& atlas, const ImVec2& topLeft,
+                            float size, ImU32 tint, bool flipX) {
+    if (!atlas.ready()) {
         return;
     }
-    ImVec2 uvMin(static_cast<float>(rect.x) * atlas.invWidth,
-                 static_cast<float>(rect.y) * atlas.invHeight);
-    ImVec2 uvMax(static_cast<float>(rect.x + rect.size) * atlas.invWidth,
-                 static_cast<float>(rect.y + rect.size) * atlas.invHeight);
+    // The cache holds the sprite itself, already cropped out of its atlas (and,
+    // for a tree, already composited from the trunk and the leaves), so the quad
+    // is the whole texture: the UV span is always 0..1.
+    //
+    // This used to take the caller's *atlas* rectangle and derive the UVs from
+    // it. That was wrong twice over. `rect.valid(atlas.width, atlas.height)`
+    // tested a 32x32 crop against a rectangle like (480, 32, 32), so it was false
+    // and the function returned without drawing anything -- a resolved atlas drew
+    // an empty world -- and where it did pass, `rect.x * (1/32)` sampled a
+    // position sixteen textures to the right.
+    ImVec2 uvMin(0.0f, 0.0f);
+    ImVec2 uvMax(1.0f, 1.0f);
     if (flipX) {
         // Mirroring by swapping the two X coordinates, rather than by uploading
         // a flipped copy of the atlas or clipping a double draw. The OpenGL3
@@ -299,14 +235,36 @@ void WorldCanvas::draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTex
 
     // Fit the whole world into the available area, every frame, so a resize or
     // a new world is always fully visible. The world is centred, then shifted by
-    // the pan offset the user drags with the left button.
+    // the scroll offset.
     const float worldW = static_cast<float>(std::max(1, world.width()));
     const float worldH = static_cast<float>(std::max(1, world.height()));
     const float fitTile = std::min(size.x / worldW, size.y / worldH);
-    const float tile = std::clamp(fitTile * state.zoomFactor, kMinTilePixels, kMaxTilePixels);
+    // `minTilePixels` decides whether this view scrolls. A floor on the tile
+    // size keeps the tiles readable and lets a bigger world run past the edge,
+    // which the wheel below scrolls to; 0 lets the world shrink until every row
+    // fits, which is what the bot detail picture needs.
+    const float tile = std::min(std::max(fitTile, state.minTilePixels), kMaxTilePixels);
+    const float drawnW = worldW * tile;
+    const float drawnH = worldH * tile;
 
-    const float originX = origin.x + (size.x - worldW * tile) * 0.5f + state.panX;
-    const float originY = origin.y + (size.y - worldH * tile) * 0.5f + state.panY;
+    // The wheel scrolls the view, and only while the world is bigger than the
+    // area. Shift turns the vertical wheel into a horizontal scroll; a trackpad
+    // that reports its own horizontal wheel needs no modifier. The offset is
+    // clamped so the scroll stops at the world's edge instead of leaving it, and
+    // so a stale offset self-corrects after a resize or a smaller world.
+    if (ImGui::IsWindowHovered()) {
+        const ImGuiIO& io = ImGui::GetIO();
+        const float step = std::max(48.0f, tile * 3.0f);
+        const float dy = io.KeyShift ? 0.0f : io.MouseWheel;
+        const float dx =
+            io.MouseWheelH != 0.0f ? io.MouseWheelH : (io.KeyShift ? io.MouseWheel : 0.0f);
+        state.panX = scrolledOffset(state.panX, dx * step, drawnW, size.x);
+        state.panY = scrolledOffset(state.panY, dy * step, drawnH, size.y);
+    }
+    const bool scrolls = drawnW > size.x + 0.5f || drawnH > size.y + 0.5f;
+
+    const float originX = origin.x + (size.x - drawnW) * 0.5f + state.panX;
+    const float originY = origin.y + (size.y - drawnH) * 0.5f + state.panY;
     const ImVec2 worldOrigin(originX, originY);
     static_cast<void>(local);
 
@@ -317,6 +275,22 @@ void WorldCanvas::draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTex
         std::min(world.width() - 1, static_cast<int32_t>((size.x - originX) / tile) + 1);
     const int32_t lastY =
         std::min(world.height() - 1, static_cast<int32_t>((size.y - originY) / tile) + 1);
+
+    // Pixel art must not be filtered. The D3D11 backend's default sampler is
+    // linear (imgui_impl_dx11.cpp:164), and the OpenGL renderer used to force
+    // GL_NEAREST on the texture itself -- which a D3D11 sampler cannot do, since
+    // filtering is sampler state and the sampler belongs to the backend. This is
+    // where that fidelity is restored.
+    //
+    // One callback pair for the whole sprite region rather than one per sprite:
+    // every AddCallback is an ImDrawCmd, and a command per sprite would break
+    // batching for the hundreds of tiles a world draws. The grid lines and the
+    // selection rect in between are untextured primitives, so sampling does not
+    // matter to them.
+    const ImGuiPlatformIO& platform = ImGui::GetPlatformIO();
+    if (platform.DrawCallback_SetSamplerNearest != nullptr) {
+        drawList->AddCallback(platform.DrawCallback_SetSamplerNearest);
+    }
 
     drawTileGrid(bot, state, atlas, worldOrigin, tile, firstX, firstY, lastX, lastY);
 
@@ -334,85 +308,50 @@ void WorldCanvas::draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTex
 
     drawEntities(bot, state, atlas, worldOrigin, tile, firstX, firstY, lastX, lastY);
 
+    if (platform.DrawCallback_SetSamplerLinear != nullptr) {
+        drawList->AddCallback(platform.DrawCallback_SetSamplerLinear);
+    }
+
     if (state.selectedX >= 0) {
         const ImVec2 a(originX + static_cast<float>(state.selectedX) * tile,
                        originY + static_cast<float>(state.selectedY) * tile);
         drawList->AddRect(a, ImVec2(a.x + tile, a.y + tile), toU32(palette().accent, 1.0f), 0, 0, 1.5f);
     }
 
-    // The direction pad owns its rectangle: a click on it must not also select
-    // the tile under it, so it is drawn and read before the canvas click.
+    // The canvas itself never acts: it reports a hovered tile every frame and a
+    // clicked tile for exactly one frame, and the caller decides what that
+    // means. Scrolling is not a click either -- the wheel writes the scroll
+    // offset above, so a wheel over the map never moves the bot.
     state.stepDx = 0;
     state.stepDy = 0;
     state.stepHold = false;
-    int32_t padDx = 0;
-    int32_t padDy = 0;
-    bool padHeld = false;
-    const ImVec2 padOrigin(origin.x + size.x - kPadSize - 12.0f, origin.y + size.y - kPadSize - 12.0f);
-    const int padSteps = drawDpad(padOrigin, ImVec2(kPadSize, kPadSize), padDx, padDy, padHeld);
-    const ImVec2 mouse = ImGui::GetMousePos();
-    const bool overPad = mouse.x >= padOrigin.x && mouse.x <= padOrigin.x + kPadSize &&
-                         mouse.y >= padOrigin.y && mouse.y <= padOrigin.y + kPadSize;
-    if (padSteps > 0) {
-        // A tap is one step; holding keeps the same direction each frame and the
-        // page re-issues it, so movement continues while the key is down. The
-        // pace still applies on the bot side, so a held key cannot outrun it.
-        state.stepDx = padDx;
-        state.stepDy = padDy;
-        state.stepHold = padHeld;
-    }
-
-    // Interaction: wheel zooms, holding the left button pans, and a left click
-    // that did not drag selects a tile and asks to walk there. The drag is what
-    // makes the map navigable when zoomed in; the click still paths the bot, so
-    // the two do not fight: a press that moves becomes a pan, a press that does
-    // not becomes a walk.
     state.clickedX = -1;
     state.clickedY = -1;
-    ImGui::InvisibleButton("##canvas", size, ImGuiButtonFlags_MouseButtonLeft);
+    ImGui::InvisibleButton("##canvas", size,
+                           state.allowClick ? ImGuiButtonFlags_MouseButtonLeft
+                                            : ImGuiButtonFlags_None);
     const bool hovered = ImGui::IsItemHovered();
-    const bool active = ImGui::IsItemActive();
 
-    // Track the pointer in world tiles whenever it is over the map or a drag is
-    // in progress, so the release frame still knows what tile it is over.
-    if (hovered || active) {
+    if (hovered) {
         state.hoverX = static_cast<int32_t>(std::floor((ImGui::GetMousePos().x - originX) / tile));
         state.hoverY = static_cast<int32_t>(std::floor((ImGui::GetMousePos().y - originY) / tile));
-    }
-
-    // Pan while the button is held and the pointer has moved. `dragging_` latches
-    // so a release after a drag is not also read as a click.
-    if (active) {
-        const ImVec2 delta = ImGui::GetIO().MouseDelta;
-        if (ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f)) {
-            dragging_ = true;
-        }
-        if (dragging_) {
-            state.panX += delta.x;
-            state.panY += delta.y;
-        }
-    }
-    if (ImGui::IsItemDeactivated()) {
-        // Released. A press that never dragged is a click: select and walk.
-        if (!dragging_ && !overPad && world.inBounds(state.hoverX, state.hoverY)) {
-            state.selectedX = state.hoverX;
-            state.selectedY = state.hoverY;
+        // A click is published against the hovered tile in the same frame, so
+        // the two can never disagree about which tile was hit. Out-of-bounds
+        // clicks are dropped: there is no tile there to walk to.
+        if (state.allowClick && ImGui::IsItemClicked(ImGuiMouseButton_Left) &&
+            world.inBounds(state.hoverX, state.hoverY)) {
             state.clickedX = state.hoverX;
             state.clickedY = state.hoverY;
         }
-        dragging_ = false;
-    }
-
-    if (hovered && ImGui::GetIO().MouseWheel != 0.0f) {
-        state.zoomFactor =
-            std::clamp(state.zoomFactor * (1.0f + ImGui::GetIO().MouseWheel * 0.15f), 0.25f, 12.0f);
     }
 
     // Coordinates readout, bottom left of the map.
     const Palette p = palette();
-    char readout[96];
-    std::snprintf(readout, sizeof(readout), "x %d  y %d   tile %dpx   world %dx%d", state.hoverX,
-                  state.hoverY, static_cast<int>(tile), world.width(), world.height());
+    char readout[112];
+    std::snprintf(readout, sizeof(readout), "x %d  y %d   tile %dpx   world %dx%d%s%s", state.hoverX,
+                  state.hoverY, static_cast<int>(tile), world.width(), world.height(),
+                  scrolls ? "   wheel scrolls" : "",
+                  state.allowClick ? "   click to walk" : "");
     drawList->AddText(ImVec2(origin.x + 8.0f, origin.y + size.y - 22.0f), toU32(p.textMuted, 1.0f),
                       readout);
 
@@ -487,9 +426,13 @@ void WorldCanvas::drawTileGrid(sylphie::bot::Bot& bot, const WorldCanvasState& s
                     ref = atlas.acquireSprite(*item, rect, status);
                 }
                 if (ref.ready()) {
-                    addSprite(drawList, ref, rect, topLeft, tile, IM_COL32_WHITE,
+                    addSprite(drawList, ref, topLeft, tile, IM_COL32_WHITE,
                               worldTile->isFlippedX());
-                } else if (state.showMissingIds) {
+                } else if (state.showMissingIds && status == AtlasTextures::EntryState::Missing) {
+                    // Only a genuinely absent atlas gets the id block. A sprite
+                    // that is merely Pending (still decoding) must draw nothing:
+                    // painting it as a placeholder for a frame or two after it
+                    // was evicted is what made the world blink.
                     addPlaceholder(drawList, worldTile->background, topLeft, tile, tile >= 22.0f);
                 }
             }
@@ -503,14 +446,15 @@ void WorldCanvas::drawTileGrid(sylphie::bot::Bot& bot, const WorldCanvasState& s
             // A seed is drawn as its tree: a trunk with the leaves over it.
             game::SpriteRect trunk;
             game::SpriteRect leaves;
+            // Hoisted: the placeholder below needs to know whether the sprite is
+            // Missing (draw an id block) or merely Pending (draw nothing).
+            AtlasTextures::EntryState status = AtlasTextures::EntryState::Missing;
             const bool isTree = item != nullptr && item->isSeedItem() &&
                                 game::treeSpriteRects(*item, trunk, leaves);
             if (isTree) {
-                AtlasTextures::EntryState status = AtlasTextures::EntryState::Missing;
                 const AtlasRef ref = atlas.acquireTree(*item, trunk, leaves, status);
                 if (ref.ready()) {
-                    addSprite(drawList, ref, game::SpriteRect{0, 0, game::kTilePixels}, topLeft, tile,
-                              IM_COL32_WHITE, worldTile->isFlippedX());
+                    addSprite(drawList, ref, topLeft, tile, IM_COL32_WHITE, worldTile->isFlippedX());
                     continue;
                 }
                 // The tree has not been flattened yet, so the plain sprite is
@@ -518,23 +462,22 @@ void WorldCanvas::drawTileGrid(sylphie::bot::Bot& bot, const WorldCanvasState& s
                 const game::SpriteRect rect = game::tileSpriteRect(world, x, y, false);
                 AtlasRef plain = atlas.acquireSprite(*item, rect, status);
                 if (plain.ready()) {
-                    addSprite(drawList, plain, rect, topLeft, tile, IM_COL32_WHITE,
+                    addSprite(drawList, plain, topLeft, tile, IM_COL32_WHITE,
                               worldTile->isFlippedX());
                     continue;
                 }
             } else {
                 const game::SpriteRect rect = game::tileSpriteRect(world, x, y, false);
                 if (rect.x != 0 || rect.y != 0) {
-                    AtlasTextures::EntryState status = AtlasTextures::EntryState::Missing;
                     const AtlasRef ref = atlas.acquireSprite(*item, rect, status);
                     if (ref.ready()) {
-                        addSprite(drawList, ref, rect, topLeft, tile, IM_COL32_WHITE,
+                        addSprite(drawList, ref, topLeft, tile, IM_COL32_WHITE,
                                   worldTile->isFlippedX());
                         continue;
                     }
                 }
             }
-            if (state.showMissingIds) {
+            if (state.showMissingIds && status == AtlasTextures::EntryState::Missing) {
                 addPlaceholder(drawList, worldTile->foreground, topLeft, tile, tile >= 22.0f);
             }
 
@@ -583,8 +526,7 @@ void WorldCanvas::drawEntities(sylphie::bot::Bot& bot, const WorldCanvasState& s
             }
             const AtlasRef ref = atlas.acquireSprite(*bot.items(), drop.itemId, status);
             if (ref.ready()) {
-                const game::SpriteRect rect = game::itemSpriteRect(*bot.items(), drop.itemId);
-                addSprite(drawList, ref, rect, topLeft, tile, IM_COL32_WHITE);
+                addSprite(drawList, ref, topLeft, tile, IM_COL32_WHITE);
             } else {
                 addPlaceholder(drawList, drop.itemId, topLeft, tile, tile >= 22.0f);
             }
@@ -620,24 +562,70 @@ void WorldCanvas::drawEntities(sylphie::bot::Bot& bot, const WorldCanvasState& s
             if (!inView(static_cast<float>(player->x), static_cast<float>(player->y))) {
                 continue;
             }
-            drawCharacter(bot, *player, atlas, origin, tile, player->isLocal, state.blocksOnly);
+            drawCharacter(*player, atlas, bot.items(), origin, tile, player->isLocal,
+                          state.blocksOnly);
         }
     }
 }
 
-void WorldCanvas::drawCharacter(sylphie::bot::Bot& bot, const game::Player& player,
-                                AtlasTextures& atlas, const ImVec2& origin, float tile,
-                                bool isLocal, bool blocksOnly) const {
+void WorldCanvas::drawCharacter(const sylphie::game::Player& player, AtlasTextures& atlas,
+                                const sylphie::game::ItemDatabase* items, const ImVec2& origin,
+                                float tile, bool isLocal, bool blocksOnly) const {
     ImDrawList* drawList = ImGui::GetWindowDrawList();
     const ImVec2 topLeft(origin.x + static_cast<float>(player.x) * tile,
                          origin.y + static_cast<float>(player.y) * tile);
-    const game::ItemDatabase* items = bot.items();
 
-    if (blocksOnly) {
-        // No cosmetics in block mode: a player is a marker in their own stable
-        // colour, so a fleet of bots on one world is tellable apart at a glance
-        // and the local bot is still the accent colour. The name is always
-        // drawn, since that is how a multi-bot operator identifies a bot.
+    if (!blocksOnly && items != nullptr) {
+        // The character is the sum of the items in each clothing slot, drawn back
+        // to front. Every sprite is the item's own, so a hat is the hat the item
+        // database names, not a stand-in.
+        //
+        // UNVERIFIED: which slot is drawn in front of which. The slot *numbering*
+        // is verified from GTPS (AGENTS.md 5.7), but the back-to-front order
+        // below is a plausible guess, not a decoded fact: no reference in the
+        // tree recovers it. If a character renders with the wrong layers
+        // overlapping, this array is what to change, not the slot mapping. Do not
+        // "fix" it without a screenshot of a real player to compare against.
+        //
+        // A player wearing nothing lands on the marker below instead: the body,
+        // skin and face are the client's own default items, and no reference here
+        // recovers their ids. An invented body would be a lie told in pixels.
+        static constexpr size_t kDrawOrder[] = {
+            game::clothingSlot::kBack,  game::clothingSlot::kAnces, game::clothingSlot::kFeet,
+            game::clothingSlot::kPants, game::clothingSlot::kShirt, game::clothingSlot::kHand,
+            game::clothingSlot::kFace,  game::clothingSlot::kHair,  game::clothingSlot::kMask,
+            game::clothingSlot::kNecklace};
+        bool drawn = false;
+        for (const size_t slot : kDrawOrder) {
+            const uint32_t itemId = player.clothing[slot];
+            if (itemId == 0) {
+                continue;
+            }
+            const game::ItemDefinition* item = items->find(itemId);
+            if (item == nullptr) {
+                continue;
+            }
+            AtlasTextures::EntryState status = AtlasTextures::EntryState::Missing;
+            const AtlasRef ref = atlas.acquireSprite(*item, status);
+            if (ref.ready()) {
+                addSprite(drawList, ref, topLeft, tile, IM_COL32_WHITE);
+                drawn = true;
+            }
+        }
+        if (drawn) {
+            if (!player.name.empty() && (isLocal || tile >= 10.0f)) {
+                const ImVec2 textPos(topLeft.x + tile * 0.05f, topLeft.y - ImGui::GetFontSize());
+                drawList->AddText(textPos, toU32(isLocal ? palette().accent : palette().info, 1.0f),
+                                  player.name.c_str());
+            }
+            return;
+        }
+    }
+
+    // A marker, not an avatar: block mode, nothing wearable, or no sprite
+    // resident yet. The colour is stable per player, so a fleet of bots on one
+    // world is tellable apart at a glance and the local bot is still the accent.
+    {
         const uint32_t marker = playerColor(player.name, player.netId, isLocal);
         const ImVec2 centre(topLeft.x + tile * 0.5f, topLeft.y + tile * 0.5f);
         drawList->AddRectFilled(topLeft, ImVec2(topLeft.x + tile, topLeft.y + tile),
@@ -651,56 +639,6 @@ void WorldCanvas::drawCharacter(sylphie::bot::Bot& bot, const game::Player& play
             const ImVec2 textPos(topLeft.x + tile * 0.05f, topLeft.y - ImGui::GetFontSize());
             drawList->AddText(textPos, marker, player.name.c_str());
         }
-        return;
-    }
-
-    // The character is the sum of the items in each clothing slot, drawn back
-    // to front.
-    //
-    // UNVERIFIED: which slot is drawn in front of which. The slot *numbering*
-    // is verified from GTPS (see AGENTS.md 5.7), but the back-to-front order
-    // below is a plausible guess, not a decoded fact: no reference in the tree
-    // recovers it. If a character renders with the wrong layers overlapping,
-    // this array is what to change, not the slot mapping. Do not "fix" it
-    // without a screenshot of a real player to compare against.
-    int drawn = 0;
-    if (items != nullptr) {
-        static constexpr size_t kDrawOrder[] = {
-            game::clothingSlot::kBack,  game::clothingSlot::kAnces, game::clothingSlot::kFeet,
-            game::clothingSlot::kPants, game::clothingSlot::kShirt, game::clothingSlot::kHand,
-            game::clothingSlot::kFace,  game::clothingSlot::kHair,  game::clothingSlot::kMask,
-            game::clothingSlot::kNecklace};
-        for (const size_t slot : kDrawOrder) {
-            const uint32_t itemId = player.clothing[slot];
-            if (itemId == 0) {
-                continue;
-            }
-            const game::ItemDefinition* item = items->find(itemId);
-            if (item == nullptr || item->textureFile.empty()) {
-                continue;
-            }
-            const game::SpriteRect rect = game::spriteRect(*item);
-            AtlasTextures::EntryState status = AtlasTextures::EntryState::Missing;
-            const AtlasRef ref = atlas.acquireSprite(*item, rect, status);
-            if (ref.ready()) {
-                addSprite(drawList, ref, rect, topLeft, tile, IM_COL32_WHITE);
-                ++drawn;
-            }
-        }
-    }
-
-    if (drawn == 0) {
-        // Nothing wearable resolved, so the character is a marker carrying its
-        // real name rather than an invented sprite.
-        const ImVec2 centre(topLeft.x + tile * 0.5f, topLeft.y + tile * 0.5f);
-        drawList->AddCircleFilled(centre, tile * 0.28f,
-                                  toU32(isLocal ? palette().accent : palette().info, 0.95f), 12);
-    }
-
-    if (isLocal || tile >= 10.0f) {
-        const ImVec2 textPos(topLeft.x + tile * 0.05f, topLeft.y - ImGui::GetFontSize());
-        drawList->AddText(textPos, toU32(isLocal ? palette().accent : palette().info, 1.0f),
-                          player.name.c_str());
     }
 }
 

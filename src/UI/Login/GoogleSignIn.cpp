@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include "UI/Login/WebView2Runtime.hpp"
 #include "WebView2.h"
 #include "WebView2EnvironmentOptions.h"
 
@@ -56,6 +57,30 @@ constexpr UINT kRunOnUiThread = WM_APP + 1;
 /// Timer id for the click on the email step's "Next" button. Google requires a
 /// click to advance; pressing Enter alone does not always submit its form.
 constexpr UINT_PTR kNextTimer = 2;
+/// Timer id for re-reading the page while the pane is open.
+constexpr UINT_PTR kScrapeTimer = 3;
+/// How often the page is re-read. 400 ms makes the pane close within half a
+/// second of the token appearing; polling faster than that buys nothing a human
+/// can see.
+constexpr UINT kScrapeIntervalMs = 400;
+
+/// Returns the visible text of the page and of every same-origin frame, joined.
+///
+/// The ltoken reply is a JSON document, but the token is not always in the
+/// top-level one: the web login posts its `validate` form from inside the page,
+/// and a reply can land in a frame while the outer document stays the form. A
+/// search of `document.body` alone then finds nothing while the user is looking
+/// straight at the token, so the frames are read too.
+constexpr wchar_t kPageTextProbe[] =
+    L"(function(){"
+    L"var parts=[];"
+    L"function push(d){try{if(!d||!d.body){return;}"
+    L"var t=d.body.innerText||d.body.textContent;"
+    L"if(t){parts.push(t);}}catch(e){}}"
+    L"push(document);"
+    L"var f=document.querySelectorAll('iframe');"
+    L"for(var i=0;i<f.length;i++){try{push(f[i].contentDocument);}catch(e){}}"
+    L"return parts.join('\\n');})()";
 
 } // namespace
 
@@ -78,7 +103,13 @@ struct GoogleSignIn::Impl {
     /// Held only for the sign-in, never logged. Emptied when it finishes.
     std::string email;
     std::string password;
-    BrowserProvider provider = BrowserProvider::Google;
+    /// Submitted to the account-creation form when the Google account has no
+    /// Growtopia account. Empty means the user types it in the pane.
+    std::string newAccountName;
+    /// Guards the creation form against a submit loop: the page comes back with
+    /// the form still on it when the name is refused, and resubmitting the same
+    /// refused name would spin. One attempt, then the user is in charge.
+    bool nameSubmitted = false;
 
     void setResult(GoogleSignInState state, std::string ltoken, std::string detail) {
         std::lock_guard lock(resultMutex);
@@ -158,14 +189,21 @@ struct GoogleSignIn::Impl {
             onGooglePage(sender, url);
             return;
         }
-        if (url.find(L"appleid.apple.com") != std::wstring::npos ||
-            url.find(L"idmsa.apple.com") != std::wstring::npos) {
-            // Apple's sign-in page. Like Google it is a two-step page (Apple ID,
-            // then password) and the same fill logic applies with Apple's ids.
-            onApplePage(sender, url);
+        if (!isGrowtopiaHost(url)) {
             return;
         }
-        if (!isGrowtopiaHost(url)) {
+        // Account creation. An email with no Growtopia account behind it lands on
+        // this form instead of on the JSON token reply, and the form itself
+        // carries no token -- the token is the POST it makes. `/validate/` is
+        // that POST's own answer, which does carry one, so it must fall through
+        // to the scrape below.
+        const bool creationForm = url.find(L"/player/growid/logon-name/") != std::wstring::npos &&
+                                  url.find(L"/logon-name/validate/") == std::wstring::npos;
+        if (creationForm) {
+            if (!newAccountName.empty() && !nameSubmitted) {
+                nameSubmitted = true;
+                submitLogonName(sender);
+            }
             return;
         }
         // Growtopia answered. The web login returns a JSON body whose `token`
@@ -173,6 +211,33 @@ struct GoogleSignIn::Impl {
         // cookie of that name is not what carries it, so the body is read first
         // and the cookie store is only a fallback.
         scrapeTokenFromPage(sender);
+    }
+
+    /// Fills Growtopia's "Choose your name in Growtopia" form and submits it.
+    ///
+    /// One script sets the field and posts it in the same call, because a value
+    /// set in one round trip and a submit in the next can half-happen if the
+    /// page redraws in between. `form.submit()` deliberately bypasses the page's
+    /// own submit handler, whose only job is to disable the button against a
+    /// double click -- going through it would leave that guard able to swallow
+    /// the one submit this makes.
+    void submitLogonName(ICoreWebView2* sender) {
+        ComPtr<ICoreWebView2_2> webview2;
+        if (FAILED(sender->QueryInterface(IID_PPV_ARGS(&webview2))) || webview2 == nullptr) {
+            return;
+        }
+        const std::wstring script =
+            L"(function(){"
+            L"var f=document.getElementById('loginForm');"
+            L"var e=document.getElementById('login-name')||document.querySelector('input[name=logonName]');"
+            L"if(!f||!e){return 'noform';}"
+            // escapeJson escapes the quote and the backslash, so the name cannot
+            // close this string literal and change the script.
+            L"e.value=\"" + escapeJson(widen(newAccountName)) + L"\";"
+            L"f.submit();"
+            L"return 'submitted';"
+            L"})()";
+        webview2->ExecuteScript(script.c_str(), nullptr);
     }
 
     /// Decides which Google page loaded and fills it, or clicks Next. Called on
@@ -253,113 +318,35 @@ struct GoogleSignIn::Impl {
                 .Get());
     }
 
-    /// Decides which Apple page loaded and fills it. Apple's flow puts the Apple
-    /// ID (email) on one page and the password on the next, keyed by stable ids
-    /// (`account_name_text_field`, `password_text_field`), so the same
-    /// fill-then-advance shape works with Apple's selectors.
-    void onApplePage(ICoreWebView2* sender, const std::wstring& url) {
-        (void)url;
-        if (email.empty()) {
-            return;
-        }
-        ComPtr<ICoreWebView2_2> webview2;
-        if (FAILED(sender->QueryInterface(IID_PPV_ARGS(&webview2))) || webview2 == nullptr) {
-            return;
-        }
-        // Focus the identifier field, type the email, advance. The password page
-        // is detected next time by the presence of a password field.
-        const std::wstring checkPassword =
-            L"(function(){return document.querySelector('input[type=\"password\"]')"
-            L"?'pwd':'id';})()";
-        webview2->ExecuteScript(
-            checkPassword.c_str(),
-            Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
-                [this, webview2](HRESULT result, LPCWSTR value) -> HRESULT {
-                    if (FAILED(result) || value == nullptr) {
-                        return S_OK;
-                    }
-                    const std::wstring which(value);
-                    if (which.find(L"pwd") != std::wstring::npos) {
-                        typeApplePassword();
-                    } else {
-                        tryAutoFillApple(webview2.Get());
-                    }
-                    return S_OK;
-                })
-                .Get());
-    }
-
-    void tryAutoFillApple(ICoreWebView2_2* webview2) {
-        if (webview2 == nullptr || email.empty()) {
-            return;
-        }
-        const std::wstring focus = L"(function(){"
-                                   L"var e=document.querySelector('#account_name_text_field')"
-                                   L"||document.querySelector('input[type=\"email\"]')"
-                                   L"||document.querySelector('input[name=\"accountName\"]');"
-                                   L"if(e){e.focus();}"
-                                   L"})()";
-        webview2->ExecuteScript(focus.c_str(), nullptr);
-        webview2->CallDevToolsProtocolMethod(
-            L"Input.insertText", (L"{\"text\":\"" + escapeJson(widen(email)) + L"\"}").c_str(),
-            nullptr);
-        // Press Return to advance; Apple's page submits on Enter.
-        const std::wstring submit = L"(function(){"
-                                    L"var b=document.querySelector('#sign-in')"
-                                    L"||document.querySelector('button[type=submit]');"
-                                    L"if(b){b.click();return 'clicked';}return 'none';"
-                                    L"})()";
-        webview2->ExecuteScript(submit.c_str(), nullptr);
-        webview2->CallDevToolsProtocolMethod(
-            L"Input.dispatchKeyEvent",
-            L"{\"type\":\"keyDown\",\"windowsVirtualKeyCode\":13,\"key\":\"Enter\"}", nullptr);
-        webview2->CallDevToolsProtocolMethod(
-            L"Input.dispatchKeyEvent",
-            L"{\"type\":\"keyUp\",\"windowsVirtualKeyCode\":13,\"key\":\"Enter\"}", nullptr);
-    }
-
-    void typeApplePassword() {
-        if (webview == nullptr || password.empty()) {
-            return;
-        }
-        ComPtr<ICoreWebView2_2> webview2;
-        if (FAILED(webview->QueryInterface(IID_PPV_ARGS(&webview2))) || webview2 == nullptr) {
-            return;
-        }
-        const std::wstring focus = L"(function(){"
-                                   L"var e=document.querySelector('#password_text_field')"
-                                   L"||document.querySelector('input[type=\"password\"]');"
-                                   L"if(e){e.focus();}"
-                                   L"})()";
-        webview2->ExecuteScript(focus.c_str(), nullptr);
-        webview2->CallDevToolsProtocolMethod(
-            L"Input.insertText", (L"{\"text\":\"" + escapeJson(widen(password)) + L"\"}").c_str(),
-            nullptr);
-        const std::wstring submit = L"(function(){"
-                                    L"var b=document.querySelector('#sign-in')"
-                                    L"||document.querySelector('button[type=submit]');"
-                                    L"if(b){b.click();return 'clicked';}return 'none';"
-                                    L"})()";
-        webview2->ExecuteScript(submit.c_str(), nullptr);
-        webview2->CallDevToolsProtocolMethod(
-            L"Input.dispatchKeyEvent",
-            L"{\"type\":\"keyDown\",\"windowsVirtualKeyCode\":13,\"key\":\"Enter\"}", nullptr);
-        webview2->CallDevToolsProtocolMethod(
-            L"Input.dispatchKeyEvent",
-            L"{\"type\":\"keyUp\",\"windowsVirtualKeyCode\":13,\"key\":\"Enter\"}", nullptr);
-    }
+    /// The scrape timer's half of `scrapeTokenFromPage`: re-read the open page.
+    void pollForToken() { scrapeTokenFromPage(webview.Get()); }
 
     /// Reads the ltoken out of the page. The Growtopia login reply is a JSON
     /// document, so the token is in its text; executing a script that returns the
     /// body lets us parse it without a navigation hook. A cookie fallback covers
     /// the case where a different endpoint sets the session as a cookie instead.
+    ///
+    /// Called both on `NavigationCompleted` and from a timer: the event alone is
+    /// not a reliable trigger, because a reply can land in a frame and a body
+    /// written by script is not in the document yet when the event fires. Reading
+    /// what is on screen is the definition of "the user can see the token", so it
+    /// is what this searches. The call is idempotent and cheap.
     void scrapeTokenFromPage(ICoreWebView2* sender) {
+        if (sender == nullptr) {
+            return;
+        }
+        {
+            std::lock_guard lock(resultMutex);
+            if (result.state == GoogleSignInState::Success) {
+                return;
+            }
+        }
         ComPtr<ICoreWebView2_2> webview2;
         if (FAILED(sender->QueryInterface(IID_PPV_ARGS(&webview2))) || webview2 == nullptr) {
             return;
         }
         webview2->ExecuteScript(
-            L"document.body ? document.body.innerText : ''",
+            kPageTextProbe,
             Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
                 [this](HRESULT result, LPCWSTR json) -> HRESULT {
                     if (FAILED(result) || json == nullptr) {
@@ -646,6 +633,11 @@ struct GoogleSignIn::Impl {
                                         })
                                         .Get(),
                                     &token);
+                                // The navigation event is not a reliable trigger on
+                                // its own (a reply can land in a frame, and a body
+                                // written by script is not in the document yet when
+                                // it fires), so the page is also read on a timer.
+                                SetTimer(hwnd, kScrapeTimer, kScrapeIntervalMs, nullptr);
                                 callPeerIdentity();
                                 webview->Navigate(widen(startUrl).c_str());
                                 return S_OK;
@@ -678,9 +670,13 @@ struct GoogleSignIn::Impl {
         Impl* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         switch (msg) {
         case WM_TIMER:
-            if (self != nullptr && wparam == kNextTimer) {
-                KillTimer(hwnd, kNextTimer);
-                self->clickNext();
+            if (self != nullptr) {
+                if (wparam == kNextTimer) {
+                    KillTimer(hwnd, kNextTimer);
+                    self->clickNext();
+                } else if (wparam == kScrapeTimer) {
+                    self->pollForToken();
+                }
             }
             return 0;
         case WM_SIZE:
@@ -703,6 +699,19 @@ struct GoogleSignIn::Impl {
         running.store(true);
         setResult(GoogleSignInState::Running, {}, {});
 
+        // The Runtime is a separate product install: part of Windows 11, nearly
+        // always on Windows 10, and absent from a clean Windows Server 2016/2019
+        // -- the machine a user rents as a VPS. It is made available before the
+        // pane exists, so the user is never shown an empty browser window that
+        // can only fail, and so the failure carries a way forward instead of the
+        // bare "runtime is not available" this used to report.
+        const WebView2BootstrapResult runtime = ensureWebView2Runtime();
+        if (!runtime.available) {
+            setResult(GoogleSignInState::Failed, {}, runtime.detail);
+            running.store(false);
+            return;
+        }
+
         WNDCLASSEXW wc = {};
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = &Impl::WndProc;
@@ -711,9 +720,7 @@ struct GoogleSignIn::Impl {
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         RegisterClassExW(&wc);
 
-        hwnd = CreateWindowExW(0, wc.lpszClassName,
-                               provider == BrowserProvider::Apple ? L"Sign in with Apple"
-                                                                  : L"Sign in with Google",
+        hwnd = CreateWindowExW(0, wc.lpszClassName, L"Sign in with Google",
                                WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 560, 720, nullptr,
                                nullptr, wc.hInstance, nullptr);
         if (hwnd == nullptr) {
@@ -764,7 +771,7 @@ GoogleSignIn::~GoogleSignIn() {
 }
 
 bool GoogleSignIn::start(std::string startUrl, std::string email, std::string password,
-                         BrowserProvider provider) {
+                         std::string newAccountName) {
     if (impl_ == nullptr || impl_->running.load()) {
         return false;
     }
@@ -780,7 +787,8 @@ bool GoogleSignIn::start(std::string startUrl, std::string email, std::string pa
     impl_->startUrl = std::move(startUrl);
     impl_->email = std::move(email);
     impl_->password = std::move(password);
-    impl_->provider = provider;
+    impl_->newAccountName = std::move(newAccountName);
+    impl_->nameSubmitted = false;
     impl_->worker = std::thread([impl = impl_.get()] { impl->run(); });
     return true;
 }
@@ -817,7 +825,7 @@ struct GoogleSignIn::Impl {
 GoogleSignIn::GoogleSignIn() : impl_(std::make_unique<Impl>()) {}
 GoogleSignIn::~GoogleSignIn() = default;
 
-bool GoogleSignIn::start(std::string, std::string, std::string, BrowserProvider) {
+bool GoogleSignIn::start(std::string, std::string, std::string, std::string) {
     std::lock_guard lock(impl_->resultMutex);
     impl_->result.state = GoogleSignInState::Failed;
     impl_->result.detail = "this build has no WebView2 support";

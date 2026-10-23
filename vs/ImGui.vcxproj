@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
 <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration"><ConfigurationType>StaticLibrary</ConfigurationType><UseDebugLibraries>true</UseDebugLibraries></PropertyGroup>
@@ -14,9 +14,9 @@
 <ItemDefinitionGroup><ClCompile><WarningLevel>Level3</WarningLevel><PreprocessorDefinitions>%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile></ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="$(SylphieRoot)third_party\imgui\imgui.cpp" /><ClCompile Include="$(SylphieRoot)third_party\imgui\imgui_demo.cpp" /><ClCompile Include="$(SylphieRoot)third_party\imgui\imgui_draw.cpp" /><ClCompile Include="$(SylphieRoot)third_party\imgui\imgui_tables.cpp" /><ClCompile Include="$(SylphieRoot)third_party\imgui\imgui_widgets.cpp" />
-    <ClCompile Include="$(SylphieRoot)third_party\imgui\backends\imgui_impl_glfw.cpp" /><ClCompile Include="$(SylphieRoot)third_party\imgui\backends\imgui_impl_opengl3.cpp" />
+    <ClCompile Include="$(SylphieRoot)third_party\imgui\backends\imgui_impl_glfw.cpp" /><ClCompile Include="$(SylphieRoot)third_party\imgui\backends\imgui_impl_dx11.cpp" />
   </ItemGroup>
-  <ItemGroup><ClInclude Include="$(SylphieRoot)third_party\imgui\*.h" /><ClInclude Include="$(SylphieRoot)third_party\imgui\backends\imgui_impl_glfw.h" /><ClInclude Include="$(SylphieRoot)third_party\imgui\backends\imgui_impl_opengl3.h" /><ClInclude Include="$(SylphieRoot)third_party\imgui\backends\imgui_impl_opengl3_loader.h" /></ItemGroup>
+  <ItemGroup><ClInclude Include="$(SylphieRoot)third_party\imgui\*.h" /><ClInclude Include="$(SylphieRoot)third_party\imgui\backends\imgui_impl_glfw.h" /><ClInclude Include="$(SylphieRoot)third_party\imgui\backends\imgui_impl_dx11.h" /></ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
 

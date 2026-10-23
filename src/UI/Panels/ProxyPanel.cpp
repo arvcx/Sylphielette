@@ -14,8 +14,10 @@
 
 #include "Bot/BotManager.hpp"
 #include "Bot/GrowtopiaAuthenticator.hpp"
+#include "Bot/ProxyGeo.hpp"
 #include "Bot/ProxyPool.hpp"
 #include "Core/Application.hpp"
+#include "Core/Logger.hpp"
 #include "Network/EnetSocket.hpp"
 #include "Network/Socks5UdpRelay.hpp"
 #include "Game/Net/GrowtopiaLogin.hpp"
@@ -32,8 +34,16 @@ namespace {
 
 constexpr const char* kSubsystem = "ui.proxy";
 
+/// A row's identity, and it has to include the user.
+///
+/// A pool routinely holds several accounts on one host and port -- that is what
+/// a rotating proxy looks like -- so `host:port` collided for every entry from
+/// the same provider. Every row's buttons then shared one ImGui ID, which makes
+/// the second row's buttons unhoverable and prints "2 visible items with
+/// conflicting ID!" over the page, and the row's probe state was read from
+/// whichever entry wrote the cache first.
 std::string keyOf(const ProxyEntry& entry) {
-    return entry.host + ":" + std::to_string(entry.port);
+    return entry.host + ":" + std::to_string(entry.port) + ":" + entry.user;
 }
 
 /// A human "last check" value. Never a raw epoch: nobody reads 1.7e9.
@@ -164,27 +174,106 @@ void ProxyPanel::drawTable(core::AppContext& app) {
         return;
     }
 
-    // Per row: host, port, auth, then four status dots (TCP, HTTP, UDP, GT),
-    // then latency, assigned bots, last check, actions. The dot columns are not
-    // sortable (a dot has no order) but carry a tooltip so the header explains
-    // what each one is.
-    DataTable table("##proxypool",
-                    {{"Host", 0.0f, true, true, false, false, "Proxy address"},
-                     {"Port", 60.0f, false, true, true, false, "Proxy port"},
-                     {"Auth", 50.0f, false, true, false, false, "User, if the proxy needs one"},
-                     {"TCP", 44.0f, false, false, false, false,
-                      "SOCKS5 reachability: cyan when the handshake and auth succeed"},
-                     {"HTTP", 48.0f, false, false, false, false,
-                      "HTTP(S) through the proxy: cyan when a request actually goes through"},
-                     {"UDP", 52.0f, false, false, false, false,
-                      "UDP ASSOCIATE: cyan when the proxy can carry the game's UDP"},
-                     {"GT login", 74.0f, false, false, false, false,
-                      "Growtopia accepts this exit IP: cyan when the server answers it "
-                      "(server_data, or a ServerHello from the Test button)"},
-                     {"Latency", 74.0f, false, true, true, false, "Round trip of the last check"},
-                     {"Assigned", 74.0f, false, true, true, false, "Bots currently using this proxy"},
-                     {"Last check", 90.0f, false, true, false, false, "When it was last checked"},
-                     {"##actions", 150.0f, false, false, false, true, ""}},
+    // Country lookup: on demand, never on a timer. It is the only column whose
+    // value comes from a third party, so the user starts it and the answer is
+    // cached in the pool file -- one request per entry, not one per interval.
+    if (ImGui::Button("Look up countries")) {
+        lookupMissingCountries(app);
+    }
+    setTooltip("Ask api.country.is where each proxy's address is, once per entry, and cache "
+               "the answer. Entries that already have a country are left alone.");
+    // Saved once, on the frame that notices the lookup finished, rather than from
+    // the worker that produced it: the pool file is written by the frame thread.
+    if (geoDirty_.exchange(false)) {
+        static_cast<void>(app.bots->saveProxyPool());
+        static_cast<void>(app.saveAll());
+    }
+    const int failed = geoFailed_.exchange(0);
+    if (failed > 0) {
+        geoMessage_ = std::to_string(failed) +
+                      " lookup(s) got no answer; those cells stay empty rather than guessed.";
+    }
+    if (!geoMessage_.empty()) {
+        ImGui::SameLine();
+        mutedText(geoMessage_);
+    }
+
+    // The column set adapts to the width. The dots, the address and the country
+    // are what the page is for; the credentials and the timings are dropped
+    // first, because DataTable forbids horizontal scrolling on purpose (G-4: a
+    // table wider than its page is a layout bug).
+    //
+    // The decision is a **fit check, not a magic threshold**. Two thresholds
+    // (620/820) used to stand here and they were wrong at every width in
+    // between: at 150% DPI the fixed columns plus a usable host column exceeded
+    // the region, so the actions column was pushed past the table's right edge
+    // -- where ImGui does not hover-test anything -- and both buttons in it were
+    // dead while still being drawn. The indices come back from the same list that
+    // builds the header, so a dropped column cannot shift a cell onto its
+    // neighbour.
+    const float available = ImGui::GetContentRegionAvail().x;
+    const ImGuiStyle& style = ImGui::GetStyle();
+    // Measured from the labels, not guessed: a column narrower than its own
+    // buttons clips `Remove` behind the table's edge for the same reason.
+    const float actionsWidth = ImGui::CalcTextSize("Test").x + ImGui::CalcTextSize("Remove").x +
+                               4.0f * style.FramePadding.x + 2.0f * style.ItemSpacing.x + 6.0f;
+    constexpr float kPortWidth = 46.0f;
+    constexpr float kCountryWidth = 50.0f;
+    constexpr float kCountWidth = 40.0f;
+    constexpr float kDotWidth = 40.0f + 34.0f + 34.0f + 30.0f;
+    constexpr float kCredentialWidth = 80.0f + 92.0f;
+    constexpr float kTimingWidth = 62.0f + 80.0f;
+    /// A host column narrower than this is ellipsis with nothing to read, so the
+    /// optional columns give way before it does.
+    constexpr float kMinHostWidth = 120.0f;
+
+    const float coreWidth =
+        kPortWidth + kCountryWidth + kCountWidth + kDotWidth + actionsWidth;
+    const bool showCredentials = coreWidth + kMinHostWidth + kCredentialWidth <= available;
+    const bool showTimings =
+        coreWidth + (showCredentials ? kCredentialWidth : 0.0f) + kMinHostWidth + kTimingWidth <=
+        available;
+
+    std::vector<TableColumn> columns;
+    auto addCol = [&columns](const char* label, float width, bool stretch, bool sortable,
+                             bool rightAlign, bool hiddenLabel, const char* tip) {
+        columns.push_back(TableColumn{label, width, stretch, sortable, rightAlign, hiddenLabel, tip});
+        return static_cast<int>(columns.size()) - 1;
+    };
+
+    const int cHost = addCol("IP Address", 0.0f, true, true, false, false, "Proxy address");
+    const int cPort = addCol("Port", kPortWidth, false, true, true, false, "Proxy port");
+    const int cUser = showCredentials
+                          ? addCol("Username", 80.0f, false, true, false, false, "User, if any")
+                          : -1;
+    const int cPassword =
+        showCredentials
+            ? addCol("Password", 92.0f, false, false, false, false,
+                     "The stored password, from the Windows credential store. Never written to "
+                     "the pool file")
+            : -1;
+    const int cCountry = addCol("Country", kCountryWidth, false, true, false, false,
+                                "Where the proxy's address is, from an on-demand lookup");
+    const int cCount = addCol("Count", kCountWidth, false, true, true, false, "Bots using this proxy");
+    const int cSocks5 = addCol("Socks5", 40.0f, false, false, false, false,
+                               "SOCKS5 reachability: cyan when the handshake and auth succeed");
+    const int cHttp = addCol("HTTP", 34.0f, false, false, false, false,
+                             "HTTP(S) through the proxy: cyan when an HTTPS request returned");
+    const int cUdp = addCol("UDP", 34.0f, false, false, false, false,
+                            "UDP ASSOCIATE: cyan when the proxy can carry the game's UDP. "
+                            "Without it the proxy cannot run a bot at all");
+    const int cGt = addCol("GT", 30.0f, false, false, false, false,
+                           "Growtopia accepts this exit IP: cyan when the server answers it");
+    const int cLatency = showTimings ? addCol("Latency", 62.0f, false, true, true, false,
+                                              "Round trip of the last check")
+                                     : -1;
+    const int cLastCheck = showTimings
+                               ? addCol("Last check", 80.0f, false, true, false, false,
+                                        "When it was last checked")
+                               : -1;
+    const int cActions = addCol("##actions", actionsWidth, false, false, false, true, "");
+
+    DataTable table("##proxypool", std::move(columns),
                     ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY);
 
     // Sorted before begin(); the header click happened last frame.
@@ -192,29 +281,30 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     if (table.sortedColumn() >= 0) {
         const int column = table.sortedColumn();
         const bool asc = table.ascending();
+        auto countFor = [&](const ProxyEntry& e) {
+            const std::string key = keyOf(e);
+            return std::count_if(bots.begin(), bots.end(),
+                                 [&](const bot::BotSnapshot& s) { return s.proxy == key; });
+        };
         std::stable_sort(rows.begin(), rows.end(),
                          [&](const ProxyEntry& a, const ProxyEntry& b) {
-                             switch (column) {
-                             case 0: return asc ? a.host < b.host : a.host > b.host;
-                             case 1: return asc ? a.port < b.port : a.port > b.port;
-                             case 2: return asc ? a.user < b.user : a.user > b.user;
-                             case 8: return asc ? a.latencyMs < b.latencyMs : a.latencyMs > b.latencyMs;
-                             case 9: {
-                                 auto countFor = [&](const ProxyEntry& e) {
-                                     const std::string key = keyOf(e);
-                                     return std::count_if(bots.begin(), bots.end(),
-                                                          [&](const bot::BotSnapshot& s) {
-                                                              return s.proxy == key;
-                                                          });
-                                 };
+                             if (column == cHost) return asc ? a.host < b.host : a.host > b.host;
+                             if (column == cPort) return asc ? a.port < b.port : a.port > b.port;
+                             if (column == cUser)
+                                 return asc ? a.user < b.user : a.user > b.user;
+                             if (column == cCountry)
+                                 return asc ? a.country < b.country : a.country > b.country;
+                             if (column == cCount) {
                                  const auto ca = countFor(a);
                                  const auto cb = countFor(b);
                                  return asc ? ca < cb : ca > cb;
                              }
-                             case 10: return asc ? a.lastCheckUnix < b.lastCheckUnix
-                                                 : a.lastCheckUnix > b.lastCheckUnix;
-                             default: return false;
-                             }
+                             if (column == cLatency)
+                                 return asc ? a.latencyMs < b.latencyMs : a.latencyMs > b.latencyMs;
+                             if (column == cLastCheck)
+                                 return asc ? a.lastCheckUnix < b.lastCheckUnix
+                                            : a.lastCheckUnix > b.lastCheckUnix;
+                             return false;
                          });
     }
 
@@ -225,47 +315,87 @@ void ProxyPanel::drawTable(core::AppContext& app) {
             }
             const std::string key = keyOf(entry);
 
-            table.textCell(0, entry.host);
-            table.numberCell(1, std::to_string(entry.port));
-            if (entry.user.empty()) {
-                table.emptyCell(2, "none");
-            } else {
-                table.textCell(2, entry.user);
+            table.textCell(cHost, entry.host);
+            if (!showCredentials) {
+                // The credentials columns are not on screen at this width, so the
+                // row still says whose proxy it is on hover.
+                setTooltip(entry.user.empty() ? std::string("no authentication")
+                                              : "user " + entry.user);
+            }
+            table.numberCell(cPort, std::to_string(entry.port));
+            if (cUser >= 0) {
+                if (entry.user.empty()) {
+                    table.emptyCell(cUser, "none");
+                } else {
+                    table.textCell(cUser, entry.user);
+                }
             }
 
-            // TCP: alive? A dot -- cyan up, red down, grey unchecked.
+            // Password: from SecureStorage, cached per credential key. Shown
+            // because the reference table shows it and a pool of fifty entries is
+            // unusable if the only way to check one is to log in and watch.
+            if (cPassword >= 0) {
+                if (entry.credentialKey.empty()) {
+                    table.emptyCell(cPassword, "none");
+                } else {
+                    const std::string password = passwordFor(app, entry);
+                    if (password.empty()) {
+                        table.emptyCell(cPassword, "not stored");
+                    } else {
+                        table.textCell(cPassword, password);
+                    }
+                }
+            }
+
+            // Country: cached pool data from the on-demand lookup. An entry that
+            // has not been looked up shows an empty cell, not a guess.
+            if (!entry.country.empty()) {
+                table.textCell(cCountry, entry.country);
+            } else if (geoInFlight(key)) {
+                table.emptyCell(cCountry, "...");
+            } else {
+                table.emptyCell(cCountry, "-");
+            }
+
+            const auto assigned = std::count_if(bots.begin(), bots.end(),
+                                                [&](const bot::BotSnapshot& s) {
+                                                    return s.proxy == key;
+                                                });
+            if (assigned == 0) {
+                table.emptyCell(cCount, "0");
+            } else {
+                table.numberCell(cCount, std::to_string(assigned));
+            }
+
+            // Socks5: alive? A dot -- cyan up, red down, grey unchecked.
+            (void)table.nextColumn(cSocks5);
             if (!entry.probed) {
-                table.nextColumn(3);
                 statusDotSmall(StatusKind::Idle, "not checked yet");
             } else if (entry.tcpOk) {
-                table.nextColumn(3);
                 statusDotSmall(StatusKind::Success, "SOCKS5 handshake OK");
             } else {
-                table.nextColumn(3);
                 statusDotSmall(StatusKind::Error, "SOCKS5 handshake failed");
             }
 
-            // HTTP: did a neutral HTTPS request go through?
+            // HTTP: did an HTTPS request through the proxy actually return? Not a
+            // statement about the HTTP proxy protocol -- Sylphie speaks SOCKS5
+            // only -- but that the tunnel forwards application data.
+            (void)table.nextColumn(cHttp);
             if (!entry.probed) {
-                table.nextColumn(4);
                 statusDotSmall(StatusKind::Idle, "not checked yet");
             } else if (entry.httpOk) {
-                table.nextColumn(4);
                 statusDotSmall(StatusKind::Success, "carries HTTP(S)");
             } else {
-                table.nextColumn(4);
                 statusDotSmall(StatusKind::Error, "HTTP(S) did not go through");
             }
 
             // UDP: can it carry the game?
+            (void)table.nextColumn(cUdp);
             if (!entry.probed) {
-                table.nextColumn(5);
                 statusDotSmall(StatusKind::Idle, "not checked yet");
             } else if (entry.udpCapable) {
-                table.nextColumn(5);
                 statusDotSmall(StatusKind::Success, "UDP ASSOCIATE granted");
             } else {
-                table.nextColumn(5);
                 statusDotSmall(StatusKind::Warning, "up, but no UDP association");
             }
 
@@ -281,7 +411,7 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                         break;
                     }
                 }
-                table.nextColumn(6);
+                (void)table.nextColumn(cGt);
                 if (probe != nullptr && probe->pending) {
                     statusDotSmall(StatusKind::Running, "testing...");
                 } else if (probe != nullptr && probe->done) {
@@ -301,38 +431,35 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                 }
             }
 
-            if (!entry.probed || entry.latencyMs == 0) {
-                table.emptyCell(7, "-");
-            } else {
-                table.numberCell(7, std::to_string(entry.latencyMs) + " ms");
-            }
-
-            const auto assigned = std::count_if(bots.begin(), bots.end(),
-                                                [&](const bot::BotSnapshot& s) {
-                                                    return s.proxy == key;
-                                                });
-            if (assigned == 0) {
-                table.emptyCell(8, "0");
-            } else {
-                table.numberCell(8, std::to_string(assigned));
-            }
-
-            table.textCell(9, lastCheckText(entry, nowUnix));
-
-            // Actions: Test (GT), Remove. Test needs the password, which is in
-            // SecureStorage.
-            (void)table.nextColumn(10);
-            if (ImGui::SmallButton(("Test##" + key).c_str())) {
-                std::string password;
-                if (!entry.credentialKey.empty()) {
-                    const auto stored = app.secrets.load(entry.credentialKey);
-                    if (stored.hasValue()) {
-                        password = stored.value();
-                    }
+            if (cLatency >= 0) {
+                if (!entry.probed || entry.latencyMs == 0) {
+                    table.emptyCell(cLatency, "-");
+                } else {
+                    table.numberCell(cLatency, std::to_string(entry.latencyMs) + " ms");
                 }
+            }
+            if (cLastCheck >= 0) {
+                table.textCell(cLastCheck, lastCheckText(entry, nowUnix));
+            }
+
+            // Actions: Test, Remove. Test needs the password, which is in
+            // SecureStorage, and it also fills in the country when the entry has
+            // none: the two questions ("does this proxy work" and "where is it")
+            // are asked in one press, so there is no second button whose only
+            // state is disabled-because-already-known.
+            (void)table.nextColumn(cActions);
+            if (ImGui::SmallButton(("Test##" + key).c_str())) {
+                const std::string password =
+                    entry.credentialKey.empty() ? std::string() : passwordFor(app, entry);
                 setProbe(key, true, false, false, "testing");
                 startGtProbe(app, entry, password);
+                if (entry.country.empty()) {
+                    startCountryLookup(app, entry);
+                }
             }
+            setTooltip("Run the game through this proxy (server_data, a UDP association, then "
+                       "the server's own ServerHello) and look its country up if it is not "
+                       "known yet.");
             ImGui::SameLine();
             if (ImGui::SmallButton(("Remove##" + key).c_str())) {
                 pool.remove(entry.host, entry.port, entry.user);
@@ -379,7 +506,7 @@ void ProxyPanel::drawAdd(core::AppContext& app) {
 
     const bool canAdd = !newHost_.empty() && !newPort_.empty();
     ImGui::BeginDisabled(!canAdd);
-    if (ImGui::Button("Add", ImVec2(80.0f, 0.0f))) {
+    if (ImGui::Button("Add", ImVec2(92.0f, 0.0f))) {
         const long port = std::strtol(newPort_.c_str(), nullptr, 10);
         if (port <= 0 || port > 65535) {
             coloredText("Port must be between 1 and 65535.", StatusKind::Error);
@@ -400,6 +527,8 @@ void ProxyPanel::drawAdd(core::AppContext& app) {
                 }
                 static_cast<void>(app.bots->saveProxyPool());
                 static_cast<void>(app.saveAll());
+                // A re-add with a new password must not show the cached old one.
+                passwords_.erase(entry.credentialKey);
                 newHost_.clear();
                 newPort_.clear();
                 newUser_.clear();
@@ -425,7 +554,7 @@ void ProxyPanel::drawAdd(core::AppContext& app) {
         textArea("proxy_import", importText_, ImVec2(0.0f, 120.0f));
         mutedText("One per line: host:port, host:port:user, or host:port:user:password."
                   " Passwords are stored encrypted and never written to the pool file.");
-        if (ImGui::Button("Import", ImVec2(90.0f, 0.0f))) {
+        if (ImGui::Button("Import", ImVec2(104.0f, 0.0f))) {
             std::vector<std::pair<std::string, std::string>> passwords;
             const auto added = pool.importText(importText_, &passwords);
             if (added.hasError()) {
@@ -439,6 +568,9 @@ void ProxyPanel::drawAdd(core::AppContext& app) {
                 importText_.clear();
                 static_cast<void>(app.bots->saveProxyPool());
                 static_cast<void>(app.saveAll());
+                // Same reason as the Add button: an imported entry may carry a
+                // password that differs from the cached one.
+                passwords_.clear();
             }
         }
         if (!importMessage_.empty()) {
@@ -574,6 +706,74 @@ void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
     if (!scheduled.isOk()) {
         setProbe(key, false, true, false, "could not schedule the test: " +
                                               scheduled.error().toString());
+    }
+}
+
+std::string ProxyPanel::passwordFor(core::AppContext& app, const bot::ProxyEntry& entry) {
+    const auto cached = passwords_.find(entry.credentialKey);
+    if (cached != passwords_.end()) {
+        return cached->second;
+    }
+    std::string password;
+    const auto stored = app.secrets.load(entry.credentialKey);
+    if (stored.hasValue()) {
+        password = stored.value();
+    }
+    passwords_.emplace(entry.credentialKey, password);
+    return password;
+}
+
+bool ProxyPanel::geoInFlight(const std::string& key) const {
+    const std::lock_guard lock(geoMutex_);
+    return std::find(geoPending_.begin(), geoPending_.end(), key) != geoPending_.end();
+}
+
+void ProxyPanel::startCountryLookup(core::AppContext& app, const bot::ProxyEntry& entry) {
+    const std::string key = keyOf(entry);
+    {
+        const std::lock_guard lock(geoMutex_);
+        if (std::find(geoPending_.begin(), geoPending_.end(), key) != geoPending_.end()) {
+            return;
+        }
+        geoPending_.push_back(key);
+    }
+
+    // The pool and `this` both outlive the worker: the pool belongs to the shared
+    // BotManager, whose task pool is drained before anything is destroyed, and the
+    // panel belongs to the UI manager. ProxyHealth captures them the same way for
+    // the same reason.
+    bot::ProxyPool* pool = &app.bots->proxyPool();
+    const std::string host = entry.host;
+    const uint16_t port = entry.port;
+    const core::Status scheduled = app.tasks.submit([this, pool, host, port, key] {
+        const core::Result<std::string> code = bot::lookupCountry(host);
+        if (code.hasValue()) {
+            pool->recordCountry(host, port, code.value());
+            // Saved by the frame that notices, not from here: the pool file is
+            // written on the frame thread.
+            geoDirty_.store(true);
+        } else {
+            geoFailed_.fetch_add(1);
+            LUM_DEBUG(kSubsystem, "country lookup for %s failed: %s", key.c_str(),
+                      code.error().toString().c_str());
+        }
+        const std::lock_guard lock(geoMutex_);
+        geoPending_.erase(std::remove(geoPending_.begin(), geoPending_.end(), key),
+                          geoPending_.end());
+    });
+    if (!scheduled.isOk()) {
+        const std::lock_guard lock(geoMutex_);
+        geoPending_.erase(std::remove(geoPending_.begin(), geoPending_.end(), key),
+                          geoPending_.end());
+        geoMessage_ = "could not schedule the lookup: " + scheduled.error().toString();
+    }
+}
+
+void ProxyPanel::lookupMissingCountries(core::AppContext& app) {
+    for (const bot::ProxyEntry& entry : app.bots->proxyPool().entries()) {
+        if (entry.country.empty()) {
+            startCountryLookup(app, entry);
+        }
     }
 }
 

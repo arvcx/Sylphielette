@@ -1,4 +1,6 @@
 #include "UI/Panels/ConsolePanel.hpp"
+
+#include "UI/UIIcons.hpp"
 #include "UI/UIChrome.hpp"
 #include "UI/UIWidgets.hpp"
 
@@ -17,6 +19,7 @@
 #include "Bot/BotManager.hpp"
 #include "Core/Application.hpp"
 #include "Core/Logger.hpp"
+#include "Game/Text/ColorCodes.hpp"
 #include "UI/UIFonts.hpp"
 #include "UI/UITheme.hpp"
 
@@ -93,6 +96,7 @@ void ConsolePanel::append(const core::LogRecord& record) {
                       buffer_.begin() + static_cast<std::ptrdiff_t>(buffer_.size() / 2));
     }
     buffer_.push_back(record);
+    buffer_.back().seq = nextSeq_++;
 }
 
 void ConsolePanel::draw(PanelContext& context) {
@@ -178,7 +182,7 @@ void ConsolePanel::draw(PanelContext& context) {
             }
         }
         ImGui::SameLine();
-        if (ImGui::Button("Clear", ImVec2(70.0f, 0.0f))) {
+        if (ImGui::Button("Clear", ImVec2(88.0f, 0.0f))) {
             std::lock_guard lock(mutex_);
             // Clear what is on screen. Clearing the whole ring while a bot filter
             // is active would throw away every other bot's history on the way to
@@ -193,12 +197,12 @@ void ConsolePanel::draw(PanelContext& context) {
             atBottom_ = true;
         }
         ImGui::SameLine();
-        if (ImGui::Button("Copy", ImVec2(66.0f, 0.0f))) {
+        if (ImGui::Button("Copy", ImVec2(84.0f, 0.0f))) {
             copyVisible();
         }
         setTooltip("Copy the filtered lines to the clipboard");
         ImGui::SameLine();
-        if (ImGui::Button("Export", ImVec2(70.0f, 0.0f))) {
+        if (ImGui::Button("Export", ImVec2(92.0f, 0.0f))) {
             std::ofstream stream(app.storage.path("logs/console-export.txt"));
             for (const core::LogRecord& record : snapshot) {
                 // The bot tag goes into the export too: a file of interleaved
@@ -208,7 +212,7 @@ void ConsolePanel::draw(PanelContext& context) {
                     stream << "[#" << record.botId << ' ' << record.botName << "] ";
                 }
                 stream << core::toString(record.level) << ' ' << record.subsystem << ' '
-                       << record.message << '\n';
+                       << game::colorStripped(record.message) << '\n';
             }
         }
         ImGui::SameLine();
@@ -266,7 +270,10 @@ void ConsolePanel::draw(PanelContext& context) {
         if (!source_.empty() && record.subsystem != source_) {
             return false;
         }
-        if (!filter_.empty() && record.message.find(filter_) == std::string::npos) {
+        // Matched against the text as drawn, not the raw record: the codes are
+        // not on screen, so a phrase the user can read must find its line even
+        // when a code sits inside it.
+        if (!filter_.empty() && game::colorStripped(record.message).find(filter_) == std::string::npos) {
             return false;
         }
         return true;
@@ -392,9 +399,36 @@ void ConsolePanel::draw(PanelContext& context) {
                 // The message column sits AFTER the subsystem column, not at the
                 // same offset as it. Both used to be measured from `cursor`, so
                 // the message started 38px inside the subsystem and the two drew
-                // over each other on every line.
+                // over each other on every line. Wide enough to end just short of
+                // the remove button rather than run underneath it.
+                const float removeX = ImGui::GetWindowWidth() - 30.0f;
+                ImGui::PushID(static_cast<int>(visible_[static_cast<size_t>(index)]));
+                ImGui::SameLine(removeX);
+                if (ImGui::SmallButton("x")) {
+                    // Identity, not a buffer index: records append on other
+                    // threads between the snapshot and this click, so an index
+                    // into the snapshot would erase the wrong line.
+                    removeRecord(record.seq);
+                }
+                if (ImGui::IsItemHovered()) {
+                    setTooltip("Remove this line");
+                }
+                ImGui::PopID();
+
                 ImGui::SameLine(cursor + kLevelColumn + kSubsystemColumn);
-                textEllipsized(record.message, ImGui::GetContentRegionAvail().x, kind);
+                // The game's own colour codes, painted in the game's own
+                // palette, exactly as the bot Logs view paints them: a chat or
+                // console line arrives as `` `4``-style markup, and showing the
+                // backtick is showing the player a character they never typed.
+                // `maxWidth` keeps one record on one row, which is what the
+                // column grid above needs; on a cut the full text stays
+                // reachable through the tooltip, which is this console's rule
+                // for every truncated cell (PRD G-6).
+                const bool cut = growtopiaText(record.message, ImGui::GetColorU32(statusColor(kind)),
+                                               removeX - cursor - kLevelColumn - kSubsystemColumn - 12.0f);
+                if (cut && ImGui::IsItemHovered()) {
+                    setTooltip(game::colorStripped(record.message));
+                }
             }
         }
         popFont();
@@ -443,6 +477,14 @@ ImVec4 ConsolePanel::botColor(uint32_t botId) {
     }
 }
 
+void ConsolePanel::removeRecord(uint64_t seq) {
+    std::lock_guard lock(mutex_);
+    // Both stores: a paused view shows frozen_, and removing only there would
+    // resurrect the line the moment the user resumes.
+    std::erase_if(buffer_, [seq](const core::LogRecord& record) { return record.seq == seq; });
+    std::erase_if(frozen_, [seq](const core::LogRecord& record) { return record.seq == seq; });
+}
+
 void ConsolePanel::copyVisible() {
     const std::lock_guard lock(mutex_);
     const std::vector<core::LogRecord>& source = paused_ ? frozen_ : buffer_;
@@ -457,7 +499,8 @@ void ConsolePanel::copyVisible() {
         if (!source_.empty() && record.subsystem != source_) {
             continue;
         }
-        if (!filter_.empty() && record.message.find(filter_) == std::string::npos) {
+        if (!filter_.empty() &&
+            game::colorStripped(record.message).find(filter_) == std::string::npos) {
             continue;
         }
         text += timestampText(record);
@@ -469,7 +512,9 @@ void ConsolePanel::copyVisible() {
         text += ' ';
         text += record.subsystem;
         text += ' ';
-        text += record.message;
+        // The view paints `` `x `` as a colour, so the clipboard gets the words
+        // without the markup: the button's contract is the visible text.
+        text += game::colorStripped(record.message);
         text += '\n';
     }
     if (text.empty()) {

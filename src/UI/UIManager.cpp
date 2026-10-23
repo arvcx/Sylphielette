@@ -8,7 +8,6 @@
 #include <cstring>
 #include <string_view>
 
-#if defined(_WIN32)
 // windows.h is unavoidable — shellapi.h needs its types and will not compile
 // standalone. The macros are the hazard, not the header: WIN32_LEAN_AND_MEAN
 // drops the Winsock/GDI/directx declarations this file has no use for, and
@@ -23,12 +22,19 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
-#endif
+// The renderer is D3D11 through DXGI. Both are system DLLs on Windows 10 and
+// Server 2016+ -- nothing here is redistributed with the app.
+#include <d3d11.h>
+#include <dxgi.h>
+// GLFW supplies only the window and the input now, so the native handle has to
+// be exposed to create the swap chain for it.
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>
 
 #include <GLFW/glfw3.h>
 #include <imgui.h>
+#include <imgui_impl_dx11.h>
 #include <imgui_impl_glfw.h>
-#include <imgui_impl_opengl3.h>
 
 #include "Commands/CommandRegistry.hpp"
 #include "Bot/BotManager.hpp"
@@ -41,16 +47,17 @@
 #include "Core/Version.hpp"
 #include "UI/Panels/BotDetailPanel.hpp"
 #include "UI/Panels/BotsPanel.hpp"
+#include "UI/Panels/FleetPanel.hpp"
 #include "UI/Panels/ConsolePanel.hpp"
 #include "UI/Panels/DashboardPanel.hpp"
 #include "UI/Panels/ItemPanel.hpp"
-#include "UI/Panels/PacketPanel.hpp"
 #include "UI/Panels/PlayerPanel.hpp"
 #include "UI/Panels/ProxyPanel.hpp"
 #include "UI/Panels/ScriptPanel.hpp"
 #include "UI/Panels/SwitchPanel.hpp"
 #include "UI/Panels/WorldPage.hpp"
 #include "UI/LicenseDialog.hpp"
+#include "UI/Login/WebView2Runtime.hpp"
 #include "UI/UIAnim.hpp"
 #include "UI/UIFonts.hpp"
 #include "UI/UIIcons.hpp"
@@ -105,6 +112,13 @@ constexpr int kGateWindowHeight = 360;
 /// The navigation rail falls back to icons on its own below this width, so a
 /// narrow window keeps its page area rather than losing it to the rail.
 constexpr float kCompactNavigationWidth = 620.0f;
+
+/// How long an unfocused window waits for input between frames. Ten frames a
+/// second is enough to keep the UI truthful while nobody is looking at it, and it
+/// is the difference between a VPS running one core flat and running a fraction
+/// of one. Input wakes the wait immediately, so this is a ceiling on idle work,
+/// not a floor on responsiveness.
+constexpr double kIdleFrameSeconds = 0.1;
 
 /// Where the license server lives when nothing is configured. Overridable with
 /// license.activation_url; a released build should point that at a host the
@@ -185,9 +199,12 @@ Status UIManager::initialize(core::Application& application) {
     if (!glfwInit()) {
         return Error(ErrorCode::SOCKET_CREATE_FAILED, "GLFW could not be initialised");
     }
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
-    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    // No graphics API for GLFW: it is asked for a window and an input queue and
+    // nothing else. This is also what stops GLFW initialising WGL, the only thing
+    // in the process that would load opengl32.dll at runtime
+    // (third_party/glfw/src/win32_window.c:1502 guards it on the client API).
+    // The renderer is D3D11; see createRenderer().
+    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     glfwWindowHint(GLFW_VISIBLE, GLFW_TRUE);
     // The OS title bar is dropped: the app paints its own, so the window buttons
     // and the drag strip match the theme instead of the desktop's. The window is
@@ -250,8 +267,6 @@ Status UIManager::initialize(core::Application& application) {
         return Error(ErrorCode::SOCKET_CREATE_FAILED, "cannot create the application window");
     }
     glfwSetWindowPos(window_, windowX, windowY);
-    glfwMakeContextCurrent(window_);
-    glfwSwapInterval(1);
 
     if (gatedLayout_) {
         // A fixed dialog: min == max == the gate size, so there is nothing to
@@ -260,6 +275,12 @@ Status UIManager::initialize(core::Application& application) {
     } else {
         glfwSetWindowSizeLimits(window_, kMinWindowWidth, kMinWindowHeight, GLFW_DONT_CARE,
                                 GLFW_DONT_CARE);
+    }
+
+    // The renderer presents into the window, so it cannot exist before it.
+    const Status renderer = createRenderer();
+    if (!renderer.isOk()) {
+        return renderer;
     }
 
     IMGUI_CHECKVERSION();
@@ -274,8 +295,8 @@ Status UIManager::initialize(core::Application& application) {
     io.IniFilename = nullptr;
     io.ConfigWindowsMoveFromTitleBarOnly = true;
 
-    ImGui_ImplGlfw_InitForOpenGL(window_, true);
-    ImGui_ImplOpenGL3_Init("#version 330 core");
+    ImGui_ImplGlfw_InitForOther(window_, true);
+    ImGui_ImplDX11_Init(d3dDevice_, d3dContext_);
 
     updateDpi();
     if (context_.app != nullptr) {
@@ -285,9 +306,9 @@ Status UIManager::initialize(core::Application& application) {
 
     dashboard_ = std::make_unique<DashboardPanel>();
     bots_ = std::make_unique<BotsPanel>();
+    fleet_ = std::make_unique<FleetPanel>();
     botDetail_ = std::make_unique<BotDetailPanel>();
     proxy_ = std::make_unique<ProxyPanel>();
-    packets_ = std::make_unique<PacketPanel>();
     world_ = std::make_unique<WorldPage>();
     players_ = std::make_unique<PlayerPanel>();
     items_ = std::make_unique<ItemPanel>();
@@ -295,6 +316,9 @@ Status UIManager::initialize(core::Application& application) {
     switcher_ = std::make_unique<SwitchPanel>();
     console_ = std::make_unique<ConsolePanel>();
     licenseDialog_ = std::make_unique<LicenseDialog>();
+    // The sprite cache uploads through the same device the renderer draws with,
+    // and it is emptied before that device is released.
+    atlas_.setDevice(d3dDevice_);
     context_.atlas = &atlas_;
     syncAssetRoot();
 
@@ -334,6 +358,15 @@ Status UIManager::initialize(core::Application& application) {
 
     LUM_INFO(kSubsystem, "UI initialised (%d pages, fonts from %s)", pageCount(),
              resolvedFontDirectory().empty() ? "engine default" : resolvedFontDirectory().c_str());
+    // A capability, not a preference: the Google sign-in pane needs a WebView2
+    // Runtime, and a rented Windows Server is exactly the machine that does not
+    // have one. Reported here so the state is visible before anyone presses the
+    // button, and so a support report says which of the two it is without a
+    // screenshot of the failure.
+    const std::string webView2 = webView2RuntimeVersion();
+    LUM_INFO(kSubsystem, "WebView2 runtime: %s",
+             webView2.empty() ? "not installed (Google sign-in will offer to install it)"
+                              : webView2.c_str());
     return Status::ok();
 }
 
@@ -362,7 +395,11 @@ void UIManager::syncAssetRoot() {
     // An unusable root still gets set, so the cache reports the same failing
     // path the World tab does instead of quietly looking somewhere else.
     atlas_.setAssetRoot(assets.root);
-    const int64_t capacity = context_.app->config.getInt("assets.atlas_cache_size", 24);
+    // 512 entries is several screens of unique sprites. The old default of 24
+    // was smaller than one screen, so the LRU evicted sprites the very next
+    // frame -- each evicted sprite re-queued, drew as a placeholder while it
+    // decoded, then vanished again: the world visibly blinked.
+    const int64_t capacity = context_.app->config.getInt("assets.atlas_cache_size", 512);
     atlas_.setCapacity(capacity < 4 ? 4 : static_cast<size_t>(capacity));
     if (assets.root.empty()) {
         LUM_WARN(kSubsystem, "renderer has no asset root; every tile falls back to an id block");
@@ -417,6 +454,45 @@ void UIManager::setGatedLayout(bool gated) {
     int y = 0;
     centerOnWorkArea(width, height, x, y);
     glfwSetWindowSize(window_, width, height);
+    glfwSetWindowPos(window_, x, y);
+}
+
+void UIManager::fitGateToCard() {
+    if (window_ == nullptr || !gatedLayout_) {
+        return;
+    }
+    const int required = static_cast<int>(std::ceil(loginView_.requiredHeight()));
+    if (required <= 0) {
+        return;
+    }
+    int width = 0;
+    int height = 0;
+    glfwGetWindowSize(window_, &width, &height);
+    if (required <= height) {
+        return;
+    }
+    int target = required;
+    if (GLFWmonitor* monitor = glfwGetPrimaryMonitor(); monitor != nullptr) {
+        int workX = 0;
+        int workY = 0;
+        int workWidth = 0;
+        int workHeight = 0;
+        glfwGetMonitorWorkarea(monitor, &workX, &workY, &workWidth, &workHeight);
+        if (workHeight > 0) {
+            // The work area already excludes the taskbar; leaving a tenth of it
+            // keeps the gate reading as a dialog rather than a full-height pane.
+            target = std::min(target, static_cast<int>(static_cast<float>(workHeight) * 0.9f));
+        }
+    }
+    if (target <= height) {
+        return;
+    }
+    int x = 0;
+    int y = 0;
+    centerOnWorkArea(width, target, x, y);
+    // Limits first: the old min == max would otherwise clamp the new size back.
+    glfwSetWindowSizeLimits(window_, width, target, width, target);
+    glfwSetWindowSize(window_, width, target);
     glfwSetWindowPos(window_, x, y);
 }
 
@@ -766,19 +842,215 @@ Status UIManager::createCommandRegistry() {
     return Status::ok();
 }
 
+Status UIManager::createRenderer() {
+    // Hardware first, then WARP explicitly, because this is not a "nice to have"
+    // fallback: the machine it has to work on is a VPS with no GPU at all, where
+    // a hardware request fails rather than degrading. WARP is Microsoft's software
+    // rasterizer and ships with Windows 8 and Server 2012 and later, so it is
+    // present exactly where a GPU is not. The documentation forbids asking for
+    // WARP when hardware exists, which is why it is the second attempt.
+    //
+    // No D3D11_CREATE_DEVICE_DEBUG: that flag needs the optional Graphics Tools
+    // feature, and without it device creation fails outright -- a Debug build that
+    // only runs on machines with the SDK debug layer would be worse than no
+    // debug layer at all.
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+                                        D3D_FEATURE_LEVEL_10_0};
+    constexpr UINT kLevelCount = static_cast<UINT>(std::size(levels));
+
+    const auto attempt = [this](D3D_DRIVER_TYPE driver, const D3D_FEATURE_LEVEL* list,
+                                UINT count) {
+        D3D_FEATURE_LEVEL reached = {};
+        return D3D11CreateDevice(nullptr, driver, nullptr, 0, list, count, D3D11_SDK_VERSION,
+                                 &d3dDevice_, &reached, &d3dContext_);
+    };
+
+    HRESULT result = attempt(D3D_DRIVER_TYPE_HARDWARE, levels, kLevelCount);
+    if (result == E_INVALIDARG) {
+        // A pre-11.1 runtime does not understand D3D_FEATURE_LEVEL_11_1 and refuses
+        // the whole array rather than skipping the one entry.
+        result = attempt(D3D_DRIVER_TYPE_HARDWARE, levels + 1, kLevelCount - 1);
+    }
+    if (FAILED(result)) {
+        releaseRenderer();
+        LUM_INFO(kSubsystem, "no hardware D3D11 device (0x%08lX); falling back to WARP",
+                 static_cast<unsigned long>(result));
+        result = attempt(D3D_DRIVER_TYPE_WARP, levels, kLevelCount);
+        if (result == E_INVALIDARG) {
+            result = attempt(D3D_DRIVER_TYPE_WARP, levels + 1, kLevelCount - 1);
+        }
+    }
+    if (FAILED(result) || d3dDevice_ == nullptr || d3dContext_ == nullptr) {
+        releaseRenderer();
+        return Error(ErrorCode::SOCKET_CREATE_FAILED,
+                     "no D3D11 device could be created, hardware or WARP");
+    }
+
+    const HWND handle = glfwGetWin32Window(window_);
+    if (handle == nullptr) {
+        releaseRenderer();
+        return Error(ErrorCode::SOCKET_CREATE_FAILED, "the window has no native handle");
+    }
+
+    // The swap chain is made by the factory the device came from, so the two
+    // cannot end up on different adapters.
+    IDXGIDevice* dxgiDevice = nullptr;
+    IDXGIAdapter* adapter = nullptr;
+    IDXGIFactory* factory = nullptr;
+    if (FAILED(d3dDevice_->QueryInterface(IID_PPV_ARGS(&dxgiDevice))) || dxgiDevice == nullptr ||
+        FAILED(dxgiDevice->GetAdapter(&adapter)) || adapter == nullptr ||
+        FAILED(adapter->GetParent(IID_PPV_ARGS(&factory))) || factory == nullptr) {
+        if (factory != nullptr) {
+            factory->Release();
+        }
+        if (adapter != nullptr) {
+            adapter->Release();
+        }
+        if (dxgiDevice != nullptr) {
+            dxgiDevice->Release();
+        }
+        releaseRenderer();
+        return Error(ErrorCode::SOCKET_CREATE_FAILED, "the DXGI factory could not be reached");
+    }
+
+    int width = 0;
+    int height = 0;
+    glfwGetFramebufferSize(window_, &width, &height);
+
+    DXGI_SWAP_CHAIN_DESC description = {};
+    description.BufferCount = 2;
+    description.BufferDesc.Width = static_cast<UINT>(std::max(1, width));
+    description.BufferDesc.Height = static_cast<UINT>(std::max(1, height));
+    description.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    description.OutputWindow = handle;
+    description.SampleDesc.Count = 1;
+    description.Windowed = TRUE;
+    description.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+    const HRESULT created = factory->CreateSwapChain(d3dDevice_, &description, &swapChain_);
+    factory->Release();
+    adapter->Release();
+    dxgiDevice->Release();
+    if (FAILED(created) || swapChain_ == nullptr) {
+        releaseRenderer();
+        return Error(ErrorCode::SOCKET_CREATE_FAILED, "the swap chain could not be created");
+    }
+
+    if (!resizeBackBuffer()) {
+        releaseRenderer();
+        return Error(ErrorCode::SOCKET_CREATE_FAILED, "the render target could not be created");
+    }
+    LUM_INFO(kSubsystem, "renderer ready (D3D11, %dx%d)", static_cast<int>(backBufferWidth_),
+             static_cast<int>(backBufferHeight_));
+    return Status::ok();
+}
+
+bool UIManager::resizeBackBuffer() {
+    if (swapChain_ == nullptr || d3dDevice_ == nullptr) {
+        return false;
+    }
+    int width = 0;
+    int height = 0;
+    glfwGetFramebufferSize(window_, &width, &height);
+    // A minimised window has no client area, and ResizeBuffers refuses a zero
+    // dimension. Returning false also skips the present, which is correct: there
+    // is nothing to present to.
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+    if (renderTarget_ != nullptr && backBufferWidth_ == static_cast<unsigned>(width) &&
+        backBufferHeight_ == static_cast<unsigned>(height)) {
+        return true;
+    }
+
+    if (renderTarget_ != nullptr) {
+        // Every reference to the back buffer has to be gone before it can be
+        // resized, and the render target is the only one we hold.
+        renderTarget_->Release();
+        renderTarget_ = nullptr;
+        if (FAILED(swapChain_->ResizeBuffers(0, static_cast<UINT>(width),
+                                             static_cast<UINT>(height), DXGI_FORMAT_UNKNOWN, 0))) {
+            return false;
+        }
+        // Logged because a failed resize is invisible from outside: the frame is
+        // simply dropped, so the window would freeze while the app still reports
+        // itself healthy. This is the line that tells the two apart on a VPS.
+        LUM_INFO(kSubsystem, "back buffer resized to %dx%d", width, height);
+    }
+
+    ID3D11Texture2D* backBuffer = nullptr;
+    if (FAILED(swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) || backBuffer == nullptr) {
+        return false;
+    }
+    const HRESULT created = d3dDevice_->CreateRenderTargetView(backBuffer, nullptr, &renderTarget_);
+    backBuffer->Release();
+    if (FAILED(created) || renderTarget_ == nullptr) {
+        renderTarget_ = nullptr;
+        return false;
+    }
+    backBufferWidth_ = static_cast<unsigned>(width);
+    backBufferHeight_ = static_cast<unsigned>(height);
+    return true;
+}
+
+void UIManager::releaseRenderer() {
+    // Reverse of creation, and only ever after the atlas cache has handed its
+    // views back.
+    if (renderTarget_ != nullptr) {
+        renderTarget_->Release();
+        renderTarget_ = nullptr;
+    }
+    if (swapChain_ != nullptr) {
+        swapChain_->Release();
+        swapChain_ = nullptr;
+    }
+    if (d3dContext_ != nullptr) {
+        d3dContext_->Release();
+        d3dContext_ = nullptr;
+    }
+    if (d3dDevice_ != nullptr) {
+        d3dDevice_->Release();
+        d3dDevice_ = nullptr;
+    }
+    backBufferWidth_ = 0;
+    backBufferHeight_ = 0;
+}
+
+void UIManager::presentFrame(float red, float green, float blue) {
+    if (d3dContext_ == nullptr || !resizeBackBuffer()) {
+        return;
+    }
+    const float clear[4] = {red, green, blue, 1.0f};
+    d3dContext_->OMSetRenderTargets(1, &renderTarget_, nullptr);
+    d3dContext_->ClearRenderTargetView(renderTarget_, clear);
+    // Sets its own viewport and saves and restores the device state around the
+    // draw (imgui_impl_dx11.cpp:120, :344), so nothing here has to.
+    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+    // Sync interval 1 is vsync where there is a display, which is what paces the
+    // loop on a desktop exactly as glfwSwapInterval(1) did. On a VPS there is
+    // nothing to sync to and the unfocused wait in processInput() is what bounds
+    // the rate.
+    static_cast<void>(swapChain_->Present(1, 0));
+}
+
 void UIManager::shutdown() {
-    // The cache owns GL texture names, so it has to give them back before the
-    // renderer backend tears the context down.
+    // The cache owns shader resource views, so it has to give them back before the
+    // renderer backend and the device go down. The same ordering rule the OpenGL
+    // build had, for the same reason.
     atlas_.clear();
     context_.atlas = nullptr;
     if (imguiContext_ == nullptr) {
+        releaseRenderer();
         return;
     }
-    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplDX11_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
     imguiContext_ = nullptr;
     if (window_ != nullptr) {
+        // After the back end, before the window: the swap chain holds the window.
+        releaseRenderer();
         glfwDestroyWindow(window_);
         window_ = nullptr;
     }
@@ -897,7 +1169,6 @@ void UIManager::openExternalUrl(const char* url) const {
     // with the elevated user's profile and its own attack surface. ADM-7 asks
     // for `explorer.exe <url>` instead -- explorer is the shell broker, already
     // running unelevated, and it opens the link in a normal-privilege browser.
-#if defined(_WIN32)
     // Explorer is the only launcher used here: it is at a fixed path under the
     // Windows directory, so no PATH lookup can redirect it, and it is already
     // running at medium integrity so the child is not elevated.
@@ -914,13 +1185,6 @@ void UIManager::openExternalUrl(const char* url) const {
     if (result <= 32) {
         notify("Could not open the browser.", StatusKind::Error);
     }
-#else
-    // xdg-open is the freedesktop convention; on anything else there is nothing
-    // sensible to fall back to, so the link is simply reported as unopenable.
-    if (std::system(std::string("xdg-open '").append(url).append("'").c_str()) != 0) {
-        notify("Could not open the browser.", StatusKind::Error);
-    }
-#endif
 }
 
 void UIManager::requestUpdateCheck() {
@@ -945,7 +1209,18 @@ bool UIManager::processInput() {
     if (window_ == nullptr) {
         return false;
     }
-    glfwPollEvents();
+    // The frame throttle, and deliberately not a skipped frame: every frame still
+    // draws, so no panel loses a poll or a piece of state -- the loop simply runs
+    // slower when nobody is looking at it. D3D11 has no vsync to pace a VPS
+    // (there is no display to sync to), so without this the loop would spin at
+    // full speed on the same CPU that runs the bots. Waiting on events also means
+    // the process sleeps instead of burning a core, and input still wakes it
+    // immediately, so a click to focus the window costs nothing.
+    if (glfwGetWindowAttrib(window_, GLFW_FOCUSED) == GLFW_TRUE) {
+        glfwPollEvents();
+    } else {
+        glfwWaitEventsTimeout(kIdleFrameSeconds);
+    }
     if (glfwWindowShouldClose(window_)) {
         windowShouldClose_ = true;
         return false;
@@ -1005,7 +1280,7 @@ bool UIManager::renderFrame() {
     anim::beginFrame(static_cast<float>(deltaSeconds_));
     anim::setEnabled(animationEnabled());
 
-    ImGui_ImplOpenGL3_NewFrame();
+    ImGui_ImplDX11_NewFrame();
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
 
@@ -1015,7 +1290,7 @@ bool UIManager::renderFrame() {
 
     // A finished sign in has to be taken before anything draws, so the gate and
     // the host agree on which one is showing for this frame.
-loginController_.poll();
+    loginController_.poll();
     // The license manager is the source of truth, not the gate's own flag. A
     // redeem or a sign out done from the footer popup never goes through the
     // login controller, so reading only loginState_.signedIn would leave the
@@ -1067,27 +1342,18 @@ loginController_.poll();
     // that only flips the UI's signedIn_ does not open the app.
     const bool gated = (core::SecurityIntegrity::tampered() || !signedIn_) && !kDevBypassGate;
 
-    // First run: fetch the sprite atlases before anything else is shown. This
-    // runs ahead of the gate on purpose — a user who has never launched Sylphie
-    // should see the splash download once, then the license gate, then the app.
-    if (drawAssetDownloadIfNeeded()) {
-        return !windowShouldClose_;
-    }
-
     setGatedLayout(gated);
     if (gated) {
         loginView_.setScale(dpiScale_);
         drawLicenseGate();
         ImGui::Render();
-        int gateWidth = 0;
-        int gateHeight = 0;
-        glfwGetFramebufferSize(window_, &gateWidth, &gateHeight);
-        glViewport(0, 0, gateWidth, gateHeight);
         const Palette gateColors = ::sylphie::ui::palette();
-        glClearColor(gateColors.background[0], gateColors.background[1], gateColors.background[2], 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-        glfwSwapBuffers(window_);
+        presentFrame(gateColors.background[0], gateColors.background[1],
+                     gateColors.background[2]);
+        // After present, never inside the ImGui frame: a resize delivered
+        // mid-frame would move io.DisplaySize under the layout that was just
+        // built. The next frame starts at the new size.
+        fitGateToCard();
         return !windowShouldClose_;
     }
 
@@ -1180,16 +1446,8 @@ loginController_.poll();
     }
 
     ImGui::Render();
-    int displayWidth = 0;
-    int displayHeight = 0;
-    glfwGetFramebufferSize(window_, &displayWidth, &displayHeight);
-    glViewport(0, 0, displayWidth, displayHeight);
     const Palette colors = ::sylphie::ui::palette();
-    glClearColor(colors.background[0], colors.background[1], colors.background[2], 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-
-    glfwSwapBuffers(window_);
+    presentFrame(colors.background[0], colors.background[1], colors.background[2]);
     return !windowShouldClose_;
 }
 
@@ -1205,165 +1463,6 @@ std::string UIManager::licenseRefusalText() const {
         return {};
     }
     return context_.app->licenseRefusalReason();
-}
-
-std::string UIManager::tileCacheDir() const {
-    if (context_.app == nullptr) {
-        return {};
-    }
-    // Downloaded atlases live under the storage root's `cache` directory,
-    // separate from any real Growtopia install, so they survive a config wipe
-    // and are never confused with the game's own files. `refreshGameAssets`
-    // probes the same path, so the downloader and the renderer agree on where a
-    // `.rttex` belongs.
-    return context_.app->storage.path("cache");
-}
-
-bool UIManager::drawAssetDownloadIfNeeded() {
-    if (context_.app == nullptr) {
-        return false;
-    }
-    // Once the sprite set is on disk (or the user chose to continue), this is a
-    // no-op for the rest of the session.
-    if (assetDownloadDone_) {
-        return false;
-    }
-
-    const Palette colors = palette();
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(viewport->WorkPos);
-    ImGui::SetNextWindowSize(viewport->WorkSize);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(colors.background[0], colors.background[1],
-                                                    colors.background[2], colors.background[3]));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-    ImGui::Begin("##asset_splash", nullptr,
-                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
-                     ImGuiWindowFlags_NoSavedSettings);
-
-    const ImVec2 avail = ImGui::GetContentRegionAvail();
-    const float cx = ImGui::GetCursorPosX() + avail.x * 0.5f;
-
-    // Gather the wanted set and start the download once.
-    if (!assetDownloadStarted_) {
-        assetDownloadStarted_ = true;
-        const std::string base = context_.app->config.getString("assets.tile_base_url", "");
-        if (base.empty()) {
-            // No host configured: treat as done rather than blocking on a
-            // download that has nowhere to come from. The world then draws id
-            // blocks, which is the honest state and what the Database page says.
-            LUM_INFO("ui.assets", "assets.tile_base_url is not set; skipping the sprite download");
-            assetDownloadDone_ = true;
-        } else {
-            const std::vector<game::AssetFile> wanted =
-                game::buildAssetList(base, game::defaultTileAtlasNames());
-            const std::vector<game::AssetFile> missing =
-                game::missingAssets(tileCacheDir(), wanted);
-            if (missing.empty()) {
-                assetDownloadDone_ = true;
-            } else {
-                auto slot = std::make_shared<AssetDownloadSlot>();
-                assetSlot_ = slot;
-                const std::string cache = tileCacheDir();
-                net::HttpClient* http = &context_.app->http;
-                static_cast<void>(context_.app->tasks.submit([slot, missing, cache, http] {
-                    const core::Status status =
-                        game::downloadAssets(missing, cache, *http,
-                                             [slot](const game::AssetProgress& p) {
-                                                 const std::lock_guard lock(slot->mutex);
-                                                 slot->progress = p;
-                                             });
-                    const std::lock_guard lock(slot->mutex);
-                    slot->ok = status.isOk();
-                    slot->error = status.isOk() ? std::string() : status.error().toString();
-                    slot->finished = true;
-                }));
-            }
-        }
-    }
-
-    // Drain a finished or in-progress worker.
-    if (assetSlot_ != nullptr) {
-        const std::lock_guard lock(assetSlot_->mutex);
-        assetProgress_ = assetSlot_->progress;
-        if (assetSlot_->finished) {
-            if (assetSlot_->ok) {
-                assetDownloadDone_ = true;
-                assetSlot_.reset();
-                // The atlas list was resolved before the download; re-probe so
-                // the freshly written files are seen without a restart.
-                context_.app->refreshGameAssets();
-            } else {
-                assetDownloadFailed_ = true;
-                assetDownloadError_ = assetSlot_->error;
-            }
-        }
-    }
-
-    if (assetDownloadDone_) {
-        ImGui::End();
-        ImGui::PopStyleVar();
-        ImGui::PopStyleColor();
-        return false;
-    }
-
-    // Splash body: brand, a progress line and a bar. Deliberately plain — it is
-    // shown once and must render even when the fonts/atlas are not ready.
-    const float blockTop = avail.y * 0.38f;
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + blockTop);
-    {
-        ImGui::SetCursorPosX(cx - ImGui::CalcTextSize("Sylphie").x * 0.5f);
-        ImGui::TextUnformatted(SYLPHIE_DISPLAY_NAME);
-    }
-    ImGui::Dummy(ImVec2(0.0f, 6.0f));
-
-    if (assetDownloadFailed_) {
-        ImGui::SetCursorPosX(cx - ImGui::CalcTextSize("Could not download the sprite set.").x * 0.5f);
-        coloredText("Could not download the sprite set.", StatusKind::Error);
-        ImGui::SetCursorPosX(20.0f);
-        ImGui::PushTextWrapPos(avail.x - 20.0f);
-        mutedText(assetDownloadError_);
-        ImGui::PopTextWrapPos();
-        ImGui::Dummy(ImVec2(0.0f, 10.0f));
-        ImGui::SetCursorPosX(cx - 60.0f);
-        if (ImGui::Button("Continue anyway", ImVec2(120.0f, 0.0f))) {
-            // Honest fallback: the app runs and tiles draw as blocks. Blocking
-            // the user out over a CDN outage would be worse than a blocky world.
-            assetDownloadDone_ = true;
-        }
-    } else {
-        const std::string status =
-            assetProgress_.total == 0
-                ? "Preparing..."
-                : "Downloading sprites " + std::to_string(assetProgress_.completed) + " / " +
-                      std::to_string(assetProgress_.total);
-        ImGui::SetCursorPosX(cx - ImGui::CalcTextSize(status.c_str()).x * 0.5f);
-        mutedText(status);
-        ImGui::Dummy(ImVec2(0.0f, 8.0f));
-
-        const float barWidth = std::min(360.0f, avail.x - 40.0f);
-        const float frac = assetProgress_.total == 0
-                               ? 0.0f
-                               : static_cast<float>(assetProgress_.completed) /
-                                     static_cast<float>(assetProgress_.total);
-        ImGui::SetCursorPosX(cx - barWidth * 0.5f);
-        ImGui::ProgressBar(frac, ImVec2(barWidth, 6.0f), "");
-    }
-
-    ImGui::End();
-    ImGui::PopStyleVar();
-    ImGui::PopStyleColor();
-
-    ImGui::Render();
-    int gateWidth = 0;
-    int gateHeight = 0;
-    glfwGetFramebufferSize(window_, &gateWidth, &gateHeight);
-    glViewport(0, 0, gateWidth, gateHeight);
-    glClearColor(colors.background[0], colors.background[1], colors.background[2], 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-    glfwSwapBuffers(window_);
-    return true;
 }
 
 void UIManager::drawLicenseGate() {
@@ -1402,8 +1501,8 @@ void UIManager::drawLicenseGate() {
 void UIManager::drawPage(Page page) {
     switch (page) {
     case Page::Bots: {
-        const char* sections[] = {"Bots", "Bot detail"};
-        const int pressed = sectionTabs("bots_sections", context_.botsSection, sections, 2);
+        const char* sections[] = {"Bots", "Bot detail", "Players"};
+        const int pressed = sectionTabs("bots_sections", context_.botsSection, sections, 3);
         if (pressed >= 0) {
             context_.botsSection = pressed;
         }
@@ -1414,21 +1513,24 @@ void UIManager::drawPage(Page page) {
             if (bots_ != nullptr) {
                 bots_->draw(context_);
             }
-        } else if (botDetail_ != nullptr) {
-            botDetail_->draw(context_);
+        } else if (context_.botsSection == 1) {
+            if (botDetail_ != nullptr) {
+                botDetail_->draw(context_);
+            }
+        } else if (players_ != nullptr) {
+            // Players moved here when List became the fleet table: this is the
+            // page a user opens when they care about who is in a world, and it
+            // keeps them one click from the bot that is in it.
+            players_->draw(context_);
         }
         break;
     }
     case Page::List: {
-        const char* sections[] = {"Players", "Packets"};
-        const int pressed = sectionTabs("list_sections", context_.listSection, sections, 2);
-        if (pressed >= 0) {
-            context_.listSection = pressed;
-        }
-        if (context_.listSection == 0 && players_ != nullptr) {
-            players_->draw(context_);
-        } else if (context_.listSection == 1 && packets_ != nullptr) {
-            packets_->draw(context_);
+        // The List page is the fleet table. Players used to live here; they now
+        // sit on a sub-tab of the Bots page, because that is the page a user
+        // opens when they care about who is in a world.
+        if (fleet_ != nullptr) {
+            fleet_->draw(context_);
         }
         break;
     }
@@ -1523,9 +1625,13 @@ void UIManager::drawCommandPalette() {
         char buffer[256] = "";
         std::strncpy(buffer, commandPaletteQuery_.c_str(), sizeof(buffer) - 1);
         ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::InputText("##command", buffer, sizeof(buffer),
-                             ImGuiInputTextFlags_EnterReturnsTrue)) {
-            commandPaletteQuery_ = buffer;
+        const bool submitted = ImGui::InputText("##command", buffer, sizeof(buffer),
+                                                ImGuiInputTextFlags_EnterReturnsTrue);
+        // Assigned every frame, not only on Enter: the match loop below reads
+        // this, so assigning it on submit alone meant typing narrowed nothing
+        // and the hint ("type to filter") was false. Same pattern as searchInput.
+        commandPaletteQuery_ = buffer;
+        if (submitted) {
             if (context_.commands != nullptr) {
                 context_.runCommand(commandPaletteQuery_);
             }

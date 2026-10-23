@@ -12,4 +12,10 @@ GLFW_ICON ICON "Sylphie.ico"
 FONT_INTER_REGULAR  RCDATA "fonts/Inter-Regular.ttf"
 FONT_INTER_SEMIBOLD RCDATA "fonts/Inter-SemiBold.ttf"
 FONT_CASCADIA_CODE  RCDATA "fonts/CascadiaCode-Medium.ttf"
-FONT_FA_SOLID       RCDATA "fonts/fa-solid-900.ttf"
+FONT_FA_SOLID       RCDATA "fonts/Font Awesome 7 Free-Solid-900.otf"
+
+// Tile atlases: also embedded as raw data, for the same reason -- the shipped
+// exe has no assets folder next to it, and without these every tile renders as a
+// flat id block. They live in their own file so vs\WorldViewTest.vcxproj can
+// compile the same set without also pulling in the icon and the fonts.
+#include "SylphieAtlases.rc"

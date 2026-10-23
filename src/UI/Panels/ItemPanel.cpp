@@ -12,6 +12,7 @@
 
 #include "Core/Application.hpp"
 #include "UI/Components/DataTable.hpp"
+#include "UI/Render/EmbeddedAtlases.hpp"
 
 namespace sylphie::ui {
 
@@ -20,15 +21,24 @@ void ItemPanel::drawAssets(PanelContext& context) {
 
     // The asset section is gone: tiles are downloaded automatically on first run
     // and there is nothing to point at. The only thing worth a row is the honest
-    // warning when the sprite set is not there, because without it every tile
-    // draws as a flat id block and that would otherwise be a silent surprise.
+    // state of the sprite set, because without it every tile draws as a flat id
+    // block and that would otherwise be a silent surprise. The embedded set
+    // counts too: with sprites compiled into the executable an empty cache is no
+    // longer "tiles render as blocks", and saying so would be a lie the renderer
+    // contradicts on the very next page.
     formSection("Sprite atlases");
-    if (app.assets.atlasCount == 0) {
-        coloredText("No sprite atlases on disk yet. Tiles render as plain blocks "
+    const size_t onDisk = app.assets.atlasCount;
+    const size_t embedded = embeddedAtlasCount();
+    if (onDisk == 0 && embedded == 0) {
+        coloredText("No sprite atlases available. Tiles render as plain blocks "
                     "until the download finishes.",
                     StatusKind::Warning);
+    } else if (onDisk == 0) {
+        coloredText(std::to_string(embedded) + " atlases built into the executable; none on disk.",
+                    StatusKind::Success);
     } else {
-        coloredText(std::to_string(app.assets.atlasCount) + " atlases ready.",
+        coloredText(std::to_string(onDisk) + " atlases on disk, " + std::to_string(embedded) +
+                        " built in.",
                     StatusKind::Success);
     }
 }
@@ -93,21 +103,27 @@ void ItemPanel::draw(PanelContext& context) {
 
         // The item list through the shared table, so it gets the same fixed
         // columns, header sorting and ellipsising as every other list.
+        //
+        // No ScrollY on purpose: a short, fixed window of rows is shown, so there
+        // is nothing to scroll and nothing to blink. Scrolling a table whose rows
+        // are drawn one Selectable at a time was what made the list flicker as the
+        // wheel moved.
         DataTable table("##itemlist",
                         {{"Id", 60.0f, false, true, true, false},
                          {"Name", 0.0f, true, true, false, false}},
                         ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-                            ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit);
+                            ImGuiTableFlags_SizingFixedFit);
 
         // Filter and sort *before* begin(). The header click that changed the
         // order happened on the previous frame, so reading sortedColumn() now is
         // what makes this frame's rows come out in the order the user asked for.
         std::vector<uint32_t> matches;
-        // An empty, unspecific query lists only the first handful: dumping 500
-        // rows for a blank box is not a result, it is a wall, and the user has
-        // not told us what they want yet. A real query gets the full window.
-        const bool browsing = query_.empty();
-        const size_t limit = browsing ? 24u : 500u;
+        // A fixed window of 15 rows, scrolled or not: the list is a picker, not a
+        // browser, and one screenful is what fits without a scrollbar. A query
+        // still only searches within this window rather than dumping the whole
+        // database -- the detail pane on the right is where an item is read.
+        constexpr size_t kItemListLimit = 15;
+        const size_t limit = kItemListLimit;
         if (category_ == 0) {
             matches = app.items.search(query_, sylphie::game::ItemCategory::Unknown, limit);
         } else {

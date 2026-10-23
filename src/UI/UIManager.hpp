@@ -3,11 +3,14 @@
 // UI manager: window, renderer, the single fixed host window, the login gate,
 // page routing and the command palette. The UI only reads state and issues
 // commands; every action goes through a manager.
+//
+// The renderer is D3D11 through WARP. GLFW is still the windowing and input
+// layer -- it is asked for no graphics context at all, so it never touches
+// opengl32.dll -- and there is no OpenGL anywhere in the app. See
+// createRenderer() for why the software rasterizer is the target rather than a
+// fallback.
 
-#include <atomic>
 #include <memory>
-#include <mutex>
-#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -15,7 +18,6 @@
 #include <imgui.h>
 
 #include "Core/Error.hpp"
-#include "Game/Render/AssetDownloader.hpp"
 #include "Network/LicenseService.hpp"
 #include "UI/Login/LoginController.hpp"
 #include "UI/Login/LoginState.hpp"
@@ -25,6 +27,13 @@
 #include "UI/UIChrome.hpp"
 
 struct ImGuiContext;
+
+// The renderer's COM objects. Forward-declared so this header does not drag
+// d3d11.h into every panel that includes it.
+struct ID3D11Device;
+struct ID3D11DeviceContext;
+struct ID3D11RenderTargetView;
+struct IDXGISwapChain;
 
 namespace sylphie::core {
 class Application;
@@ -40,9 +49,9 @@ using core::Status;
 
 class DashboardPanel;
 class BotsPanel;
+class FleetPanel;
 class BotDetailPanel;
 class ProxyPanel;
-class PacketPanel;
 class WorldPage;
 class PlayerPanel;
 class ItemPanel;
@@ -82,6 +91,29 @@ public:
 private:
     bool processInput();
     void drawPage(Page page);
+
+    // -----------------------------------------------------------------------
+    // Renderer
+    //
+    // Created once, released once. The order at shutdown is load-bearing: the
+    // atlas cache holds shader resource views, so it is emptied before the ImGui
+    // backend goes down, and the swap chain holds the window, so it is released
+    // before the window is destroyed.
+    // -----------------------------------------------------------------------
+
+    /// Creates the device, the swap chain for `window_` and its render target.
+    Status createRenderer();
+    /// Makes the back buffer match the window's client area, recreating the
+    /// render target when the size changed. A no-op on a size match, so it is
+    /// called every frame: the window is borderless and resized from its own
+    /// grips, so there is no single place that knows a resize happened.
+    bool resizeBackBuffer();
+    /// Releases the render target, the swap chain and the device, in that order.
+    void releaseRenderer();
+    /// Binds the render target, clears it to the given background, draws the ImGui
+    /// frame that has just been built, and presents it. A dropped frame when the
+    /// back buffer cannot match the window (a minimised window) is not an error.
+    void presentFrame(float red, float green, float blue);
     void drawCommandPalette();
     void closeCommandPalette();
     void updateDpi();
@@ -126,6 +158,12 @@ private:
     /// Resizes, re-limits and re-centres the window for the gate or for the
     /// working layout. A no-op when the requested layout is already in place.
     void setGatedLayout(bool gated);
+    /// Grows the gate to the card height LoginView reported for the frame just
+    /// drawn. The card grows with its error banner and its details expander, so
+    /// a fixed gate window would clip the very controls that resolve the error.
+    /// Growth only: a shrink would move the controls out from under a click that
+    /// caused it. Capped to the monitor work area.
+    void fitGateToCard();
     /// Centres a `width` x `height` window in the primary monitor's work area.
     void centerOnWorkArea(int width, int height, int& x, int& y) const;
 
@@ -146,31 +184,8 @@ private:
     /// server has not been reached yet.
     [[nodiscard]] std::string licenseServerUrl() const;
 
-    /// First-run asset download. Returns true while the splash should be shown
-    /// (assets are being fetched or just failed); false once the sprite set is
-    /// on disk and the app may boot. Draws the splash itself.
-    bool drawAssetDownloadIfNeeded();
-    /// Where downloaded tile atlases are cached: <storageRoot>/assets/game.
-    [[nodiscard]] std::string tileCacheDir() const;
-
     core::Application* application_ = nullptr;
     PanelContext context_{};
-
-    /// Download state for the first-run splash. The worker writes into `slot`;
-    /// the UI thread reads it once per frame.
-    struct AssetDownloadSlot {
-        std::mutex mutex;
-        game::AssetProgress progress;
-        bool finished = false;
-        bool ok = false;
-        std::string error;
-    };
-    std::shared_ptr<AssetDownloadSlot> assetSlot_;
-    bool assetDownloadStarted_ = false;
-    bool assetDownloadDone_ = false;
-    bool assetDownloadFailed_ = false;
-    std::string assetDownloadError_;
-    game::AssetProgress assetProgress_;
 
     /// Borrowed services, so they are constructed after the context is known.
     /// Shared, not unique: a sign in in flight keeps the service alive even if
@@ -179,6 +194,19 @@ private:
 
     GLFWwindow* window_ = nullptr;
     ImGuiContext* imguiContext_ = nullptr;
+
+    /// The renderer. Raw COM pointers rather than ComPtr: this header is included
+    /// by panels, and the release order is written out explicitly in
+    /// releaseRenderer() anyway, so a smart pointer would only hide it.
+    ID3D11Device* d3dDevice_ = nullptr;
+    ID3D11DeviceContext* d3dContext_ = nullptr;
+    IDXGISwapChain* swapChain_ = nullptr;
+    ID3D11RenderTargetView* renderTarget_ = nullptr;
+    /// The back buffer size the render target was made for. Tracked here rather
+    /// than read back from the swap chain so a resize is detected by one integer
+    /// comparison instead of trusting GetDesc() to reflect ResizeBuffers().
+    unsigned backBufferWidth_ = 0;
+    unsigned backBufferHeight_ = 0;
 
     /// True while the window is the small fixed gate dialog. Tracked so the
     /// normal size is only restored once, and so the resize grips can be left
@@ -209,17 +237,19 @@ private:
 
     std::unique_ptr<commands::CommandRegistry> commands_;
 
-    /// Sprite texture cache. Owned here because the OpenGL context it uploads
-    /// into belongs to this class, and it has to be emptied while that context
-    /// is still current.
+    /// Sprite texture cache. Owned here because the D3D11 device it uploads into
+    /// belongs to this class, and it has to be emptied while that device is still
+    /// alive.
     AtlasTextures atlas_;
 
     std::unique_ptr<DashboardPanel> dashboard_;
     std::unique_ptr<BotsPanel> bots_;
     std::unique_ptr<BotDetailPanel> botDetail_;
     std::unique_ptr<ProxyPanel> proxy_;
-    std::unique_ptr<PacketPanel> packets_;
     std::unique_ptr<WorldPage> world_;
+    /// The List page: the whole fleet in one table with its bulk actions and
+    /// row menu. Distinct from BotsPanel, which creates and configures.
+    std::unique_ptr<FleetPanel> fleet_;
     std::unique_ptr<PlayerPanel> players_;
     std::unique_ptr<ItemPanel> items_;
     std::unique_ptr<ScriptPanel> scripts_;

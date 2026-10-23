@@ -66,6 +66,15 @@ struct Player {
     // Equipment slots (inventory index -> item id).
     std::array<uint16_t, 7> equipment{};
 
+    /// True when this player is a moderator or a super-moderator, or is
+    /// invisible. The three flags are what Mori's `OnSpawn` checks
+    /// (`core.rs:1410`): `mstate`/`smstate` are the moderation tiers the server
+    /// assigns, and `invis` is how a moderator hides in a world. Any one of them
+    /// means a human who can ban the account is present.
+    [[nodiscard]] bool isModerator() const noexcept {
+        return modState > 0 || superModState > 0 || invisible;
+    }
+
     [[nodiscard]] uint64_t positionKey() const noexcept {
         return (static_cast<uint64_t>(static_cast<uint32_t>(x)) << 32) |
                static_cast<uint32_t>(y);

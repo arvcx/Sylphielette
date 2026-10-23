@@ -30,10 +30,10 @@ private:
     /// the draw call is on the UI thread and the probe runs on the task pool.
     [[nodiscard]] std::pair<bool, std::string> proxyProbeResult() const;
 
-    /// Fetches the dashboard's Google/Apple entry URL on the task pool, then
-    /// opens the WebView2 sign-in pane with it. The URL is live server data,
-    /// which is why the fetch and the pane start are two steps.
-    void startGoogleSignIn(core::AppContext& app, BrowserProvider provider);
+    /// Fetches the dashboard's Google entry URL on the task pool, then opens
+    /// the WebView2 sign-in pane with it. The URL is live server data, which is
+    /// why the fetch and the pane start are two steps.
+    void startGoogleSignIn(core::AppContext& app);
 
     /// Creates a bot from the form's current state and clears it on success.
     /// Shared by the Create button and the automatic Google flow, so the two
@@ -49,7 +49,7 @@ private:
     /// Which sign-in the form is offering. Legacy is the Grow ID + password web
     /// handshake; Google drives the embedded browser; Token pastes an ltoken a
     /// user obtained elsewhere.
-    enum class LoginMode : int { Legacy = 0, Google, Apple, Token };
+    enum class LoginMode : int { Legacy = 0, Google, Token };
     int loginMode_ = 0;
 
     /// The Google account credentials the user types for auto-fill. Stored in
@@ -79,6 +79,13 @@ private:
     bool rememberCredentials_ = true;
     bool showPassword_ = false;
     std::string filter_;
+
+    /// The bot id whose Remove button is armed for a second press, or 0.
+    ///
+    /// Deleting a bot destroys the credential SecureStorage holds under its key,
+    /// so it takes two presses and the arm belongs to one row: a single shared
+    /// flag would let a click on row A's Remove be confirmed by row B's.
+    uint32_t removalArmed_ = 0;
 
     /// The last create failure, kept so it stays on the form instead of flashing
     /// for the one frame the click was processed on. Cleared on the next
@@ -113,7 +120,7 @@ private:
     mutable std::mutex googleUrlMutex_;
     std::string pendingGoogleUrl_;
     bool googleUrlPending_ = false;
-    /// Forces the Google/Apple URL fetch to go direct, ignoring the Add-bot proxy
+    /// Forces the Google URL fetch to go direct, ignoring the Add-bot proxy
     /// field and the pool. The escape hatch for an IP that the proxies cannot fix
     /// and a proxy that the form cannot reach.
     bool googleUseDirect_ = false;

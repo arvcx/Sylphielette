@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <string>
 
-#include "UI/Components/PacketDetail.hpp"
 #include "UI/Render/AtlasTextures.hpp"
 #include "UI/Components/WorldCanvas.hpp"
 
@@ -32,10 +31,7 @@ struct PanelContext {
     uint32_t selectedBotId = 0;
     uint32_t focusBotId = 0;
     std::string selectedScript;
-    std::string selectedPacketFilter;
-    uint64_t selectedPacketId = 0;
 
-    PacketDetailMode packetDetailMode = PacketDetailMode::Overview;
     WorldCanvasState worldCanvas{};
 
     /// Set when a panel wants the tab bar to move, e.g. the World button on the
@@ -66,7 +62,6 @@ struct PanelContext {
     /// panel when the eight top level tabs cannot each own a single feature.
     /// The executor page no longer hosts a second one: Console is its own page.
     int botsSection = 0;
-    int listSection = 0;
     int databaseSection = 0;
 
     /// Runs a console command; output is routed to the console panel.

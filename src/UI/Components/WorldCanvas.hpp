@@ -22,15 +22,22 @@
 
 namespace sylphie::ui {
 
+/// Tile size limits, in screen pixels.
+inline constexpr float kMinTilePixels = 4.0f;
+inline constexpr float kMaxTilePixels = 160.0f;
+
 struct WorldCanvasState {
-    /// Zoom relative to the fit-to-world scale. 1.0 shows the whole world;
-    /// the wheel changes this. The absolute tile size is derived every frame
-    /// from the world size and the available area, so the whole world always
-    /// fits without panning.
-    float zoomFactor = 1.0f;
-    /// Pan offset in screen pixels from the auto-fit centre. Zero means the
-    /// world is centred as before; holding the left button and dragging moves
-    /// it. Reset by the page's "centre" action or when the world changes.
+    /// Smallest tile at the fit scale, in screen pixels. The tile size is derived
+    /// every frame from the world size and the available area, and this is the
+    /// floor on it: a floor keeps the tiles readable and lets a bigger world run
+    /// past the edge, where the wheel scrolls to it. 0 lets the world shrink
+    /// until it fits whole, which is what the bot detail picture asks for -- the
+    /// whole world, top to bottom, whatever the window size is.
+    float minTilePixels = kMinTilePixels;
+    /// Scroll offset in screen pixels from the auto-fit centre. The wheel writes
+    /// it while the world is bigger than the area, clamped to the world's own
+    /// edges so a flick cannot lose the world. Zero means centred, which is what
+    /// the page's "Fit" action returns to.
     float panX = 0.0f;
     float panY = 0.0f;
     bool showGrid = true;
@@ -63,6 +70,10 @@ struct WorldCanvasState {
     /// first tap, so the page can keep the pacer rather than treating it as a
     /// fresh command.
     bool stepHold = false;
+    /// When false the canvas reports hover only and never publishes a click.
+    /// The bot-detail page draws the same widget as a read-only picture, and a
+    /// view that cannot play the game must not be able to move the bot.
+    bool allowClick = true;
 };
 
 class WorldCanvas {
@@ -92,6 +103,13 @@ public:
     /// always `localColor`.
     [[nodiscard]] static uint32_t playerColor(const std::string& name, uint32_t netId, bool local);
 
+    /// Where a wheel scroll puts the view: `offset` moved by `delta` in screen
+    /// pixels, clamped so the world's edge stops at the view's edge instead of
+    /// leaving the view. `drawn` is the world's size on screen and `view` the
+    /// visible size, so a world that fits has no range and stays centred. Pure,
+    /// so the clamp is checkable without a window.
+    [[nodiscard]] static float scrolledOffset(float offset, float delta, float drawn, float view);
+
 private:
     void drawTileGrid(sylphie::bot::Bot& bot, const WorldCanvasState& state, AtlasTextures& atlas,
                       const ImVec2& origin, float tile, int32_t firstX, int32_t firstY, int32_t lastX,
@@ -99,13 +117,26 @@ private:
     void drawEntities(sylphie::bot::Bot& bot, const WorldCanvasState& state, AtlasTextures& atlas,
                       const ImVec2& origin, float tile, int32_t firstX, int32_t firstY, int32_t lastX,
                       int32_t lastY) const;
-    void drawCharacter(sylphie::bot::Bot& bot, const sylphie::game::Player& player,
-                       AtlasTextures& atlas, const ImVec2& origin, float tile, bool isLocal,
-                       bool blocksOnly) const;
+    /// Draws one player: the items they are wearing, composited slot by slot, or
+    /// a marker when nothing wearable resolves (block mode, an empty avatar, or
+    /// a sprite that is not resident yet).
+    ///
+    /// UNVERIFIED: the back-to-front layer order below, and the missing body --
+    /// a player wearing nothing has no skin, hair or face item to draw, so they
+    /// fall back to the marker. The slot *numbering* is verified from GTPS
+    /// (AGENTS.md 5.7); the order is a plausible guess that no reference in this
+    /// tree recovers, and it needs a screenshot of a real player to check. If a
+    /// character renders with the wrong layers overlapping, `kDrawOrder` is what
+    /// to change, not the slot mapping.
+    void drawCharacter(const sylphie::game::Player& player, AtlasTextures& atlas,
+                       const sylphie::game::ItemDatabase* items, const ImVec2& origin, float tile,
+                       bool isLocal, bool blocksOnly) const;
 
-    /// Adds one sprite from an atlas to the draw list. `flipX` mirrors it.
-    static void addSprite(ImDrawList* drawList, const AtlasRef& atlas, const game::SpriteRect& rect,
-                          const ImVec2& topLeft, float size, ImU32 tint, bool flipX = false);
+    /// Adds one sprite from an atlas to the draw list. The ref is a crop of its
+    /// atlas -- the request already cut it out -- so the quad is the whole
+    /// texture and the UVs always run 0..1. `flipX` mirrors it.
+    static void addSprite(ImDrawList* drawList, const AtlasRef& atlas, const ImVec2& topLeft,
+                          float size, ImU32 tint, bool flipX = false);
     /// Flat block carrying the real item id, used when a sprite is unavailable.
     static void addPlaceholder(ImDrawList* drawList, uint16_t itemId, const ImVec2& topLeft,
                                float size, bool showId);
@@ -113,19 +144,6 @@ private:
     /// item id. `actionType` selects the category; 0 falls back to background.
     static void addCategoryBlock(ImDrawList* drawList, uint16_t itemId, uint8_t actionType,
                                  const ImVec2& topLeft, float size, bool showId);
-
-    /// The on-map direction pad, bottom right. Returns the number of tile steps
-    /// requested this frame (0, 1 for a tap, more while a key is held) and sets
-    /// `outDx`/`outDy` to the direction. `held` reports whether the step repeats.
-    int drawDpad(const ImVec2& origin, const ImVec2& size, int32_t& outDx, int32_t& outDy,
-                 bool& held) const;
-
-    /// Time a pad key has been held, for the tap-then-repeat behaviour. Mutable
-    /// because the pad is drawn from a const method.
-    mutable float holdAccumulator_ = 0.0f;
-    /// Latched while the left button is held and the pointer has moved, so a
-    /// release after a pan is not also read as a click-to-walk.
-    bool dragging_ = false;
 };
 
 } // namespace sylphie::ui

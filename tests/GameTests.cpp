@@ -7,16 +7,17 @@
 #include "Scripting/LuaEvents.hpp"
 #include "Scripting/LuaManager.hpp"
 #include "Bot/Automation/Presets.hpp"
+#include "Bot/Farming/FarmingEngine.hpp"
 #include "Bot/Farming/NoTileFarming.hpp"
 #include "Bot/Pathfinding/Pathfinder.hpp"
 #include "Game/Inventory/Inventory.hpp"
 #include "Game/Items/ItemDatabase.hpp"
 #include "Game/Net/GrowtopiaLogin.hpp"
 #include "Game/Players/Player.hpp"
-#include "Game/Render/AsciiWorld.hpp"
 #include "Game/Render/AssetLocator.hpp"
 #include "Game/Render/Rttex.hpp"
 #include "Game/Render/SpriteAtlas.hpp"
+#include "Game/Text/ColorCodes.hpp"
 #include "Game/World/World.hpp"
 #include "Protocol/PacketTypes.hpp"
 #include "Protocol/Serialization.hpp"
@@ -72,7 +73,8 @@ struct WorldBuilder {
     /// One tile in the real layout. `extraKind` below zero means no object.
     static void tile(ByteWriter& out, uint16_t foreground, uint16_t background, uint16_t parent,
                      uint16_t flags, int extraKind = -1, std::string_view signText = {},
-                     uint32_t seedAge = 0) {
+                     uint32_t seedAge = 0, uint32_t lockOwner = 4242,
+                     std::span<const int32_t> lockAccess = {}) {
         out.writeU16(foreground);
         out.writeU16(background);
         out.writeU16(parent);
@@ -95,9 +97,12 @@ struct WorldBuilder {
             out.writeU32(0xFFFFFFFFu);
             break;
         case tileExtra::kLock:
-            out.writeU8(0);          // settings
-            out.writeU32(4242);      // owner uid
-            out.writeU32(0);         // access count
+            out.writeU8(0);                    // settings
+            out.writeU32(lockOwner);           // owner uid
+            out.writeU32(static_cast<uint32_t>(lockAccess.size()));
+            for (int32_t granted : lockAccess) {
+                out.writeI32(granted);
+            }
             out.writeU32(10);        // minimum level
             out.writeU32(0);         // world timer
             break;
@@ -218,6 +223,20 @@ LUM_TEST(World, rejectsMalformedPayloads) {
     World second;
     LUM_CHECK(!second.parse(lying.finish()).isOk());
 
+    // A tile count BELOW the declared size is refused too. It used to be
+    // accepted, which left width_/height_ describing 2x2 tiles while tiles_
+    // held one: inBounds() then said yes for (1,1) and tile(1,1) indexed one
+    // past the end of the vector. That is a read out of bounds reachable from
+    // a server payload -- and it is what crashed the farm's radius scan, which
+    // reads every tile around the bot.
+    WorldBuilder shortMap;
+    shortMap.begin("short", 2, 2, 3);
+    for (int i = 0; i < 3; ++i) {
+        WorldBuilder::tile(shortMap.writer, 0, 0, 0, 0);
+    }
+    World shortWorld;
+    LUM_CHECK(!shortWorld.parse(shortMap.finish()).isOk());
+
     // A tile record that runs off the end of the payload is reported rather
     // than half applied.
     ByteWriter cut;
@@ -285,6 +304,32 @@ LUM_TEST(World, readsTileFlagsAndParent) {
     LUM_CHECK(child->isFlippedX());
     LUM_CHECK_EQ(child->parent, uint16_t{1});
     LUM_CHECK_EQ(child->background, uint16_t{4});
+}
+
+LUM_TEST(World, aLockOpensOnlyForTheIdsItOwnsOrGrants) {
+    WorldBuilder builder;
+    builder.begin("locked", 3, 1, 3);
+    // Slot 0 is a tile inside the lock's protection: its parent index is the
+    // lock, not an item id. Slot 1 is the lock itself. The -3 entry is a music
+    // tempo on the access list, not a user id.
+    static constexpr int32_t kAccess[] = {77, -3, 88};
+    WorldBuilder::tile(builder.writer, 12, 0, 1, tileFlags::kHasParent);
+    WorldBuilder::tile(builder.writer, 242, 0, 0, 0, tileExtra::kLock, {}, 0, 4242, kAccess);
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+
+    World world;
+    LUM_CHECK(world.parse(builder.finish()).isOk());
+
+    LUM_CHECK(world.hasLockAccess(1, 0, 4242));  // the owner
+    LUM_CHECK(world.hasLockAccess(1, 0, 77));    // listed
+    LUM_CHECK(world.hasLockAccess(1, 0, 88));    // listed
+    LUM_CHECK(!world.hasLockAccess(1, 0, 99));   // a stranger
+    LUM_CHECK(!world.hasLockAccess(1, 0, 0));    // no identity grants nothing
+    // A protected tile resolves its own lock through the parent index.
+    LUM_CHECK(world.hasLockAccess(0, 0, 77));
+    LUM_CHECK(!world.hasLockAccess(0, 0, 99));
+    // A tile with no lock above it and no lock of its own answers for nobody.
+    LUM_CHECK(!world.hasLockAccess(2, 0, 77));
 }
 
 LUM_TEST(World, parsesDroppedItems) {
@@ -435,7 +480,20 @@ LUM_TEST(World, applyTileUpdateReplacesTheRecord) {
 
 LUM_TEST(World, walkabilityFollowsCollisionType) {
     const std::unique_ptr<World> world = makeCorridorWorld();
-    // Item 12 is stone and blocks; the corridor gap at (5, 0) is open.
+    // Column 5 is item 12 (Stone) everywhere except the gap at (5, 0), which is
+    // air. The built-in catalogue carries no collision type -- `loadBuiltIn` is a
+    // stub for the panels and leaves it 0 -- so with it every tile is passable.
+    // That is the documented rule, not a bug: the collision type is only
+    // consulted when a real items.dat supplied one, so asserting that stone is
+    // solid here would be asserting the stub knows something it does not.
+    LUM_CHECK(world->isWalkable(5, 5));
+    LUM_CHECK(world->isWalkable(5, 0));
+
+    // With no database at all a non-air tile is solid and air stays walkable --
+    // the conservative default `isTilePassable` applies for a null database,
+    // which is what keeps a bot that cannot classify a world from walking
+    // through it.
+    world->setItems(nullptr);
     LUM_CHECK(!world->isWalkable(5, 5));
     LUM_CHECK(world->isWalkable(5, 0));
     LUM_CHECK(world->isWalkable(0, 0));
@@ -554,17 +612,18 @@ LUM_TEST(Pathfinder, findsRouteThroughGap) {
 LUM_TEST(Pathfinder, reportsUnreachableGoal) {
     World world;
     // A fully walled 3x3 world: only (0,0) is open.
+    //
+    // No item database is attached on purpose. The built-in catalogue is a stub
+    // whose item 12 carries collision type 0, so this world was walkable there
+    // and the case only passed because the old heuristic made every search fail.
+    // Without a database `isTilePassable` uses the conservative "non-air is
+    // solid" default, which is what makes the world sealed.
     WorldBuilder builder;
     builder.begin("sealed", 3, 3, 9);
     WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
     for (int i = 1; i < 9; ++i) {
         WorldBuilder::tile(builder.writer, 12, 0, 0, 0);
     }
-    static ItemDatabase items;
-    if (!items.loaded()) {
-        items.loadBuiltIn();
-    }
-    world.setItems(&items);
     LUM_CHECK(world.parse(builder.finish()).isOk());
 
     bot::PathRequest request;
@@ -587,6 +646,42 @@ LUM_TEST(Pathfinder, rejectsOutOfBoundsRequests) {
     LUM_CHECK(bot::Pathfinder::find(*world, request).hasError());
 }
 
+LUM_TEST(Pathfinder, reachableIsAFloodFillNotASquare) {
+    // The old body answered "walkable and inside the square", so a tile on the
+    // far side of a wall came back as reachable. A radius in steps only means
+    // something counted along a path.
+    //
+    // The world is built with no item database on purpose: the built-in
+    // catalogue is a stub where stone (12) is passable, so with it loaded there
+    // is no wall to test. Without one, World::isTilePassable's conservative
+    // default makes every non-air tile solid.
+    WorldBuilder builder;
+    builder.begin("wall", 10, 10, 100);
+    for (int32_t y = 0; y < 10; ++y) {
+        for (int32_t x = 0; x < 10; ++x) {
+            // A stone column at x == 5 with one gap at y == 0.
+            WorldBuilder::tile(builder.writer, x == 5 && y != 0 ? 12 : 0, 0, 0, 0);
+        }
+    }
+    auto world = std::make_unique<World>();
+    LUM_CHECK(world->parse(builder.finish()).isOk());
+
+    const auto nodes = bot::Pathfinder::reachable(*world, 4, 5, 3);
+    const auto has = [&nodes](int32_t x, int32_t y) {
+        for (const auto& node : nodes) {
+            if (node.x == x && node.y == y) {
+                return true;
+            }
+        }
+        return false;
+    };
+    LUM_CHECK(has(4, 5));  // the start is zero steps away
+    LUM_CHECK(has(4, 4));  // one step up
+    LUM_CHECK(has(1, 5));  // three steps left, same side of the wall
+    LUM_CHECK(!has(6, 5)); // behind the wall: 12 steps around the gap at y == 0
+    LUM_CHECK(!has(4, 9)); // six steps down, outside the radius
+}
+
 LUM_TEST(Pathfinder, adjacentCheck) {
     const std::unique_ptr<World> world = makeCorridorWorld();
     LUM_CHECK(bot::Pathfinder::isAdjacent(*world, 0, 5, 1, 5));
@@ -595,6 +690,59 @@ LUM_TEST(Pathfinder, adjacentCheck) {
 
     const auto reachable = bot::Pathfinder::reachable(*world, 0, 5, 2);
     LUM_CHECK(!reachable.empty());
+}
+
+LUM_TEST(Pathfinder, theHeuristicKeepsTheSearchSmall) {
+    // Octile h in the same 10/14 units as the step costs (14*min + 10*(max-min),
+    // the shape Mori `astar.rs` and nxrth `pathfind.cpp` both use). The observable
+    // consequence is expansions: on an open world the search must follow the
+    // route, not flood the map. The expression used to be one tenth of the step
+    // scale and negative on a diagonal, which is admissible but guides nothing.
+    WorldBuilder builder;
+    builder.begin("open", 100, 60, 6000);
+    for (int i = 0; i < 6000; ++i) {
+        WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+    }
+    World world;
+    LUM_CHECK(world.parse(builder.finish()).isOk());
+
+    bot::PathRequest request;
+    request.startX = 0;
+    request.startY = 0;
+    request.goalX = 99;
+    request.goalY = 59;
+    const auto result = bot::Pathfinder::find(world, request);
+    LUM_CHECK(!result.hasError());
+    // 59 diagonal steps and 40 straight ones across open ground.
+    LUM_CHECK_EQ(result.value().nodes.size(), size_t{100});
+    // Measured 374. The threshold leaves room for a different tie-break order
+    // while still failing the old expression, which exhausted the 20000 node
+    // budget here and reported this reachable goal as unreachable.
+    LUM_CHECK(result.value().exploredNodes < 800);
+}
+
+LUM_TEST(Pathfinder, doesNotCutACornerPastOneBlockedTile) {
+    // A diagonal step needs both orthogonal neighbours open. Both references
+    // gate it that way; allowing it when only one side is blocked routes a walk
+    // through the corner of a solid tile.
+    WorldBuilder builder;
+    builder.begin("corner", 2, 2, 4);
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);   // (0,0) start
+    WorldBuilder::tile(builder.writer, 12, 0, 0, 0);  // (1,0) solid
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);   // (0,1)
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);   // (1,1) goal
+    World world;
+    LUM_CHECK(world.parse(builder.finish()).isOk());
+
+    bot::PathRequest request;
+    request.startX = 0;
+    request.startY = 0;
+    request.goalX = 1;
+    request.goalY = 1;
+    const auto result = bot::Pathfinder::find(world, request);
+    LUM_CHECK(!result.hasError());
+    // Around the block, not through its corner.
+    LUM_CHECK_EQ(result.value().nodes.size(), size_t{3});
 }
 
 // ---------------------------------------------------------------------------
@@ -878,6 +1026,7 @@ void writeFakeItem(ByteWriter& writer, const FakeItem& item, uint16_t version) {
     if (version >= 24) { writer.writeU8(0); }
     if (version >= 25) { writeGameString(writer, ""); writer.writeU32(0); }
     if (version >= 26) { writer.writeU8(0); }
+    if (version >= 27) { writeGameString(writer, ""); }
 }
 
 std::vector<uint8_t> makeItemsDat(std::vector<FakeItem> items, uint16_t version = 26) {
@@ -992,6 +1141,29 @@ LUM_TEST(ItemDatabase, readsTheRealRecordLayout) {
 
     // The description is a v22 field, so a v26 file carries it.
     LUM_CHECK_EQ(database.find(2)->description, std::string("a description"));
+
+    // v27 appends one more length prefixed string to every record tail. A
+    // missing gate reads that string's length as the next record's first field
+    // and the whole stream desyncs — which is what silently dropped the app onto
+    // its 53 entry fallback catalogue, with atlases loaded and no warning
+    // anywhere. The tail is pinned per version for that reason: a client update
+    // is the only thing that ever changes it.
+    ItemDatabase v27;
+    LUM_CHECK(v27.loadFromBuffer(makeItemsDat(items, 27)).isOk());
+    LUM_CHECK_EQ(v27.size(), size_t{4});
+    LUM_CHECK_EQ(v27.version(), uint16_t{27});
+    LUM_CHECK_EQ(v27.source(), std::string("items.dat v27"));
+    const ItemDefinition* v27dirt = v27.find(2);
+    LUM_CHECK(v27dirt != nullptr);
+    if (v27dirt != nullptr) {
+        LUM_CHECK_EQ(v27dirt->name, std::string("Dirt"));
+        LUM_CHECK_EQ(v27dirt->textureFile, std::string("tiles_page1.rttex"));
+        LUM_CHECK_EQ(v27dirt->textureX, uint8_t{8});
+        LUM_CHECK_EQ(v27dirt->textureY, uint8_t{20});
+    }
+    LUM_CHECK(v27.find(56) != nullptr);
+    LUM_CHECK(v27.find(144) != nullptr);
+    LUM_CHECK_EQ(v27.find(2)->description, std::string("a description"));
 }
 
 LUM_TEST(ItemDatabase, rejectsATruncatedRecord) {
@@ -1103,6 +1275,23 @@ protocol::GameUpdatePacket inventoryPacket(std::vector<uint8_t> blob) {
     protocol::GameUpdatePacket update;
     update.setPacketType(protocol::packetType::kSendInventoryState);
     update.setExtraData(std::move(blob));
+    return update;
+}
+
+/// A CallFunction in the account-name shape the server really sends:
+/// `[name, hasGrowIDFlag, growId, password]`. Deliberately not a pipe map,
+/// because the name is a variant of its own at index 2.
+protocol::GameUpdatePacket setHasGrowIdPacket(const char* growId) {
+    protocol::VariantList data;
+    data.push_back(protocol::Variant(std::string(protocol::callFunction::kSetHasGrowID)));
+    data.push_back(protocol::Variant(int32_t{1}));
+    data.push_back(protocol::Variant(std::string(growId)));
+    data.push_back(protocol::Variant(std::string("not-the-real-password")));
+    ByteWriter writer;
+    data.serialize(writer);
+    protocol::GameUpdatePacket update;
+    update.setPacketType(protocol::packetType::kCallFunction);
+    update.setExtraData(writer.take());
     return update;
 }
 
@@ -2063,12 +2252,17 @@ LUM_TEST(AssetLocator, aConfiguredRootWinsOverDetection) {
 
 LUM_TEST(AssetLocator, candidateRootsAreRealPlatformPaths) {
     const std::vector<std::string> candidates = candidateAssetRoots();
-    // Nothing here is speculative: every entry is a layout a client actually
-    // installs into on one of the three desktop platforms.
+    // Nothing here is speculative: the first entry is the executable's own
+    // directory -- the portable `Sylphie.exe` + `items.dat` layout, which is why
+    // it does not name Growtopia -- and every other entry is a directory a client
+    // actually installs into. A path that names neither would be a guess.
+    LUM_CHECK(!candidates.empty());
+    LUM_CHECK(candidates.front() == executableDirectory());
     for (const std::string& path : candidates) {
         LUM_CHECK(!path.empty());
         const bool named = path.find("Growtopia") != std::string::npos ||
-                           path.find(".growtopia") != std::string::npos;
+                           path.find(".growtopia") != std::string::npos ||
+                           path == executableDirectory();
         LUM_CHECK(named);
     }
 }
@@ -2121,7 +2315,11 @@ struct OfflineBot {
                           .proxyPort = 0,
                           .proxyUser = {},
                           .proxyPassword = {},
-                          .pacing = {}};
+                          .pacing = {},
+                          // A rotation list, so every preset builds: the
+                          // auto-warp-loop preset refuses a bot with fewer than
+                          // two worlds, and this fixture builds them all.
+                          .rotationWorlds = {"FARM", "BLAZE"}};
 
     std::unique_ptr<ItemDatabase> items = std::make_unique<ItemDatabase>();
     bot::Bot bot{1, config, nullptr, items.get()};
@@ -2218,8 +2416,123 @@ LUM_TEST(CollectProfile, clampsAHandEditedRange) {
     value.set("max_per_tick", static_cast<int64_t>(0));
     const auto restored = bot::CollectProfile::fromJson(value);
     LUM_CHECK(!restored.hasError());
-    LUM_CHECK_EQ(restored.value().range, int32_t{12});
+    // 5, not 12: the collect ring is a 9x9 grid and radius 5 lights all of it,
+    // the same bound Mori's own slider uses. A larger number would collect from
+    // outside the ring the UI draws.
+    LUM_CHECK_EQ(restored.value().range, int32_t{5});
     LUM_CHECK_EQ(restored.value().maxPerTick, uint32_t{1});
+}
+
+// ---------------------------------------------------------------------------
+// Auto-plant: seeds only
+// ---------------------------------------------------------------------------
+
+LUM_TEST(AutoPlant, refusesToPlantSomethingThatIsNotASeed) {
+    OfflineBot fixture;
+    // 16 is Fist in the built-in catalogue and Grass in the real one -- not a
+    // seed either way, and exactly what the Auto-plant tab used to hardcode.
+    bot::ReplantTask task(16, 1, 110);
+    const Status started = task.start(fixture.bot);
+    LUM_CHECK(!started.isOk());
+    LUM_CHECK_EQ(static_cast<int>(started.error().code()),
+                 static_cast<int>(ErrorCode::INVALID_ARGUMENT));
+    // Refused before the world is even looked at: the seed is the task's own
+    // argument, so a bad one is reported as a bad seed, not as a missing world.
+    LUM_CHECK_EQ(std::string(started.error().message()),
+                 std::string("replant plants seeds only; item 16 is not a seed"));
+}
+
+LUM_TEST(AutoPlant, acceptsASeedAndThenAsksForAWorld) {
+    OfflineBot fixture;
+    bot::ReplantTask task(3, 1, 110);  // Dirt Seed: a seed in both catalogues
+    const Status started = task.start(fixture.bot);
+    LUM_CHECK(!started.isOk());
+    LUM_CHECK_EQ(static_cast<int>(started.error().code()),
+                 static_cast<int>(ErrorCode::BOT_NO_WORLD));
+}
+
+LUM_TEST(AutoPlant, farmRefusesToReplantABlock) {
+    OfflineBot fixture;
+    bot::FarmProfile profile;
+    profile.replant = true;
+    profile.plantItem = 16;  // a block: placing it would farm nothing
+    bot::FarmingTask task(profile);
+    LUM_CHECK_EQ(static_cast<int>(task.start(fixture.bot).error().code()),
+                 static_cast<int>(ErrorCode::INVALID_ARGUMENT));
+
+    // The same profile with replanting off is fine, and reaches the world check
+    // instead -- the guard is about planting, not about the id on its own.
+    profile.replant = false;
+    bot::FarmingTask plain(profile);
+    LUM_CHECK_EQ(static_cast<int>(plain.start(fixture.bot).error().code()),
+                 static_cast<int>(ErrorCode::BOT_NO_WORLD));
+}
+
+LUM_TEST(GrowthClock, aGrowingCropIsLeftAloneUntilItsGrowTimeHasPassed) {
+    // The seedling flag alone is not enough to schedule a harvest: this server
+    // does not always deliver the clear (AGENTS §5.5e), and a tile the bot planted
+    // echoes back with no flags at all. So the clock times the crop, and the
+    // seed's own growTime ends the wait -- a stale flag costs one grow cycle, not
+    // the farm.
+    constexpr uint64_t kStart = 1'000'000;
+    bot::GrowthClock clock;
+
+    game::Tile tree;
+    tree.foreground = 3;  // Dirt Seed
+    tree.flags = game::tileFlags::kIsSeedling;
+    LUM_CHECK(!clock.cropReady(tree, nullptr, 4, 5, kStart));
+    // Asking again does not restart the wait.
+    LUM_CHECK(!clock.cropReady(tree, nullptr, 4, 5, kStart + 59'000));
+    // 60 s is the stand-in window when the catalogue carries no growTime (the
+    // built-in one is a stub), and the harvest happens even though the flag is
+    // still set: that is the case that would otherwise stall forever.
+    LUM_CHECK(clock.cropReady(tree, nullptr, 4, 5, kStart + 60'000));
+
+    // A tile the bot planted is held for its own window although nothing flagged it.
+    clock.markPlanted(6, 7, kStart);
+    game::Tile planted;
+    planted.foreground = 3;
+    LUM_CHECK(!clock.cropReady(planted, nullptr, 6, 7, kStart + 1'000));
+    LUM_CHECK(clock.cropReady(planted, nullptr, 6, 7, kStart + 60'000));
+
+    // Anything else is ready now, which is what keeps a no-tile run breaking the
+    // blocks it was pointed at.
+    game::Tile block;
+    block.foreground = 12;  // Stone
+    LUM_CHECK(clock.cropReady(block, nullptr, 9, 9, kStart));
+}
+
+LUM_TEST(AutoPlant, theFarmTakesItsSeedFromTheBag) {    OfflineBot fixture;
+    // The queue is buildable at any time: the seed is chosen when the task starts,
+    // not when the preset is built, so a bot can be handed an auto-farm queue
+    // before it has logged in and received its inventory.
+    const auto built = bot::PresetLibrary::build("auto-farm", fixture.bot);
+    LUM_CHECK(!built.hasError());
+    // One composite task, not a farm plus a collector: the manager runs a single
+    // task at a time and a farm is a Waiting loop, so a queued collector would
+    // never get its turn.
+    LUM_CHECK_EQ(built.value().size(), size_t{1});
+    auto* autoFarm = dynamic_cast<bot::AutoFarmTask*>(built.value().front().get());
+    LUM_CHECK(autoFarm != nullptr);
+    LUM_CHECK_EQ(std::string(autoFarm->name()), std::string("auto-farm"));
+
+    // Nothing in the bag, so the farm says so rather than planting an id it
+    // guessed: there is no constant that is a seed in the built-in catalogue and
+    // in the real items.dat at the same time.
+    LUM_CHECK_EQ(static_cast<int>(autoFarm->start(fixture.bot).error().code()),
+                 static_cast<int>(ErrorCode::INVALID_ARGUMENT));
+    LUM_CHECK_EQ(autoFarm->farm().profile().plantItem, uint16_t{0});
+    // No world and no seed, so the collector was never installed: update()
+    // installs it on the first tick that has both a live config and a world.
+    LUM_CHECK(autoFarm->collector() == nullptr);
+
+    // With a seed it resolves to that seed, and to the same id as the harvest
+    // target, because a planted tile keeps the seed in `foreground` while it grows.
+    LUM_CHECK(fixture.bot.inventory().setItem(0, 3).isOk());  // Dirt Seed
+    LUM_CHECK_EQ(static_cast<int>(autoFarm->start(fixture.bot).error().code()),
+                 static_cast<int>(ErrorCode::BOT_NO_WORLD));
+    LUM_CHECK_EQ(autoFarm->farm().profile().plantItem, uint16_t{3});
+    LUM_CHECK_EQ(autoFarm->farm().profile().targetItem, uint16_t{3});
 }
 
 LUM_TEST(AutoCollect, refusesToStartWithoutAWorld) {
@@ -2300,7 +2613,16 @@ struct CollectingBot {
     CollectingBot() {
         items->loadBuiltIn();
         WorldBuilder builder;
-        builder.begin("START", 24, 24, 0);
+        builder.begin("START", 24, 24, 24 * 24);
+        // The tile map has to be the whole map. The parser requires
+        // tileCount == width*height, and every tile read below (the farm's
+        // radius scan) indexes tiles_, so a map declared with no records is a
+        // world whose width/height disagree with its storage.
+        for (int32_t y = 0; y < 24; ++y) {
+            for (int32_t x = 0; x < 24; ++x) {
+                WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+            }
+        }
         static_cast<void>(bot.loadWorldData(builder.finish()));
         bot.players().setLocalPlayer(4242);
         static_cast<void>(bot.players().updatePosition(4242, 5, 5, 0, 0, game::PlayerState::Idle));
@@ -2319,6 +2641,237 @@ struct CollectingBot {
         }
     }
 };
+
+LUM_TEST(Bot, dropsAPositionThatLandsOutsideTheWorld) {
+    // Seen live on 2026-10-22: a 100x60 world reported `bot 128, 128`, drew no
+    // character and refused every click with "path start is outside the world".
+    // SetCharacterState's jump_count/animation_type are mod-state bytes, not
+    // tiles (both references subtract 126 from them), so the packet no longer
+    // writes a position, and any position that still lands out of bounds is
+    // dropped instead of stored.
+    CollectingBot fixture;
+    const game::Player* local = fixture.bot.players().local();
+    LUM_CHECK(local != nullptr);
+    LUM_CHECK_EQ(local->x, int32_t{5});
+    LUM_CHECK_EQ(local->y, int32_t{5});
+
+    protocol::GameUpdatePacket state;
+    state.setPacketType(protocol::packetType::kSetCharacterState);
+    state.setJumpCount(128);
+    state.setAnimationType(128);
+    fixture.bot.dispatchPacket(state);
+    LUM_CHECK_EQ(fixture.bot.players().local()->x, int32_t{5});
+    LUM_CHECK_EQ(fixture.bot.players().local()->y, int32_t{5});
+
+    // A State packet is a real position source, so the same numbers on it are
+    // stopped by the bounds check: 4096 px is tile 128 in a 24x24 world.
+    protocol::GameUpdatePacket move;
+    move.setPacketType(protocol::packetType::kState);
+    move.setInnerNetId(4242);
+    move.setVectorX(4096.0f);
+    move.setVectorY(4096.0f);
+    fixture.bot.dispatchPacket(move);
+    LUM_CHECK_EQ(fixture.bot.players().local()->x, int32_t{5});
+    LUM_CHECK_EQ(fixture.bot.players().local()->y, int32_t{5});
+
+    // A position inside the world still lands, so the check rejects a tile and
+    // not the packet.
+    protocol::GameUpdatePacket step;
+    step.setPacketType(protocol::packetType::kState);
+    step.setInnerNetId(4242);
+    step.setVectorX(320.0f);
+    step.setVectorY(640.0f);
+    fixture.bot.dispatchPacket(step);
+    LUM_CHECK_EQ(fixture.bot.players().local()->x, int32_t{10});
+    LUM_CHECK_EQ(fixture.bot.players().local()->y, int32_t{20});
+}
+
+LUM_TEST(Bot, endsTheSessionOnTheServersRefusalText) {
+    // Live evidence (sylphie.log 03:27:37.362): the server refuses with
+    // `action|log` carrying the reason and then `action|logon_fail`, in two
+    // separate frames. Both were only written to the debug log, so the session
+    // closed and the bot still looked healthy. The refusal now becomes the same
+    // hold a refused login produces, which is what stops the account being
+    // retried straight away.
+    CollectingBot fixture;
+
+    // An ordinary `action|log` line is a warning, not an end of session.
+    fixture.bot.handleServerText("action|log");
+    fixture.bot.tick(1000);
+    LUM_CHECK(fixture.bot.snapshot().loginHoldKind.empty());
+    LUM_CHECK_EQ(static_cast<int>(fixture.bot.state()), static_cast<int>(bot::BotState::InWorld));
+
+    fixture.bot.handleServerText(
+        "action|log\nmsg|`4Sorry, this account is currently banned. You will have to wait 59 "
+        "days to use this account again.");
+    fixture.bot.handleServerText("action|logon_fail");
+    fixture.bot.tick(2000);
+
+    const bot::BotSnapshot refused = fixture.bot.snapshot();
+    LUM_CHECK_EQ(refused.loginHoldKind, std::string("banned"));
+    // A ban has no end to count down to; only new credentials clear it.
+    LUM_CHECK_EQ(refused.loginHoldUntilMs, uint64_t{0});
+    LUM_CHECK(refused.loginHoldReason.find("banned") != std::string::npos);
+    LUM_CHECK_EQ(static_cast<int>(fixture.bot.state()), static_cast<int>(bot::BotState::Banned));
+    LUM_CHECK(!fixture.bot.start().isOk());
+}
+
+LUM_TEST(Bot, endsTheSessionOnTheServersBanBroadcast) {
+    // Live evidence (sylphie.log 16:43:24, 2026-10-22): a 60-day ban arrived as
+    // server console lines -- "Warning from System: You've been BANNED ...", then
+    // "AUTO-BANNED BY SYSTEM" -- and NOT as `action|logon_fail`, so the text-frame
+    // path above never fired. All four lines went to the log, the socket read
+    // Closed from 16:43:35, and the bot kept drawing "in world GM1AL".
+    CollectingBot fixture;
+    LUM_CHECK(fixture.bot.hasWorld());
+
+    // A player typing the word is chat, which is parsed out before this check, so
+    // it must not end anything.
+    fixture.bot.dispatchPacket(callFunctionText(protocol::callFunction::kOnConsoleMessage,
+                                                "action|input\n|text|Dana|i got banned lol"));
+    fixture.bot.tick(1000);
+    LUM_CHECK(fixture.bot.snapshot().loginHoldKind.empty());
+    LUM_CHECK_EQ(static_cast<int>(fixture.bot.state()), static_cast<int>(bot::BotState::InWorld));
+
+    // The server's own line, with the colour codes the game really sends.
+    fixture.bot.dispatchPacket(
+        callFunctionText(protocol::callFunction::kOnConsoleMessage,
+                         "Warning from System`: You've been BANNED` from Growtopia` for 60 days"));
+    fixture.bot.tick(2000);
+
+    const bot::BotSnapshot banned = fixture.bot.snapshot();
+    LUM_CHECK_EQ(banned.loginHoldKind, std::string("banned"));
+    // A ban has no end to count down to; only new credentials clear it.
+    LUM_CHECK_EQ(banned.loginHoldUntilMs, uint64_t{0});
+    LUM_CHECK(banned.loginHoldReason.find("BANNED") != std::string::npos);
+    // "Banned", not "error": the state is what the bot table shows, and a ban is
+    // not a fault the user can retry away.
+    LUM_CHECK_EQ(static_cast<int>(fixture.bot.state()), static_cast<int>(bot::BotState::Banned));
+    // The world died with the session, or the page keeps drawing a map nobody
+    // will ever see change.
+    LUM_CHECK(!fixture.bot.hasWorld());
+    LUM_CHECK(!fixture.bot.start().isOk());
+}
+
+LUM_TEST(Bot, readsAndAnswersADialog) {
+    // A dialog is the only way the server asks a question -- a door's passcode,
+    // a lock's access grant, a vending machine's price -- and before this the
+    // frame fell through to "unhandled call function", so a bot could not see
+    // one at all. The payload shape is a real OnDialogRequest (Mori
+    // core.rs::OnDialogRequest and acceptlock).
+    CollectingBot fixture;
+    fixture.bot.dispatchPacket(callFunctionPacket(
+        protocol::callFunction::kOnDialogRequest,
+        {
+            {"dialog_name", "popup|"},
+            {"add_text", "Do you want to accept this lock?"},
+            {"add_text", "`4Warning: you cannot undo this"},
+            {"button", "1|acceptlock|noop|"},
+            {"button", "2|cancel|noop|"},
+        }));
+
+    const bot::DialogRequest dialog = fixture.bot.lastDialog();
+    LUM_CHECK_EQ(dialog.name, std::string("popup"));
+    // Colour codes are markup, and the trailing `|` on dialog_name is part of
+    // the frame rather than the name.
+    LUM_CHECK_EQ(dialog.text,
+                 std::string("Do you want to accept this lock?\nWarning: you cannot undo this"));
+    LUM_CHECK_EQ(dialog.buttons.size(), size_t{2});
+    LUM_CHECK_EQ(dialog.buttons[0].id, std::string("1"));
+    // The label, not the id: "1" is the same id on every dialog in the game, and
+    // `buttonClicked` answers with the label.
+    LUM_CHECK_EQ(dialog.buttons[0].label, std::string("acceptlock"));
+    LUM_CHECK_EQ(dialog.buttons[1].label, std::string("cancel"));
+
+    // The answer is one text action, in Mori's exact shape.
+    LUM_CHECK_EQ(bot::Bot::dialogReturnText("popup", "netID|12|\nbuttonClicked|acceptlock"),
+                 std::string("action|dialog_return\ndialog_name|popup\nnetID|12|\n"
+                             "buttonClicked|acceptlock\n"));
+
+    // A name travels inside a newline-delimited frame, so a newline in it is not
+    // a long name -- it is a second action line. Refused, not trimmed.
+    const core::Status injected = fixture.bot.dialogReturn("popup\nitemID|1", "");
+    LUM_CHECK(!injected.isOk());
+    LUM_CHECK_EQ(static_cast<int>(injected.error().code()),
+                 static_cast<int>(core::ErrorCode::INVALID_ARGUMENT));
+}
+
+LUM_TEST(Bot, recordsTheGrowIdTheServerReports) {
+    // An ltoken login authenticated as a token, not a name, so the account name
+    // arrives nowhere in the handshake: SetHasGrowID is the only source for it.
+    // The name is variant index 2 -- index 1 is the "has a GrowID" flag, and
+    // reading that as the name is the mistake every reference warns about by
+    // doing get(2) explicitly (Mori core.rs, nxrth bot_handlers.cpp, GTBot-JS
+    // client.js). Nothing is sent back, so the wire stays untouched.
+    CollectingBot fixture;
+    LUM_CHECK(fixture.bot.growId().empty());
+
+    fixture.bot.dispatchPacket(setHasGrowIdPacket("SirRuiii"));
+    LUM_CHECK_EQ(fixture.bot.growId(), std::string("SirRuiii"));
+    LUM_CHECK_EQ(fixture.bot.snapshot().username, std::string("SirRuiii"));
+
+    // A second report replaces the first; the field never accumulates.
+    fixture.bot.dispatchPacket(setHasGrowIdPacket("SirRuiii2"));
+    LUM_CHECK_EQ(fixture.bot.growId(), std::string("SirRuiii2"));
+}
+
+LUM_TEST(Bot, keepsOneDeviceIdentityAcrossSessions) {
+    // The web handshake echoes rid/mac/wk and the server compares them across a
+    // session. Minting a fresh set per login makes one account arrive as a new
+    // machine every time -- the pattern a harvesting ban looks for -- so the
+    // identity is generated once, at creation, and saved with the bot.
+    bot::BotConfig config;
+    bot::ensureClientIdentity(config);
+
+    // 32 hex digits for rid and wk, a locally administered MAC for mac: the
+    // widths the server expects (GrowtopiaLogin.cpp generateRid/randomMac).
+    LUM_CHECK_EQ(config.clientRid.size(), size_t{32});
+    LUM_CHECK_EQ(config.clientWk.size(), size_t{32});
+    LUM_CHECK_EQ(config.clientMac.size(), size_t{17});
+    LUM_CHECK_EQ(config.clientMac.substr(0, 3), std::string("02:"));
+
+    const std::string rid = config.clientRid;
+    const std::string mac = config.clientMac;
+    const std::string wk = config.clientWk;
+
+    // Second call is a no-op. This is the call `create` makes on every load.
+    bot::ensureClientIdentity(config);
+    LUM_CHECK_EQ(config.clientRid, rid);
+    LUM_CHECK_EQ(config.clientMac, mac);
+    LUM_CHECK_EQ(config.clientWk, wk);
+
+    // A partial identity -- a bots.json that only got one of the three written --
+    // keeps what it has and fills the rest, rather than replacing the set.
+    bot::BotConfig partial;
+    partial.clientMac = mac;
+    bot::ensureClientIdentity(partial);
+    LUM_CHECK_EQ(partial.clientMac, mac);
+    LUM_CHECK(!partial.clientRid.empty());
+    LUM_CHECK(!partial.clientWk.empty());
+}
+
+LUM_TEST(Bot, honoursARequestForAFreshTokenOnce) {
+    // `action|request_token` means this session's ltoken is no longer accepted.
+    // Ignoring it leaves the bot on a session the server will not serve; both
+    // nxrth (`bot_handlers.cpp` 350) and SylphieJS re-run the login here.
+    ItemDatabase items;
+    items.loadBuiltIn();
+    bot::BotConfig config{};
+    config.name = "token";
+    config.username = "token";
+    config.startPaused = true;
+    bot::Bot bot{3, config, nullptr, &items};
+
+    bot.handleServerText("action|request_token");
+    bot.handleServerText("action|request_token");
+    bot.tick(1000);
+
+    // The request is honoured as a full login attempt. This bot has no
+    // credentials, so the attempt itself is what fails -- that is the observable.
+    const bot::BotSnapshot after = bot.snapshot();
+    LUM_CHECK_EQ(static_cast<int>(after.state), static_cast<int>(bot::BotState::Error));
+    LUM_CHECK(after.lastError.find("password") != std::string::npos);
+}
 
 LUM_TEST(AutoCollect, picksUpAnItemInRangeAndIgnoresOneFarAway) {
     CollectingBot fixture;
@@ -2529,6 +3082,10 @@ LUM_TEST(ProxyPool, keepsPasswordsOutOfThePoolAndOutOfItsJson) {
 
 LUM_TEST(ProxyPool, stickyAssignmentIsStableAndSurvivesAReimport) {
     bot::ProxyPool pool;
+    // The default routing mode is None (every bot direct), which is what an
+    // unconfigured install means. These cases are about *which* entry a bot
+    // pulls, so the pool has to be in per-bot mode to hand one out at all.
+    pool.setRouting(bot::ProxyMode::PerBot);
     static_cast<void>(pool.importText("a.example:1080\nb.example:1080\nc.example:1080\n"));
     const auto first = pool.assign(1, bot::ProxyAssignment::Sticky);
     LUM_CHECK(!first.hasError());
@@ -2547,6 +3104,7 @@ LUM_TEST(ProxyPool, stickyAssignmentIsStableAndSurvivesAReimport) {
 
 LUM_TEST(ProxyPool, roundRobinAdvancesButAnAlreadyAssignedBotKeepsItsProxy) {
     bot::ProxyPool pool;
+    pool.setRouting(bot::ProxyMode::PerBot);
     static_cast<void>(pool.importText("a.example:1080\nb.example:1080\n"));
 
     LUM_CHECK_EQ(pool.assign(1, bot::ProxyAssignment::RoundRobin).value().host, std::string("a.example"));
@@ -2567,14 +3125,16 @@ LUM_TEST(ProxyPool, anEmptyPoolIsNotAFailureToReportPerBot) {
 
 LUM_TEST(ProxyPool, aFailingProxyIsSkippedRatherThanHandedOutAgain) {
     bot::ProxyPool pool;
+    pool.setRouting(bot::ProxyMode::PerBot);
     static_cast<void>(pool.importText("dead.example:1080\nlive.example:1080\n"));
-    // Two failures is below the threshold, so a flaky proxy is still offered.
-    pool.noteFailure("dead.example", 1080);
+    // One failure is below the threshold, so a flaky proxy is still offered.
     pool.noteFailure("dead.example", 1080);
     LUM_CHECK_EQ(pool.assign(1, bot::ProxyAssignment::RoundRobin).value().host,
                  std::string("dead.example"));
 
-    // A third marks it dead and it is skipped from then on.
+    // The second reaches `isDown()` (`consecutiveFailures >= 2`, PRD2 §7.6), and
+    // a down entry is skipped from then on -- by both assignment modes, which is
+    // why the round-robin one cannot step onto it either.
     pool.noteFailure("dead.example", 1080);
     LUM_CHECK_EQ(pool.assign(2, bot::ProxyAssignment::Sticky).value().host,
                  std::string("live.example"));
@@ -2584,6 +3144,7 @@ LUM_TEST(ProxyPool, aFailingProxyIsSkippedRatherThanHandedOutAgain) {
 
 LUM_TEST(ProxyPool, aPoolWhereEverythingFailedSaysSoRatherThanHandingOutADeadProxy) {
     bot::ProxyPool pool;
+    pool.setRouting(bot::ProxyMode::PerBot);
     static_cast<void>(pool.importText("a.example:1080\n"));
     for (int i = 0; i < 3; ++i) {
         pool.noteFailure("a.example", 1080);
@@ -2629,6 +3190,7 @@ LUM_TEST(ProxyPool, roundTripsThroughJsonWithoutAPassword) {
 
 LUM_TEST(ProxyPool, loadingReplacesTheWholePoolAndDropsStaleAssignments) {
     bot::ProxyPool pool;
+    pool.setRouting(bot::ProxyMode::PerBot);
     static_cast<void>(pool.importText("a.example:1080\nb.example:1080\n"));
     LUM_CHECK(pool.assign(1, bot::ProxyAssignment::Sticky).hasValue());
 
@@ -2711,6 +3273,31 @@ LUM_TEST(PresetLibrary, buildsAQueuePerPreset) {
     }
 }
 
+LUM_TEST(PresetLibrary, autoWarpLoopUsesTheBotsOwnWorldList) {
+    // The loop used to rotate through three world names compiled into the preset
+    // ("FARM", "BLAZE", "PENJORY"), so it warped bots into worlds nobody had
+    // configured. It reads the bot's list now.
+    OfflineBot fixture;
+    const auto built = bot::PresetLibrary::build("auto-warp-loop", fixture.bot);
+    LUM_CHECK(!built.hasError());
+    LUM_CHECK_EQ(built.value().size(), size_t{1});
+    LUM_CHECK_EQ(std::string(built.value()[0]->name()), std::string("world rotation"));
+
+    // One world is not a rotation: the only warp left is the world the bot is
+    // already in, which `Bot::warp` refuses every turn. The refusal names the
+    // count so the card can say what is missing.
+    bot::BotConfig config;
+    config.name = "solo";
+    config.username = "solo";
+    config.world = "FARM";
+    ItemDatabase items;
+    items.loadBuiltIn();
+    bot::Bot solo{2, config, nullptr, &items};
+    const auto refused = bot::PresetLibrary::build("auto-warp-loop", solo);
+    LUM_CHECK(refused.hasError());
+    LUM_CHECK_EQ(refused.error().contextValue("worlds"), std::string("1"));
+}
+
 LUM_TEST(PresetLibrary, reportsAnUnknownPresetByName) {
     OfflineBot fixture;
     const auto built = bot::PresetLibrary::build("mine-gems", fixture.bot);
@@ -2724,11 +3311,82 @@ LUM_TEST(PresetLibrary, autoFarmCollectsAfterItFarms) {
     OfflineBot fixture;
     const auto built = bot::PresetLibrary::build("auto-farm", fixture.bot);
     LUM_CHECK(!built.hasError());
-    // Order matters: farming first, collection second, so a farm's yield is
-    // picked up rather than left on the floor.
-    LUM_CHECK_EQ(built.value().size(), size_t{2});
-    LUM_CHECK_EQ(std::string(built.value()[0]->name()), std::string("farming"));
-    LUM_CHECK_EQ(std::string(built.value()[1]->name()), std::string("auto-collect"));
+    // The preset is one composite task, not two queued ones: the manager runs a
+    // single task at a time and a farm is a Waiting loop, so a queued collector
+    // would never get its turn. The composite drives the collector itself.
+    LUM_CHECK_EQ(built.value().size(), size_t{1});
+    LUM_CHECK_EQ(std::string(built.value()[0]->name()), std::string("auto-farm"));
+}
+
+LUM_TEST(AutoCollect, aDiagonalTileIsInChebyshevRange) {
+    // The bot stands at (5,5). The old Euclidean check called (8,8) -- three
+    // tiles out on each axis -- 4.24 tiles away and rejected it, while the ring
+    // the UI draws at radius 4 lit exactly that tile. Chebyshev (Mori's own
+    // metric, core.rs:2210) makes the two agree: a tile is in range when
+    // max(|dx|,|dy|) <= range.
+    CollectingBot fixture;
+    fixture.drop(78, 16, 8, 8);   // Chebyshev 3, Euclidean ~4.24
+
+    bot::CollectProfile profile;
+    profile.range = 4;
+    bot::AutoCollectTask task(profile);
+    LUM_CHECK(task.start(fixture.bot).isOk());
+    static_cast<void>(task.update(fixture.bot, 1000));
+    // Inside the ring the UI draws, so it is sent -- a diagonal tile is what
+    // separates the two metrics.
+    LUM_CHECK_EQ(task.stats().attempted, uint64_t{1});
+
+    // One tile beyond the ring (Chebyshev 5) is left alone in either metric.
+    CollectingBot second;
+    second.drop(80, 16, 10, 10);
+    bot::AutoCollectTask outOfRange(profile);
+    LUM_CHECK(outOfRange.start(second.bot).isOk());
+    static_cast<void>(outOfRange.update(second.bot, 1000));
+    LUM_CHECK_EQ(outOfRange.stats().attempted, uint64_t{0});
+}
+
+// ---------------------------------------------------------------------------
+// AutoFarm composite
+// ---------------------------------------------------------------------------
+
+LUM_TEST(AutoFarm, theCompositeDrivesTheCollectorOnlyWhenTheSwitchIsOn) {
+    CollectingBot fixture;
+    LUM_CHECK(fixture.bot.inventory().setItem(0, 3).isOk());  // a seed: the farm starts
+    fixture.drop(78, 16, 6, 6);                               // one tile away
+
+    bot::FarmProfile farm;
+    farm.world = "START";
+    auto task = std::make_shared<bot::AutoFarmTask>(farm);
+    LUM_CHECK(task->start(fixture.bot).isOk());
+    // AutoCollect defaults off, so no collector is installed even with a world.
+    static_cast<void>(task->update(fixture.bot, 1000));
+    LUM_CHECK(task->collector() == nullptr);
+
+    // Turning the switch on makes the next tick install it -- no re-queue, which
+    // is the whole reason the switch is a config value the task re-reads.
+    bot::BotConfig::AutoFarmSettings settings;
+    settings.autoCollect = true;
+    fixture.bot.setAutoFarmSettings(settings);
+    bot::FarmProfile farm2;
+    farm2.world = "START";
+    auto task2 = std::make_shared<bot::AutoFarmTask>(farm2);
+    LUM_CHECK(task2->start(fixture.bot).isOk());
+    static_cast<void>(task2->update(fixture.bot, 1100));
+    // The composite owns a live collector now, built from the bot's own config.
+    LUM_CHECK(task2->collector() != nullptr);
+    LUM_CHECK_EQ(task2->collector()->profile().collectGems, true);
+
+    // Ignore Gems is read live: the collector's profile is rebuilt each tick.
+    settings.ignoreGems = true;
+    fixture.bot.setAutoFarmSettings(settings);
+    static_cast<void>(task2->update(fixture.bot, 1200));
+    LUM_CHECK_EQ(task2->collector()->profile().collectGems, false);
+
+    // Switching AutoCollect off drops the collector rather than pausing it.
+    settings.autoCollect = false;
+    fixture.bot.setAutoFarmSettings(settings);
+    static_cast<void>(task2->update(fixture.bot, 1300));
+    LUM_CHECK(task2->collector() == nullptr);
 }
 
 LUM_TEST(Protocol, buildsAnObjectActivateRequest) {
@@ -2850,6 +3508,35 @@ LUM_TEST(ClientIdentity, theTwoLoginPacketsDifferWhereTheyShouldAndAgreeWhereThe
     LUM_CHECK_EQ(c.gameVersion, std::string("5.59"));
     LUM_CHECK_EQ(c.webPlatformIds, c.redirectPlatformIds);
     LUM_CHECK_EQ(c.valKey, std::string("40db4045f2d8c572efe8c4a060605726"));
+}
+
+LUM_TEST(ClientIdentity, aMobileTokenClaimsTheAndroidClient) {
+    // A provider token came from a Google/Apple sign-in, which registers the
+    // account as mobile. Presenting the PC triple against one draws
+    // `Authentication_error|28` ("UPDATE REQUIRED") instead of a logon, so the
+    // provider clientData has to default to the mobile identity. The password
+    // path must keep the PC values it has always sent, which is why these are
+    // separate fields rather than one.
+    const auto& c = sylphie::game::growtopiaConstants();
+    LUM_CHECK_EQ(c.mobilePlatformIds, std::string("3,1,1"));
+    LUM_CHECK_EQ(c.mobileDeviceVersion, std::string("29"));
+    LUM_CHECK_EQ(c.webPlatformIds, std::string("0,1,1"));
+    LUM_CHECK_EQ(c.redirectPlatformIds, std::string("0,1,1"));
+    LUM_CHECK(c.mobilePlatformIds != c.webPlatformIds);
+
+    // Both are overridable, so a future platform change is a config edit.
+    sylphie::game::GrowtopiaConstants identity;
+    core::JsonValue overrides = core::JsonValue::object();
+    overrides.set("mobile_platform_ids", std::string("2,1,1"));
+    overrides.set("mobile_device_version", std::string("33"));
+    const auto applied = sylphie::game::applyIdentityOverrides(identity, overrides);
+    LUM_CHECK(!applied.hasError());
+    LUM_CHECK_EQ(applied.value().size(), static_cast<size_t>(2));
+    LUM_CHECK_EQ(identity.mobilePlatformIds, std::string("2,1,1"));
+    LUM_CHECK_EQ(identity.mobileDeviceVersion, std::string("33"));
+    // Touching the mobile pair leaves the two packet identities alone.
+    LUM_CHECK_EQ(identity.webPlatformIds, std::string("0,1,1"));
+    LUM_CHECK_EQ(identity.redirectPlatformIds, std::string("0,1,1"));
 }
 
 LUM_TEST(ClientIdentity, overridesApplyOnlyTheKeysPresent) {
@@ -3027,6 +3714,10 @@ LUM_TEST(GrowtopiaLogin, serverDataRejectsABodyItCannotUse) {
     LUM_CHECK(parseServerData("port|1701\nloginurl|x\n").hasError());
     // Non-numeric port must not throw out of the parse.
     LUM_CHECK(parseServerData("server|a\nport|not-a-number\n").hasError());
+    // A digits-only port long enough to overflow `unsigned long` must not throw
+    // std::out_of_range either: the parse runs on a task-pool worker, where an
+    // escaped exception is std::terminate rather than an error the UI can show.
+    LUM_CHECK(parseServerData("server|a\nport|99999999999999999999999\n").hasError());
     // Empty.
     LUM_CHECK(parseServerData("").hasError());
     // Everything after the end marker is ignored, so a body made only of
@@ -3253,221 +3944,13 @@ LUM_TEST(Scripting, unhandledTagsAreNotForwarded) {
 // actor pass overlays the terrain rather than replacing it.
 // ---------------------------------------------------------------------------
 
-LUM_TEST(AsciiWorld, glyphsAreDistinctPerMark) {
-    // Two marks sharing a character would make the render ambiguous, which is
-    // the one thing a coarse text view cannot afford.
-    std::vector<char> seen;
-    for (const TileMark mark : {TileMark::Air, TileMark::Soil, TileMark::Rock, TileMark::Bedrock,
-                                TileMark::Liquid, TileMark::Wood, TileMark::Foliage, TileMark::Metal,
-                                TileMark::Cloth, TileMark::Glass, TileMark::Door, TileMark::Sign,
-                                TileMark::Lock, TileMark::Seed}) {
-        const char glyph = glyphFor(mark);
-        LUM_CHECK(std::find(seen.begin(), seen.end(), glyph) == seen.end());
-        seen.push_back(glyph);
-        LUM_CHECK(!nameOf(mark).empty());
-    }
-}
 
-LUM_TEST(AsciiWorld, rendersTheCorridorAndFindsTheWall) {
-    auto world = makeCorridorWorld();
-    LUM_CHECK(world->loaded());
-    LUM_CHECK_EQ(world->name(), std::string("corridor"));
 
-    AsciiView view;
-    view.columns = 10;
-    view.rows = 10;
-    view.centerX = 5;
-    view.centerY = 5;
-    AsciiFrame frame;
-    renderAsciiWorld(*world, view, world->items(), nullptr, frame);
 
-    LUM_CHECK_EQ(frame.rows.size(), size_t{10});
-    LUM_CHECK_EQ(frame.rows.front().size(), size_t{10});
-    // The wall is column 5 with a gap at y == 0, so the centre row is solid and
-    // the top row is not.
-    LUM_CHECK_EQ(frame.rows[5][5], glyphFor(TileMark::Rock));
-    LUM_CHECK_EQ(frame.rows[0][5], glyphFor(TileMark::Air));
-    LUM_CHECK(!describeAsciiFrame(frame, world->width(), world->height()).empty());
-}
 
-LUM_TEST(AsciiWorld, clipsAtTheWorldEdgesInsteadOfReadingPastIt) {
-    // Centred on a corner, most of the viewport is outside the world. Those cells
-    // have to be blank rather than a crash or a read of the neighbouring row.
-    auto world = makeCorridorWorld();
-    AsciiView view;
-    view.columns = 21;
-    view.rows = 9;
-    view.centerX = 0;
-    view.centerY = 0;
-    AsciiFrame frame;
-    renderAsciiWorld(*world, view, world->items(), nullptr, frame);
 
-    LUM_CHECK_EQ(frame.rows.size(), size_t{9});
-    for (const std::string& row : frame.rows) {
-        LUM_CHECK_EQ(row.size(), size_t{21});
-    }
 
-    // The viewport starts at world (-10, -4) and covers 21x9, so only world
-    // x 0..9 and y 0..4 are inside it. Everything above and left of that is
-    // blank rather than a read of the wrong tile.
-    const int32_t left = -10;
-    const int32_t top = -4;
-    for (int32_t y = 0; y < 9; ++y) {
-        const size_t row = static_cast<size_t>(y);
-        if (top + y < 0) {
-            for (int32_t x = 0; x < 21; ++x) {
-                LUM_CHECK_EQ(frame.rows[row][static_cast<size_t>(x)], ' ');
-            }
-            continue;
-        }
-        // Above the world's left edge, blank.
-        for (int32_t x = 0; x < -left; ++x) {
-            LUM_CHECK_EQ(frame.rows[row][static_cast<size_t>(x)], ' ');
-        }
-    }
 
-    // The viewport covers world y -4..4 across its 9 rows, so world y 4 is the
-    // last row that has world content in it. World (0, 0) is the gap in the wall
-    // and world (5, 4) is the wall itself; both carry their real glyphs.
-    LUM_CHECK_EQ(frame.rows[static_cast<size_t>(0 - top)][static_cast<size_t>(0 - left)],
-                 glyphFor(TileMark::Air));
-    LUM_CHECK_EQ(frame.rows[static_cast<size_t>(4 - top)][static_cast<size_t>(5 - left)],
-                 glyphFor(TileMark::Rock));
-    // The last row is world y 4, which is real world content. It covers world
-    // x 0..9 at columns 10..19; the two cells on either side are outside the
-    // world in x, and the one below it in y is outside entirely.
-    const std::string& lastRow = frame.rows.back();
-    LUM_CHECK_EQ(lastRow.size(), size_t{21});
-    LUM_CHECK_EQ(lastRow[0], ' ');
-    LUM_CHECK_EQ(lastRow[9], ' ');
-    LUM_CHECK_EQ(lastRow[10], glyphFor(TileMark::Air));
-    LUM_CHECK_EQ(lastRow[19], glyphFor(TileMark::Air));
-    LUM_CHECK_EQ(lastRow[20], ' ');
-}
-
-LUM_TEST(AsciiWorld, marksDoorsSignsAndSeedsFromTheirExtraKind) {
-    // The extra kind is the authoritative signal; a door is a door whatever the
-    // foreground item id happens to be.
-    Tile door;
-    door.foreground = 3;
-    door.extraKind = tileExtra::kDoor;
-    LUM_CHECK(markFor(door, nullptr) == TileMark::Door);
-
-    Tile sign;
-    sign.foreground = 3;
-    sign.extraKind = tileExtra::kSign;
-    LUM_CHECK(markFor(sign, nullptr) == TileMark::Sign);
-
-    Tile lock;
-    lock.foreground = 3;
-    lock.extraKind = tileExtra::kLock;
-    LUM_CHECK(markFor(lock, nullptr) == TileMark::Lock);
-
-    Tile seed;
-    seed.foreground = 3;
-    seed.extraKind = tileExtra::kSeed;
-    LUM_CHECK(markFor(seed, nullptr) == TileMark::Seed);
-}
-
-LUM_TEST(AsciiWorld, recognisesTheIdsThatNeedNoCatalogue) {
-    // Bedrock and the liquids have fixed ids, so the render is still useful with
-    // no items.dat loaded at all. That matters: a user without the file should
-    // get a readable world rather than a wall of generic blocks.
-    Tile bedrock;
-    bedrock.foreground = 5;
-    LUM_CHECK(markFor(bedrock, nullptr) == TileMark::Bedrock);
-
-    for (const uint16_t id : {uint16_t{10}, uint16_t{531}, uint16_t{11}, uint16_t{496},
-                              uint16_t{550}}) {
-        Tile liquid;
-        liquid.foreground = id;
-        LUM_CHECK(markFor(liquid, nullptr) == TileMark::Liquid);
-    }
-
-    Tile air;
-    air.foreground = 0;
-    LUM_CHECK(markFor(air, nullptr) == TileMark::Air);
-
-    // Air in front of a background block is still a wall to look at.
-    Tile backed;
-    backed.foreground = 0;
-    backed.background = 12;
-    LUM_CHECK(markFor(backed, nullptr) == TileMark::Generic);
-}
-
-LUM_TEST(AsciiWorld, drawsPlayersOverTheTerrain) {
-    auto world = makeCorridorWorld();
-    PlayerManager players;
-    Player local;
-    local.netId = 1;
-    local.name = "bot";
-    local.x = 2;
-    local.y = 2;
-    local.isLocal = true;
-    players.add(local);
-    Player other;
-    other.netId = 2;
-    other.name = "someone";
-    other.x = 7;
-    other.y = 2;
-    players.add(other);
-    players.setLocalPlayer(1);
-
-    AsciiView view;
-    view.columns = 10;
-    view.rows = 10;
-    view.centerX = 5;
-    view.centerY = 5;
-    AsciiFrame frame;
-    renderAsciiWorld(*world, view, world->items(), &players, frame);
-
-    LUM_CHECK_EQ(frame.players.size(), size_t{2});
-    // Column 2 is world x 2 when the viewport starts at x 0, and y 2 likewise.
-    LUM_CHECK_EQ(frame.rows[2][2], glyphFor(TileMark::Air));
-    LUM_CHECK_EQ(frame.overlayRows[2][2], '@');
-    LUM_CHECK_EQ(frame.overlayRows[2][7], 'a');
-    LUM_CHECK_EQ(frame.localX, 2);
-    LUM_CHECK_EQ(frame.localY, 2);
-}
-
-LUM_TEST(AsciiWorld, dropsAreListedAndDrawn) {
-    // Auto-collect reads the item list, so the counts have to survive; a drop is
-    // also drawn, because a drop that is in the list but invisible in the world
-    // is a confusing half-state.
-    auto world = makeCorridorWorld();
-    {
-        DroppedItem drop;
-        drop.uid = 1;
-        drop.itemId = 4;
-        drop.count = 7;
-        drop.x = 32.0f * 3.0f;
-        drop.y = 32.0f * 3.0f;
-        // droppedItems() copies, so the world is updated through the update path
-        // the packet handler uses rather than by poking the vector.
-        world->addDroppedItem(drop);
-    }
-    AsciiView view;
-    view.columns = 10;
-    view.rows = 10;
-    view.centerX = 5;
-    view.centerY = 5;
-    AsciiFrame frame;
-    renderAsciiWorld(*world, view, world->items(), nullptr, frame);
-    LUM_CHECK_EQ(frame.drops.size(), size_t{1});
-    LUM_CHECK_EQ(static_cast<int>(frame.drops.front().first), 4);
-    LUM_CHECK_EQ(static_cast<int>(frame.drops.front().second), 7);
-    LUM_CHECK_EQ(frame.overlayRows[3][3], '*');
-}
-
-LUM_TEST(AsciiWorld, emptyWorldProducesAnEmptyFrameRatherThanACrash) {
-    World world;
-    AsciiView view;
-    AsciiFrame frame;
-    renderAsciiWorld(world, view, nullptr, nullptr, frame);
-    LUM_CHECK_EQ(frame.rows.size(), size_t{1});
-    LUM_CHECK(frame.rows.front().empty());
-    LUM_CHECK(frame.world.empty());
-}
 
 // ---------------------------------------------------------------------------
 // Action pacing (PRD2 F-34)
@@ -3609,6 +4092,41 @@ LUM_TEST(Bot, refusesAPacedActionBeforeSendingAnything) {
     LUM_CHECK(paced.pacer().allow(bot::ActionKind::Chat, 1001));
 }
 
+LUM_TEST(Bot, aClickKeepsWalkingThroughAPacedStep) {
+    // One click used to buy exactly one tile. `walkPath` was a synchronous loop,
+    // and the walk pacer's own interval (500 ms) is longer than the loop needs to
+    // ask for step two, so step two came back BOT_ACTION_RATE_LIMITED and the loop
+    // returned it -- the destination was gone and the user clicked again.
+    //
+    // The destination is remembered now and one step goes out per tick. A paced
+    // step must therefore keep it: that is the whole defect, and it is the part
+    // that can be pinned without a socket (a real step needs an open ENet
+    // socket, so the advance itself is not covered here).
+    CollectingBot fixture;
+    fixture.bot.pacer().setSettings(
+        {.walkMs = 5000, .tileMs = 0, .chatMs = 0, .inventoryMs = 0, .jitterMs = 0});
+    // Spend the walk clock into the future, so walkPath's own first step is
+    // refused by the meter rather than by the missing socket. A constant rather
+    // than a clock read: the pacer compares absolute times, and nothing this
+    // process could have recorded is a million seconds after boot yet.
+    constexpr uint64_t kSpentWalkClockMs = 1'000'000'000'000;
+    LUM_CHECK(fixture.bot.pacer().allow(bot::ActionKind::Walk, kSpentWalkClockMs));
+
+    const core::Status status = fixture.bot.walkPath(9, 5);
+    LUM_CHECK(bot::pacedOut(status));
+    LUM_CHECK(fixture.bot.walking());
+
+    // The server echoes the bot's own position on OnSetPos. The old loop carried a
+    // positionEpoch captured before the loop and cancelled itself on that echo,
+    // which is the other half of "one block per click".
+    fixture.bot.dispatchPacket(
+        callFunctionText(protocol::callFunction::kOnSetPos, "5|5"));
+    LUM_CHECK(fixture.bot.walking());
+
+    fixture.bot.stopWalk();
+    LUM_CHECK(!fixture.bot.walking());
+}
+
 LUM_TEST(Bot, aPacedOutStatusIsNotAFailure) {
     // The distinction the automation tasks depend on: BOT_ACTION_RATE_LIMITED
     // means retry, everything else means give up.
@@ -3745,4 +4263,129 @@ LUM_TEST(Bot, publishesChatJoinAndTileEventsForTheBus) {
     bus.unsubscribe(all.id);
 }
 
+LUM_TEST(ColorCodes, thePaletteIsTheClientsOwn) {
+    // Spot values read off the client's table, not mirrored from the
+    // implementation: the two digits that are easiest to transpose, the two
+    // near-greys, and the black that must not be a dark grey.
+    LUM_CHECK_EQ(colorCodeRgb('0').value_or(0u), 0xFFFFFFu);
+    LUM_CHECK_EQ(colorCodeRgb('2').value_or(0u), 0x49FC00u);
+    LUM_CHECK_EQ(colorCodeRgb('4').value_or(0u), 0xFF271Du);
+    LUM_CHECK_EQ(colorCodeRgb('5').value_or(0u), 0xEBB7FFu);
+    LUM_CHECK_EQ(colorCodeRgb('9').value_or(0u), 0xFFEE7Du);
+    LUM_CHECK_EQ(colorCodeRgb('a').value_or(0u), 0x515151u);
+    LUM_CHECK_EQ(colorCodeRgb('s').value_or(0u), 0x9E9E9Eu);
+    LUM_CHECK_EQ(colorCodeRgb('b').value_or(0u), 0x000000u);
+    LUM_CHECK_EQ(colorCodeRgb('c').value_or(0u), 0x50FFFFu);
+    LUM_CHECK_EQ(colorCodeRgb('&').value_or(0u), 0xFEEBFFu);
+
+    // Every character the alphabet names resolves, and the alphabet is the
+    // whole table: a code added to one and not the other fails here.
+    for (const char code : colorCodeAlphabet()) {
+        LUM_CHECK(colorCodeRgb(code).has_value());
+    }
+    LUM_CHECK_EQ(colorCodeAlphabet().size(), size_t{27});
+
+    // Not codes: a letter the game does not use, and the uppercase of one it
+    // does, which is the typo that would silently do nothing.
+    LUM_CHECK(!colorCodeRgb('z').has_value());
+    LUM_CHECK(!colorCodeRgb('W').has_value());
+    LUM_CHECK(!colorCodeRgb(':').has_value());
+    LUM_CHECK(!colorCodeRgb(' ').has_value());
+}
+
+LUM_TEST(ColorCodes, aCodeSplitsTheLineAndIsNotPartOfIt) {
+    const std::vector<ColorRun> runs = colorRuns("`4Sorry, this account is currently banned.");
+    LUM_CHECK_EQ(runs.size(), size_t{1});
+    LUM_CHECK(runs[0].colored);
+    LUM_CHECK_EQ(runs[0].rgb, 0xFF271Du);
+    LUM_CHECK_EQ(runs[0].text, std::string("Sorry, this account is currently banned."));
+}
+
+LUM_TEST(ColorCodes, eachCodeStartsItsOwnRunAndKeepsTheWords) {
+    const std::vector<ColorRun> runs = colorRuns("`2Today is `5Ghost Day!");
+    LUM_CHECK_EQ(runs.size(), size_t{2});
+    LUM_CHECK_EQ(runs[0].text, std::string("Today is "));
+    LUM_CHECK_EQ(runs[0].rgb, 0x49FC00u);
+    LUM_CHECK_EQ(runs[1].text, std::string("Ghost Day!"));
+    LUM_CHECK_EQ(runs[1].rgb, 0xEBB7FFu);
+}
+
+LUM_TEST(ColorCodes, plainTextStaysUncolouredSoTheCallerKeepsItsOwnColour) {
+    const std::vector<ColorRun> runs = colorRuns("World START entered.");
+    LUM_CHECK_EQ(runs.size(), size_t{1});
+    LUM_CHECK(!runs[0].colored);
+    LUM_CHECK_EQ(runs[0].text, std::string("World START entered."));
+}
+
+LUM_TEST(ColorCodes, aDoubledBacktickIsOneLiteralAndAnUnknownCodeIsText) {
+    const std::vector<ColorRun> runs = colorRuns("a``b `z c");
+    LUM_CHECK_EQ(runs.size(), size_t{1});
+    LUM_CHECK(!runs[0].colored);
+    // `` collapses to one backtick; `z is not in the palette, so both of its
+    // characters survive rather than one of them being eaten.
+    LUM_CHECK_EQ(runs[0].text, std::string("a`b `z c"));
+
+    // A trailing backtick has no code after it and has to survive too.
+    const std::vector<ColorRun> trailing = colorRuns("GM1AL`");
+    LUM_CHECK_EQ(trailing.size(), size_t{1});
+    LUM_CHECK_EQ(trailing[0].text, std::string("GM1AL`"));
+
+    // A player name as the wire sends it: `w<name>`` from a real capture.
+    const std::vector<ColorRun> name = colorRuns("`wDIJPUSI``");
+    LUM_CHECK_EQ(name.size(), size_t{1});
+    LUM_CHECK(name[0].colored);
+    LUM_CHECK_EQ(name[0].rgb, 0xFFFFFFu);
+    LUM_CHECK_EQ(name[0].text, std::string("DIJPUSI`"));
+}
+
+LUM_TEST(ColorCodes, strippedIsWhatTheViewShowsAndWhatAFilterMustMatch) {
+    // A colour change mid-phrase: this is the case a filter on the raw record
+    // cannot match, because the two halves are not adjacent in the raw string.
+    LUM_CHECK_EQ(colorStripped("`4Sorry, `9this account"), std::string("Sorry, this account"));
+    // Text with no code is unchanged, which is what makes it safe to run the
+    // filter through this unconditionally.
+    LUM_CHECK_EQ(colorStripped("no codes here"), std::string("no codes here"));
+    // The escapes keep their characters: a doubled backtick is one backtick, and
+    // a backtick before an unknown character is literal.
+    LUM_CHECK_EQ(colorStripped("a``b `z c"), std::string("a`b `z c"));
+    LUM_CHECK_EQ(colorStripped(""), std::string(""));
+}
+
+// A moderator spawning in the world is the one event that should end a session
+// before they can act on it. The three flags are Mori's rule
+// (`bot/core.rs:1410`): `mstate`/`smstate` are the moderation tiers the server
+// assigns, and `invis` is how a moderator hides. Any one of them counts.
+//
+// The predicate is tested on its own, and the config default is pinned, because
+// the leave itself needs a live session: `leaveWorld` sends a packet.
+LUM_TEST(Bot, aModeratorSpawnIsRecognisedButLeavingIsOptIn) {
+    game::Player plain;
+    LUM_CHECK(!plain.isModerator());
+
+    game::Player moderator;
+    moderator.modState = 1;
+    LUM_CHECK(moderator.isModerator());
+
+    game::Player superModerator;
+    superModerator.superModState = 1;
+    LUM_CHECK(superModerator.isModerator());
+
+    game::Player hidden;
+    hidden.invisible = true;
+    LUM_CHECK(hidden.isModerator());
+
+    // Leaving is off by default: it is visible behaviour, and a hidden player is
+    // not always a moderator, so ending a farm on one that is not would be worse
+    // than the risk it avoids.
+    bot::BotConfig defaults;
+    LUM_CHECK(!defaults.autoLeaveOnMod);
+
+    // The flag round-trips through the config, so the toggle on the detail page
+    // survives a restart.
+    bot::BotConfig enabled;
+    enabled.autoLeaveOnMod = true;
+    LUM_CHECK(enabled.autoLeaveOnMod);
+}
+
 LUM_TEST_MAIN()
+

@@ -5,19 +5,24 @@
 // The gate used to be a pile of literals: 400 here, 24 there, 3px for the accent
 // bar and 14 for the radius, each one a separate guess. The result was a card
 // whose pieces did not line up. Every number the login view draws with now comes
-// from this struct, so the spacing is one scale (4/8/12/16/24), the radii are one
-// pair (8/12) and the two control heights are named once. Changing the look is a
+// from this struct, so the spacing is one scale (4/8/12/16/24/32), the radii are
+// one pair (8/14) and the control heights are named once. Changing the look is a
 // diff in this file, not a hunt through the render code.
 //
+// The composition is deliberately quiet: near-black surfaces, one hairline
+// border, no halo, no accent bar, no gradient mark. The only colour on screen is
+// a status colour, and only when something is wrong. The wordmark carries the
+// brand instead of a tile, which is the simplest thing that still reads as a
+// product rather than a bare form.
+//
 // Colours mirror the app's graphite palette (src/UI/UITheme.hpp) so the gate
-// reads as one product with the app behind it: near-black surfaces, a grey ramp
-// and a neutral accent, with cyan/amber/red kept for status only. They are
-// duplicated rather than read from the theme because the gate is drawn before
-// any config is applied and its accent is not the configurable one -- the
-// primary button needs a fill and a label that hold contrast together, which is
-// a different pairing from the theme's interactive accent. They are plain float4
-// so the view converts them with one helper and no magic channels appear in the
-// draw calls. If you change a surface here, change it in UITheme.hpp too.
+// reads as one product with the app behind it. They are duplicated rather than
+// read from the theme because the gate is drawn before any config is applied and
+// its accent is not the configurable one -- the primary button needs a fill and
+// a label that hold contrast together, which is a different pairing from the
+// theme's interactive accent. They are plain float4 so the view converts them
+// with one helper and no magic channels appear in the draw calls. If you change
+// a surface here, change it in UITheme.hpp too.
 
 #include <imgui.h>
 
@@ -30,83 +35,80 @@ struct Tokens {
     float spaceMd = 12.0f;
     float spaceLg = 16.0f;
     float spaceXl = 24.0f;
+    float space2xl = 32.0f;
 
     // Radii.
     float radiusSm = 8.0f;
-    float radiusLg = 12.0f;
+    float radiusLg = 14.0f;
 
     // Control and card sizes.
-    float inputHeight = 40.0f;
+    float inputHeight = 42.0f;
     float buttonHeight = 44.0f;
-    float accentLineHeight = 2.0f;
-    float errorBarWidth = 3.0f;
-    float cardMinWidth = 320.0f;
-    float cardMaxWidth = 440.0f;
-    float cardWidthFraction = 0.85f;
-    /// Space under the footer. A touch tighter than the top padding (24) so the
-    /// card closes visually instead of trailing off.
-    float cardBottomPadding = 20.0f;
-    float footerDotRadius = 4.0f;
+    /// Hit height of a text link (the visible label is smaller).
+    float linkHeight = 26.0f;
+    float cardMinWidth = 300.0f;
+    float cardMaxWidth = 400.0f;
+    float cardWidthFraction = 0.74f;
+    float panelPadding = 28.0f;
+    float cardBottomPadding = 24.0f;
+    float footerDotRadius = 2.5f;
 
-    // Brand mark: a 40px rounded square with a gradient and the "S" monogram.
-    float logoSize = 40.0f;
-    float logoRadius = 10.0f;
-    float logoMonogramRatio = 0.62f;
-
-    // Type sizes, as multipliers of the UI font size.
+    // Type sizes, as multipliers of the UI font size. The label sits a step
+    // below body copy so the field's own value is the loudest thing in the form.
     float brandScale = 1.63f;
-    float labelScale = 0.82f;
+    float labelScale = 0.85f;
+    float linkScale = 0.9f;
     float hintScale = 0.82f;
-    float detailScale = 0.9f;
+    float detailScale = 0.86f;
 
     // Motion. borderTransition is an approach() rate: ~120ms to settle, which is
-    // the focus/error colour crossfade the spec asks for.
+    // the focus/error colour crossfade. The card fades in once, and the error
+    // block grows to its measured height; there is no shake.
     float fadeSpeed = 15.0f;
-    float borderTransition = 8.3f;
-    float shakeSeconds = 0.42f;
-    float shakeAmplitude = 6.0f;
+    float borderTransition = 9.0f;
 
-    // Surfaces.
-    float bg[4] = {0.043f, 0.043f, 0.051f, 1.0f};             // #0B0B0D
-    float surface[4] = {0.067f, 0.067f, 0.078f, 1.0f};        // #111114
-    float surfaceRaised[4] = {0.090f, 0.090f, 0.106f, 1.0f};  // #17171B
-    float surfaceHover[4] = {0.153f, 0.153f, 0.184f, 1.0f};   // #27272F, raised + a step
+    // Surfaces. One step up from the window, one step up from the panel for the
+    // field, one step down for the detail inset.
+    float bg[4] = {0.020f, 0.020f, 0.024f, 1.0f};            // #050506
+    float surface[4] = {0.039f, 0.039f, 0.047f, 1.0f};       // #0A0A0C
+    float surfaceRaised[4] = {0.063f, 0.063f, 0.071f, 1.0f}; // #101012
+    float inset[4] = {0.016f, 0.016f, 0.020f, 1.0f};         // #040405
+    float surfaceHover[4] = {0.125f, 0.125f, 0.141f, 1.0f};  // #202024
 
-    // Lines.
-    float border[4] = {0.169f, 0.169f, 0.200f, 1.0f};         // #2B2B33
-    float borderFocus[4] = {0.831f, 0.831f, 0.855f, 1.0f};    // accent, focus
-    float borderError[4] = {0.957f, 0.247f, 0.369f, 1.0f};    // danger
+    // Lines. Idle is a hairline you read as an edge, not as a frame.
+    float border[4] = {0.110f, 0.110f, 0.125f, 1.0f};        // #1C1C20
+    float borderStrong[4] = {0.173f, 0.173f, 0.196f, 1.0f};  // #2C2C32
+    float borderFocus[4] = {0.541f, 0.541f, 0.576f, 1.0f};   // #8A8A93
+    float borderError[4] = {0.957f, 0.247f, 0.369f, 1.0f};   // danger
 
     // Text.
-    float text[4] = {0.929f, 0.929f, 0.945f, 1.0f};           // #EDEDF1
-    float textMuted[4] = {0.608f, 0.608f, 0.651f, 1.0f};      // #9B9BA6
+    float text[4] = {0.949f, 0.949f, 0.965f, 1.0f};          // #F2F2F6
+    float textMuted[4] = {0.549f, 0.549f, 0.588f, 1.0f};     // #8C8C96
+    float textFaint[4] = {0.369f, 0.369f, 0.404f, 1.0f};     // #5E5E67
 
-    // Accent (neutral grey) and its states. The login screen is the first thing a
-    // user sees, so it wears the same accent as the app behind the gate rather
-    // than the violet it used to; selection and focus are expressed by lightness
-    // here the same way they are everywhere else.
-    float accent[4] = {0.831f, 0.831f, 0.855f, 1.0f};         // #D4D4DA
-    float accentHover[4] = {0.914f, 0.914f, 0.933f, 1.0f};    // #E9E9EE
-    float accentActive[4] = {0.702f, 0.702f, 0.737f, 1.0f};   // #B3B3BC
+    // Accent (neutral grey) and its states.
+    float accent[4] = {0.831f, 0.831f, 0.855f, 1.0f};        // #D4D4DA
+    float accentHover[4] = {0.914f, 0.914f, 0.933f, 1.0f};   // #E9E9EE
+    float accentActive[4] = {0.702f, 0.702f, 0.737f, 1.0f};  // #B3B3BC
 
-    // Primary button. The fill is the light accent and the label is near-black:
-    // the dark-fill/white-label pairing the violet used only works while the fill
-    // is deep, and a grey deep enough for white text reads as a disabled control.
-    // Fill #D4D4DA with #131317 clears ~13:1, hover lightens, active darkens.
-    float buttonFill[4] = {0.831f, 0.831f, 0.855f, 1.0f};      // #D4D4DA
-    float buttonFillHover[4] = {0.914f, 0.914f, 0.933f, 1.0f}; // #E9E9EE
-    float buttonFillActive[4] = {0.702f, 0.702f, 0.737f, 1.0f};// #B3B3BC
-    float buttonText[4] = {0.075f, 0.075f, 0.090f, 1.0f};      // near black #131317
+    // Primary button. The fill is a light neutral and the label is near-black:
+    // that pairing clears ~16:1, where a dark fill with a white label reads as a
+    // disabled control at this size.
+    float buttonFill[4] = {0.914f, 0.914f, 0.933f, 1.0f};       // #E9E9EE
+    float buttonFillHover[4] = {0.973f, 0.973f, 0.980f, 1.0f};  // #F8F8FA
+    float buttonFillActive[4] = {0.820f, 0.820f, 0.843f, 1.0f}; // #D1D1D7
+    float buttonText[4] = {0.031f, 0.031f, 0.039f, 1.0f};       // #08080A
+    /// An empty field leaves the action visibly inert rather than hiding it.
+    float disabledFill[4] = {0.071f, 0.071f, 0.078f, 1.0f};     // #121214
+    float disabledText[4] = {0.369f, 0.369f, 0.404f, 1.0f};     // textFaint
 
-    // Status.
-    float danger[4] = {0.957f, 0.247f, 0.369f, 1.0f};         // #F43F5E
-    float warning[4] = {0.984f, 0.749f, 0.141f, 1.0f};        // #FBBF24
-    float online[4] = {0.290f, 0.827f, 0.937f, 1.0f};         // positive cyan
+    // Status. The online dot stays neutral so the only colour on the gate means
+    // "attention"; a healthy server needs no hue of its own.
+    float danger[4] = {0.957f, 0.247f, 0.369f, 1.0f};        // #F43F5E
+    float warning[4] = {0.984f, 0.749f, 0.141f, 1.0f};       // #FBBF24
+    float online[4] = {0.369f, 0.369f, 0.404f, 1.0f};        // textFaint
     float offline[4] = {0.957f, 0.247f, 0.369f, 1.0f};
-    float unknown[4] = {0.608f, 0.608f, 0.651f, 1.0f};        // textMuted
-
-    /// Danger banner fill, at the low alpha the spec asks for.
-    float dangerFill[4] = {0.957f, 0.247f, 0.369f, 0.12f};
+    float unknown[4] = {0.369f, 0.369f, 0.404f, 1.0f};       // textFaint
 };
 
 /// The single token set. Immutable, so it is not global state: nothing writes to
