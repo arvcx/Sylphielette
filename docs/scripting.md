@@ -136,6 +136,7 @@ the table as `type`.
 | `player_leave` | `onPlayerLeave` | `onPlayerLeave` | `name`, `netId` |
 | `chat` | `onChat`, `game_message` | `onChat(player, message)` | `name`, `text`; the text is also the second argument |
 | `tile_change` | `onTileChange` | `onTileChange` | `x`, `y`, `foreground`, `background` |
+| `dialog` | `onDialog` | `onDialog` | `name`, `text`, `buttons` (`id:label`, comma separated) |
 | `tick` | — | none | `now` (uptime ms) |
 
 Event handlers run on whichever thread published the event, serialised against
@@ -161,10 +162,15 @@ enough to be worth it, and no reference dispatches one.
 | `sylphieVersion()` | The running Sylphie version string |
 | `now()` | A monotonic millisecond clock, **not** Unix seconds |
 | `getBotId()` | Id of the bot this script is attached to, or `0` |
-| `addBot{ name=, ltoken=|token=|secret= }` | Create a bot from an ltoken. Returns the new bot object (`bot.id` is its id), or `nil, error` |
+| `addBot{ name=, ltoken=\|token=\|secret= }` | Create a bot from an ltoken. Returns the new bot object (`bot.id` is its id), or `nil, error` |
+| `addBot{ name=, password= }` | Create a bot that signs in with a Grow ID and password. Same return |
+| `addBot("name")`, `addBot("name", "token")` | The string spellings, forwarded to the same code path |
+| `removeBot([name])` | Remove a bot (the script's own when no name is given). Returns a boolean |
+| `read(path)` / `write(path, content)` | `file.read` / `file.write` under their Lucifer names. Same sandbox: a path outside the script directory is refused |
+| `getUsername()` | The name of the bot this script is attached to, or `""` |
 | `removeColor(text)` | Strip Growtopia colour codes |
 | `runThread(fn, ...)` | Inline `fn(...)`; there is no second thread to run it on |
-| `getProxyManager()` | `{ mode = "socks5"|"none", label = <real connection path> }` |
+| `getProxyManager()` | `{ mode = "socks5"\|"none", label = <real connection path> }` |
 | `after(ms, fn)` / `every(ms, fn)` | One-shot / repeating timer. Returns a handle |
 | `stopTimer(handle)` | Cancel a timer |
 | `clearConsole()` | Empty the bound bot's log ring |
@@ -214,6 +220,25 @@ fields on the bot object; they are stored in a side table and do not error.
 `runScript`, `stopScript`, `getPing`, `isWearing`, `collectObject`, `collect`,
 `clearConsole`, `sendPacket`, `sendPacketText`, `sendRaw`, `say`, `join`,
 `warp`, `leaveWorld`, `state`, `x`, `y`, `name`, `ping`, `getX`, `getY`.
+
+`bot:dialogReturn(name[, fields])` answers an `OnDialogRequest`, which is the
+only way the server asks a question (a door's passcode, a lock's access grant, a
+vending machine's price). `fields` is the dialog's own `key|value` lines, one per
+line, and the `onDialog` payload's `buttons` says which label to name:
+
+```lua
+function onDialog(event)
+    if event.name == "popup" and string.find(event.buttons, "acceptlock", 1, true) then
+        bot:dialogReturn("popup", "netID|12|\nbuttonClicked|acceptlock")
+    end
+end
+```
+
+Nothing answers a dialog automatically: a bot never asked for one, so a reply it
+did not choose would be a guess (and `acceptlock` grants whoever asked access to
+the world). A name containing `|` or a control character is refused rather than
+trimmed, because the frame is newline-delimited and a newline in a name would
+arrive as a second action line.
 
 ### World
 
@@ -289,14 +314,18 @@ split in two reports the combined total.
 
 | Function | Result |
 | --- | --- |
-| `sendPacket(netId, fields)` | Send a raw game update packet |
-| `sendAction(kind, x, y, itemId)` | `kind` is `punch`, `place`, `walk` or `drop` |
-| `packetStats()` | Counters per net id |
-| `packetNames()` | Reverse lookup, net id to name |
+| `sendPacket(netId, fields)` | Send `fields` (a key → value table) as a variant list on the `netId` frame. `(ok)` or `(false, error)` |
+| `sendAction(kind, x, y [, itemId])` | `kind` is `punch`, `place`, `walk` or `drop`; `itemId` is optional (default `0`) |
+| `packetStats()` | `(packetsSent, packetsReceived)` |
+| `packetNames()` | Array of `{ id, name }` for every known net id |
+
+The argument meaning depends on `kind`: for `walk` the `x`/`y` are the target
+tile; for `drop` the `itemId` is the item and `x`/`y` are unused; for
+`punch`/`place` the `x`/`y` are the target tile.
 
 The same verbs exist on the bot object: `bot:sendPacket(type, text)` and
 `bot:sendRaw(packet)`. Net ids and CallFunction names are part of the wire
-protocol; do not guess one, check `packetNames()`.
+protocol; do not guess one, read the list out of `packetNames()`.
 
 ### Protocol classes
 
@@ -316,6 +345,23 @@ listener registry (`listenEvents(secs)` is a no-op that returns ms, because
 listeners already dispatch every frame), `hit` for `punch`, `use` for `wear`,
 `active` for `activate`, `face` for `setDirection`, `findPath` for `getPath`,
 `collect` for `collectObject`, and `Event`, `BotStatus`, `Platform`, `Proxy`.
+
+Those aliases are installed by `Scripting/Bindings/LuciferCompat.cpp`, which
+runs **after** every native binding and installs a name only when the Lua global
+is still `nil`. A native binding therefore always wins: adding a real
+implementation of a name that used to be an alias changes nothing about how it
+is registered, and a compatibility alias can never shadow the engine as it
+grows.
+
+`getInfo`/`getInfos` are an example. They are the engine's own binding, not an
+alias, and they now answer from the item catalogue even when the script has no
+bot attached — a Lucifer script asks for item data for its own sake, not for
+anything about the bot it happens to be bound to. `getInfo("242")` and
+`getInfo(242)` agree; a numeric string is an id, not a name.
+
+`read`/`write` are aliases of `file.read`/`file.write` rather than a second file
+layer, so the sandbox check (nothing outside the script directory) has exactly
+one definition.
 
 Verbs the engine cannot back report honestly rather than pretending:
 

@@ -27,7 +27,6 @@ namespace sylphie::core {
 struct StartupOptions {
     std::string configPath;
     std::string storageRoot;
-    bool startProxy = true;
     bool startBots = false;
     bool loadScripts = true;
     std::vector<std::pair<std::string, std::string>> overrides;
@@ -37,7 +36,6 @@ struct ShutdownReport {
     uint64_t uptimeMs = 0;
     uint64_t frames = 0;
     size_t bots = 0;
-    size_t connections = 0;
     uint64_t logRecords = 0;
     std::vector<std::string> errors;
 };

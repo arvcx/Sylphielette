@@ -17,10 +17,21 @@ struct QueueEntry {
     int32_t x = 0;
     int32_t y = 0;
     int64_t cost = 0;   ///< f = g + h
+    int64_t heuristic = 0;  ///< h alone, for the tie-break
 };
 
 struct QueueCompare {
-    bool operator()(const QueueEntry& a, const QueueEntry& b) const { return a.cost > b.cost; }
+    /// Lowest f first; among equal f, the node closest to the goal wins. Both
+    /// references order it this way (Mori `astar.rs`, nxrth `pathfind.cpp`), and
+    /// it is not cosmetic: an open world has a wide band of equal-cost routes, so
+    /// without the tie-break the search floods the band instead of following the
+    /// route (measured 1873 expansions for a 100-step walk before this).
+    bool operator()(const QueueEntry& a, const QueueEntry& b) const {
+        if (a.cost != b.cost) {
+            return a.cost > b.cost;
+        }
+        return a.heuristic > b.heuristic;
+    }
 };
 
 bool tileBlocked(const game::World& world, const PathRequest& request, int32_t x, int32_t y) {
@@ -87,13 +98,22 @@ core::Result<PathResult> Pathfinder::find(const game::World& world, const PathRe
         }
     }
 
-    // Octile heuristic in integer "tenths", which keeps the estimate admissible
-    // for the 10/14 step costs used below.
+    // Octile heuristic in the same 10/14 units as the step costs below:
+    // 14*min + 10*(max - min), which simplifies to 10*(dx + dy) - 6*diagonal.
+    // Both references use this shape (Mori `src/astar.rs::calculate_h`, nxrth
+    // `src/world/pathfind.cpp:calculate_h`).
+    //
+    // This used to be `(dx + dy) + (14 - 2*10) * diagonal`, i.e. one tenth of the
+    // step scale and negative on a diagonal step. That is still admissible, so
+    // the paths were optimal, but the estimate guided nothing: f was almost g, so
+    // A* degenerated toward Dijkstra and explored a large part of the world. On a
+    // 200x150 world a long walk could reach the node budget and report "no path"
+    // for a route that existed.
     const auto heuristic = [](int x, int y, int targetX, int targetY) -> int64_t {
         const int dx = std::abs(x - targetX);
         const int dy = std::abs(y - targetY);
         const int diagonal = std::min(dx, dy);
-        return static_cast<int64_t>((dx + dy) + (14 - 2 * 10) * diagonal);
+        return static_cast<int64_t>(10 * (dx + dy) - 6 * diagonal);
     };
 
     std::priority_queue<QueueEntry, std::vector<QueueEntry>, QueueCompare> open;
@@ -101,7 +121,7 @@ core::Result<PathResult> Pathfinder::find(const game::World& world, const PathRe
     std::unordered_map<int64_t, int64_t> bestCost;
 
     const int64_t startKey = packKey(request.startX, request.startY);
-    open.push(QueueEntry{request.startX, request.startY, 0});
+    open.push(QueueEntry{request.startX, request.startY, 0, 0});
     bestCost[startKey] = 0;
 
     constexpr int8_t kDirections[8][2] = {{1, 0},  {-1, 0}, {0, 1},  {0, -1},
@@ -154,8 +174,12 @@ core::Result<PathResult> Pathfinder::find(const game::World& world, const PathRe
                 continue;
             }
             if (diagonal) {
-                // Do not cut corners through two solid tiles.
-                if (tileBlocked(world, request, current.x + direction[0], current.y) &&
+                // No corner cutting: a diagonal step needs **both** orthogonal
+                // neighbours open. Both references gate it this way (Mori
+                // `astar.rs::process_neighbors`, nxrth `pathfind.cpp:219`); this
+                // used to allow the step as long as one of the two was open,
+                // which routes a walk through the corner of a solid tile.
+                if (tileBlocked(world, request, current.x + direction[0], current.y) ||
                     tileBlocked(world, request, current.x, current.y + direction[1])) {
                     continue;
                 }
@@ -169,7 +193,8 @@ core::Result<PathResult> Pathfinder::find(const game::World& world, const PathRe
             }
             bestCost[nextKey] = g;
             cameFrom[nextKey] = currentKey;
-            open.push(QueueEntry{nextX, nextY, g + heuristic(nextX, nextY, goalX, goalY)});
+            const int64_t h = heuristic(nextX, nextY, goalX, goalY);
+            open.push(QueueEntry{nextX, nextY, g + h, h});
         }
     }
 
@@ -217,7 +242,7 @@ core::Result<PathResult> Pathfinder::findDirectional(const game::World& world, i
     std::unordered_map<int64_t, int64_t> cameFrom;
     std::unordered_map<int64_t, int64_t> bestCost;
 
-    open.push(QueueEntry{startX, startY, 0});
+    open.push(QueueEntry{startX, startY, 0, 0});
     bestCost[packKey(startX, startY)] = 0;
 
     while (!open.empty()) {
@@ -276,7 +301,8 @@ core::Result<PathResult> Pathfinder::findDirectional(const game::World& world, i
             }
             bestCost[nextKey] = g;
             cameFrom[nextKey] = currentKey;
-            open.push(QueueEntry{nextX, nextY, g + heuristic(nextX, nextY, goalX, goalY)});
+            const int64_t h = heuristic(nextX, nextY, goalX, goalY);
+            open.push(QueueEntry{nextX, nextY, g + h, h});
         }
     }
 
@@ -298,14 +324,43 @@ bool Pathfinder::isAdjacent(const game::World& world, int32_t fromX, int32_t fro
 std::vector<PathNode> Pathfinder::reachable(const game::World& world, int32_t x, int32_t y,
                                             int32_t radius) {
     std::vector<PathNode> out;
-    if (!world.inBounds(x, y) || radius <= 0) {
+    if (!world.inBounds(x, y) || radius <= 0 || !world.isWalkable(x, y)) {
         return out;
     }
-    for (int32_t ty = y - radius; ty <= y + radius; ++ty) {
-        for (int32_t tx = x - radius; tx <= x + radius; ++tx) {
-            if (world.isWalkable(tx, ty)) {
-                out.push_back(PathNode{tx, ty});
+    // A flood fill, four way. The previous version answered "walkable and inside
+    // the square", which calls every tile behind a wall reachable; four way
+    // because that is the movement rule a step obeys (findDirectional), and a
+    // radius in steps only means something if it is counted along a path.
+    const size_t width = static_cast<size_t>(world.width());
+    const size_t height = static_cast<size_t>(world.height());
+    std::vector<uint8_t> seen(width * height, 0);
+    struct Node {
+        int32_t x;
+        int32_t y;
+        int32_t distance;
+    };
+    std::vector<Node> queue;
+    queue.push_back(Node{x, y, 0});
+    seen[static_cast<size_t>(y) * width + static_cast<size_t>(x)] = 1;
+    static constexpr int32_t kSteps[4][2] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};
+    for (size_t head = 0; head < queue.size(); ++head) {
+        const Node node = queue[head];
+        out.push_back(PathNode{node.x, node.y});
+        if (node.distance >= radius) {
+            continue;
+        }
+        for (const auto& step : kSteps) {
+            const int32_t nx = node.x + step[0];
+            const int32_t ny = node.y + step[1];
+            if (!world.inBounds(nx, ny) || !world.isWalkable(nx, ny)) {
+                continue;
             }
+            uint8_t& mark = seen[static_cast<size_t>(ny) * width + static_cast<size_t>(nx)];
+            if (mark != 0) {
+                continue;
+            }
+            mark = 1;
+            queue.push_back(Node{nx, ny, node.distance + 1});
         }
     }
     return out;

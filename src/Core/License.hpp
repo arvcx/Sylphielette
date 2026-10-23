@@ -69,7 +69,15 @@ public:
     void deactivate();
 
     [[nodiscard]] LicenseStatus status() const noexcept { return status_; }
-    [[nodiscard]] bool isActive() const noexcept { return status_ == LicenseStatus::Active; }
+    /// The combined verdict, not `status_` alone.
+    ///
+    /// `status_` is one field in one object: a patch that sets it to Active, or
+    /// a hook that returns early from `activate`, unlocks every consumer at
+    /// once because they all read this one value. So the answer is recomputed
+    /// from the fields that make a license *active* (the envelope verified, the
+    /// monotonic deadline not passed, the machine still matching) and AND-ed
+    /// into `active_`. See `evaluateVerdict`.
+    [[nodiscard]] bool isActive() const noexcept { return active_; }
     [[nodiscard]] const Error& lastError() const noexcept { return lastError_; }
     [[nodiscard]] const LicenseData& data() const noexcept { return data_; }
     [[nodiscard]] bool hasData() const noexcept { return hasData_; }
@@ -96,6 +104,22 @@ private:
     Status verify(const LicenseData& candidate, std::string_view payloadBytes,
                   std::span<const uint8_t> signature);
 
+    /// Recomputes `active_` from the independent facts, and returns it.
+    ///
+    /// This is the single place the "is this build licensed" question is
+    /// answered. Every consumer reads `isActive()`, so a check added here is a
+    /// check every entry point (the gate, bot creation, commands, the heartbeat
+    /// scheduler) inherits without being told to. Callers that hold the lock
+    /// call it directly; `refresh()` is the unlocked entry point.
+    ///
+    /// The facts are deliberately re-derived from `data_` rather than read from
+    /// `status_`, because `status_` is exactly what a patch would flip:
+    ///   * the signature verified at activation (there would be no `data_` at
+    ///     all otherwise, so its presence is the signal),
+    ///   * the monotonic expiry deadline has not passed,
+    ///   * the machine binding still matches.
+    bool evaluateVerdict() const;
+
     LicenseStatus status_ = LicenseStatus::NotActivated;
     LicenseData data_{};
     bool hasData_ = false;
@@ -107,6 +131,10 @@ private:
     /// Pinned at activation from `expiresAt - nowUnix()`, so the expiry check
     /// does not depend on the (user-settable) wall clock. See R13.
     int64_t expiryMonotonicMs_ = 0;
+
+    /// The combined verdict. Written only by `evaluateVerdict()`, read by every
+    /// consumer through `isActive()`.
+    bool active_ = false;
 };
 
 } // namespace sylphie::core

@@ -2,9 +2,9 @@
 
 // TLS transport built on OpenSSL, layered over TcpSocket.
 //
-// Used for HTTPS traffic (API calls, HTTP proxy upstream) and by the MITM
-// session pump. Verification is configurable because local interception
-// presents a certificate Sylphie generated itself.
+// Used for the app's own HTTPS traffic: the dashboard and login handshake, and
+// the license server. Verification is configurable because a caller may pin an
+// SPKI instead of relying on the OS trust store.
 
 #include <memory>
 #include <string>
@@ -89,7 +89,7 @@ public:
     [[nodiscard]] TcpSocket& tcp() { return *tcp_; }
     [[nodiscard]] TcpSocket* tcpPtr() { return tcp_.get(); }
 
-    /// Adopts an existing TCP connection (MITM interception path).
+    /// Adopts an existing TCP connection that is already pointed at a TLS peer.
     Status adopt(std::unique_ptr<TcpSocket> socket, const TlsOptions& options);
 
 private:

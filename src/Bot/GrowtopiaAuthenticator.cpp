@@ -120,19 +120,37 @@ core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerData(bool alte
     return game::parseServerData(response.value().body);
 }
 
+core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerDataWithFallback() {
+    core::Result<game::ServerData> serverData = fetchServerData(false);
+    if (serverData.hasError()) {
+        // The alternate host is the documented fallback, not a guess: the primary
+        // is sometimes unreachable, and its edge also answers an IP that has been
+        // bursting with 403 Access Denied while the alternate answers normally.
+        LUM_DEBUG(kSubsystem, "primary server_data failed (%s), trying the alternate",
+                  serverData.error().toString().c_str());
+        serverData = fetchServerData(true);
+    }
+    return serverData;
+}
+
 core::Result<game::DashboardLinks> GrowtopiaAuthenticator::fetchDashboardLinks() {
     // The dashboard needs the same session identity the login would send: the
     // server compares rid/mac/wk/hash across the calls of one client session.
-    rid_ = game::generateRid();
-    mac_ = game::randomMac();
-    wk_ = game::randomHex(32);
+    // Values already set with setIdentity() win, so a bot that has one presents
+    // it here as well; otherwise one is minted, which is what this always did.
+    if (rid_.empty()) {
+        rid_ = game::generateRid();
+    }
+    if (mac_.empty()) {
+        mac_ = game::randomMac();
+    }
+    if (wk_.empty()) {
+        wk_ = game::randomHex(32);
+    }
     hash_ = game::growtopiaHash(mac_ + "RT");
     hash2_ = game::growtopiaHash(game::randomHex(16) + "RT");
 
-    core::Result<game::ServerData> serverData = fetchServerData(false);
-    if (serverData.hasError()) {
-        serverData = fetchServerData(true);
-    }
+    core::Result<game::ServerData> serverData = fetchServerDataWithFallback();
     if (serverData.hasError()) {
         return core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
                            "no Growtopia server could be discovered: " +
@@ -222,10 +240,18 @@ core::Result<game::GameCredentials> GrowtopiaAuthenticator::authenticate(
     }
 
     // Session identity, generated once so the dashboard and any later
-    // checktoken call agree with each other; the server compares them.
-    rid_ = game::generateRid();
-    mac_ = game::randomMac();
-    wk_ = game::randomHex(32);
+    // checktoken call agree with each other; the server compares them. A value
+    // the caller already set with setIdentity() (a bot's persisted identity, or
+    // the identity a provider token carries) is kept rather than replaced.
+    if (rid_.empty()) {
+        rid_ = game::generateRid();
+    }
+    if (mac_.empty()) {
+        mac_ = game::randomMac();
+    }
+    if (wk_.empty()) {
+        wk_ = game::randomHex(32);
+    }
     hash_ = game::growtopiaHash(mac_ + "RT");
     hash2_ = game::growtopiaHash(game::randomHex(16) + "RT");
 
@@ -237,15 +263,7 @@ core::Result<game::GameCredentials> GrowtopiaAuthenticator::authenticate(
 
     // --- Step 1: which server, and the meta string it wants echoed back. ----
     step("fetching server data");
-    core::Result<game::ServerData> serverData = fetchServerData(false);
-    if (serverData.hasError()) {
-        // The alternate host is the documented fallback, not a guess: the
-        // primary is simply sometimes unreachable.
-        LUM_DEBUG(kSubsystem, "primary server_data failed (%s), trying the alternate",
-                  serverData.error().toString().c_str());
-        step("fetching server data (alternate)");
-        serverData = fetchServerData(true);
-    }
+    core::Result<game::ServerData> serverData = fetchServerDataWithFallback();
     if (serverData.hasError()) {
         error = game::LoginFailure::Other;
         return core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
@@ -461,9 +479,14 @@ core::Result<std::string> GrowtopiaAuthenticator::validateProviderToken(
                            "a provider token needs a server_data meta and none was fetched");
     }
 
-    // The provider device identity: rid/mac/wk from the record, platformID|1,
-    // hash2 == hash, and hash derived from mac. wk ships as "NONE0" on some
-    // records and is kept literally.
+    // The provider device identity: rid/mac/wk from the record, hash2 == hash,
+    // and hash derived from mac. wk ships as "NONE0" on some records and is kept
+    // literally.
+    //
+    // The platform default is the *mobile* triple, not `1`: a provider record is
+    // a token minted for an account reached through a Google/Apple sign-in, and
+    // those are mobile accounts. Claiming the PC client on one draws
+    // `Authentication_error|28` ("UPDATE REQUIRED!") instead of a logon.
     rid_ = token.rid;
     mac_ = token.mac;
     wk_ = token.wk.empty() ? std::string("NONE0") : token.wk;
@@ -473,16 +496,23 @@ core::Result<std::string> GrowtopiaAuthenticator::validateProviderToken(
     country_ = "us";
     const std::string cbits = token.cbits.empty() ? "1024" : token.cbits;
     const std::string playerAge = token.playerAge.empty() ? "20" : token.playerAge;
-    const std::string platform = token.platform.empty() ? "1" : token.platform;
+    // Two different facts that the official export's fifth field conflates. The
+    // field is the *platform id* (0/1 desktop, 2 macOS, 4 Android, or a `3,1,1`
+    // telemetry triple), never the wire protocol, which is always 225. Passing
+    // it as the protocol made the KLV and the `protocol|` line wrong for every
+    // record whose platform was not literally a protocol number.
+    const std::string platformId =
+        token.platform.empty() ? c.mobilePlatformIds : token.platform;
+    const std::string protocol = std::to_string(c.protocol);
     const std::string klv =
-        game::computeKlv(c.gameVersion, platform, rid_, hash_);
+        game::computeKlv(c.gameVersion, protocol, rid_, hash_);
 
     std::string clientData;
     clientData += "tankIDName|\n";
     clientData += "tankIDPass|\n";
     clientData += "requestedName|\n";
     clientData += "f|1\n";
-    clientData += "protocol|" + platform + "\n";
+    clientData += "protocol|" + protocol + "\n";
     clientData += "game_version|" + c.gameVersion + "\n";
     clientData += "cbits|" + cbits + "\n";
     clientData += "player_age|" + playerAge + "\n";
@@ -493,12 +523,16 @@ core::Result<std::string> GrowtopiaAuthenticator::validateProviderToken(
     clientData += "klv|" + klv + "\n";
     clientData += "hash2|" + std::to_string(hash2_) + "\n";
     clientData += token.vid.empty() ? std::string() : ("vid|" + token.vid + "\n");
-    clientData += "aid|\n";
+    // The official export's first field is the account code (an email or a short
+    // name); checktoken echoes it as `aid`. A keyed record may carry it as
+    // `name:`. Left empty when the record has neither, which is the old
+    // behaviour and is accepted.
+    clientData += "aid|" + token.name + "\n";
     clientData += "meta|" + meta + "\n";
     clientData += "fhash|" + std::to_string(c.fhash) + "\n";
     clientData += "rid|" + rid_ + "\n";
-    clientData += "platformID|" + platform + "\n";
-    clientData += "deviceVersion|0\n";
+    clientData += "platformID|" + platformId + "\n";
+    clientData += "deviceVersion|" + c.mobileDeviceVersion + "\n";
     clientData += "country|us\n";
     clientData += "hash|" + std::to_string(hash_) + "\n";
     clientData += "mac|" + mac_ + "\n";

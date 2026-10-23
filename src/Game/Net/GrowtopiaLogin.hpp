@@ -87,6 +87,25 @@ struct GrowtopiaConstants {
     int32_t redirectGdpr = 1;
     int32_t redirectZf = -821693372;
     std::string redirectPlatformIds = "0,1,1";
+
+    /// The identity a provider/Android token presents, which is a different
+    /// client from the one the two packets above describe.
+    ///
+    /// An account created through Google or Apple is registered as a *mobile*
+    /// account, and the game server tells the two clients apart by this field.
+    /// Measured on this project's own reference (lucifer-linux
+    /// `lucifer/account.py`, 2026-09-29): `platformID|0,1,1` draws
+    /// `eventName|102_PLAYER.AUTHENTICATION` + `Authentication_error|28` +
+    /// `msg|UPDATE REQUIRED! ... GrowtopiaInstaller.exe`, while `3,1,1` draws
+    /// `OnSendToServer` — i.e. the login was accepted. `deviceVersion` is the
+    /// Android API level that travels with it (29 = Android 10).
+    ///
+    /// It is a separate pair of fields rather than a change to the two above
+    /// on purpose: a GrowID/password bot must keep presenting the PC client it
+    /// has always presented, and only a token that came from a mobile sign-in
+    /// may claim to be one.
+    std::string mobilePlatformIds = "3,1,1";
+    std::string mobileDeviceVersion = "29";
 };
 
 /// The process-wide identity. A non-const handle exists only so startup can
@@ -255,6 +274,13 @@ struct LoginCooldown {
     bool stop = false;
     /// Short human reason, for the log and the UI.
     std::string reason;
+    /// The server's own words, colour codes stripped, exactly as Growtopia sent
+    /// them (`action|log\nmsg|<text>`). This is what the user has to read: "this
+    /// account is currently banned. You will have to wait 59 days..." is
+    /// actionable where a category label is not, and Growtopia's wording is the
+    /// only place the unban duration and the reason appear. Empty when the
+    /// refusal carried no message.
+    std::string detail;
 };
 
 /// Classifies a game-server message. The categories and their waits mirror Mori

@@ -19,6 +19,7 @@
 #include "Core/EventBus.hpp"
 #include "Core/Storage.hpp"
 #include "Core/TaskManager.hpp"
+#include "Game/Items/ItemDatabase.hpp"
 #include "Network/HttpClient.hpp"
 #include "Scripting/LuaEvents.hpp"
 #include "Scripting/LuaScript.hpp"
@@ -35,6 +36,11 @@ public:
 
     LuaManager(const LuaManager&) = delete;
     LuaManager& operator=(const LuaManager&) = delete;
+
+    /// The item catalogue `getInfo`/`getInfos` read. Passed in rather than taken
+    /// from BotManager, which keeps it private: scripting is not a bot concern,
+    /// and a harness with no bots still wants item lookup.
+    void setItemDatabase(const game::ItemDatabase* items) noexcept { items_ = items; }
 
     /// Registers a script from source text.
     ///
@@ -127,6 +133,7 @@ private:
     core::TaskManager* tasks_ = nullptr;
     net::HttpClient* http_ = nullptr;
     bot::BotManager* bots_ = nullptr;
+    const game::ItemDatabase* items_ = nullptr;
     std::string scriptsDir_;
 
     mutable std::mutex mutex_;

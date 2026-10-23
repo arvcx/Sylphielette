@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <sstream>
+#include <unordered_map>
 
 namespace sylphie::game {
 
@@ -86,6 +87,27 @@ size_t Inventory::usedSlots() const {
 size_t Inventory::freeSlots() const { return kTotalSlots - usedSlots(); }
 
 bool Inventory::isFull() const { return freeSlots() == 0; }
+
+std::vector<Inventory::Entry> Inventory::entries() const {
+    std::lock_guard lock(mutex_);
+    std::vector<Entry> out;
+    std::unordered_map<uint16_t, size_t> indexById;
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        const uint16_t id = slots_[i];
+        if (id == kEmptySlot || id == 0) {
+            continue;
+        }
+        const uint32_t count = counts_[i] > 0 ? counts_[i] : 1;
+        const auto it = indexById.find(id);
+        if (it == indexById.end()) {
+            indexById.emplace(id, out.size());
+            out.push_back(Entry{id, count});
+        } else {
+            out[it->second].count += count;
+        }
+    }
+    return out;
+}
 
 uint16_t Inventory::equipped(size_t slot) const {
     std::lock_guard lock(mutex_);

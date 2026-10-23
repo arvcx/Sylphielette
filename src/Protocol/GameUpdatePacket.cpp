@@ -277,14 +277,19 @@ GameUpdatePacket GameUpdatePacket::tileChangeRequest(float playerX, float player
 }
 
 GameUpdatePacket GameUpdatePacket::tileActionState(float playerX, float playerY, int32_t tileX,
-                                                   int32_t tileY, bool punch, bool facingLeft) {
+                                                   int32_t tileY, int32_t itemId, bool punch,
+                                                   bool facingLeft) {
     GameUpdatePacket packet;
     packet.setPacketType(packetType::kState);
     packet.setVectorX(playerX);
     packet.setVectorY(playerY);
     packet.setIntX(tileX);
     packet.setIntY(tileY);
-    uint32_t flags = (punch ? updateFlags::kPunch : updateFlags::kPlace) |
+    // Live capture 2026-10-18: the State packet carries the item id when
+    // placing (val=2 for dirt) and 0 when punching, and always has kTileChange
+    // set -- the flags are 0xC20 for a place and 0xA20 for a punch.
+    packet.setValue(punch ? 0u : static_cast<uint32_t>(itemId < 0 ? 0 : itemId));
+    uint32_t flags = updateFlags::kTileChange | (punch ? updateFlags::kPunch : updateFlags::kPlace) |
                      updateFlags::kStanding;
     if (facingLeft) {
         flags |= updateFlags::kFacingLeft;
@@ -302,7 +307,7 @@ std::vector<GameUpdatePacket> GameUpdatePacket::tileAction(float playerX, float 
     // The facing is derived by comparing the target tile against the player's
     // own tile, which is why this needs both and not just the world position.
     const int32_t baseX = static_cast<int32_t>(std::floor(playerX / 32.0f));
-    packets.push_back(tileActionState(playerX, playerY, tileX, tileY, punch, baseX > tileX));
+    packets.push_back(tileActionState(playerX, playerY, tileX, tileY, itemId, punch, baseX > tileX));
     return packets;
 }
 
@@ -313,6 +318,11 @@ GameUpdatePacket GameUpdatePacket::objectActivate(float objectX, float objectY,
     packet.setVectorX(objectX);
     packet.setVectorY(objectY);
     packet.setValue(objectUid);
+    // Mori and GrowNest carry the uid in `value`, which is what we keep; the
+    // live 2026-10-18 capture shows the real client puts it in int_x instead
+    // and a small sequence number in `value`. Set both so either reading is
+    // satisfied -- the server honours the collect either way.
+    packet.setIntX(static_cast<int32_t>(objectUid));
     return packet;
 }
 
@@ -334,7 +344,7 @@ GameUpdatePacket GameUpdatePacket::itemActivate(int32_t itemId) {
     return packet;
 }
 
-GameUpdatePacket GameUpdatePacket::say(std::string_view message, int32_t actorNetId) {
+GameUpdatePacket GameUpdatePacket::consoleMessage(std::string_view message, int32_t actorNetId) {
     std::string text = "action|say\n";
     text += "msg|";
     text += message;

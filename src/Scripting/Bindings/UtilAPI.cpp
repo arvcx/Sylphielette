@@ -236,11 +236,13 @@ int luaAddBot(lua_State* lua) {
     const std::string& ltoken = raw;
 
     if (name.empty()) {
-        // Fall back to the grow-id segment of a token line, then to a placeholder,
-        // so a script that only set `token` still produces a named bot.
-        name = parsed.token.empty() ? std::string("token_bot") : parsed.token;
-        if (name == ltoken) {
-            name = "token_bot";
+        // Fall back to the grow-id segment of a token line, then to a unique
+        // placeholder: "token_bot", then "token_bot2", ... so a script that only
+        // set `token` still produces a named bot and a second one cannot collide
+        // with the first (name or credential key).
+        name = parsed.token.empty() ? std::string() : parsed.token;
+        if (name.empty() || name == ltoken) {
+            name = context->bots->uniqueTokenBotName();
         }
     }
 

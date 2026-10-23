@@ -6,6 +6,7 @@
 #include "Scripting/Bindings/EventAPI.hpp"
 #include "Scripting/Bindings/HttpAPI.hpp"
 #include "Scripting/Bindings/InventoryAPI.hpp"
+#include "Scripting/Bindings/LuciferCompat.hpp"
 #include "Scripting/Bindings/PacketAPI.hpp"
 #include "Scripting/Bindings/PlayerAPI.hpp"
 #include "Scripting/Bindings/UtilAPI.hpp"
@@ -87,6 +88,9 @@ Status LuaScript::load(ScriptContext context) {
     installHttpApi(runtime_->state());
     installEventApi(runtime_->state());
     installClassApi(runtime_->state());
+    // Last, so every alias forwards to a real binding and a name the engine
+    // already owns is never replaced.
+    installLuciferCompat(runtime_->state());
 
     // runCooperative starts the chunk inside a coroutine, so sleep() suspends
     // the script instead of blocking the engine thread.

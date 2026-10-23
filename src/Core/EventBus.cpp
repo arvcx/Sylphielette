@@ -34,12 +34,7 @@ const char* toString(EventType type) noexcept {
     case EventType::InventoryChanged: return "inventory_changed";
     case EventType::TileChanged: return "tile_changed";
     case EventType::ChatReceived: return "chat_received";
-    case EventType::ProxyStarted: return "proxy_started";
-    case EventType::ProxyStopped: return "proxy_stopped";
-    case EventType::ProxyConnectionOpened: return "proxy_connection_opened";
-    case EventType::ProxyConnectionClosed: return "proxy_connection_closed";
-    case EventType::ProxyPacket: return "proxy_packet";
-    case EventType::ProxyError: return "proxy_error";
+    case EventType::DialogRequest: return "dialog_request";
     case EventType::ScriptStarted: return "script_started";
     case EventType::ScriptStopped: return "script_stopped";
     case EventType::ScriptError: return "script_error";
@@ -125,6 +120,16 @@ void EventBus::publish(EventPtr event) {
     {
         std::lock_guard lock(mutex_);
         snapshot = handlers_;
+        // Also queue for the deferred handlers. A deferred subscriber must run on
+        // the frame thread (that is the whole point -- it is how Lua stays off a
+        // bot's tick thread), and the publishers here are the bot threads, which
+        // call publish() and never publishDeferred(). Without this line a
+        // deferred subscriber would simply never see a bot event.
+        if (deferred_.size() >= kMaxDeferred) {
+            deferred_.pop_front();
+            dropped_.fetch_add(1);
+        }
+        deferred_.push_back(event);
     }
     for (auto& entry : snapshot) {
         if (entry.deferred) {

@@ -32,9 +32,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#if !defined(_WIN32)
 #include <optional>
-#endif
 #include <string>
 #include <thread>
 #include <vector>
@@ -48,13 +46,8 @@ namespace sylphie::net {
 
 /// A raw UDP descriptor. Held in an optional rather than as a bare integer
 /// because descriptor 0 is valid: `NativeUdp = 0` cannot mean "no socket".
-#if defined(_WIN32)
 using NativeUdpSocket = uintptr_t;
 inline constexpr NativeUdpSocket kInvalidUdpSocket = static_cast<NativeUdpSocket>(~0ULL);
-#else
-using NativeUdpSocket = int;
-inline constexpr NativeUdpSocket kInvalidUdpSocket = -1;
-#endif
 
 /// Why a proxy is or is not usable for the game connection.
 enum class ProxyCapability : uint8_t {
@@ -136,11 +129,7 @@ private:
     void closeAll() noexcept;
 
     [[nodiscard]] bool hasRelay() const noexcept {
-#if defined(_WIN32)
         return relay_ != kInvalidUdpSocket;
-#else
-        return relay_.has_value();
-#endif
     }
 
     Socks5Options options_;
@@ -157,19 +146,11 @@ private:
     std::unique_ptr<net::TcpSocket> control_;
     /// The loopback UDP socket ENet sends to. An optional because the "no
     /// socket" state has to be distinguishable from descriptor 0.
-#if defined(_WIN32)
     NativeUdpSocket relay_ = kInvalidUdpSocket;
-#else
-    std::optional<NativeUdpSocket> relay_;
-#endif
     /// The loopback UDP socket the proxy's relay answers on. Separate from
     /// `relay_` so a datagram's direction is decided by which socket it arrived
     /// on; sharing one socket makes every reply look like a packet from ENet.
-#if defined(_WIN32)
     NativeUdpSocket reply_ = kInvalidUdpSocket;
-#else
-    std::optional<NativeUdpSocket> reply_;
-#endif
     std::atomic<bool> running_{false};
     std::thread pumpThread_;
     std::string lastError_;

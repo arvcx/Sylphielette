@@ -15,6 +15,7 @@ const char* toString(BotState state) noexcept {
     case BotState::Disconnecting: return "disconnecting";
     case BotState::Disconnected: return "disconnected";
     case BotState::Error: return "error";
+    case BotState::Banned: return "banned";
     }
     return "unknown";
 }

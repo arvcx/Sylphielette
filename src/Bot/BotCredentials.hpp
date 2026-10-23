@@ -37,6 +37,13 @@ struct BotCredentials {
     /// the provider clientData before ENet will accept it (see `kind`).
     std::string ltoken;
 
+    /// The device identity this bot presents, from its own `BotConfig`. Empty
+    /// when the bot predates the field; the authenticator then mints one, which
+    /// is what every login used to do.
+    std::string rid;
+    std::string mac;
+    std::string wk;
+
     /// How this session authenticates.
     enum class Kind {
         Credentials,   ///< username + password web handshake
@@ -53,7 +60,7 @@ struct BotCredentials {
         std::string wk;       ///< may be the literal "NONE0"
         std::string vid;
         std::string name;
-        std::string platform; ///< platformID, default "1"
+        std::string platform; ///< platformID; empty means "use the mobile default"
         std::string cbits;
         std::string playerAge;
     } provider;

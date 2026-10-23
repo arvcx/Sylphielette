@@ -22,7 +22,7 @@ public:
     TcpSocket(const TcpSocket&) = delete;
     TcpSocket& operator=(const TcpSocket&) = delete;
 
-    /// Creates the handle without connecting. Used by the proxy listener.
+    /// Creates the handle without connecting, so a caller can bind or listen.
     static Result<std::unique_ptr<TcpSocket>> create();
 
     Status connect(const Endpoint& endpoint, const SocketOptions& options = {}) override;

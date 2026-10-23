@@ -4,6 +4,9 @@
 #include <cctype>
 #include <unordered_set>
 
+#include "Bot/SaveDat.hpp"
+#include "Game/Net/GrowtopiaLogin.hpp"
+
 namespace sylphie::bot {
 
 namespace {
@@ -54,7 +57,48 @@ bool validWk(const std::string& wk) {
     for (const char ch : wk) {
         lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
     }
-    return wk.size() == 32 || lower == "none0";
+    return wk.size() == 32 || lower == "none0" || wk.empty();
+}
+
+/// True for a 32-character hex string — what an RID or a WK is.
+bool isHex32(std::string_view value) {
+    if (value.size() != 32) {
+        return false;
+    }
+    for (const char ch : value) {
+        const bool hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+                         (ch >= 'A' && ch <= 'F');
+        if (!hex) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// True for a `xx:xx:xx:xx:xx:xx` MAC. The official export always uses this
+/// shape, which is what tells a 5-part record apart from a 4-part one.
+bool looksLikeMac(std::string_view value) {
+    int digits = 0;
+    for (const char ch : value) {
+        if (ch == ':') {
+            continue;
+        }
+        const bool hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+                         (ch >= 'A' && ch <= 'F');
+        if (!hex) {
+            return false;
+        }
+        ++digits;
+    }
+    return digits == 12;
+}
+
+/// True for a token: a long, non-hex-32 string. The official export puts the
+/// code (an email or a short name) first and the token second, while the legacy
+/// positional record puts the token first — this is the discriminator between
+/// them.
+bool looksLikeToken(std::string_view value) {
+    return value.size() > 40 && !isHex32(value);
 }
 
 bool safeText(const std::string& value, size_t maxLen) {
@@ -92,14 +136,16 @@ bool looksLikeProviderToken(std::string_view text) {
             segmentStart = i + 1;
         }
     }
-    // A positional record is exactly four parts.
+    // A positional record is the official export (CODE|TOKEN|MAC|RID|PLATFORM)
+    // or the legacy four-part TOKEN|RID|MAC|WK. Count the pipes: 4 or 5 for the
+    // official shape, 3 for the legacy one.
     size_t pipes = 0;
     for (const char ch : text) {
         if (ch == '|') {
             ++pipes;
         }
     }
-    return pipes == 3;
+    return pipes == 3 || pipes == 4 || pipes == 5;
 }
 
 bool parseProviderToken(std::string_view text, BotCredentials& out) {
@@ -109,7 +155,12 @@ bool parseProviderToken(std::string_view text, BotCredentials& out) {
     }
 
     BotCredentials::ProviderToken provider;
-    provider.platform = "1";
+    // No platform default on purpose. An empty field means "the caller's
+    // default applies", and that default is now the mobile triple in
+    // GrowtopiaConstants: a record with no platform is a token from a phone, and
+    // pinning `1` here made every such record claim the desktop client. A
+    // positional record still carries its own fifth field, which overwrites this.
+    provider.platform = "";
 
     bool keyed = false;
     for (const std::string& part : parts) {
@@ -127,13 +178,36 @@ bool parseProviderToken(std::string_view text, BotCredentials& out) {
     }
 
     if (!keyed) {
-        if (parts.size() != 4) {
+        // Two positional shapes. The official export leads with a code (an email
+        // or a short name) and puts the token second; the legacy record leads
+        // with the token itself. A token is long and not 32-hex, so the second
+        // part decides which shape this is.
+        const bool official = parts.size() >= 5 && !looksLikeToken(parts[0]) &&
+                              looksLikeToken(parts[1]);
+        if (official) {
+            // CODE|TOKEN|MAC|RID|PLATFORM[|VID]
+            provider.token = trim(parts[1]);
+            provider.mac = trim(parts[2]);
+            provider.rid = trim(parts[3]);
+            provider.platform = trim(parts[4]);
+            if (parts.size() > 5) {
+                provider.vid = trim(parts[5]);
+            }
+            // The export carries no `wk`; NONE0 is the literal the server holds
+            // for an absent one.
+            provider.wk = "NONE0";
+            // The leading code names the account, which the UI shows and which
+            // checktoken echoes back as `aid`.
+            provider.name = trim(parts[0]);
+        } else if (parts.size() == 4) {
+            // TOKEN|RID|MAC|WK
+            provider.token = trim(parts[0]);
+            provider.rid = trim(parts[1]);
+            provider.mac = trim(parts[2]);
+            provider.wk = trim(parts[3]);
+        } else {
             return false;
         }
-        provider.token = trim(parts[0]);
-        provider.rid = trim(parts[1]);
-        provider.mac = trim(parts[2]);
-        provider.wk = trim(parts[3]);
     } else {
         std::unordered_set<std::string> seen;
         for (const std::string& part : parts) {
@@ -170,7 +244,9 @@ bool parseProviderToken(std::string_view text, BotCredentials& out) {
             } else if (key == "vid" && safeText(value, 128)) {
                 provider.vid = value;
             } else if (key == "platform" && safeText(value, 32)) {
-                provider.platform = value.empty() ? "1" : value;
+                // An explicit `platform:` wins; an empty one stays empty so the
+                // mobile default applies (see the constructor comment above).
+                provider.platform = value;
             } else if (key == "name" && safeText(value, 128)) {
                 provider.name = value;
             } else if (key == "cbits" && safeText(value, 10)) {
@@ -190,6 +266,22 @@ bool parseProviderToken(std::string_view text, BotCredentials& out) {
     out.ltoken = out.provider.token;
     out.kind = BotCredentials::Kind::ProviderToken;
     return true;
+}
+
+std::string providerRecordFromSaveDat(std::string_view blob) {
+    const std::string token = refreshTokenFromSaveDat(blob);
+    if (token.empty()) {
+        return {};
+    }
+    // Keyed form rather than positional: a positional record's fifth field is a
+    // platform id, and writing one here would pin every imported phone to the
+    // same client. Leaving it out lets the mobile default in GrowtopiaConstants
+    // apply, which is the identity an Android install really is.
+    std::string record = "token:" + token;
+    record += "|rid:" + game::generateRid();
+    record += "|mac:" + game::randomMac();
+    record += "|wk:NONE0";
+    return record;
 }
 
 } // namespace sylphie::bot

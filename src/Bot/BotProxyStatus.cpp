@@ -64,7 +64,7 @@ BotProxyStatus resolveProxyStatus(const BotSnapshot& snapshot, const ProxyPool& 
 
     // 3. Live and not proxied.
     if (snapshot.state != BotState::Created && snapshot.state != BotState::Disconnected &&
-        snapshot.state != BotState::Error) {
+        snapshot.state != BotState::Error && snapshot.state != BotState::Banned) {
         out.state = ProxyLinkState::Direct;
         out.host.clear();
         return out;

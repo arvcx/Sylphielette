@@ -126,10 +126,13 @@ public:
     [[nodiscard]] LicenseState heartbeat();
 
     /// How long the app keeps honouring a license it cannot reach the server
-    /// about. Thirty minutes: enough that a proxy or a tunnel going down does
-    /// not cost a session, and short enough that a permanently revoked license
-    /// does not run forever on a cached envelope.
-    static constexpr uint32_t kOfflineLockSeconds = 1800;
+    /// about. Seven days: this product's users run bots through SOCKS5 proxies,
+    /// so an unreachable server is a routine event here, not an incident, and
+    /// cutting a paying user off for one is the single largest source of support
+    /// tickets there is. The envelope is signed and carries its own expiry, so a
+    /// revoked license still stops when it expires -- the grace only covers the
+    /// gap until the next successful heartbeat.
+    static constexpr uint32_t kOfflineLockSeconds = 7u * 24u * 60u * 60u;  // 604800
     /// How often a heartbeat is attempted. Matches the server's default; the
     /// server's own `next_in_seconds` overrides it once one has answered.
     static constexpr uint32_t kHeartbeatSeconds = 300;

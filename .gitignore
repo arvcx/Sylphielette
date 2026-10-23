@@ -35,3 +35,8 @@ bots.json
 # Scripts written through the app are stored beside the executable, which is
 # ignored above; a scripts/ folder at the root is the same thing.
 /scripts/
+
+# A one-off `cl` check run from the repo root drops .obj files here, and
+# launching the app from here writes the ImGui layout next to the sources.
+*.obj
+/imgui.ini

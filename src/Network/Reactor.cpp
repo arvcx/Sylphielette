@@ -4,68 +4,33 @@
 #include <array>
 #include <cstring>
 
-#if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#else
-#include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <unistd.h>
-#endif
 
 namespace sylphie::net {
 
 namespace {
 
-#if defined(_WIN32)
 constexpr int kPollUnavailable = -1;
 constexpr short kPollReadable = POLLRDNORM;
 constexpr short kPollWritable = POLLWRNORM;
 constexpr short kPollHangup = 0;
 constexpr short kPollInvalid = 0;
-#else
-constexpr short kPollReadable = POLLIN;
-constexpr short kPollWritable = POLLOUT;
-constexpr short kPollHangup = POLLHUP;
-constexpr short kPollInvalid = POLLNVAL;
-#endif
 
 constexpr uint32_t kDefaultMaxEvents = 256;
 
 } // namespace
 
 Reactor::Reactor() {
-#if defined(_WIN32)
     initializeNetworking();
     wakeEvent_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
-#else
-    if (::pipe(wakePipe_) != 0) {
-        wakePipe_[0] = -1;
-        wakePipe_[1] = -1;
-    } else {
-        int flags = ::fcntl(wakePipe_[0], F_GETFL, 0);
-        ::fcntl(wakePipe_[0], F_SETFL, flags | O_NONBLOCK);
-        flags = ::fcntl(wakePipe_[1], F_GETFL, 0);
-        ::fcntl(wakePipe_[1], F_SETFL, flags | O_NONBLOCK);
-    }
-#endif
 }
 
 Reactor::~Reactor() {
-#if defined(_WIN32)
     if (wakeEvent_ != nullptr) {
         ::CloseHandle(static_cast<HANDLE>(wakeEvent_));
     }
-#else
-    for (int& descriptor : wakePipe_) {
-        if (descriptor >= 0) {
-            ::close(descriptor);
-            descriptor = -1;
-        }
-    }
-#endif
 }
 
 Reactor::WatchId Reactor::watch(Socket* socket, IoCallback onReadable, IoCallback onWritable) {
@@ -178,17 +143,9 @@ void Reactor::cancelTimersWithPrefix(std::string_view prefix) {
 }
 
 void Reactor::wake() {
-#if defined(_WIN32)
     if (wakeEvent_ != nullptr) {
         ::SetEvent(static_cast<HANDLE>(wakeEvent_));
     }
-#else
-    if (wakePipe_[1] >= 0) {
-        const char token = 'w';
-        const auto ignored = ::write(wakePipe_[1], &token, 1);
-        static_cast<void>(ignored);
-    }
-#endif
 }
 
 void Reactor::fireTimers() {
@@ -225,34 +182,16 @@ void Reactor::fireTimers() {
 }
 
 bool Reactor::wakePipeReadPending() {
-#if defined(_WIN32)
     if (wakeEvent_ == nullptr) {
         return false;
     }
     return ::WaitForSingleObject(static_cast<HANDLE>(wakeEvent_), 0) == WAIT_OBJECT_0;
-#else
-    if (wakePipe_[0] < 0) {
-        return false;
-    }
-    char probe = 0;
-    const ssize_t result = ::read(wakePipe_[0], &probe, 1);
-    return result > 0;
-#endif
 }
 
 void Reactor::drainWake() {
-#if defined(_WIN32)
     if (wakeEvent_ != nullptr) {
         ::ResetEvent(static_cast<HANDLE>(wakeEvent_));
     }
-#else
-    if (wakePipe_[0] < 0) {
-        return;
-    }
-    char scratch[64] = {};
-    while (::read(wakePipe_[0], scratch, sizeof(scratch)) > 0) {
-    }
-#endif
 }
 
 bool Reactor::poll(uint32_t timeoutMs) {
@@ -270,7 +209,6 @@ bool Reactor::poll(uint32_t timeoutMs) {
         snapshot.resize(kDefaultMaxEvents);
     }
 
-#if defined(_WIN32)
     std::vector<WSAPOLLFD> descriptors;
     descriptors.reserve(snapshot.size() + 1);
     for (const auto& entry : snapshot) {
@@ -340,66 +278,6 @@ bool Reactor::poll(uint32_t timeoutMs) {
         ::WaitForSingleObject(static_cast<HANDLE>(wakeEvent_), 0) == WAIT_OBJECT_0) {
         ::ResetEvent(static_cast<HANDLE>(wakeEvent_));
     }
-#else
-    std::vector<pollfd> descriptors;
-    descriptors.reserve(snapshot.size() + 1);
-    for (const auto& entry : snapshot) {
-        pollfd descriptor{};
-        descriptor.fd = entry.socket->nativeHandle();
-        descriptor.events = 0;
-        if (entry.onReadable) {
-            descriptor.events |= POLLIN;
-        }
-        if (entry.onWritable) {
-            descriptor.events |= POLLOUT;
-        }
-        descriptors.push_back(descriptor);
-    }
-    pollfd wakeDescriptor{};
-    if (wakePipe_[0] >= 0) {
-        wakeDescriptor.fd = wakePipe_[0];
-        wakeDescriptor.events = POLLIN;
-        descriptors.push_back(wakeDescriptor);
-    }
-
-    const int ready = ::poll(descriptors.data(), static_cast<nfds_t>(descriptors.size()),
-                             static_cast<int>(timeoutMs));
-    if (ready < 0) {
-        if (errno == EINTR) {
-            fireTimers();
-            iterations_.fetch_add(1);
-            return !stopping_.load();
-        }
-        return !stopping_.load();
-    }
-    if (ready > 0) {
-        const size_t watchCount = snapshot.size();
-        for (size_t i = 0; i < watchCount && i < descriptors.size(); ++i) {
-            const short revents = descriptors[i].revents;
-            if (revents == 0) {
-                continue;
-            }
-            const Watch& entry = snapshot[i];
-            {
-                std::lock_guard lock(mutex_);
-                const bool stillWatched = std::any_of(watches_.begin(), watches_.end(),
-                                                      [&entry](const Watch& candidate) {
-                                                          return candidate.id == entry.id &&
-                                                                 !candidate.cancelled;
-                                                      });
-                if (!stillWatched) {
-                    continue;
-                }
-            }
-        if ((revents & kPollWritable) != 0 && entry.onWritable) {
-                entry.onWritable(*entry.socket);
-            }
-        if ((revents & (kPollReadable | kPollHangup | POLLERR | kPollInvalid)) != 0 && entry.onReadable) {
-                entry.onReadable(*entry.socket);
-            }
-        }
-    }
-#endif
 
     if (wakePipeReadPending()) {
         drainWake();

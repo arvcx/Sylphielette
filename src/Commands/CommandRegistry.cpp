@@ -8,7 +8,6 @@
 #include "Core/Logger.hpp"
 #include "Core/LicenseEndpoint.hpp"
 #include "Core/Version.hpp"
-#include "Proxy/ProxyManager.hpp"
 #include "Network/LicenseService.hpp"
 #include "Scripting/LuaManager.hpp"
 
@@ -197,13 +196,6 @@ void CommandRegistry::registerBuiltins() {
                              out << "bots: " << stats.online << '/' << stats.total
                                  << " online, " << stats.inWorld << " in world\n";
                          }
-                         if (context.proxy != nullptr) {
-                             const proxy::ProxyRuntimeStatus status = context.proxy->status();
-                             out << "proxy: tcp=" << (status.tcpRunning ? "on" : "off")
-                                 << " http=" << (status.httpRunning ? "on" : "off")
-                                 << " https=" << (status.httpsRunning ? "on" : "off")
-                                 << " packets=" << status.packetsCaptured << '\n';
-                         }
                          if (context.scripts != nullptr) {
                              out << "scripts: " << context.scripts->runningCount() << '/'
                                  << context.scripts->count() << " running\n";
@@ -330,39 +322,6 @@ if (args[0] == "warp" && args[1] == "all") {
                              return CommandResult::failure(status.error());
                          }
                          return CommandResult::success(args[0] + " ok");
-                     }});
-
-    registerCommand({"proxy", "proxy [start|stop|status]", "control the proxy listeners", "proxy",
-                     [](core::AppContext& context, const std::vector<std::string>& args) {
-                         if (context.proxy == nullptr) {
-                             return CommandResult::failure(
-                                 core::Error(core::ErrorCode::NOT_RUNNING, "proxy unavailable"));
-                         }
-                         const std::string action = args.empty() ? "status" : args[0];
-                         if (action == "start") {
-                             const core::Status status = context.proxy->start();
-                             if (!status.isOk()) {
-                                 return CommandResult::failure(status.error());
-                             }
-                             return CommandResult::success("proxy started");
-                         }
-                         if (action == "stop") {
-                             context.proxy->stopAll();
-                             return CommandResult::success("proxy stopped");
-                         }
-                         const proxy::ProxyRuntimeStatus status = context.proxy->status();
-                         std::ostringstream out;
-                         out << "tcp: " << (status.tcpRunning ? "running" : "stopped") << " on port "
-                             << status.tcpPort << '\n'
-                             << "http: " << (status.httpRunning ? "running" : "stopped") << " on port "
-                             << status.httpPort << '\n'
-                             << "https: " << (status.httpsRunning ? "running" : "stopped")
-                             << " on port " << status.httpsPort << '\n'
-                             << "packets: " << status.packetsCaptured << " captured, "
-                             << status.packetsDropped << " filtered\n"
-                             << "connections: " << status.activeConnections << '\n'
-                             << "interception: " << (status.mitmEnabled ? "on" : "off");
-                         return CommandResult::success(out.str());
                      }});
 
     registerCommand({"script", "script <run|stop|reload|list> [name]", "control Lua scripts", "scripts",

@@ -3,7 +3,6 @@
 #include <cstdlib>
 #include <filesystem>
 
-#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -11,11 +10,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#elif defined(__APPLE__)
-#include <mach-o/dyld.h>
-#else
-#include <unistd.h>
-#endif
 
 namespace sylphie::game {
 
@@ -71,28 +65,12 @@ size_t countAtlases(const fs::path& directory) {
 
 std::string executableDirectory() {
     std::string path;
-#if defined(_WIN32)
     char buffer[MAX_PATH] = {};
     const DWORD length = GetModuleFileNameA(nullptr, buffer, MAX_PATH);
     if (length == 0 || length >= MAX_PATH) {
         return {};
     }
     path.assign(buffer, length);
-#elif defined(__APPLE__)
-    char buffer[4096] = {};
-    uint32_t size = sizeof(buffer);
-    if (_NSGetExecutablePath(buffer, &size) != 0) {
-        return {};
-    }
-    path = buffer;
-#else
-    char buffer[4096] = {};
-    const ssize_t length = ::readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
-    if (length <= 0) {
-        return {};
-    }
-    path.assign(buffer, static_cast<size_t>(length));
-#endif
     // The directory, not the file. A bare name with no separator means the
     // executable was reached without a path, so there is nothing to return.
     const size_t slash = path.find_last_of("/\\");

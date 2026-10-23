@@ -278,6 +278,7 @@ ScriptContext LuaManager::buildContext(LuaScript& script) {
     context.tasks = tasks_;
     context.http = http_;
     context.bots = bots_;
+    context.items = items_;
     context.scriptName = script.name();
     context.scriptRoot = runtimeConfig().scriptRoot;
     context.botId = script.botId();
@@ -450,26 +451,36 @@ void LuaManager::attachToBus() {
     if (bus_ == nullptr) {
         return;
     }
-    subscriptions_.push_back(bus_->subscribe(core::EventType::PacketReceived,
-                                             [this](const core::Event& event) { forwardEvent(event); }));
-    subscriptions_.push_back(bus_->subscribe(core::EventType::WorldEntered,
-                                             [this](const core::Event& event) { forwardEvent(event); }));
-    subscriptions_.push_back(bus_->subscribe(core::EventType::WorldLeft,
-                                             [this](const core::Event& event) { forwardEvent(event); }));
-    subscriptions_.push_back(bus_->subscribe(core::EventType::BotConnected,
-                                             [this](const core::Event& event) { forwardEvent(event); }));
-    subscriptions_.push_back(bus_->subscribe(core::EventType::BotDisconnected,
-                                             [this](const core::Event& event) { forwardEvent(event); }));
-    subscriptions_.push_back(bus_->subscribe(core::EventType::PlayerJoined,
-                                             [this](const core::Event& event) { forwardEvent(event); }));
-    subscriptions_.push_back(bus_->subscribe(core::EventType::PlayerLeft,
-                                             [this](const core::Event& event) { forwardEvent(event); }));
-    subscriptions_.push_back(bus_->subscribe(core::EventType::ChatReceived,
-                                             [this](const core::Event& event) { forwardEvent(event); }));
-    subscriptions_.push_back(bus_->subscribe(core::EventType::TileChanged,
-                                             [this](const core::Event& event) { forwardEvent(event); }));
-    subscriptions_.push_back(bus_->subscribe(core::EventType::ConsoleMessage,
-                                             [this](const core::Event& event) { forwardEvent(event); }));
+    // subscribeDeferred, not subscribe. An immediate subscription runs the
+    // handler inside publish(), i.e. on whatever thread published -- which for
+    // every one of these is a bot's tick thread. forwardEvent() then takes this
+    // manager's mutex_ (via all()) and runs Lua, while the frame thread takes the
+    // same mutex_ in infos()/find(); worse, a script that touches a bot from one
+    // of these handlers acquires a BotManager/Bot lock in the opposite order to
+    // the bot thread that is publishing, which is the deadlock that froze the
+    // Executor page. Deferred handlers run on the frame thread from
+    // Application::tick's events.drain(), so Lua never executes on a worker and
+    // the lock order is the same everywhere.
+    subscriptions_.push_back(bus_->subscribeDeferred(core::EventType::PacketReceived,
+                                                     [this](const core::Event& event) { forwardEvent(event); }));
+    subscriptions_.push_back(bus_->subscribeDeferred(core::EventType::WorldEntered,
+                                                     [this](const core::Event& event) { forwardEvent(event); }));
+    subscriptions_.push_back(bus_->subscribeDeferred(core::EventType::WorldLeft,
+                                                     [this](const core::Event& event) { forwardEvent(event); }));
+    subscriptions_.push_back(bus_->subscribeDeferred(core::EventType::BotConnected,
+                                                     [this](const core::Event& event) { forwardEvent(event); }));
+    subscriptions_.push_back(bus_->subscribeDeferred(core::EventType::BotDisconnected,
+                                                     [this](const core::Event& event) { forwardEvent(event); }));
+    subscriptions_.push_back(bus_->subscribeDeferred(core::EventType::PlayerJoined,
+                                                     [this](const core::Event& event) { forwardEvent(event); }));
+    subscriptions_.push_back(bus_->subscribeDeferred(core::EventType::PlayerLeft,
+                                                     [this](const core::Event& event) { forwardEvent(event); }));
+    subscriptions_.push_back(bus_->subscribeDeferred(core::EventType::ChatReceived,
+                                                     [this](const core::Event& event) { forwardEvent(event); }));
+    subscriptions_.push_back(bus_->subscribeDeferred(core::EventType::TileChanged,
+                                                     [this](const core::Event& event) { forwardEvent(event); }));
+    subscriptions_.push_back(bus_->subscribeDeferred(core::EventType::ConsoleMessage,
+                                                     [this](const core::Event& event) { forwardEvent(event); }));
 }
 
 void LuaManager::emitToScript(LuaScript& script, LuaEvent event,
@@ -607,6 +618,20 @@ bool LuaManager::buildPayload(const core::Event& event, LuaEvent& targetOut,
         payload["foreground"] = std::to_string(tile->foreground);
         payload["background"] = std::to_string(tile->background);
         botId = tile->botId;
+        break;
+    }
+    case core::EventType::DialogRequest: {
+        const auto* dialog = dynamic_cast<const bot::BotDialogEvent*>(&event);
+        if (dialog == nullptr) {
+            return false;
+        }
+        target = LuaEvent::Dialog;
+        payload["name"] = dialog->name;
+        payload["text"] = dialog->text;
+        // Flat on purpose: the payload map every listener receives is string to
+        // string, so the buttons ride as `1:acceptlock, 2:cancel`.
+        payload["buttons"] = dialog->buttons;
+        botId = dialog->botId;
         break;
     }
     case core::EventType::ConsoleMessage: {

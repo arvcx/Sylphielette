@@ -112,12 +112,17 @@ inline constexpr uint32_t kTileChange = 0x00000800;
 inline constexpr uint32_t kSync = kWalk;
 } // namespace updateFlags
 
-/// Action ids carried in `animation_type` by a TileChangeRequest.
+/// `actionId` carried by a TileChangeRequest, and the item id in `value` that
+/// stands for the fist. Live capture 2026-10-18: a punch echoes with
+/// value == 18, not 0.
 namespace actionId {
 inline constexpr uint8_t kPunch = 0;
 inline constexpr uint8_t kPlace = 1;
 inline constexpr uint8_t kWalk = 3;
 inline constexpr uint8_t kPunchHit = 5;
+
+/// The fist's item id, the `value` a punch carries.
+inline constexpr uint32_t kFistItemId = 18;
 } // namespace actionId
 
 /// `animation_type` of an Npc packet.
@@ -229,21 +234,29 @@ public:
     // -- Builders -------------------------------------------------------------
     /// Step one of a tile action: the TileChangeRequest itself. `playerX/Y` is
     /// the actor's position in **world pixels**, `tileX/Y` is the target tile.
-    /// `itemId` is the block being placed, or 18 (the wrench) when punching.
+    /// `itemId` is the block being placed, or 18 (the fist's item id in the
+    /// current items.dat, verified live 2026-10-18) when punching.
     static GameUpdatePacket tileChangeRequest(float playerX, float playerY, int32_t tileX,
                                               int32_t tileY, int32_t itemId);
     /// Step two of a tile action: the State packet that actually performs the
-    /// swing or the placement. It carries the PUNCH/PLACE/STANDING flags; the
-    /// TileChangeRequest above carries none, so sending only the first packet
-    /// silently does nothing on the server.
+    /// swing or the placement. It carries the kTileChange|kPunch/kPlace|kStanding
+    /// flags (live capture 2026-10-18: PLACE state = 0xC20, PUNCH state = 0xA20)
+    /// and `value` = the item id when placing, 0 when punching. The
+    /// TileChangeRequest above carries none of that, so sending only the first
+    /// packet silently does nothing on the server.
     static GameUpdatePacket tileActionState(float playerX, float playerY, int32_t tileX,
-                                            int32_t tileY, bool punch, bool facingLeft);
+                                            int32_t tileY, int32_t itemId, bool punch,
+                                            bool facingLeft);
     /// Both halves of a tile action, in the order they must be sent.
     /// `playerX/Y` in world pixels, `tileX/Y` absolute tile coordinates.
     static std::vector<GameUpdatePacket> tileAction(float playerX, float playerY, int32_t tileX,
                                                     int32_t tileY, int32_t itemId, bool punch);
-    /// Chat line.
-    static GameUpdatePacket say(std::string_view message, int32_t actorNetId = 0);
+    /// The **client's own** console line (`CallFunction OnConsoleMessage`). Not
+    /// chat: a chat line is a text action, `action|input\n|text|<line>\n`, sent
+    /// through `BotConnection::sendText` (see `Bot::say`). This builder was named
+    /// `say` and wired to chat, which is why nothing a bot said ever appeared —
+    /// the server has no handler for the client's console.
+    static GameUpdatePacket consoleMessage(std::string_view message, int32_t actorNetId = 0);
     /// Position update for the local player, in world pixels.
     static GameUpdatePacket playerUpdate(int32_t actorNetId, float x, float y, int32_t movingFrame);
     /// Reply to a PingRequest. `stamp` is our own elapsed millisecond counter.

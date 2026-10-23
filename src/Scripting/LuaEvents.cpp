@@ -30,6 +30,7 @@ const char* toString(LuaEvent event) noexcept {
     case LuaEvent::PlayerLeave: return "player_leave";
     case LuaEvent::Chat: return "chat";
     case LuaEvent::TileChange: return "tile_change";
+    case LuaEvent::Dialog: return "dialog";
     case LuaEvent::Count: break;
     }
     return "unknown";
@@ -56,6 +57,7 @@ constexpr EventAlias kEventAliases[] = {
     {"onPlayerLeave", LuaEvent::PlayerLeave},
     {"onChat", LuaEvent::Chat},
     {"onTileChange", LuaEvent::TileChange},
+    {"onDialog", LuaEvent::Dialog},
     // SylphieJS spellings. `connect`/`disconnect` are its names for the bot
     // connection events; `game_message` is a chat delivered as a game message,
     // which this engine routes to the chat event.
@@ -99,6 +101,7 @@ const char* globalHandlerName(LuaEvent event) noexcept {
     case LuaEvent::PlayerLeave: return "onPlayerLeave";
     case LuaEvent::Chat: return "onChat";
     case LuaEvent::TileChange: return "onTileChange";
+    case LuaEvent::Dialog: return "onDialog";
     case LuaEvent::Count: break;
     }
     return nullptr;

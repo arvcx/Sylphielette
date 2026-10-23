@@ -93,13 +93,7 @@ int compareVersions(std::string_view left, std::string_view right) noexcept {
 }
 
 std::string currentPlatform() {
-#if defined(_WIN32)
     return "windows";
-#elif defined(__APPLE__)
-    return "macos";
-#else
-    return "linux";
-#endif
 }
 
 Result<ReleaseInfo> parseReleaseInfo(std::string_view json) {

@@ -73,6 +73,16 @@ public:
     /// is the one step that can be verified without credentials.
     core::Result<game::ServerData> fetchServerData(bool alternate = false);
 
+    /// `fetchServerData` with the documented alternate host.
+    ///
+    /// The primary host answers an IP that has been bursting with 403 Access
+    /// Denied from its CDN edge, and that is host-and-IP scoped: the alternate
+    /// answers the same request from the same machine. Both callers that reach
+    /// this from a session (the provider-token and ltoken paths) used to call the
+    /// primary alone, so a browser bot failed where a password bot, which already
+    /// had the fallback, would have logged in.
+    core::Result<game::ServerData> fetchServerDataWithFallback();
+
     /// Runs steps 1 and 2 and returns the three entry links the dashboard hides.
     /// Used by the Google sign-in, which needs the live Google URL rather than a
     /// hardcoded one: the server owns where browser sign-in begins, and a stale

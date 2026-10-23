@@ -15,9 +15,6 @@ const char* toString(Edition edition) noexcept {
 const char* toString(Feature feature) noexcept {
     switch (feature) {
     case Feature::Core: return "core";
-    case Feature::Proxy: return "proxy";
-    case Feature::PacketInspector: return "packet_inspector";
-    case Feature::Mitm: return "mitm";
     case Feature::SingleBot: return "single_bot";
     case Feature::MultiBot: return "multi_bot";
     case Feature::Automation: return "automation";
@@ -38,13 +35,10 @@ Edition requiredEdition(Feature feature) noexcept {
     case Feature::Scripting:
     case Feature::SingleBot:
         return Edition::Free;
-    case Feature::Proxy:
-    case Feature::PacketInspector:
     case Feature::Automation:
     case Feature::WorldViewer:
     case Feature::ItemDatabase:
         return Edition::Pro;
-    case Feature::Mitm:
     case Feature::MultiBot:
     case Feature::AdvancedScripting:
     case Feature::WorldExport:

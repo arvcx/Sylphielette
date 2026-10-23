@@ -9,35 +9,15 @@
 #include <memory>
 #include <thread>
 
-#if defined(_WIN32)
 #include <windows.h>
 #define LUM_GAI_STRERROR(status) ::gai_strerrorA(status)
-#else
-#define LUM_GAI_STRERROR(status) ::gai_strerror(status)
-#endif
 
-#if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 using socklen_type = int;
 #define LUM_CLOSE_SOCKET closesocket
 #define LUM_SOCKET_ERROR SOCKET_ERROR
-#else
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <signal.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <unistd.h>
-using socklen_type = socklen_t;
-#define LUM_CLOSE_SOCKET ::close
-#define LUM_SOCKET_ERROR (-1)
-#endif
 
 namespace sylphie::net {
 
@@ -48,15 +28,9 @@ std::atomic<int> g_initResult{-1};
 
 void ensureInitialized() {
     std::call_once(g_initFlag, [] {
-#if defined(_WIN32)
         WSADATA data{};
         const int result = WSAStartup(MAKEWORD(2, 2), &data);
         g_initResult.store(result == 0 ? 0 : -1);
-#else
-        // A closed peer must surface as EPIPE from send(), not kill the process.
-        ::signal(SIGPIPE, SIG_IGN);
-        g_initResult.store(0);
-#endif
     });
 }
 
@@ -258,11 +232,7 @@ std::string hostName() {
 Result<uint16_t> findFreePort(std::string_view bindAddress) {
     ensureInitialized();
     const NativeSocket handle = static_cast<NativeSocket>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-#if defined(_WIN32)
     if (handle == static_cast<NativeSocket>(INVALID_SOCKET)) {
-#else
-    if (handle < 0) {
-#endif
         return Error(ErrorCode::SOCKET_CREATE_FAILED, "cannot create a probe socket");
     }
     sockaddr_in address{};
@@ -291,16 +261,11 @@ Result<uint16_t> findFreePort(std::string_view bindAddress) {
 }
 
 std::string toString(NativeSocket socket) {
-#if defined(_WIN32)
     return "socket:" + std::to_string(static_cast<unsigned long long>(socket));
-#else
-    return "fd:" + std::to_string(socket);
-#endif
 }
 
 Error lastSocketError() {
     std::string text;
-#if defined(_WIN32)
     const int code = WSAGetLastError();
     char* buffer = nullptr;
     const DWORD length = FormatMessageA(
@@ -312,11 +277,6 @@ Error lastSocketError() {
         LocalFree(buffer);
     }
     text += " (code " + std::to_string(code) + ')';
-#else
-    const int code = errno;
-    text = std::strerror(code);
-    text += " (errno " + std::to_string(code) + ')';
-#endif
     return Error(ErrorCode::SOCKET_CREATE_FAILED, text);
 }
 
@@ -341,111 +301,6 @@ std::vector<std::string> splitList(std::string_view text) {
 
 } // namespace sylphie::net
 
-#if !defined(_WIN32)
-
-namespace sylphie::net {
-
-/// Non blocking resolve implementation. Kept out of the header so callers do
-/// not need <netdb.h>.
-struct ResolveOperation {
-    std::string host;
-    uint16_t port = 0;
-    addrinfo* results = nullptr;
-    std::thread worker;
-    std::vector<ResolvedAddress> addresses;
-    std::string error;
-    bool finished = false;
-};
-
-Result<ResolveOperation*> resolveAsync(std::string_view host, uint16_t port) {
-    Status init = initializeNetworking();
-    if (!init.isOk()) {
-        return init.error();
-    }
-    auto* operation = new ResolveOperation();
-    operation->host = std::string(host);
-    operation->port = port;
-    operation->worker = std::thread([operation] {
-        addrinfo hints{};
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        const int status = ::getaddrinfo(operation->host.c_str(), nullptr, &hints, &operation->results);
-        if (status != 0) {
-            operation->error = LUM_GAI_STRERROR(status);
-        } else {
-            for (addrinfo* entry = operation->results; entry != nullptr; entry = entry->ai_next) {
-                char buffer[INET6_ADDRSTRLEN] = {};
-                ResolvedAddress address;
-                address.port = operation->port;
-                if (entry->ai_family == AF_INET) {
-                    const auto* v4 = reinterpret_cast<sockaddr_in*>(entry->ai_addr);
-                    ::inet_ntop(AF_INET, &v4->sin_addr, buffer, sizeof(buffer));
-                    address.family = "ipv4";
-                } else if (entry->ai_family == AF_INET6) {
-                    const auto* v6 = reinterpret_cast<sockaddr_in6*>(entry->ai_addr);
-                    ::inet_ntop(AF_INET6, &v6->sin6_addr, buffer, sizeof(buffer));
-                    address.family = "ipv6";
-                } else {
-                    continue;
-                }
-                address.address = buffer;
-                operation->addresses.push_back(address);
-            }
-        }
-        operation->finished = true;
-    });
-    return operation;
-}
-
-void resolveCancel(ResolveOperation* operation) {
-    if (operation == nullptr) {
-        return;
-    }
-    if (operation->worker.joinable()) {
-        operation->worker.detach();
-    }
-    if (operation->results != nullptr) {
-        ::freeaddrinfo(operation->results);
-    }
-    delete operation;
-}
-
-Result<std::vector<ResolvedAddress>> resolvePoll(ResolveOperation* operation) {
-    if (operation == nullptr) {
-        return Error(ErrorCode::INVALID_ARGUMENT, "resolve operation is null");
-    }
-    if (!operation->finished) {
-        return Error(ErrorCode::TIMEOUT, "resolve still in progress");
-    }
-    if (operation->worker.joinable()) {
-        operation->worker.join();
-    }
-    if (!operation->error.empty()) {
-        const std::string message = operation->error;
-        if (operation->results != nullptr) {
-            ::freeaddrinfo(operation->results);
-        }
-        delete operation;
-        return Error(ErrorCode::RESOLVE_FAILED, message).with("host", "async");
-    }
-    std::vector<ResolvedAddress> addresses = operation->addresses;
-    if (operation->results != nullptr) {
-        ::freeaddrinfo(operation->results);
-    }
-    delete operation;
-    if (addresses.empty()) {
-        return Error(ErrorCode::RESOLVE_FAILED, "no addresses returned");
-    }
-    return addresses;
-}
-
-bool resolveFinished(const ResolveOperation* operation) {
-    return operation != nullptr && operation->finished;
-}
-
-} // namespace sylphie::net
-
-#else
 
 namespace sylphie::net {
 
@@ -478,4 +333,3 @@ bool resolveFinished(const ResolveOperation*) { return true; }
 
 } // namespace sylphie::net
 
-#endif

@@ -33,19 +33,16 @@ const char* toString(Edition edition) noexcept;
 
 enum class Feature : uint16_t {
     Core = 0,             ///< Application boots, console and settings work.
-    Proxy = 1,            ///< TCP/HTTP proxy listeners and capture.
-    PacketInspector = 2,  ///< Packet table with detail views.
-    Mitm = 3,             ///< TLS interception.
-    SingleBot = 4,        ///< One bot instance.
-    MultiBot = 5,         ///< Several concurrent bots.
-    Automation = 6,       ///< Task engine, farming, world rotation.
-    Scripting = 7,        ///< Embedded Lua runtime.
-    AdvancedScripting = 8,///< HTTP, file and packet APIs from Lua.
-    WorldViewer = 9,      ///< Tile rendering and inspection.
-    ItemDatabase = 10,    ///< items.dat loading and filtering.
-    WorldExport = 11,     ///< Save worlds to disk.
-    PrioritySupport = 12, ///< Commercial support channel.
-    Count = 13,
+    SingleBot = 1,        ///< One bot instance.
+    MultiBot = 2,         ///< Several concurrent bots.
+    Automation = 3,       ///< Task engine, farming, world rotation.
+    Scripting = 4,        ///< Embedded Lua runtime.
+    AdvancedScripting = 5,///< HTTP, file and packet APIs from Lua.
+    WorldViewer = 6,      ///< Tile rendering and inspection.
+    ItemDatabase = 7,     ///< items.dat loading and filtering.
+    WorldExport = 8,      ///< Save worlds to disk.
+    PrioritySupport = 9,  ///< Commercial support channel.
+    Count = 10,
 };
 
 const char* toString(Feature feature) noexcept;

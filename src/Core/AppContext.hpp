@@ -33,9 +33,6 @@ namespace sylphie::bot {
 class BotManager;
 class ProxyHealth;
 }
-namespace sylphie::proxy {
-class ProxyManager;
-}
 namespace sylphie::scripting {
 class LuaManager;
 }
@@ -64,7 +61,6 @@ struct AppContext {
     // the task pool is drained and joined before the context is destroyed, and
     // the shared pointer keeps the manager alive for that whole window.
     std::shared_ptr<bot::BotManager> bots;
-    std::unique_ptr<proxy::ProxyManager> proxy;
     std::unique_ptr<scripting::LuaManager> scripts;
 
     /// Periodic proxy health check (PRD2 §7.6). Ticked from the frame loop; the
@@ -79,6 +75,10 @@ struct AppContext {
     /// Must run before the first read or write.
     void setStorageRoot(std::string root);
 
+    /// The config file: `<exeDir>/config.json` when such a file exists beside the
+    /// executable (the portable `sylphielette` layout), otherwise
+    /// `<root>/config/sylphie.json`. Read and written through this one accessor,
+    /// so an edit in the exe-side file is the one the app saves back.
     [[nodiscard]] std::string configPath() const;
     [[nodiscard]] std::string logPath() const;
 

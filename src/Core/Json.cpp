@@ -47,6 +47,16 @@ private:
             const char c = text_[pos_];
             if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
                 ++pos_;
+            } else if (static_cast<unsigned char>(c) == 0xEF && pos_ + 2 < text_.size() &&
+                       static_cast<unsigned char>(text_[pos_ + 1]) == 0xBB &&
+                       static_cast<unsigned char>(text_[pos_ + 2]) == 0xBF) {
+                // A UTF-8 byte order mark. A `config.json` the user is invited to
+                // edit is exactly the file that arrives with one: several Windows
+                // editors and PowerShell's own Set-Content write it by default.
+                // Without this the parser meets U+FEFF where `{` should be and the
+                // entire file is discarded for the defaults, with only a generic
+                // load warning to show for it.
+                pos_ += 3;
             } else if (c == '/' && pos_ + 1 < text_.size() && text_[pos_ + 1] == '/') {
                 // Line comments are accepted so hand edited config files stay
                 // comfortable to work with.

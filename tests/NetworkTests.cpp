@@ -1,18 +1,16 @@
-// Network layer plus an end to end exercise of the HTTP, HTTPS and TCP
-// proxies against an in-process origin server.
+// Network layer, plus an end to end exercise of the SOCKS5 tunnel and its UDP
+// association against in-process origin and SOCKS5 servers.
 
 #include "Core/Config.hpp"
 #include "Core/EventBus.hpp"
 #include "Network/EnetSocket.hpp"
+#include "Network/ENetEventWrapper.hpp"
 #include "Network/HttpClient.hpp"
 #include "Network/NetworkUtils.hpp"
 #include "Network/Reactor.hpp"
 #include "Network/Socks5UdpRelay.hpp"
 #include "Network/TcpSocket.hpp"
 #include "Network/TlsSocket.hpp"
-#include "Proxy/HostRedirector.hpp"
-#include "Proxy/PacketFilter.hpp"
-#include "Proxy/ProxyManager.hpp"
 #include "TestHarness.hpp"
 
 #include <enet/enet.h>
@@ -26,7 +24,6 @@
 
 using namespace sylphie;
 using namespace sylphie::net;
-using namespace sylphie::proxy;
 
 namespace {
 
@@ -162,6 +159,14 @@ public:
     [[nodiscard]] uint16_t port() const { return port_; }
     [[nodiscard]] bool running() const { return running_; }
     [[nodiscard]] int connections() const { return connections_.load(); }
+    /// The authentication methods the client offered, in order. This is what
+    /// tells "offered none and userpass" apart from "offered only userpass",
+    /// which is the difference between working behind a proxy that wants no
+    /// credentials and failing behind it.
+    [[nodiscard]] std::vector<uint8_t> offeredMethods() const {
+        std::lock_guard lock(mutex_);
+        return offeredMethods_;
+    }
     /// The destination the client asked for, as text. Empty until a CONNECT
     /// has been served.
     [[nodiscard]] std::string lastTarget() const {
@@ -215,6 +220,10 @@ private:
         std::vector<uint8_t> methods(greeting[1]);
         if (!methods.empty() && !readExact(client, std::span<uint8_t>(methods.data(), methods.size()), 2000)) {
             return false;
+        }
+        {
+            const std::lock_guard lock(mutex_);
+            offeredMethods_ = methods;
         }
         if (requireAuth_) {
             const std::array<uint8_t, 2> choice{0x05, 0x02};
@@ -350,6 +359,7 @@ private:
     bool requireAuth_ = false;
     std::string user_;
     std::string pass_;
+    std::vector<uint8_t> offeredMethods_;
     std::string lastTarget_;
     mutable std::mutex mutex_;
 };
@@ -830,438 +840,6 @@ LUM_TEST(Reactor, watchDeliversReadableSocket) {
     reactor.stop();
     pump.join();
     client->close();
-}
-
-// ---------------------------------------------------------------------------
-// Filter and redirector
-// ---------------------------------------------------------------------------
-
-LUM_TEST(PacketFilter, matchesContentAndDrops) {
-    PacketFilter filter;
-    FilterRule drop;
-    drop.name = "block-chat";
-    drop.field = MatchField::Content;
-    drop.op = CompareOp::Contains;
-    drop.value = "secret";
-    drop.action = FilterAction::Drop;
-    const int64_t id = filter.add(drop);
-    LUM_CHECK(id != 0);
-
-    FilterInput blocked;
-    blocked.direction = Direction::ClientToServer;
-    blocked.netIdName = "Say";
-    blocked.text = "this is secret text";
-    const FilterDecision first = filter.evaluate(blocked);
-    LUM_CHECK(first.drop);
-    LUM_CHECK(first.matched);
-
-    FilterInput allowed;
-    allowed.direction = Direction::ClientToServer;
-    allowed.text = "hello world";
-    LUM_CHECK(!filter.evaluate(allowed).drop);
-}
-
-LUM_TEST(PacketFilter, sizeRule) {
-    PacketFilter filter;
-    FilterRule rule;
-    rule.name = "big-packets";
-    rule.field = MatchField::Size;
-    rule.op = CompareOp::GreaterThan;
-    rule.value = "1000";
-    rule.action = FilterAction::Drop;
-    filter.add(rule);
-
-    FilterInput big;
-    big.direction = Direction::ServerToClient;
-    big.size = 5000;
-    LUM_CHECK(filter.evaluate(big).drop);
-
-    FilterInput small;
-    small.direction = Direction::ServerToClient;
-    small.size = 10;
-    LUM_CHECK(!filter.evaluate(small).drop);
-}
-
-LUM_TEST(PacketFilter, directionRule) {
-    // Direction is an explicit match field, so a rule only sees the traffic the
-    // author selected.
-    PacketFilter filter;
-    FilterRule rule;
-    rule.name = "drop-outbound-chat";
-    rule.field = MatchField::Direction;
-    rule.op = CompareOp::Equals;
-    rule.value = "client_to_server";
-    rule.action = FilterAction::Drop;
-    filter.add(rule);
-
-    FilterInput outbound;
-    outbound.direction = Direction::ClientToServer;
-    LUM_CHECK(filter.evaluate(outbound).drop);
-
-    FilterInput inbound;
-    inbound.direction = Direction::ServerToClient;
-    LUM_CHECK(!filter.evaluate(inbound).drop);
-}
-
-LUM_TEST(PacketFilter, directionAliases) {
-    Direction parsed = Direction::Any;
-    LUM_CHECK(parseDirection("C2S", parsed));
-    LUM_CHECK(parsed == Direction::ClientToServer);
-    LUM_CHECK(parseDirection("Client_To_Server", parsed));
-    LUM_CHECK(parsed == Direction::ClientToServer);
-    LUM_CHECK(parseDirection("downstream", parsed));
-    LUM_CHECK(parsed == Direction::ServerToClient);
-    LUM_CHECK(!parseDirection("sideways", parsed));
-    LUM_CHECK_EQ(std::string(toString(Direction::ClientToServer)), std::string("c2s"));
-}
-
-LUM_TEST(PacketFilter, jsonRoundTrip) {
-    PacketFilter filter;
-    FilterRule rule;
-    rule.name = "drop-outbound-chat";
-    rule.field = MatchField::Direction;
-    rule.op = CompareOp::Equals;
-    rule.value = "c2s";
-    rule.action = FilterAction::Drop;
-    const int64_t id = filter.add(rule);
-
-    PacketFilter loaded;
-    LUM_CHECK(loaded.loadFromJson(filter.toJson()).isOk());
-    LUM_CHECK_EQ(loaded.size(), size_t{1});
-    LUM_CHECK_EQ(loaded.rules().front().id, id);
-    LUM_CHECK_EQ(loaded.rules().front().name, std::string("drop-outbound-chat"));
-}
-
-LUM_TEST(PacketFilter, hitCountIsTracked) {
-    PacketFilter filter;
-    FilterRule rule;
-    rule.name = "counted";
-    rule.value = "match-me";
-    filter.add(rule);
-
-    FilterInput input;
-    input.text = "please match-me now";
-    LUM_CHECK(filter.evaluate(input).matched);
-    LUM_CHECK_EQ(filter.matchedCount(), uint64_t{1});
-    LUM_CHECK_EQ(filter.rules().front().hitCount, int64_t{1});
-}
-
-LUM_TEST(PacketFilter, ruleLifecycle) {
-    PacketFilter filter;
-    FilterRule rule;
-    rule.name = "temporary";
-    rule.value = "abc";
-    const int64_t id = filter.add(rule);
-    LUM_CHECK_EQ(filter.size(), size_t{1});
-    LUM_CHECK(filter.update(id, rule).isOk());
-    LUM_CHECK(filter.remove(id));
-    LUM_CHECK_EQ(filter.size(), size_t{0});
-    LUM_CHECK(!filter.remove(id));
-}
-
-LUM_TEST(HostRedirector, wildcardAndExact) {
-    HostRedirector redirector;
-    LUM_CHECK(redirector.addFromText("*.example.com", "127.0.0.1", 1701, "test rig").isOk());
-    LUM_CHECK(redirector.addFromText("growtopia.com", "localhost", 1702).isOk());
-    LUM_CHECK_EQ(redirector.size(), size_t{2});
-
-    const auto wildcard = redirector.resolve("www.example.com", 1701);
-    LUM_CHECK(wildcard.has_value());
-    LUM_CHECK_EQ(wildcard->host, std::string("127.0.0.1"));
-    LUM_CHECK_EQ(wildcard->port, uint16_t{1701});
-
-    const auto exact = redirector.resolve("growtopia.com", 1701);
-    LUM_CHECK(exact.has_value());
-    LUM_CHECK_EQ(exact->port, uint16_t{1702});
-
-    LUM_CHECK(!redirector.resolve("unrelated.test", 1701).has_value());
-
-    // An unmatched host keeps its own endpoint.
-    const Endpoint untouched = redirector.effectiveTarget(Endpoint{"unrelated.test", 1701});
-    LUM_CHECK_EQ(untouched.host, std::string("unrelated.test"));
-    LUM_CHECK_EQ(untouched.port, uint16_t{1701});
-}
-
-LUM_TEST(HostRedirector, removeAndClear) {
-    HostRedirector redirector;
-    LUM_CHECK(redirector.addFromText("a.test", "127.0.0.1", 1).isOk());
-    LUM_CHECK(redirector.remove("a.test"));
-    LUM_CHECK_EQ(redirector.size(), size_t{0});
-    LUM_CHECK(!redirector.remove("a.test"));
-
-    LUM_CHECK(redirector.addFromText("b.test", "127.0.0.1", 1).isOk());
-    redirector.clear();
-    LUM_CHECK_EQ(redirector.size(), size_t{0});
-}
-
-// ---------------------------------------------------------------------------
-// Proxy end to end
-// ---------------------------------------------------------------------------
-
-LUM_TEST(HttpProxy, forwardsAbsoluteFormRequest) {
-    OriginServer origin;
-    origin.start();
-    LUM_CHECK(waitForPort(origin.port(), std::chrono::seconds(2)));
-
-    core::EventBus bus;
-    core::Config config;
-    makeConfig(config);
-    config.setInt("proxy.http_port", 0);
-    config.setString("proxy.http_host", "127.0.0.1");
-
-    ProxyManager manager(&bus, &config, "/tmp/sylphie-test-certs");
-    LUM_CHECK(manager.startHttp().isOk());
-    LUM_CHECK(waitForPort(manager.http().boundPort(), std::chrono::seconds(3)));
-
-    auto client = std::make_unique<TcpSocket>();
-    SocketOptions options;
-    options.connectTimeoutMs = 3000;
-    LUM_CHECK(client->connectBlocking(Endpoint{"127.0.0.1", manager.http().boundPort()}, options).isOk());
-
-    // Absolute form, exactly what curl sends through a proxy.
-    const std::string request = "GET http://127.0.0.1:" + std::to_string(origin.port()) +
-                                "/probe HTTP/1.1\r\nHost: 127.0.0.1:" +
-                                std::to_string(origin.port()) + "\r\nConnection: close\r\n\r\n";
-    Result<size_t> sent = client->sendBlocking(
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(request.data()), request.size()),
-        3000);
-    LUM_CHECK(!sent.hasError());
-
-    std::string response;
-    std::array<uint8_t, 1024> buffer{};
-    for (int i = 0; i < 8; ++i) {
-        Result<size_t> read = client->receiveBlocking(buffer, 3000);
-        if (read.hasError() || read.value() == 0) {
-            break;
-        }
-        response.append(reinterpret_cast<const char*>(buffer.data()), read.value());
-        if (response.find("origin-body") != std::string::npos) {
-            break;
-        }
-    }
-
-    LUM_CHECK_EQ(response.rfind("HTTP/1.1 200", 0), size_t{0});
-    LUM_CHECK(response.find("origin-body") != std::string::npos);
-    LUM_CHECK(origin.requests() > 0);
-
-    client->close();
-    manager.stopAll();
-}
-
-LUM_TEST(HttpProxy, handlesRepeatedRequests) {
-    OriginServer origin;
-    origin.start();
-    LUM_CHECK(waitForPort(origin.port(), std::chrono::seconds(2)));
-
-    core::EventBus bus;
-    core::Config config;
-    makeConfig(config);
-    config.setInt("proxy.http_port", 0);
-    config.setString("proxy.http_host", "127.0.0.1");
-
-    ProxyManager manager(&bus, &config, "/tmp/sylphie-test-certs");
-    LUM_CHECK(manager.startHttp().isOk());
-    LUM_CHECK(waitForPort(manager.http().boundPort(), std::chrono::seconds(3)));
-
-    // A single non blocking write must never be mistaken for a closed socket:
-    // this loop failed repeatedly before the EAGAIN handling was fixed.
-    for (int attempt = 0; attempt < 6; ++attempt) {
-        auto client = std::make_unique<TcpSocket>();
-        SocketOptions options;
-        options.connectTimeoutMs = 3000;
-        LUM_CHECK(client->connectBlocking(Endpoint{"127.0.0.1", manager.http().boundPort()}, options).isOk());
-
-        const std::string request = "GET http://127.0.0.1:" + std::to_string(origin.port()) +
-                                    "/probe HTTP/1.1\r\nHost: 127.0.0.1:" +
-                                    std::to_string(origin.port()) + "\r\nConnection: close\r\n\r\n";
-        Result<size_t> sent = client->sendBlocking(
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(request.data()),
-                                     request.size()),
-            3000);
-        LUM_CHECK(!sent.hasError());
-
-        std::string response;
-        std::array<uint8_t, 1024> buffer{};
-        for (int i = 0; i < 8; ++i) {
-            Result<size_t> read = client->receiveBlocking(buffer, 3000);
-            if (read.hasError() || read.value() == 0) {
-                break;
-            }
-            response.append(reinterpret_cast<const char*>(buffer.data()), read.value());
-            if (response.find("origin-body") != std::string::npos) {
-                break;
-            }
-        }
-        LUM_CHECK(response.find("origin-body") != std::string::npos);
-        client->close();
-    }
-
-    manager.stopAll();
-}
-
-LUM_TEST(HttpProxy, rejectsRequestWithoutHost) {
-    core::EventBus bus;
-    core::Config config;
-    makeConfig(config);
-    config.setInt("proxy.http_port", 0);
-    config.setString("proxy.http_host", "127.0.0.1");
-
-    ProxyManager manager(&bus, &config, "/tmp/sylphie-test-certs");
-    LUM_CHECK(manager.startHttp().isOk());
-    LUM_CHECK(waitForPort(manager.http().boundPort(), std::chrono::seconds(3)));
-
-    auto client = std::make_unique<TcpSocket>();
-    SocketOptions options;
-    options.connectTimeoutMs = 3000;
-    LUM_CHECK(client->connectBlocking(Endpoint{"127.0.0.1", manager.http().boundPort()}, options).isOk());
-
-    const std::string request = "GET /nowhere HTTP/1.1\r\nConnection: close\r\n\r\n";
-    static_cast<void>(client->sendBlocking(
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(request.data()), request.size()),
-        3000));
-
-    std::string response;
-    std::array<uint8_t, 512> buffer{};
-    Result<size_t> read = client->receiveBlocking(buffer, 3000);
-    if (!read.hasError()) {
-        response.assign(reinterpret_cast<const char*>(buffer.data()), read.value());
-    }
-    LUM_CHECK_EQ(response.rfind("HTTP/1.1 400", 0), size_t{0});
-
-    client->close();
-    manager.stopAll();
-}
-
-LUM_TEST(TcpProxy, pipesRawBytes) {
-    OriginServer origin;
-    origin.start();
-    LUM_CHECK(waitForPort(origin.port(), std::chrono::seconds(2)));
-
-    core::EventBus bus;
-    core::Config config;
-    makeConfig(config);
-    config.setString("proxy.http_host", "127.0.0.1");
-    config.setInt("proxy.tcp_port", 0);
-    config.setString("proxy.tcp_upstream_host", "127.0.0.1");
-    config.setInt("proxy.tcp_upstream_port", origin.port());
-    config.setBool("proxy.tcp_enabled", true);
-
-    ProxyManager manager(&bus, &config, "/tmp/sylphie-test-certs");
-    LUM_CHECK(manager.startTcp().isOk());
-    LUM_CHECK(waitForPort(manager.tcp().boundPort(), std::chrono::seconds(3)));
-
-    auto client = std::make_unique<TcpSocket>();
-    SocketOptions options;
-    options.connectTimeoutMs = 3000;
-    LUM_CHECK(client->connectBlocking(Endpoint{"127.0.0.1", manager.tcp().boundPort()}, options).isOk());
-
-    const std::string request = "GET /probe HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    static_cast<void>(client->sendBlocking(
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(request.data()), request.size()),
-        3000));
-
-    std::string response;
-    std::array<uint8_t, 1024> buffer{};
-    for (int i = 0; i < 8; ++i) {
-        Result<size_t> read = client->receiveBlocking(buffer, 3000);
-        if (read.hasError() || read.value() == 0) {
-            break;
-        }
-        response.append(reinterpret_cast<const char*>(buffer.data()), read.value());
-        if (response.find("origin-body") != std::string::npos) {
-            break;
-        }
-    }
-    LUM_CHECK(response.find("origin-body") != std::string::npos);
-
-    client->close();
-    manager.stopAll();
-}
-
-LUM_TEST(HttpsProxy, connectTunnel) {
-    OriginServer origin;
-    origin.start();
-    LUM_CHECK(waitForPort(origin.port(), std::chrono::seconds(2)));
-
-    core::EventBus bus;
-    core::Config config;
-    makeConfig(config);
-    config.setString("proxy.http_host", "127.0.0.1");
-    config.setInt("proxy.https_port", 0);
-    config.setBool("proxy.https_enabled", true);
-
-    ProxyManager manager(&bus, &config, "/tmp/sylphie-test-certs");
-    LUM_CHECK(manager.startHttps().isOk());
-    LUM_CHECK(waitForPort(manager.https().boundPort(), std::chrono::seconds(3)));
-
-    auto client = std::make_unique<TcpSocket>();
-    SocketOptions options;
-    options.connectTimeoutMs = 3000;
-    LUM_CHECK(client->connectBlocking(Endpoint{"127.0.0.1", manager.https().boundPort()}, options).isOk());
-
-    const std::string connect = "CONNECT 127.0.0.1:" + std::to_string(origin.port()) +
-                                " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(origin.port()) +
-                                "\r\n\r\n";
-    static_cast<void>(client->sendBlocking(
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(connect.data()), connect.size()),
-        3000));
-
-    std::string response;
-    std::array<uint8_t, 512> buffer{};
-    for (int i = 0; i < 4; ++i) {
-        Result<size_t> read = client->receiveBlocking(buffer, 3000);
-        if (read.hasError() || read.value() == 0) {
-            break;
-        }
-        response.append(reinterpret_cast<const char*>(buffer.data()), read.value());
-        if (response.find("\r\n\r\n") != std::string::npos) {
-            break;
-        }
-    }
-    LUM_CHECK_EQ(response.rfind("HTTP/1.1 200", 0), size_t{0});
-
-    // The tunnel is transparent: the same bytes travel in both directions.
-    const std::string request = "GET /probe HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    static_cast<void>(client->sendBlocking(
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(request.data()), request.size()),
-        3000));
-
-    std::string tunnelled;
-    for (int i = 0; i < 8; ++i) {
-        Result<size_t> read = client->receiveBlocking(buffer, 3000);
-        if (read.hasError() || read.value() == 0) {
-            break;
-        }
-        tunnelled.append(reinterpret_cast<const char*>(buffer.data()), read.value());
-        if (tunnelled.find("origin-body") != std::string::npos) {
-            break;
-        }
-    }
-    LUM_CHECK(tunnelled.find("origin-body") != std::string::npos);
-
-    client->close();
-    manager.stopAll();
-}
-
-LUM_TEST(ProxyManager, statusReflectsListeners) {
-    core::EventBus bus;
-    core::Config config;
-    makeConfig(config);
-    config.setString("proxy.http_host", "127.0.0.1");
-    config.setInt("proxy.http_port", 0);
-
-    ProxyManager manager(&bus, &config, "/tmp/sylphie-test-certs");
-    const ProxyRuntimeStatus before = manager.status();
-    LUM_CHECK(!before.httpRunning);
-
-    LUM_CHECK(manager.startHttp().isOk());
-    const ProxyRuntimeStatus during = manager.status();
-    LUM_CHECK(during.httpRunning);
-    LUM_CHECK(during.httpPort != 0);
-    LUM_CHECK_EQ(during.httpPort, manager.http().boundPort());
-
-    manager.stopAll();
-    LUM_CHECK(!manager.status().httpRunning);
 }
 
 // ---------------------------------------------------------------------------
@@ -1943,6 +1521,63 @@ LUM_TEST(HttpClient, authenticatesWhenTheProxyRequiresIt) {
     LUM_CHECK_EQ(response.value().body, std::string("authed"));
 }
 
+LUM_TEST(HttpClient, offersNoAuthAlongsideCredentials) {
+    // The greeting must offer `none` as well as userpass whenever credentials are
+    // configured. A proxy handed a username that does not actually require auth
+    // answers 0x00, and a client that only offered 0x02 cannot accept that answer
+    // -- the association never forms and the session has no path, which reads as
+    // "the proxy is configured and nothing works". Offering only 0x02 was what
+    // this code did, and every reference offers both.
+    CountingOrigin origin;
+    origin.start("any");
+    Socks5Server proxy;
+    proxy.start(false);
+
+    HttpClient client;
+    Socks5Options options;
+    options.host = "127.0.0.1";
+    options.port = proxy.port();
+    options.username = "configured-but-not-needed";
+    options.password = "whatever";
+    client.setProxy(options);
+
+    const Result<HttpResponse> response =
+        client.get("http://127.0.0.1:" + std::to_string(origin.port()) + "/any");
+    LUM_CHECK_MSG(!response.hasError(), response.hasError() ? response.error().toString() : "");
+
+    const std::vector<uint8_t> offered = proxy.offeredMethods();
+    // Both methods, and `none` is among them: that is what lets a proxy which
+    // does not want credentials answer 0x00 and still be usable.
+    LUM_CHECK_EQ(offered.size(), static_cast<size_t>(2));
+    LUM_CHECK(offered[0] == 0x00 || offered[1] == 0x00);
+    LUM_CHECK(offered[0] == 0x02 || offered[1] == 0x02);
+}
+
+LUM_TEST(HttpClient, offersOnlyNoAuthWhenNoCredentialsConfigured) {
+    // Without credentials there is nothing to negotiate: a single method keeps
+    // the greeting at three bytes, which is what the wire has always carried.
+    CountingOrigin origin;
+    origin.start("plain");
+    Socks5Server proxy;
+    proxy.start(false);
+
+    HttpClient client;
+    Socks5Options options;
+    options.host = "127.0.0.1";
+    options.port = proxy.port();
+    client.setProxy(options);
+
+    const Result<HttpResponse> response =
+        client.get("http://127.0.0.1:" + std::to_string(origin.port()) + "/plain");
+    LUM_CHECK_MSG(!response.hasError(), response.hasError() ? response.error().toString() : "");
+
+    const std::vector<uint8_t> offered = proxy.offeredMethods();
+    LUM_CHECK_EQ(offered.size(), static_cast<size_t>(1));
+    if (!offered.empty()) {
+        LUM_CHECK_EQ(offered[0], static_cast<uint8_t>(0x00));
+    }
+}
+
 LUM_TEST(HttpClient, wrongProxyCredentialsFailClosed) {
     CountingOrigin origin;
     origin.start("should-not-be-reached");
@@ -2290,7 +1925,9 @@ public:
 
     /// One pump. Returns true once a client has completed the handshake.
     bool serviceOnce() {
-        ENetEvent event;
+        // The C type, not sylphie::net's wrapper of the same name: this is the
+        // raw ENet host the test double drives directly.
+        ::ENetEvent event;
         if (enet_host_service(host_, &event, 1) > 0) {
             if (event.type == ENET_EVENT_TYPE_CONNECT) {
                 handshakeSeen_ = true;
@@ -2426,6 +2063,13 @@ LUM_TEST(EnetSocket, carriesCompressedPayloads) {
 }
 
 LUM_TEST(ENetEventWrapper, emitsTypedSendAndReceiveEvents) {
+    // Every name is qualified: `ENetEvent` and `ENetEventType` also exist in the
+    // vendored C ENet that this file includes, so the bare spellings are
+    // ambiguous here. The wrapper's own live in sylphie::net.
+    using sylphie::net::ENetEvent;
+    using sylphie::net::ENetEventType;
+    using sylphie::net::ENetEventWrapper;
+    using sylphie::net::ENetPacketEvent;
     ENetEventWrapper client;
     GrowtopiaServerHost server;
     LUM_CHECK(server.listening());

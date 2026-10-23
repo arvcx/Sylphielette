@@ -87,6 +87,11 @@ enum class ErrorCode : uint16_t {
     /// first", this one says "pick a different world", and a user who gets the
     /// wrong one sent will retry the same warp and get it again.
     BOT_ALREADY_IN_WORLD = 513,
+    /// The server moved the bot mid-path (`OnSetPos`), so the walk in progress
+    /// is walking nodes computed for a position the bot no longer occupies.
+    /// Mori parity: the walk aborts and the caller replans from the live
+    /// position. Nothing was lost, so it retries like BOT_ACTION_RATE_LIMITED.
+    BOT_PATH_INVALIDATED = 514,
 
     // World / items / players
     WORLD_PARSE_ERROR = 600,

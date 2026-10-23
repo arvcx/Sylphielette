@@ -21,6 +21,10 @@ enum class BotState : uint8_t {
     Disconnecting,
     Disconnected,
     Error,
+    /// The server banned or suspended this account. Terminal for the session and
+    /// for every later one until the credentials change; distinct from `Error`
+    /// because "the account is banned" is not a fault the user can retry away.
+    Banned,
 };
 
 const char* toString(BotState state) noexcept;

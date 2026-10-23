@@ -145,8 +145,13 @@ int writeFile(lua_State* lua) {
     std::error_code ec;
     const std::filesystem::path root = std::filesystem::weakly_canonical(
         std::filesystem::path(context->scriptRoot), ec);
-    const std::filesystem::path target =
-        std::filesystem::path(context->scriptRoot) / relative;
+    // Canonicalised, exactly like readFile: a prefix test on the *unresolved*
+    // path passes for `../config/sylphie` because the string still starts with
+    // the root, and the write then resolves `..` at the OS level and lands
+    // outside the sandbox. That is a script escaping its directory, which is the
+    // one thing this boundary exists to stop.
+    const std::filesystem::path target = std::filesystem::weakly_canonical(
+        std::filesystem::path(context->scriptRoot) / relative, ec);
     if (ec || target.generic_string().rfind(root.generic_string(), 0) != 0) {
         lua_pushboolean(lua, 0);
         lua_pushstring(lua, "path escapes the script directory");

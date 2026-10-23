@@ -272,7 +272,7 @@ void Variant::serialize(ByteWriter& writer) const {
     }
 }
 
-Result<Variant> Variant::parse(ByteReader& reader) {
+Result<Variant> Variant::parse(ByteReader& reader, int depth) {
     const Type type = reader.readU8();
     if (reader.overflowed()) {
         return Error(core::ErrorCode::PACKET_TRUNCATED, "variant type byte missing");
@@ -316,8 +316,16 @@ Result<Variant> Variant::parse(ByteReader& reader) {
     case kUInt32: return Variant(static_cast<uint32_t>(reader.readU32()));
     case kList: {
         // A nested list is itself a list, so it carries the same u8 count and
-        // the same per-entry index byte.
-        Result<VariantList> nested = VariantList::parse(reader);
+        // the same per-entry index byte. The count check in VariantList::parse
+        // bounds the *width* of each level, not the nesting, so without the
+        // depth check three bytes per level turn a 300 KB payload into a stack
+        // overflow -- a crash rather than an error, from data the server (or
+        // anything between us and it) chooses.
+        if (depth >= kMaxVariantDepth) {
+            return Error(core::ErrorCode::PACKET_INVALID_TYPE, "variant nesting is too deep")
+                .with("depth", std::to_string(depth));
+        }
+        Result<VariantList> nested = VariantList::parse(reader, depth + 1);
         if (nested.hasError()) {
             return nested.error();
         }

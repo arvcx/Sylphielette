@@ -109,11 +109,17 @@ LUM_TEST(Json, missingKeyIsNotFatal) {
 LUM_TEST(Config, defaultsAndOverrides) {
     Config config;
     config.resetToDefaults();
-    LUM_CHECK_EQ(config.getInt("proxy.http_port", 0), int64_t{18080});
-    LUM_CHECK(config.getBool("proxy.http_enabled", false));
+    // What is probed here has to be a key that actually exists. The local MITM
+    // listener keys (`proxy.http_port` and friends) are gone with the subsystem;
+    // the outbound SOCKS5 pool's health check is what `proxy.*` holds now.
+    LUM_CHECK_EQ(config.getInt("proxy.health_interval_seconds", 0), int64_t{15});
+    LUM_CHECK(config.getBool("proxy.health_check_enabled", false));
 
-    LUM_CHECK(config.applyOverrides({{"proxy.http_port", "19191"}, {"app.theme", "dark"}}).isOk());
-    LUM_CHECK_EQ(config.getInt("proxy.http_port", 0), int64_t{19191});
+    LUM_CHECK(
+        config
+            .applyOverrides({{"proxy.health_interval_seconds", "30"}, {"app.theme", "dark"}})
+            .isOk());
+    LUM_CHECK_EQ(config.getInt("proxy.health_interval_seconds", 0), int64_t{30});
     LUM_CHECK_EQ(config.getString("app.theme", ""), std::string("dark"));
 }
 
@@ -141,14 +147,14 @@ LUM_TEST(Config, saveAndLoad) {
     TempDir dir("config");
     Config config;
     config.resetToDefaults();
-    config.setInt("proxy.http_port", 20080);
+    config.setInt("network.http_port", 20080);
 
     const std::string path = dir.path() + "/sylphie.json";
     LUM_CHECK(config.save(path).isOk());
 
     Config loaded;
     LUM_CHECK(loaded.load(path).isOk());
-    LUM_CHECK_EQ(loaded.getInt("proxy.http_port", 0), int64_t{20080});
+    LUM_CHECK_EQ(loaded.getInt("network.http_port", 0), int64_t{20080});
 }
 
 LUM_TEST(Storage, layoutAndPaths) {
@@ -161,7 +167,7 @@ LUM_TEST(Storage, layoutAndPaths) {
     LUM_CHECK(storage.exists(storage.botsDir()));
     LUM_CHECK(storage.exists(storage.scriptsDir()));
     LUM_CHECK(storage.exists(storage.cacheDir()));
-    LUM_CHECK(storage.exists(storage.certificatesDir()));
+    LUM_CHECK(storage.exists(storage.dataDir()));
 }
 
 LUM_TEST(Storage, rejectsEscapingPaths) {
@@ -584,8 +590,7 @@ LUM_TEST(Features, developmentUnlocksEverythingPaidTiersUnlock) {
     const FeatureFlags development{Edition::Development};
     LUM_CHECK(development.has(Feature::Core));
     LUM_CHECK(development.has(Feature::SingleBot));
-    LUM_CHECK(development.has(Feature::Proxy));
-    LUM_CHECK(development.has(Feature::Mitm));
+    LUM_CHECK(development.has(Feature::Automation));
     LUM_CHECK(development.has(Feature::MultiBot));
     // Every feature, not a sample of them.
     for (int i = 0; i < static_cast<int>(Feature::Count); ++i) {
@@ -597,21 +602,21 @@ LUM_TEST(Features, eachTierUnlocksOnlyWhatItPaysFor) {
     const FeatureFlags free{Edition::Free};
     LUM_CHECK(free.has(Feature::Core));
     LUM_CHECK(free.has(Feature::SingleBot));
-    LUM_CHECK(!free.has(Feature::Proxy));
-    LUM_CHECK(!free.has(Feature::Mitm));
+    LUM_CHECK(!free.has(Feature::Automation));
+    LUM_CHECK(!free.has(Feature::WorldViewer));
     LUM_CHECK(!free.has(Feature::MultiBot));
 
     const FeatureFlags pro{Edition::Pro};
     LUM_CHECK(pro.has(Feature::SingleBot));
-    LUM_CHECK(pro.has(Feature::Proxy));
+    LUM_CHECK(pro.has(Feature::ItemDatabase));
     LUM_CHECK(pro.has(Feature::Automation));
     LUM_CHECK(pro.has(Feature::WorldViewer));
-    LUM_CHECK(!pro.has(Feature::Mitm));
+    LUM_CHECK(!pro.has(Feature::AdvancedScripting));
     LUM_CHECK(!pro.has(Feature::MultiBot));
 
     const FeatureFlags ultimate{Edition::Ultimate};
     LUM_CHECK(ultimate.has(Feature::MultiBot));
-    LUM_CHECK(ultimate.has(Feature::Mitm));
+    LUM_CHECK(ultimate.has(Feature::AdvancedScripting));
     LUM_CHECK(ultimate.has(Feature::WorldExport));
 }
 
@@ -621,10 +626,10 @@ LUM_TEST(Features, anOverrideBeatsTheEdition) {
     free.override(Feature::MultiBot, true);
     LUM_CHECK(free.overridden(Feature::MultiBot));
     LUM_CHECK(free.has(Feature::MultiBot));
-    // Overriding one feature must not touch the rest. Proxy needs Pro, so a Free
-    // edition still refuses it: no override was set for it.
-    LUM_CHECK(!free.overridden(Feature::Proxy));
-    LUM_CHECK(!free.has(Feature::Proxy));
+    // Overriding one feature must not touch the rest. Automation needs Pro, so a
+    // Free edition still refuses it: no override was set for it.
+    LUM_CHECK(!free.overridden(Feature::Automation));
+    LUM_CHECK(!free.has(Feature::Automation));
     LUM_CHECK(free.has(Feature::SingleBot));
 
     // An override can also take a capability away, which is how a free license

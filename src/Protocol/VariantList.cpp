@@ -132,7 +132,7 @@ void VariantList::serialize(ByteWriter& writer) const {
     }
 }
 
-Result<VariantList> VariantList::parse(ByteReader& reader) {
+Result<VariantList> VariantList::parse(ByteReader& reader, int depth) {
     const uint8_t count = reader.readU8();
     if (reader.overflowed()) {
         return Error(core::ErrorCode::PACKET_TRUNCATED, "variant list length missing");
@@ -151,7 +151,7 @@ Result<VariantList> VariantList::parse(ByteReader& reader) {
         if (reader.overflowed()) {
             return Error(core::ErrorCode::PACKET_TRUNCATED, "variant list index missing");
         }
-        Result<Variant> value = Variant::parse(reader);
+        Result<Variant> value = Variant::parse(reader, depth);
         if (value.hasError()) {
             return value.error();
         }

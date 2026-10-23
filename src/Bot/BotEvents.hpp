@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 
 #include "Bot/BotState.hpp"
 #include "Core/EventBus.hpp"
@@ -112,6 +113,23 @@ struct BotTileEvent : core::Event {
     /// The tile after the update. A foreground of 0 means it was emptied.
     uint16_t foreground = 0;
     uint16_t background = 0;
+};
+
+/// A server dialog, flattened for the bus.
+///
+/// The buttons travel as the same `id:label, id:label` string the log prints,
+/// because every consumer here (the Lua payload map, the console) carries flat
+/// strings; the ids are positional and the labels are what a reply names.
+struct BotDialogEvent : core::Event {
+    BotDialogEvent(uint32_t id, std::string dialogName, std::string dialogText,
+                   std::string dialogButtons)
+        : core::Event(core::EventType::DialogRequest), botId(id), name(std::move(dialogName)),
+          text(std::move(dialogText)), buttons(std::move(dialogButtons)) {}
+
+    uint32_t botId = 0;
+    std::string name;
+    std::string text;
+    std::string buttons;
 };
 
 struct BotActivityEvent : core::Event {

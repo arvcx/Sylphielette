@@ -6,17 +6,9 @@
 #include "Core/Logger.hpp"
 #include "Network/TcpSocket.hpp"
 
-#if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#else
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
 
 namespace sylphie::net {
 
@@ -35,7 +27,6 @@ constexpr uint8_t kAtypIpv6 = 0x04;
 /// payload is handed on, so nothing is truncated either way.
 constexpr size_t kMaxDatagram = 65536;
 
-#if defined(_WIN32)
 using NativeUdp = SOCKET;
 constexpr NativeUdp kInvalidUdp = INVALID_SOCKET;
 using socket_length_type = int;
@@ -43,15 +34,6 @@ using receive_length_type = int;
 constexpr short kPollIn = POLLRDNORM;
 constexpr short kPollErr = POLLERR;
 constexpr short kPollNval = POLLNVAL;
-#else
-using NativeUdp = NativeUdpSocket;
-constexpr NativeUdp kInvalidUdp = -1;
-using socket_length_type = socklen_t;
-using receive_length_type = ssize_t;
-constexpr short kPollIn = POLLIN;
-constexpr short kPollErr = POLLERR;
-constexpr short kPollNval = POLLNVAL;
-#endif
 
 Error socketError(std::string_view what) {
     return Error(ErrorCode::SOCKS5_FAILED, std::string(what) + ": " + lastSocketError().toString());
@@ -61,11 +43,7 @@ void closeUdp(NativeUdp& handle) noexcept {
     if (handle == kInvalidUdp) {
         return;
     }
-#if defined(_WIN32)
     ::closesocket(handle);
-#else
-    ::close(handle);
-#endif
     handle = kInvalidUdp;
 }
 
@@ -169,7 +147,12 @@ ProxyProbeResult probeProxyUdp(const Socks5Options& options) {
 Socks5UdpRelay::~Socks5UdpRelay() { stop(); }
 
 bool Socks5UdpRelay::start(const Socks5Options& options, const Endpoint& destination) {
-    closeAll();
+    // stop(), not closeAll(): a previous session's pump thread is still joinable
+    // until it is joined, and move-assigning a joinable std::thread calls
+    // std::terminate. That is what a login that failed *after* the relay came up
+    // left behind (BotConnection::connect closes the game socket and returns
+    // without stopping the relay), so the next Start killed the whole app.
+    stop();
     options_ = options;
     destination_ = destination;
     lastError_.clear();
@@ -213,10 +196,19 @@ bool Socks5UdpRelay::handshakeControl() {
     }
 
     // Greeting, then the association, on the same connection.
+    //
+    // `none` is offered alongside userpass, not replaced by it — the same
+    // correction the TCP handshake carries, and the same shape Mori, nxrth and
+    // GTProxy use. Offering only 0x02 means a proxy that does not require auth
+    // (or whose credentials were mistyped) refuses the greeting or answers 0x00,
+    // which this side could not accept, and the association never forms. That is
+    // the failure that reads as "the proxy is configured and nothing works".
     const bool needsAuth = !options_.username.empty();
-    const std::array<uint8_t, 3> greeting{0x05, 0x01,
-                                          static_cast<uint8_t>(needsAuth ? 0x02 : 0x00)};
-    Result<size_t> sent = control->sendBlocking(std::span<const uint8_t>(greeting.data(), 3), 2000);
+    const std::array<uint8_t, 4> greeting{
+        0x05, static_cast<uint8_t>(needsAuth ? 0x02 : 0x01), 0x00,
+        static_cast<uint8_t>(needsAuth ? 0x02 : 0x00)};
+    Result<size_t> sent = control->sendBlocking(
+        std::span<const uint8_t>(greeting.data(), needsAuth ? 4u : 3u), 2000);
     if (sent.hasError()) {
         lastError_ = "the SOCKS5 greeting could not be sent: " + sent.error().toString();
         return false;
@@ -401,7 +393,6 @@ bool Socks5UdpRelay::bindRelaySocket() {
         closeUdp(handle);
         return false;
     }
-#if defined(_WIN32)
     u_long nonBlocking = 1;
     if (::ioctlsocket(handle, static_cast<long>(FIONBIO), &nonBlocking) != 0) {
         lastError_ = socketError("the UDP relay could not be set non-blocking").toString();
@@ -409,7 +400,6 @@ bool Socks5UdpRelay::bindRelaySocket() {
         closeUdp(failed);
         return false;
     }
-#endif
     sockaddr_in bound{};
     // socklen_t on POSIX, int on Windows; the two spellings do not exist in each
     // other's headers.
@@ -421,11 +411,7 @@ bool Socks5UdpRelay::bindRelaySocket() {
     }
     localEndpoint_.host = "127.0.0.1";
     localEndpoint_.port = ntohs(bound.sin_port);
-#if defined(_WIN32)
     relay_ = static_cast<NativeUdpSocket>(handle);
-#else
-    relay_ = handle;
-#endif
 
     return true;
 }
@@ -453,7 +439,6 @@ bool Socks5UdpRelay::bindReplySocket() {
         closeUdp(handle);
         return false;
     }
-#if defined(_WIN32)
     u_long nonBlocking = 1;
     if (::ioctlsocket(handle, static_cast<long>(FIONBIO), &nonBlocking) != 0) {
         lastError_ = socketError("the UDP reply socket could not be set non-blocking").toString();
@@ -461,7 +446,6 @@ bool Socks5UdpRelay::bindReplySocket() {
         closeUdp(failed);
         return false;
     }
-#endif
 
     // The zero length announcement tells the proxy where to send replies. It is
     // sent from this socket so the address it records is this one, which is the
@@ -477,37 +461,21 @@ bool Socks5UdpRelay::bindReplySocket() {
         }
     }
 
-#if defined(_WIN32)
     reply_ = static_cast<NativeUdpSocket>(handle);
-#else
-    reply_ = handle;
-#endif
     return true;
 }
 
 void Socks5UdpRelay::pump() {
-#if defined(_WIN32)
     if (relay_ == kInvalidUdpSocket || reply_ == kInvalidUdpSocket || control_ == nullptr) {
-#else
-    if (!relay_.has_value() || !reply_.has_value() || control_ == nullptr) {
-#endif
         lastError_ = "the UDP relay was torn down before its pump started";
         running_.store(false);
         return;
     }
     const NativeUdp relaySocket = static_cast<NativeUdp>(
-#if defined(_WIN32)
         relay_
-#else
-        *relay_
-#endif
     );
     const NativeUdp replySocket = static_cast<NativeUdp>(
-#if defined(_WIN32)
         reply_
-#else
-        *reply_
-#endif
     );
     const NativeUdp controlSocket = static_cast<NativeUdp>(control_->nativeHandle());
 
@@ -542,11 +510,7 @@ void Socks5UdpRelay::pump() {
         // connection. The reply socket is separate from ENet's on purpose (see
         // bindRelaySocket), so a datagram's direction is decided by which socket
         // it arrived on rather than by guessing.
-#if defined(_WIN32)
         WSAPOLLFD fds[3]{};
-#else
-        struct pollfd fds[3]{};
-#endif
         fds[0].fd = relaySocket;
         fds[0].events = kPollIn;
         fds[1].fd = replySocket;
@@ -557,7 +521,6 @@ void Socks5UdpRelay::pump() {
         // by the proxy, so the session has to be torn down rather than left
         // looking alive.
         fds[2].events = 0;
-#if defined(_WIN32)
         fd_set readSockets;
         fd_set errorSockets;
         FD_ZERO(&readSockets);
@@ -583,15 +546,7 @@ void Socks5UdpRelay::pump() {
                 }
             }
         }
-#else
-        const int ready = ::poll(fds, 3, kPollTimeoutMs);
-#endif
         if (ready < 0) {
-#if !defined(_WIN32)
-            if (errno == EINTR) {
-                continue;
-            }
-#endif
             lastError_ = socketError("the UDP relay poll failed").toString();
             break;
         }
@@ -611,7 +566,6 @@ void Socks5UdpRelay::pump() {
         // From the proxy: unwrap and hand to ENet.
         if (fds[1].revents & kPollIn) {
             for (;;) {
-#if defined(_WIN32)
                 const receive_length_type length = ::recvfrom(
                     replySocket, reinterpret_cast<char*>(inbound.data()), static_cast<int>(inbound.size()),
                     0, nullptr, nullptr);
@@ -623,10 +577,6 @@ void Socks5UdpRelay::pump() {
                     running_.store(false);
                     break;
                 }
-#else
-                const receive_length_type length = ::recvfrom(replySocket, inbound.data(), inbound.size(),
-                                                              MSG_DONTWAIT, nullptr, nullptr);
-#endif
                 if (length <= 0) {
                     break;
                 }
@@ -645,14 +595,9 @@ void Socks5UdpRelay::pump() {
                     continue;
                 }
                 payload = stripped.value();
-#if defined(_WIN32)
                 const int written = ::sendto(relaySocket, reinterpret_cast<const char*>(payload.data()),
                                              static_cast<int>(payload.size()), 0,
                                              reinterpret_cast<sockaddr*>(&peerAddress), sizeof(peerAddress));
-#else
-                const ssize_t written = ::sendto(relaySocket, payload.data(), payload.size(), 0,
-                                                 reinterpret_cast<sockaddr*>(&peerAddress), sizeof(peerAddress));
-#endif
                 if (written > 0) {
                     ++fromProxy_;
                     bytesFromProxy_.fetch_add(payload.size());
@@ -668,7 +613,6 @@ void Socks5UdpRelay::pump() {
             for (;;) {
                 sockaddr_in peer{};
                 socket_length_type peerLength = sizeof(peer);
-#if defined(_WIN32)
                 const receive_length_type length = ::recvfrom(
                     relaySocket, reinterpret_cast<char*>(inbound.data()), static_cast<int>(inbound.size()),
                     0, reinterpret_cast<sockaddr*>(&peer), &peerLength);
@@ -680,11 +624,6 @@ void Socks5UdpRelay::pump() {
                     running_.store(false);
                     break;
                 }
-#else
-                const receive_length_type length =
-                    ::recvfrom(relaySocket, inbound.data(), inbound.size(), MSG_DONTWAIT,
-                               reinterpret_cast<sockaddr*>(&peer), &peerLength);
-#endif
                 if (length <= 0) {
                     break;
                 }
@@ -699,19 +638,12 @@ void Socks5UdpRelay::pump() {
                 }
                 outbound.clear();
                 outbound.insert(outbound.end(), header.begin(), header.end());
-#if defined(_WIN32)
                 outbound.insert(outbound.end(), inbound.begin(),
                                 inbound.begin() + static_cast<ptrdiff_t>(length));
                 const receive_length_type written =
                     ::sendto(relaySocket, reinterpret_cast<const char*>(outbound.data()),
                              static_cast<int>(outbound.size()), 0,
                              reinterpret_cast<sockaddr*>(&proxyAddress), sizeof(proxyAddress));
-#else
-                outbound.insert(outbound.end(), inbound.begin(), inbound.begin() + length);
-                const receive_length_type written =
-                    ::sendto(relaySocket, outbound.data(), outbound.size(), 0,
-                             reinterpret_cast<sockaddr*>(&proxyAddress), sizeof(proxyAddress));
-#endif
                 if (written > 0) {
                     ++toProxy_;
                     bytesToProxy_.fetch_add(static_cast<uint64_t>(length));
@@ -738,7 +670,6 @@ void Socks5UdpRelay::stop() {
 void Socks5UdpRelay::closeAll() noexcept {
     // Each descriptor is reset rather than assigned: leaving an optional engaged
     // with a stale value would let a later closeAll close a recycled descriptor.
-#if defined(_WIN32)
     if (relay_ != kInvalidUdpSocket) {
         NativeUdp handle = static_cast<NativeUdp>(relay_);
         closeUdp(handle);
@@ -749,18 +680,6 @@ void Socks5UdpRelay::closeAll() noexcept {
         closeUdp(handle);
         reply_ = kInvalidUdpSocket;
     }
-#else
-    if (relay_.has_value()) {
-        NativeUdp handle = static_cast<NativeUdp>(*relay_);
-        closeUdp(handle);
-        relay_.reset();
-    }
-    if (reply_.has_value()) {
-        NativeUdp handle = static_cast<NativeUdp>(*reply_);
-        closeUdp(handle);
-        reply_.reset();
-    }
-#endif
     if (control_ != nullptr) {
         control_->close();
         control_.reset();

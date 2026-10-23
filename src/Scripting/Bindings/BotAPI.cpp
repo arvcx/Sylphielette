@@ -398,6 +398,26 @@ int botBuy(lua_State* lua) {
     return pushStatus(lua, bot->buy(item));
 }
 
+/// bot:dialogReturn(name[, fields]) -- answers an OnDialogRequest, which is how
+/// the game asks a question (a door's passcode, a lock's access grant).
+///
+/// `fields` is the dialog's own `key|value` lines, one per line, and the event
+/// payload's `buttons` says which label to name:
+///   function onDialog(d)
+///     if d.name == "popup" and d.buttons:find("acceptlock") then
+///       bot:dialogReturn("popup", "netID|12|\nbuttonClicked|acceptlock")
+///     end
+///   end
+int botDialogReturn(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    const char* name = luaL_checkstring(lua, 2);
+    const char* fields = luaL_optstring(lua, 3, "");
+    return pushStatus(lua, bot->dialogReturn(name, fields));
+}
+
 int botActivate(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
     if (bot == nullptr) {
@@ -933,6 +953,7 @@ const luaL_Reg kBotMethods[] = {
     {"use", botWear},
     {"unwear", botUnwear},
     {"buy", botBuy},
+    {"dialogReturn", botDialogReturn},
     {"activate", botActivate},
     {"active", botActivate},
     {"enter", botEnter},

@@ -34,6 +34,7 @@ enum class LuaEvent : uint16_t {
     PlayerLeave,
     Chat,
     TileChange,
+    Dialog,
     Count,
 };
 

@@ -73,7 +73,9 @@ inline constexpr const char* kOnRemove = "OnRemove";
 inline constexpr const char* kOnSetPos = "OnSetPos";
 // Server chat and console output, also how refusals are reported.
 inline constexpr const char* kOnConsoleMessage = "OnConsoleMessage";
-// A dialog. `button|1` answers most of them.
+// The server asking a question. Answered with `action|dialog_return`; the
+// answer names the button's *label* (`buttonClicked|acceptlock`), not its id.
+// Parsed by Bot::recordDialog, replied to with Bot::dialogReturn.
 inline constexpr const char* kOnDialogRequest = "OnDialogRequest";
 // Coins and gems.
 inline constexpr const char* kOnSetBux = "OnSetBux";
@@ -90,6 +92,11 @@ inline constexpr const char* kOnSetVouchers = "OnSetVouchers";
 // A player's name or country changed.
 inline constexpr const char* kOnNameChanged = "OnNameChanged";
 inline constexpr const char* kOnCountryState = "OnCountryState";
+// The server telling the session its own GrowID. An ltoken login authenticated
+// as a token rather than a name, so this is the only place that name arrives.
+// Only the client reads it: nothing is sent back (Mori core.rs, nxrth
+// bot_handlers.cpp and GTBot-JS client.js all do exactly that).
+inline constexpr const char* kSetHasGrowID = "SetHasGrowID";
 
 } // namespace callFunction
 

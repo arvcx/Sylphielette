@@ -185,17 +185,38 @@ void pushItemInfo(lua_State* lua, const game::ItemDefinition& item) {
 }
 
 /// getInfo(idOrName) — an item record by numeric id or by name, or nil.
+///
+/// The catalogue is reachable two ways: through the script's bot, and (when
+/// there is no bot, which is the case for a utility script or a test harness)
+/// through the context's own item database. The second path exists because a
+/// Lucifer-style script calls `getInfo` for the catalogue itself, not for
+/// anything about the bot it happens to be attached to.
 int getInfo(lua_State* lua) {
+    ScriptContext* context = fetchContext(lua);
     bot::Bot* bot = inventoryBot(lua);
-    if (bot == nullptr || bot->items() == nullptr) {
+    const game::ItemDatabase* items =
+        bot != nullptr && bot->items() != nullptr
+            ? bot->items()
+            : (context != nullptr ? context->items : nullptr);
+    if (items == nullptr) {
         lua_pushnil(lua);
         return 1;
     }
     const game::ItemDefinition* item = nullptr;
     if (lua_isnumber(lua, 1)) {
-        item = bot->items()->find(static_cast<uint32_t>(lua_tointeger(lua, 1)));
+        item = items->find(static_cast<uint32_t>(lua_tointeger(lua, 1)));
     } else if (lua_isstring(lua, 1)) {
-        item = bot->items()->find(lua_tostring(lua, 1));
+        // A numeric string is an id, not a name: `getInfo("242")` and
+        // `getInfo(242)` have to agree, or a script that reads an id out of a
+        // config file gets nil.
+        const char* text = lua_tostring(lua, 1);
+        char* end = nullptr;
+        const unsigned long numeric = std::strtoul(text, &end, 10);
+        if (end != nullptr && *end == '\0' && numeric != 0) {
+            item = items->find(static_cast<uint32_t>(numeric));
+        } else {
+            item = items->find(std::string_view(text));
+        }
     }
     if (item == nullptr) {
         lua_pushnil(lua);
@@ -207,13 +228,18 @@ int getInfo(lua_State* lua) {
 
 /// getInfos() — every known item record.
 int getInfos(lua_State* lua) {
+    ScriptContext* context = fetchContext(lua);
     bot::Bot* bot = inventoryBot(lua);
+    const game::ItemDatabase* items =
+        bot != nullptr && bot->items() != nullptr
+            ? bot->items()
+            : (context != nullptr ? context->items : nullptr);
     lua_newtable(lua);
-    if (bot == nullptr || bot->items() == nullptr) {
+    if (items == nullptr) {
         return 1;
     }
     int32_t index = 1;
-    for (const game::ItemDefinition& item : bot->items()->all()) {
+    for (const game::ItemDefinition& item : items->all()) {
         pushItemInfo(lua, item);
         lua_rawseti(lua, -2, index++);
     }

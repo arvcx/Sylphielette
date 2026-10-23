@@ -52,14 +52,8 @@ enum class EventType : uint16_t {
     InventoryChanged = 26,
     TileChanged = 27,
     ChatReceived = 28,
-
-    // Proxy
-    ProxyStarted = 30,
-    ProxyStopped = 31,
-    ProxyConnectionOpened = 32,
-    ProxyConnectionClosed = 33,
-    ProxyPacket = 34,
-    ProxyError = 35,
+    /// A server dialog arrived (OnDialogRequest); see Bot::dialogReturn.
+    DialogRequest = 29,
 
     // Scripting
     ScriptStarted = 40,

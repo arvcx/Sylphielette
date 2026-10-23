@@ -87,7 +87,7 @@ public:
 
     [[nodiscard]] std::string toString() const;
     void serialize(ByteWriter& writer) const;
-    static Result<VariantList> parse(ByteReader& reader);
+    static Result<VariantList> parse(ByteReader& reader, int depth = 0);
 
     bool operator==(const VariantList& other) const { return values_ == other.values_; }
 

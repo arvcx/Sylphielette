@@ -44,6 +44,52 @@ void printUsage() {
     std::printf("SYLPHIE_HOME environment variable before launching.\n");
 }
 
+#if defined(_WIN32)
+// One Sylphie per user session; a Debug build allows two.
+//
+// A second instance would share the same storage root and the same bots.json with
+// the first, and the two would interleave their writes. The guard is a *named
+// mutex* rather than a lock file on purpose: the
+// OS releases a mutex when the process dies, so a crash or a Stop-Process cannot
+// leave the app permanently refusing to start, which a stale lock file would.
+//
+// Names are Local\-scoped, not Global\: two users logged into one machine each
+// get to run their own instance. Slot 0 is the only one Release ever tries; slot
+// 1 exists only under #ifndef NDEBUG so a developer can launch a second copy
+// beside a running one.
+//
+// Call this before the elevation check: a second launch should say "already
+// running" rather than spend a UAC prompt on a launch that will be refused, and
+// it makes the Release path observable from a normal non-elevated shell (the
+// elevation gate would otherwise exit first).
+bool acquireInstanceMutex() {
+    const wchar_t* const slots[] = {L"Local\\Sylphie.Instance.0",
+                                    L"Local\\Sylphie.Instance.1"};
+#ifdef NDEBUG
+    constexpr int kSlots = 1;
+#else
+    constexpr int kSlots = 2;
+#endif
+    for (int i = 0; i < kSlots; ++i) {
+        ::SetLastError(ERROR_SUCCESS);
+        // The handle is deliberately never closed. It has to outlive this call so
+        // the process keeps owning the slot, and the OS releases the mutex when
+        // the process exits however it exits, so nothing here needs to clean up.
+        const HANDLE handle = ::CreateMutexW(nullptr, TRUE, slots[i]);
+        if (handle == nullptr) {
+            // Some locked-down environment refuses the mutex. Let the app run: a
+            // guard that bricks the app is worse than the thing it guards.
+            return true;
+        }
+        if (::GetLastError() != ERROR_ALREADY_EXISTS) {
+            return true;
+        }
+        ::CloseHandle(handle); // this slot is another instance's
+    }
+    return false;
+}
+#endif
+
 #if defined(_WIN32) && defined(SYLPHIE_REQUIRE_ELEVATION)
 // True when the process token carries administrator rights (ADM-2).
 //
@@ -79,6 +125,19 @@ int main(int argc, char** argv) {
     }
 
 #if defined(_WIN32)
+    // Before elevation, see acquireInstanceMutex(). Exit code 3 is distinct from
+    // the elevation refusal (1) so a log or a script can tell the two apart.
+    if (!acquireInstanceMutex()) {
+        ::MessageBoxA(nullptr,
+                      "Another Sylphie is already running for this user.\n\n"
+                      "Close it before starting a new one.",
+                      "Sylphie is already running",
+                      MB_ICONERROR | MB_OK | MB_SETFOREGROUND);
+        return 3;
+    }
+#endif
+
+#if defined(_WIN32)
 #    if defined(SYLPHIE_REQUIRE_ELEVATION)
     if (!isProcessElevated()) {
         // No console is attached — the exe is built with the Windows subsystem —
@@ -108,7 +167,8 @@ int main(int argc, char** argv) {
     // false, so leaving them alone would silently skip the whole saved-bot path —
     // including the "loaded and NOT started" message that tells the user why
     // nothing connected.
-    startup.startProxy = true;
+    // The local MITM/capture listeners are gone with ProxyManager: a bot's traffic
+    // goes through its own SOCKS5 proxy, so nothing ever went through them.
     startup.startBots = true;
     startup.loadScripts = true;
 

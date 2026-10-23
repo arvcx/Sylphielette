@@ -29,6 +29,34 @@ LUM_TEST(Variant, scalarRoundTrip) {
     }
 }
 
+LUM_TEST(Variant, refusesNestingDeepEnoughToOverflowTheStack) {
+    // A list tag at every level: three bytes per level, so a packet of these
+    // used to recurse once per level until the stack was gone. It has to be an
+    // error, not a crash. The first byte is the type of the value itself.
+    std::vector<uint8_t> payload;
+    payload.push_back(static_cast<uint8_t>(Variant::kList));
+    for (int i = 0; i < 2000; ++i) {
+        payload.push_back(0x01);                      // count: one entry
+        payload.push_back(0x00);                      // entry index
+        payload.push_back(static_cast<uint8_t>(Variant::kList));  // the entry is another list
+    }
+    ByteReader reader(payload);
+    const Result<Variant> parsed = Variant::parse(reader);
+    LUM_CHECK(parsed.hasError());
+    LUM_CHECK_EQ(static_cast<int>(parsed.error().code()),
+                 static_cast<int>(sylphie::core::ErrorCode::PACKET_INVALID_TYPE));
+
+    // One level inside the limit is still an ordinary nested list.
+    ByteWriter writer;
+    VariantList inner;
+    inner.push_back(Variant(uint32_t{7}));
+    Variant::makeList(inner).serialize(writer);
+    ByteReader shallow(writer.buffer());
+    const Result<Variant> ok = Variant::parse(shallow);
+    LUM_CHECK(!ok.hasError());
+    LUM_CHECK_EQ(ok.value().asList().values().front().asUInt(), 7u);
+}
+
 LUM_TEST(Variant, typeTags) {
     // The tags are the game's numbers, agreed by GrowNest and GTPS. Several
     // local widths collapse onto the same tag because the wire has no width:
@@ -367,9 +395,26 @@ LUM_TEST(GameUpdate, buildersRoundTripThroughPacket) {
     LUM_CHECK_EQ(parsed.value().actorNetId(), 7);
     LUM_CHECK_NEAR(parsed.value().vectorX(), 3200.0, 0.01);
     LUM_CHECK_NEAR(parsed.value().vectorY(), 6400.0, 0.01);
-    LUM_CHECK_EQ(parsed.value().value(), 2u);
+    // `value` is 0, not the moving frame: Mori's walk sends a State packet with
+    // WALK|STANDING, a -1 tile and `..Default::default()`, and the fourth
+    // argument became the facing hint (`< 0` sets FACING_LEFT) rather than a
+    // value the server reads. The old expectation here pinned the version that
+    // put the frame in `value` and never moved the bot.
+    LUM_CHECK_EQ(parsed.value().value(), 0u);
+    LUM_CHECK(!parsed.value().has(updateFlags::kFacingLeft));
+    // The -1 tile is what says "no tile interaction"; tileX() is derived from the
+    // vector, so it reads the walked-to tile instead.
+    LUM_CHECK_EQ(parsed.value().intX(), -1);
+    LUM_CHECK_EQ(parsed.value().intY(), -1);
     LUM_CHECK_EQ(parsed.value().tileX(), 100);
     LUM_CHECK_EQ(parsed.value().tileY(), 200);
+    LUM_CHECK(parsed.value().has(updateFlags::kWalk));
+    LUM_CHECK(parsed.value().has(updateFlags::kStanding));
+
+    const GameUpdatePacket left = GameUpdatePacket::playerUpdate(7, 3200.0f, 6400.0f, -1);
+    const GameUpdatePacket leftParsed =
+        GameUpdatePacket::fromPacket(left.toPacket()).value();
+    LUM_CHECK(leftParsed.has(updateFlags::kFacingLeft));
 }
 
 LUM_TEST(GameUpdate, tileChangeRequestCarriesNoActionFlags) {
@@ -387,18 +432,28 @@ LUM_TEST(GameUpdate, tileChangeRequestCarriesNoActionFlags) {
 }
 
 LUM_TEST(GameUpdate, tileActionStateCarriesTheActionFlags) {
-    const GameUpdatePacket place = GameUpdatePacket::tileActionState(320.0f, 640.0f, 10, 20, false, false);
+    // A place: `itemId` is the item being put down, so the State packet's value
+    // carries it and the flags are kTileChange|kPlace|kStanding (0xC20 live).
+    const GameUpdatePacket place =
+        GameUpdatePacket::tileActionState(320.0f, 640.0f, 10, 20, 258, false, false);
     LUM_CHECK_EQ(place.packetType(), packetType::kState);
+    LUM_CHECK(place.has(updateFlags::kTileChange));
     LUM_CHECK(place.has(updateFlags::kPlace));
     LUM_CHECK(place.has(updateFlags::kStanding));
     LUM_CHECK(!place.has(updateFlags::kPunch));
     LUM_CHECK(!place.has(updateFlags::kFacingLeft));
+    LUM_CHECK_EQ(place.value(), 258u);
 
-    const GameUpdatePacket punch = GameUpdatePacket::tileActionState(640.0f, 640.0f, 5, 20, true, true);
+    // A punch: the acting item is the fist, and the value is 0 because nothing is
+    // placed (0xA20 live). Sending the item id here marks the tile as changed
+    // with no item, which is what the old builder did.
+    const GameUpdatePacket punch =
+        GameUpdatePacket::tileActionState(640.0f, 640.0f, 5, 20, 18, true, true);
     LUM_CHECK(punch.has(updateFlags::kPunch));
     LUM_CHECK(punch.has(updateFlags::kStanding));
     LUM_CHECK(punch.has(updateFlags::kFacingLeft));
     LUM_CHECK(!punch.has(updateFlags::kPlace));
+    LUM_CHECK_EQ(punch.value(), 0u);
 }
 
 LUM_TEST(GameUpdate, tileActionIsTwoPacketsInOrder) {
@@ -426,11 +481,14 @@ LUM_TEST(GameUpdate, itemActivateIsAPacketNotATextAction) {
     LUM_CHECK_EQ(wear.value(), 258u);
 }
 
-LUM_TEST(GameUpdate, sayIsACallFunction) {
-    const GameUpdatePacket chat = GameUpdatePacket::say("hello", 3);
-    LUM_CHECK_EQ(chat.packetType(), packetType::kCallFunction);
-    LUM_CHECK_EQ(chat.functionName(), std::string("OnConsoleMessage"));
-    LUM_CHECK_EQ(pipeValue(chat.functionPayload(), "msg"), std::string("hello"));
+LUM_TEST(GameUpdate, consoleMessageIsAClientConsoleLineNotChat) {
+    // The client's own console line. Chat is a text action
+    // (`action|input\n|text|<line>\n`) and is covered by Bot::say, not here: this
+    // builder was once wired to chat and nothing a bot said reached the server.
+    const GameUpdatePacket line = GameUpdatePacket::consoleMessage("hello", 3);
+    LUM_CHECK_EQ(line.packetType(), packetType::kCallFunction);
+    LUM_CHECK_EQ(line.functionName(), std::string("OnConsoleMessage"));
+    LUM_CHECK_EQ(pipeValue(line.functionPayload(), "msg"), std::string("hello"));
 }
 
 LUM_TEST(PipeMap, parsesKeysAndValues) {

@@ -1,11 +1,13 @@
 #include "Core/AppContext.hpp"
 
+#include <filesystem>
+#include <system_error>
+
 #include "Bot/BotManager.hpp"
 #include "Bot/ProxyHealth.hpp"
 #include "Core/LicenseEndpoint.hpp"
 #include "Core/Logger.hpp"
 #include "Network/LicenseService.hpp"
-#include "Proxy/ProxyManager.hpp"
 #include "Scripting/LuaManager.hpp"
 
 namespace sylphie::core {
@@ -23,14 +25,31 @@ void AppContext::setStorageRoot(std::string root) {
     secrets.setPath(storage.path("config/secrets.json"));
 }
 
-std::string AppContext::configPath() const { return storage.path("config/sylphie.json"); }
+std::string AppContext::configPath() const {
+    // A `config.json` beside the executable is this layout's user-facing config
+    // (the `sylphielette` folder: exe + items.dat + scripts/ + config.json). When
+    // it is there it wins, and it is also the file the app writes back to, so an
+    // edit in it cannot be shadowed by a stale copy in the profile above.
+    //
+    // It is gated on the file existing: an installed build, or a run straight out
+    // of `build-vs/`, must keep using the profile config rather than silently
+    // creating a second one next to the exe and reading defaults out of it.
+    const std::string exeDir = Storage::executableDirectory();
+    if (!exeDir.empty()) {
+        std::error_code error;
+        const std::filesystem::path beside = std::filesystem::path(exeDir) / "config.json";
+        if (std::filesystem::is_regular_file(beside, error)) {
+            return beside.string();
+        }
+    }
+    return storage.path("config/sylphie.json");
+}
 
 std::string AppContext::logPath() const {
     return storage.path("logs/" + config.getString("logging.file_name", "sylphie.log"));
 }
 
 void AppContext::createManagers() {
-    proxy = std::make_unique<proxy::ProxyManager>(&events, &config, storage.certificatesDir());
     bots = std::make_shared<bot::BotManager>(&events, &config, &items);
     bots->setFeatures(&features);
     bots->setLicense(&license);
@@ -50,6 +69,7 @@ void AppContext::createManagers() {
     proxyHealth->setEnabled(config.getBool("proxy.health_check_enabled", true));
     scripts = std::make_unique<scripting::LuaManager>(&events, &config, &tasks, &http, bots.get(),
                                                  &storage);
+    scripts->setItemDatabase(&items);
     scripts->attachToBus();
 }
 

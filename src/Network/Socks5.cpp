@@ -3,12 +3,8 @@
 #include <array>
 #include <thread>
 
-#if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#endif
 
 #include "Network/TcpSocket.hpp"
 
@@ -75,11 +71,27 @@ Status readExact(Socket& socket, std::span<uint8_t> buffer, uint32_t timeoutMs) 
 } // namespace
 
 Status socks5Handshake(Socket& socket, const Endpoint& target, const Socks5Options& options) {
-    // Greeting: version 5, one method (no auth, or username/password).
+    // Greeting: version 5, then the methods we accept, in preference order.
+    //
+    // `none` is offered *alongside* userpass rather than replaced by it, which is
+    // what every reference does (Mori `socks5.rs::negotiate_auth_method`,
+    // nxrth `net/socks5_udp.cpp`, GTProxy `socks5_protocol.hpp`):
+    //
+    //     05 01 00      no credentials configured
+    //     05 02 00 02   credentials configured: none OR userpass
+    //
+    // Offering only 0x02 is legal but wrong in practice. A proxy handed a
+    // username that does not actually require auth answers 0x00 (or refuses
+    // 0x02), and a client that only offered userpass cannot accept that answer —
+    // the association never forms and the game session has no path. Accepting
+    // `none` when the proxy picks it costs nothing: there was no credential to
+    // leak to a proxy that does not want one.
     const bool needsAuth = !options.username.empty();
-    const std::array<uint8_t, 3> greeting{
-        0x05, 0x01, static_cast<uint8_t>(needsAuth ? 0x02 : 0x00)};
-    Status status = writeAll(socket, greeting, options.timeoutMs);
+    const std::array<uint8_t, 4> greeting{
+        0x05, static_cast<uint8_t>(needsAuth ? 0x02 : 0x01), 0x00,
+        static_cast<uint8_t>(needsAuth ? 0x02 : 0x00)};
+    const std::span<const uint8_t> greetingBytes(greeting.data(), needsAuth ? 4u : 3u);
+    Status status = writeAll(socket, greetingBytes, options.timeoutMs);
     if (!status.isOk()) {
         return status;
     }

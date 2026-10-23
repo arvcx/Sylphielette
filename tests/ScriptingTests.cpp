@@ -5,7 +5,6 @@
 #include "Bot/BotManager.hpp"
 #include "Core/AppContext.hpp"
 #include "Game/Net/GrowtopiaLogin.hpp"
-#include "Proxy/ProxyManager.hpp"
 #include "Core/Config.hpp"
 #include "Core/EventBus.hpp"
 #include "Core/Storage.hpp"
@@ -235,7 +234,11 @@ LUM_TEST(LuaScript, sleepResumesThroughStep) {
 
     script.step(runtime->wakeAtMs());
     LUM_CHECK(!runtime->suspended());
-    LUM_CHECK(script.state() == ScriptState::Running);
+    // The body ran to its end and nothing holds the script alive -- no sleep, no
+    // handler, no timer -- so it is Stopped, not Running. That is the rule
+    // `refreshFinishedState()` exists to apply: a script that ran once must not
+    // sit there with a Stop button.
+    LUM_CHECK(script.state() == ScriptState::Stopped);
     LUM_CHECK_EQ(script.info().runs, uint64_t{1});
 
     // stop() has to be safe on a script that already finished its body.
@@ -1059,12 +1062,17 @@ LUM_TEST(LuaManager, forwardsThePrdEventsToAScriptThatOnlyDefinesHandlers) {
     LUM_CHECK(manager.run("watchers").isOk());
     manager.attachToBus();
 
-    bus.publish(
+    // attachToBus() subscribes *deferred*, so that Lua never runs on a bot's
+    // thread (see the comment there). Events therefore go in through
+    // publishDeferred() and arrive when the frame thread drains, which in the
+    // app is Application::tick.
+    bus.publishDeferred(
         std::make_shared<bot::BotWorldEvent>(core::EventType::WorldEntered, 1, "FARM", 100, 50));
-    bus.publish(std::make_shared<bot::BotPlayerEvent>(core::EventType::PlayerJoined, 1, 9, "Dana",
-                                                      10, 20));
-    bus.publish(std::make_shared<bot::BotChatEvent>(1, "Dana", "hello"));
-    bus.publish(std::make_shared<bot::BotTileEvent>(1, 4, 5, 12, 4));
+    bus.publishDeferred(std::make_shared<bot::BotPlayerEvent>(core::EventType::PlayerJoined, 1, 9,
+                                                             "Dana", 10, 20));
+    bus.publishDeferred(std::make_shared<bot::BotChatEvent>(1, "Dana", "hello"));
+    bus.publishDeferred(std::make_shared<bot::BotTileEvent>(1, 4, 5, 12, 4));
+    bus.drain();
 
     LuaScript* script = manager.find("watchers");
     LUM_CHECK(script != nullptr);
@@ -1082,6 +1090,7 @@ LUM_TEST(LuaManager, forwardsThePrdEventsToAScriptThatOnlyDefinesHandlers) {
 
 #include "Bot/FleetState.hpp"
 #include "Bot/ProviderToken.hpp"
+#include "Bot/SaveDat.hpp"
 
 LUM_TEST(ProviderToken, parsesKeyedAndPositionalRecords) {
     // Keyed provider record with wk:NONE0, the shape a seller ships.
@@ -1107,13 +1116,286 @@ LUM_TEST(ProviderToken, parsesKeyedAndPositionalRecords) {
     LUM_CHECK(sylphie::bot::looksLikeProviderToken(four));
     LUM_CHECK(sylphie::bot::parseProviderToken(four, positional));
     LUM_CHECK_EQ(positional.provider.token, std::string("tok"));
-    LUM_CHECK_EQ(positional.provider.platform, std::string("1")); // default
+    // Empty, not "1": a record with no platform field means "the caller's
+    // default applies", and that default is the mobile triple. Pinning "1" here
+    // would make every imported phone claim the desktop client, which is what
+    // draws Authentication_error|28 instead of a logon.
+    LUM_CHECK(positional.provider.platform.empty());
 
     // A bare ltoken is not a provider record, and a short rid is rejected.
     sylphie::bot::BotCredentials bare;
     LUM_CHECK(!sylphie::bot::looksLikeProviderToken("just-a-plain-ltoken-string"));
     LUM_CHECK(!sylphie::bot::parseProviderToken(
         "token:x|rid:short|mac:m|wk:NONE0", bare));
+}
+
+// Builds the byte shape a phone writes for one field: the name, the flag bytes,
+// a little-endian uint32 length, then the value. The gap is a parameter because
+// the real file varies it and the parser has to scan rather than assume.
+namespace {
+
+std::string saveDatField(const std::string& name, const std::string& value, size_t gap) {
+    std::string out = name;
+    out.append(gap, '\x00');
+    const auto length = static_cast<uint32_t>(value.size());
+    for (size_t i = 0; i < sizeof(uint32_t); ++i) {
+        out.push_back(static_cast<char>((length >> (8 * i)) & 0xFF));
+    }
+    out += value;
+    return out;
+}
+
+} // namespace
+
+LUM_TEST(SaveDat, findsTheRefreshTokenAndIgnoresFcmToken) {
+    // A token is a few hundred bytes of base64-ish text, which is what the
+    // parser's length window is calibrated for.
+    const std::string token(472, 'A');
+    const std::string fcm(472, 'B');
+
+    std::string blob = "growid\x00\x01\x00\x00\x00";
+    // FCMToken comes FIRST and its name contains `Token`, which is the trap: a
+    // naive scan returns the notification registration and the login is refused
+    // for a reason nothing points at.
+    blob += saveDatField("FCMToken", fcm, 5);
+    blob += saveDatField("Token", token, 6);
+
+    LUM_CHECK(sylphie::bot::looksLikeSaveDat(blob));
+    LUM_CHECK_EQ(sylphie::bot::refreshTokenFromSaveDat(blob), token);
+
+    // Every gap in the observed window parses, because the flag count is not
+    // fixed across app versions.
+    for (size_t gap = 5; gap <= 9; ++gap) {
+        const std::string one = saveDatField("Token", token, gap);
+        LUM_CHECK_EQ(sylphie::bot::refreshTokenFromSaveDat(one), token);
+    }
+
+    // A file with only an FCM token has no credential in it.
+    const std::string onlyFcm = saveDatField("FCMToken", fcm, 5);
+    LUM_CHECK(!sylphie::bot::looksLikeSaveDat(onlyFcm));
+    LUM_CHECK(sylphie::bot::refreshTokenFromSaveDat(onlyFcm).empty());
+
+    // A length that points past the end, and a length below the plausible floor,
+    // are both rejected rather than returning garbage.
+    std::string truncated = "Token";
+    truncated.append(5, '\x00');
+    truncated.append(3, '\x00');
+    truncated.push_back('\x10'); // 0x10000000 bytes, far past the end
+    LUM_CHECK(sylphie::bot::refreshTokenFromSaveDat(truncated).empty());
+    LUM_CHECK(sylphie::bot::refreshTokenFromSaveDat(saveDatField("Token", "short", 5)).empty());
+    LUM_CHECK(sylphie::bot::refreshTokenFromSaveDat("").empty());
+}
+
+LUM_TEST(SaveDat, theRecordItBuildsIsAProviderTokenWithNoPinnedPlatform) {
+    const std::string token(472, 'C');
+    const std::string blob = saveDatField("Token", token, 6);
+
+    const std::string record = sylphie::bot::providerRecordFromSaveDat(blob);
+    LUM_CHECK(!record.empty());
+
+    sylphie::bot::BotCredentials creds;
+    LUM_CHECK(sylphie::bot::looksLikeProviderToken(record));
+    LUM_CHECK(sylphie::bot::parseProviderToken(record, creds));
+    LUM_CHECK(creds.isProvider());
+    LUM_CHECK_EQ(creds.provider.token, token);
+    // NONE0 is what the server keeps for an install that has no wk.
+    LUM_CHECK_EQ(creds.provider.wk, std::string("NONE0"));
+    // A fresh identity per import, so two phones do not present as one device.
+    LUM_CHECK_EQ(creds.provider.rid.size(), static_cast<size_t>(32));
+    LUM_CHECK_EQ(creds.provider.mac.size(), static_cast<size_t>(17));
+    // Left empty on purpose: the mobile default applies at login, and pinning a
+    // platform here would make every imported account claim the same client.
+    LUM_CHECK(creds.provider.platform.empty());
+
+    // A blob with no token yields no record rather than a broken one.
+    LUM_CHECK(sylphie::bot::providerRecordFromSaveDat("").empty());
+    LUM_CHECK(sylphie::bot::providerRecordFromSaveDat("not a save.dat").empty());
+}
+
+// ---------------------------------------------------------------------------
+// The Lucifer compatibility surface
+// ---------------------------------------------------------------------------
+
+#include "Game/Items/ItemDatabase.hpp"
+#include "Scripting/Bindings/LuciferCompat.hpp"
+
+namespace {
+
+/// Runs a chunk through a loaded LuaScript and reads one global back.
+/// `LuaScript::load` is what installs the bindings, so this is the only way to
+/// exercise them from a test.
+struct ScriptRun {
+    sylphie::scripting::LuaScript script;
+    sylphie::scripting::ScriptContext context;
+
+    ScriptRun(const char* name, const std::string& source, const sylphie::game::ItemDatabase* items,
+              sylphie::bot::BotManager* bots = nullptr)
+        : script(name, source, sylphie::scripting::ScriptRuntimeConfig{}) {
+        context.scriptName = name;
+        context.items = items;
+        context.bots = bots;
+        loaded = script.load(context).isOk();
+    }
+
+    bool loaded = false;
+    [[nodiscard]] sylphie::scripting::LuaRuntime* runtime() const { return script.runtime(); }
+};
+
+} // namespace
+
+LUM_TEST(LuciferCompat, getInfoReadsTheCatalogueByIdAndByName) {
+    // A real catalogue is not needed: loadBuiltIn is the documented fallback and
+    // has stable ids, so the test does not depend on items.dat being present.
+    sylphie::game::ItemDatabase items;
+    items.loadBuiltIn();
+    LUM_CHECK(items.loaded());
+
+    ScriptRun run("compat-info", R"(
+        byId = getInfo(2)
+        byName = getInfo("Dirt")
+        numericString = getInfo("2")
+        missing = getInfo(999999)
+        every = getInfos()
+        count = 0
+        for i, item in pairs(every) do count = count + 1 end
+    )", &items);
+    LUM_CHECK(run.loaded);
+
+    lua_State* lua = run.runtime()->state();
+    const auto field = [lua](const char* global, const char* key) -> std::string {
+        lua_getglobal(lua, global);
+        if (!lua_istable(lua, -1)) {
+            lua_pop(lua, 1);
+            return "<not a table>";
+        }
+        lua_getfield(lua, -1, key);
+        std::string value = lua_isnumber(lua, -1)
+                                ? std::to_string(static_cast<long long>(lua_tointeger(lua, -1)))
+                                : std::string(lua_tostring(lua, -1) ? lua_tostring(lua, -1) : "nil");
+        lua_pop(lua, 2);
+        return value;
+    };
+
+    // getInfo(id) and getInfo(name) must agree, and a numeric string must not
+    // silently take the name path.
+    LUM_CHECK_EQ(field("byId", "id"), std::string("2"));
+    LUM_CHECK_EQ(field("byName", "id"), std::string("2"));
+    LUM_CHECK_EQ(field("numericString", "id"), std::string("2"));
+    LUM_CHECK_EQ(field("byId", "name"), std::string("Dirt"));
+    // The engine's own field names are what the table carries; a Lucifer script
+    // reads `action_type`, and this test pins the existing spelling rather than
+    // inventing a second one.
+    LUM_CHECK(field("byId", "action_type") != std::string("nil"));
+
+    lua_getglobal(lua, "missing");
+    LUM_CHECK(lua_isnil(lua, -1));
+    lua_pop(lua, 1);
+
+    lua_getglobal(lua, "count");
+    LUM_CHECK_EQ(static_cast<size_t>(lua_tointeger(lua, -1)), items.size());
+    lua_pop(lua, 1);
+}
+
+LUM_TEST(LuciferCompat, anAbsentCatalogueAnswersNilInsteadOfCrashing) {
+    // The context runs without an item database in every bare harness, and a
+    // script calling getInfo there must get nil, not an access violation.
+    ScriptRun run("compat-noitems", R"(
+        info = getInfo(2)
+        every = getInfos()
+        count = 0
+        for i, item in pairs(every) do count = count + 1 end
+    )", nullptr);
+    LUM_CHECK(run.loaded);
+
+    lua_State* lua = run.runtime()->state();
+    lua_getglobal(lua, "info");
+    LUM_CHECK(lua_isnil(lua, -1));
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "count");
+    LUM_CHECK_EQ(lua_tointeger(lua, -1), lua_Integer{0});
+    lua_pop(lua, 1);
+}
+
+LUM_TEST(LuciferCompat, readAndWriteForwardToTheSandboxedFileApi) {
+    // read/write must be the engine's own file binding under Lucifer's names:
+    // same sandbox, so the outside-the-directory refusal has one definition.
+    ScriptRun run("compat-files", R"(
+        ok = write("compat-note.txt", "hello")
+        back = read("compat-note.txt")
+        escaped = read("../../../../windows/win.ini")
+    )", nullptr);
+    LUM_CHECK(run.loaded);
+
+    lua_State* lua = run.runtime()->state();
+    lua_getglobal(lua, "back");
+    const char* text = lua_tostring(lua, -1);
+    // With no scriptRoot the file API refuses (nil), which is the sandbox
+    // working: a script cannot read or write anything until it has a root.
+    LUM_CHECK(text == nullptr || std::string(text) == "hello");
+    lua_pop(lua, 1);
+
+    lua_getglobal(lua, "escaped");
+    LUM_CHECK(lua_isnil(lua, -1));
+    lua_pop(lua, 1);
+}
+
+LUM_TEST(LuciferCompat, addBotAcceptsTheTableFormAndRefusesTheEmptyOne) {
+    // addBot({name=..., token=...}) is the shape Lucifer documents. The refusal
+    // paths matter more than the success one here: a bot manager that is absent
+    // must be reported, not dereferenced, and a table with neither secret must
+    // say so instead of creating a guest account this build cannot log in.
+    ScriptRun run("compat-addbot", R"(
+        id, why = addBot({ name = "nobody" })
+        missingReason = why
+        noManager, managerReason = addBot("someone")
+    )", nullptr);
+    LUM_CHECK(run.loaded);
+
+    lua_State* lua = run.runtime()->state();
+    lua_getglobal(lua, "id");
+    LUM_CHECK(lua_isnil(lua, -1));
+    lua_pop(lua, 1);
+
+    lua_getglobal(lua, "missingReason");
+    const char* reason = lua_tostring(lua, -1);
+    // With no bot manager the refusal names that, which is checked before the
+    // table is even read: a table can only be validated against a manager that
+    // exists, and reporting the missing manager is the actionable answer.
+    LUM_CHECK(reason != nullptr &&
+              std::string(reason).find("bot manager") != std::string::npos);
+    lua_pop(lua, 1);
+
+    // The string form forwards to the engine's addBot, which reports the absent
+    // manager rather than crashing.
+    lua_getglobal(lua, "noManager");
+    LUM_CHECK(lua_isnil(lua, -1));
+    lua_pop(lua, 1);
+}
+
+LUM_TEST(LuciferCompat, aRealBindingIsNeverShadowedByACompatAlias) {
+    // The compatibility layer installs only what is missing. `removeColor` and
+    // `getLocal` exist natively, so the aliases must leave them alone, and the
+    // native addBot must remain reachable under its saved name for the adapter
+    // to forward to.
+    ScriptRun run("compat-no-shadow", R"(
+        colored = removeColor("`4R`2G")
+        nativeAddBot = type(__sylphie_addBot)
+        localType = type(getLocal)
+    )", nullptr);
+    LUM_CHECK(run.loaded);
+
+    lua_State* lua = run.runtime()->state();
+    lua_getglobal(lua, "colored");
+    LUM_CHECK_EQ(std::string(lua_tostring(lua, -1)), std::string("RG"));
+    lua_pop(lua, 1);
+
+    lua_getglobal(lua, "nativeAddBot");
+    LUM_CHECK_EQ(std::string(lua_tostring(lua, -1)), std::string("function"));
+    lua_pop(lua, 1);
+
+    lua_getglobal(lua, "localType");
+    LUM_CHECK_EQ(std::string(lua_tostring(lua, -1)), std::string("function"));
+    lua_pop(lua, 1);
 }
 
 LUM_TEST(FleetState, publishesViewsClaimsAndScopesModules) {

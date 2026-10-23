@@ -63,13 +63,21 @@ int vector3New(lua_State* lua) {
 int vectorToString(lua_State* lua) {
     const std::string tag = tagOf(lua, 1);
     char buffer[96];
+    // The two floats are fields of the value, not further arguments: `self` is
+    // the only thing on the stack at index 1, so reading indices 2 and 3 (what
+    // this did) printed zeros for x and y on every Vector3.
+    lua_getfield(lua, 1, "x");
+    lua_getfield(lua, 1, "y");
+    const double x = lua_tonumber(lua, -2);
+    const double y = lua_tonumber(lua, -1);
+    lua_pop(lua, 2);
     if (tag == "Vector3") {
         lua_getfield(lua, 1, "z");
-        std::snprintf(buffer, sizeof(buffer), "(%.3f, %.3f, %.3f)", lua_tonumber(lua, 2),
-                      lua_tonumber(lua, 3), lua_tonumber(lua, -1));
+        const double z = lua_tonumber(lua, -1);
+        lua_pop(lua, 1);
+        std::snprintf(buffer, sizeof(buffer), "(%.3f, %.3f, %.3f)", x, y, z);
     } else {
-        std::snprintf(buffer, sizeof(buffer), "(%.3f, %.3f)", lua_tonumber(lua, 2),
-                      lua_tonumber(lua, 3));
+        std::snprintf(buffer, sizeof(buffer), "(%.3f, %.3f)", x, y);
     }
     lua_pushstring(lua, buffer);
     return 1;

@@ -13,19 +13,14 @@
 #include "Core/Version.hpp"
 #include "Protocol/Crypto.hpp"
 
-#if defined(_WIN32)
 #include <intrin.h>
 #include <windows.h>
 #include <iphlpapi.h>
-#else
-#include <fstream>
-#endif
 
 namespace sylphie::core {
 
 namespace {
 
-#if defined(_WIN32)
 std::string narrowWide(std::wstring_view value) {
     if (value.empty()) {
         return {};
@@ -40,7 +35,6 @@ std::string narrowWide(std::wstring_view value) {
                           nullptr, nullptr);
     return result;
 }
-#endif
 
 constexpr const char* kSubsystem = "core.license";
 constexpr int kMaxSupportedSchema = 1;
@@ -175,8 +169,18 @@ Result<LicenseData> LicenseData::fromJson(std::string_view json) {
         for (const JsonValue& entry : features.asArray()) {
             const Feature feature = featureFromName(entry.asString());
             if (feature == Feature::Count) {
-                return Error(ErrorCode::LICENSE_MALFORMED, "license references an unknown feature: " +
-                                                             entry.asString());
+                // A license outlives the build that minted it. Retiring a
+                // capability must not turn every license issued while it
+                // existed into "malformed": the payload is signature verified,
+                // so the name is ours, and a name this build does not know can
+                // only grant something this build cannot check. Skipping it is
+                // fail-closed and keeps the edition, the bot cap and every
+                // feature that still exists. The local proxy, packet inspector
+                // and MITM names were removed on 2026-10-21; older licenses and
+                // older server builds still carry them.
+                LUM_WARN(kSubsystem, "license grants unknown feature '%s'; ignoring",
+                         entry.asString().c_str());
+                continue;
             }
             data.features.push_back(feature);
         }
@@ -263,6 +267,7 @@ Status LicenseManager::activate(std::string_view envelope) {
     expiryMonotonicMs_ = data_.expiresAt == 0
                              ? 0
                              : nowSteadyMs() + (data_.expiresAt - nowUnix()) * 1000;
+    active_ = evaluateVerdict();
     LUM_INFO(kSubsystem, "license activated for '%s' (%s)", data_.licensee.c_str(), toString(data_.edition));
     return Status::ok();
 }
@@ -312,6 +317,7 @@ void LicenseManager::deactivate() {
     data_ = LicenseData{};
     lastError_ = Error::none();
     expiryMonotonicMs_ = 0;
+    active_ = false;
 }
 
 Edition LicenseManager::edition() const noexcept {
@@ -369,9 +375,11 @@ bool LicenseManager::allowsBotCount(size_t botCount) const {
 void LicenseManager::refresh() {
     std::lock_guard lock(g_licenseMutex);
     if (!hasData_ || status_ != LicenseStatus::Active) {
+        active_ = false;
         return;
     }
     if (data_.expiresAt == 0) {
+        active_ = evaluateVerdict();
         return; // perpetual
     }
     // Expired if EITHER clock says so. The wall clock catches a license whose
@@ -384,6 +392,32 @@ void LicenseManager::refresh() {
         status_ = LicenseStatus::Expired;
         LUM_WARN(kSubsystem, "license for '%s' has expired", data_.licensee.c_str());
     }
+    active_ = evaluateVerdict();
+}
+
+bool LicenseManager::evaluateVerdict() const {
+    // `status_` is checked as one input, not as the answer: a process that
+    // patched it to Active still has to satisfy the other two. This is the
+    // multi-consumer check -- every other reader of `isActive()` is now reading
+    // this conjunction rather than the single field.
+    if (status_ != LicenseStatus::Active || !hasData_) {
+        return false;
+    }
+    // The envelope was signature-verified when it was activated; `data_` only
+    // exists because `verify()` accepted it. Re-anchoring on the monotonic
+    // deadline here means a clock edit after activation cannot extend the
+    // license even if something forgot to call refresh().
+    const bool monoExpired = expiryMonotonicMs_ != 0 && nowSteadyMs() >= expiryMonotonicMs_;
+    if (monoExpired) {
+        return false;
+    }
+    // A bound license whose fingerprint no longer matches this machine is not a
+    // license for this machine. Checking it again here, not only at activation,
+    // is what makes a copied `data_` from another PC fail closed.
+    if (!data_.machineId.empty() && data_.machineId != machineId()) {
+        return false;
+    }
+    return true;
 }
 
 namespace {
@@ -401,47 +435,6 @@ void appendSignal(std::string& out, std::string_view label, std::string_view val
     out.push_back(';');
 }
 
-#if !defined(_WIN32)
-/// Reads a whole file, trimmed. Empty when it is missing, which is a normal
-/// state for an optional signal rather than an error.
-std::string readTrimmedFile(const char* path) {
-    std::ifstream file(path);
-    if (!file.is_open()) {
-        return {};
-    }
-    std::string text;
-    std::getline(file, text);
-    while (!text.empty() && (text.back() == '\r' || text.back() == '\n' || text.back() == ' ')) {
-        text.pop_back();
-    }
-    return text;
-}
-
-/// The first value of a `key: value` pair in a /sys or DMI style text file.
-std::string fieldValue(std::string_view text, std::string_view key) {
-    size_t cursor = 0;
-    while (cursor < text.size()) {
-        size_t end = text.find('\n', cursor);
-        if (end == std::string_view::npos) {
-            end = text.size();
-        }
-        const std::string_view line = text.substr(cursor, end - cursor);
-        if (line.size() > key.size() && line.compare(0, key.size(), key) == 0 &&
-            line[key.size()] == ':') {
-            std::string_view value = line.substr(key.size() + 1);
-            while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) {
-                value.remove_prefix(1);
-            }
-            while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
-                value.remove_suffix(1);
-            }
-            return std::string(value);
-        }
-        cursor = end + 1;
-    }
-    return {};
-}
-#endif
 
 } // namespace
 
@@ -456,7 +449,6 @@ std::string LicenseManager::machineId() {
     // this machine, which is what keeps a fingerprint from being a data leak.
     std::string material;
 
-#if defined(_WIN32)
     // MachineGuid from the registry: the install identity, stable across a disk
     // swap. Read via RegGetValueW rather than shelling out.
     {
@@ -498,43 +490,6 @@ std::string LicenseManager::machineId() {
             appendSignal(material, "win.cpu", std::to_string(info[0]) + ':' + std::to_string(info[3]));
         }
     }
-#else
-    // /etc/machine-id first; /var/lib/dbus/machine-id is the same value on a
-    // systemd host that has one but not the other.
-    {
-        std::string id = readTrimmedFile("/etc/machine-id");
-        if (id.empty()) {
-            id = readTrimmedFile("/var/lib/dbus/machine-id");
-        }
-        appendSignal(material, "machine_id", id);
-    }
-    // DMI product uuid: a firmware-level identity that survives a reinstall.
-    appendSignal(material, "dmi.product_uuid",
-                 fieldValue(readTrimmedFile("/sys/class/dmi/id/product_uuid"), ""));
-    appendSignal(material, "dmi.board", fieldValue(readTrimmedFile("/sys/class/dmi/id/board_name"), ""));
-    // CPU model from /proc/cpuinfo: "model name\t: ...".
-    {
-        std::ifstream cpuinfo("/proc/cpuinfo");
-        std::string line;
-        std::string model;
-        while (std::getline(cpuinfo, line)) {
-            if (line.rfind("model name", 0) == 0) {
-                const size_t colon = line.find(':');
-                if (colon != std::string::npos) {
-                    model = line.substr(colon + 1);
-                    while (!model.empty() && (model.front() == ' ' || model.front() == '\t')) {
-                        model.erase(model.begin());
-                    }
-                    break;
-                }
-            }
-        }
-        appendSignal(material, "cpu.model", model);
-    }
-    if (material.empty()) {
-        material = "no-signals";
-    }
-#endif
 
     // Per-application salt, so the same machine does not produce the same digest
     // under a different product and cannot be correlated across them.

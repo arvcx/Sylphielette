@@ -2,9 +2,9 @@
 
 // Single threaded poll based event loop.
 //
-// One Reactor is created per networking thread (proxy listener, each bot, the
-// MITM session pump). Handlers must never block: the UI thread runs its own,
-// separate pump.
+// One Reactor is created per networking thread (each bot's session, and the
+// login/dashboard HTTP work). Handlers must never block: the UI thread runs its
+// own, separate pump.
 //
 //   reactor.watch(socket, onReadable, onWritable);
 //   reactor.addTimer(50, 0, tick);
@@ -118,11 +118,7 @@ private:
     TimerId nextTimerId_ = 1;
     std::thread::id threadId_{};
 
-#if defined(_WIN32)
     void* wakeEvent_ = nullptr;   // HANDLE
-#else
-    int wakePipe_[2] = {-1, -1};
-#endif
 };
 
 } // namespace sylphie::net

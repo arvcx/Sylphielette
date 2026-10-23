@@ -17,6 +17,10 @@
 //     before the fault. It then restores the default disposition and re-raises,
 //     so the process still dies from the right signal and a core dump is still
 //     produced.
+//   * On Windows, an unhandled-exception filter, which is where an access
+//     violation arrives on that platform. It records the exception code and the
+//     faulting address, then hands the fault to the platform's own reporting so
+//     the event log and any local dump are still produced.
 //
 // The handler deliberately does not try to keep running, unwind, or repair
 // state. After SIGSEGV the process has no guarantees left, and pretending

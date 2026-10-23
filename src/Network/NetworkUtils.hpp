@@ -20,13 +20,8 @@ using core::Result;
 using core::Status;
 
 /// Native socket handle type (SOCKET on Windows, int elsewhere).
-#if defined(_WIN32)
 using NativeSocket = uintptr_t;
 inline constexpr NativeSocket kInvalidSocket = static_cast<NativeSocket>(~0ULL);
-#else
-using NativeSocket = int;
-inline constexpr NativeSocket kInvalidSocket = -1;
-#endif
 
 struct Endpoint {
     std::string host;

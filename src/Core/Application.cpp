@@ -33,7 +33,6 @@
 #include "Game/Net/GrowtopiaLogin.hpp"
 #include "Network/LicenseService.hpp"
 #include "Network/NetworkUtils.hpp"
-#include "Proxy/ProxyManager.hpp"
 #include "Scripting/LuaManager.hpp"
 
 namespace sylphie::core {
@@ -119,7 +118,10 @@ Status Application::setupLogging() {
     // license/auth internals (tokens, envelope bytes, handshake detail) and a
     // shipped binary must never emit them, however the config is set. Debug
     // builds keep the configurable level so a developer can see everything.
-    if (level == LogLevel::Debug) {
+    // Anything *below* Info is clamped, not just Debug — with the floor now
+    // read as "this severity and worse", a Trace setting would otherwise turn
+    // into "emit everything" in a shipped binary.
+    if (level < LogLevel::Info) {
         level = LogLevel::Info;
     }
 #endif
@@ -145,9 +147,7 @@ void Application::wireConfigListeners() {
     context_.config.setListener([this](std::string_view key, const JsonValue& value) {
         static_cast<void>(value);
         const std::string name(key);
-        if (name.rfind("proxy.", 0) == 0 && context_.proxy != nullptr) {
-            context_.proxy->applyConfig(context_.config);
-        } else if (name.rfind("scripts.", 0) == 0 && context_.scripts != nullptr) {
+        if (name.rfind("scripts.", 0) == 0 && context_.scripts != nullptr) {
             context_.scripts->applyConfig(context_.config);
         } else if (name == "logging.level") {
             LogLevel level = LogLevel::Info;
@@ -155,7 +155,7 @@ void Application::wireConfigListeners() {
 #if defined(NDEBUG)
             // Same floor as setupLogging: a release build cannot be talked into
             // the debug stream after startup either.
-            if (level == LogLevel::Debug) {
+            if (level < LogLevel::Info) {
                 level = LogLevel::Info;
             }
 #endif
@@ -221,6 +221,10 @@ Status Application::startup(const StartupOptions& options) {
     core::CrashHandler::install(context_.storage.logsDir());
     LUM_INFO(kSubsystem, "Sylphie %s starting (root %s)", SYLPHIE_VERSION_STRING,
              context_.storage.root().c_str());
+    // Which config file is live is a real question once a `config.json` beside
+    // the executable can take over: the two files look alike, and an edit to the
+    // one that is not in use changes nothing at all.
+    LUM_INFO(kSubsystem, "configuration: %s", configPath.c_str());
 
     // 4. Network.
     status = net::initializeNetworking();
@@ -269,9 +273,6 @@ Status Application::startup(const StartupOptions& options) {
     context_.createManagers();
     wireConfigListeners();
 
-    if (context_.proxy != nullptr) {
-        static_cast<void>(context_.proxy->applyConfig(context_.config));
-    }
     if (context_.scripts != nullptr) {
         context_.scripts->applyConfig(context_.config);
     }
@@ -298,16 +299,7 @@ Status Application::startup(const StartupOptions& options) {
         static_cast<void>(context_.scripts->scanScriptsDirectory());
     }
 
-    // 9. Proxy + bots.
-    if (options.startProxy && context_.proxy != nullptr) {
-        Status proxyStatus = context_.proxy->start();
-        if (!proxyStatus.isOk()) {
-            LUM_WARN(kSubsystem, "proxy did not start: %s", proxyStatus.error().toString().c_str());
-            context_.runtime.setStatus("proxy", "error");
-        } else {
-            context_.runtime.setStatus("proxy", "running");
-        }
-    }
+    // 9. Bots.
     // The saved bots are already restored by BotManager::load() above, so they are
     // in the table. They are deliberately NOT started here.
     //
@@ -373,9 +365,6 @@ void Application::tick(double deltaSeconds) {
     context_.events.drain();
 
     // 2. Subsystem ticks.
-    if (context_.proxy != nullptr) {
-        context_.proxy->tick();
-    }
     if (context_.scripts != nullptr) {
         context_.scripts->tick(context_.runtime.uptimeMs());
     }
@@ -391,6 +380,12 @@ void Application::tick(double deltaSeconds) {
     //     beaten by attaching a debugger afterwards, so the cheap signals are
     //     re-evaluated every ~10 s of uptime. Cheap: one debugger query and one
     //     module read.
+    //
+    //     The license verdict is recomputed on the same cadence, and for the
+    //     same reason: `refresh()` re-derives `isActive()` from the independent
+    //     facts rather than trusting the `status_` field, so a runtime patch
+    //     that flipped that field is noticed here. Not per frame -- it hashes
+    //     the machine fingerprint, which is not free.
     {
         const uint64_t now = context_.runtime.uptimeMs();
         if (now >= nextIntegrityCheckMs_) {
@@ -445,12 +440,29 @@ ShutdownReport Application::shutdown() {
     }
     if (context_.bots != nullptr) {
         report.bots = context_.bots->count();
+        // The ticker is a producer: stopping it before the drain is what makes
+        // "nothing new is submitted after the join" true.
         context_.bots->stopTicking();
-        static_cast<void>(context_.bots->stopAll());
     }
-    if (context_.proxy != nullptr) {
-        report.connections = context_.proxy->connections().activeCount();
-        context_.proxy->stopAll();
+
+    // Join the task pool BEFORE touching the bots.
+    //
+    // A bot login runs on this pool, and `Bot::start` drives the bot's whole
+    // lifecycle for up to a minute (the dashboard's 3 s/15 s soft-limit retries
+    // and the login gate's 60 s wait are both inside it). Stopping the bots first
+    // -- as this did -- put `stopAll()` on the UI thread and the login on a worker
+    // in the same object at the same time, which is a data race on `state_`,
+    // `config_` and `session_`: a `std::string` torn between two threads. The
+    // reports in `logs/sylphie-crash-*.txt` are that race: two 0xC0000005 in the
+    // same build, both a few milliseconds after `bot N login failed in the
+    // background` -- i.e. the first allocation after the join, on a corrupted heap.
+    // The cost is that closing the window during a login waits for that login to
+    // give up; that wait already happened at `tasks.shutdown()` a few lines below.
+    context_.tasks.drain();
+    context_.tasks.shutdown();
+
+    if (context_.bots != nullptr) {
+        static_cast<void>(context_.bots->stopAll());
     }
 
     // Stop the presence before the logger drains: it joins a worker thread, and
@@ -460,9 +472,6 @@ ShutdownReport Application::shutdown() {
         presence_->stop();
         presence_.reset();
     }
-
-    context_.tasks.drain();
-    context_.tasks.shutdown();
 
     const Status saved = context_.saveAll();
     if (!saved.isOk()) {
@@ -600,9 +609,6 @@ std::string Application::statusLine() const {
         const bot::ManagerStats stats = context_.bots->stats();
         out << "bots " << stats.online << '/' << stats.total << " | ";
     }
-    if (context_.proxy != nullptr) {
-        out << (context_.proxy->running() ? "proxy running" : "proxy stopped") << " | ";
-    }
     if (context_.scripts != nullptr) {
         out << "scripts " << context_.scripts->runningCount() << '/' << context_.scripts->count()
             << " | ";
@@ -622,16 +628,6 @@ std::vector<std::pair<std::string, std::string>> Application::dashboardStats() c
         // "out to Growtopia" number: it is the ENet wire total, not the web
         // login, and it only ever grows until the app is restarted.
         out.emplace_back("Out", humanBytes(stats.bytesSentTotal));
-    }
-
-    if (context_.proxy != nullptr) {
-        const proxy::ProxyRuntimeStatus status = context_.proxy->status();
-        out.emplace_back("Proxy", status.httpRunning || status.tcpRunning || status.httpsRunning
-                                    ? "RUNNING"
-                                    : "STOPPED");
-        char rate[32];
-        std::snprintf(rate, sizeof(rate), "%.0f/s", status.packetsPerSecond);
-        out.emplace_back("Packets", rate);
     }
 
     // Process health, both realtime and both for THIS process only.

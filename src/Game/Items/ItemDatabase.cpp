@@ -53,7 +53,10 @@ std::string readEncryptedName(ByteReader& reader, uint32_t id) {
     return name;
 }
 
-/// Reads the version dependent tail of a record. Verified against a v26 file.
+/// Reads the version dependent tail of a record. Verified against a v26 file and
+/// against the v27 one the retail client shipped on 2026-10-18: v27 appends one
+/// more length prefixed string after the v26 byte, and the cursor lands on the
+/// last byte of all 16 434 records.
 void readVersionedTail(ByteReader& reader, uint16_t version, ItemDefinition& item) {
     if (version >= 11) { // punch option
         (void)readGameString(reader);
@@ -78,6 +81,7 @@ void readVersionedTail(ByteReader& reader, uint16_t version, ItemDefinition& ite
         (void)reader.readU32();       // hit sound effect hash
     }
     if (version >= 26) { reader.skip(1); }
+    if (version >= 27) { (void)readGameString(reader); }
 }
 
 } // namespace
@@ -273,7 +277,15 @@ Status ItemDatabase::loadFromFile(const std::string& path) {
     if (binary.isOk()) {
         return binary;
     }
-    // A text catalogue in the same place is still worth reading.
+    // A text catalogue in the same place is still worth reading, but only when
+    // the file really is text. A binary items.dat whose version the parser does
+    // not know reads as a handful of accidental "records" — names and paths are
+    // length prefixed, so any two bytes can look like a length — and that turned
+    // an unparseable file into a silent 53 entry catalogue: no warning, and every
+    // tile drawn as a flat id block. A NUL byte is the cheap, decisive tell.
+    if (std::find(bytes.begin(), bytes.end(), static_cast<uint8_t>(0)) != bytes.end()) {
+        return binary;
+    }
     const std::string text(bytes.begin(), bytes.end());
     Status parsed = parseText(text);
     if (parsed.isOk()) {

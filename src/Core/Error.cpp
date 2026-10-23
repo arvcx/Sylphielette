@@ -54,6 +54,7 @@ const char* toString(ErrorCode code) noexcept {
     case ErrorCode::BOT_NO_WORLD: return "BOT_NO_WORLD";
     case ErrorCode::BOT_ACTION_RATE_LIMITED: return "BOT_ACTION_RATE_LIMITED";
     case ErrorCode::BOT_ALREADY_IN_WORLD: return "BOT_ALREADY_IN_WORLD";
+    case ErrorCode::BOT_PATH_INVALIDATED: return "BOT_PATH_INVALIDATED";
     case ErrorCode::WORLD_PARSE_ERROR: return "WORLD_PARSE_ERROR";
     case ErrorCode::WORLD_EMPTY: return "WORLD_EMPTY";
     case ErrorCode::WORLD_NOT_LOADED: return "WORLD_NOT_LOADED";

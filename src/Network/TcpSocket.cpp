@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstring>
 
-#if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <io.h>
@@ -12,22 +11,6 @@
 #define LUM_LAST_SOCKET_ERROR WSAGetLastError()
 #define LUM_GAI_STRERROR(status) ::gai_strerrorA(status)
 using socket_length_type = int;
-#else
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#define LUM_CLOSE(value) ::close(value)
-#define LUM_SOCKET_HANDLE(value) value
-#define LUM_LAST_SOCKET_ERROR errno
-#define LUM_GAI_STRERROR(status) ::gai_strerror(status)
-using socket_length_type = socklen_t;
-#endif
 
 namespace sylphie::net {
 
@@ -45,32 +28,14 @@ namespace {
 
 Error errnoToStatus(int code, ErrorCode fallback, std::string_view what) {
     std::string text;
-#if defined(_WIN32)
     const int normalised = code;
     text = "socket error " + std::to_string(normalised);
-#else
-    text = std::string(std::strerror(code)) + " (errno " + std::to_string(code) + ')';
-    if (code == EINPROGRESS || code == EALREADY) {
-        return Error(fallback, "connect in progress");
-    }
-    if (code == EINTR) {
-        return Error(ErrorCode::SOCKET_TIMEOUT, "socket call interrupted");
-    }
-#endif
     return Error(fallback, std::string(what) + ": " + text);
 }
 
 bool setNonBlocking(NativeSocket handle) {
-#if defined(_WIN32)
     u_long mode = 1;
     return ::ioctlsocket(static_cast<SOCKET>(handle), static_cast<long>(FIONBIO), &mode) == 0;
-#else
-    const int flags = ::fcntl(handle, F_GETFL, 0);
-    if (flags < 0) {
-        return false;
-    }
-    return ::fcntl(handle, F_SETFL, flags | O_NONBLOCK) == 0;
-#endif
 }
 
 Status bindAndListen(NativeSocket handle, std::string_view address, uint16_t port, int backlog) {
@@ -220,14 +185,6 @@ Status TcpSocket::connect(const Endpoint& endpoint, const SocketOptions& options
             return applyOptions(options);
         }
 
-#if !defined(_WIN32)
-        if (errno == EINPROGRESS || errno == EALREADY) {
-            state_.store(SocketState::Connecting);
-            connectStarted_ = std::chrono::steady_clock::now();
-            return applyOptions(options);
-        }
-        lastFailure = errnoToStatus(errno, ErrorCode::SOCKET_CONNECT_FAILED, "connect failed");
-#else
         const int code = WSAGetLastError();
         if (code == WSAEWOULDBLOCK || code == WSAEINPROGRESS) {
             state_.store(SocketState::Connecting);
@@ -236,7 +193,6 @@ Status TcpSocket::connect(const Endpoint& endpoint, const SocketOptions& options
         }
         lastFailure = Error(ErrorCode::SOCKET_CONNECT_FAILED,
                            "connect failed (WSA code " + std::to_string(code) + ')');
-#endif
         LUM_CLOSE(handle);
         handle_ = kInvalidSocket;
     }
@@ -328,14 +284,6 @@ Status TcpSocket::connectToAddress(const ResolvedAddress& address, const Endpoin
 
     const int result = ::connect(LUM_SOCKET_HANDLE(handle), reinterpret_cast<sockaddr*>(&storage), storageSize);
     if (result != 0) {
-#if !defined(_WIN32)
-        const int code = errno;
-        if (code != EINPROGRESS && code != EALREADY) {
-            LUM_CLOSE(handle);
-            handle_ = kInvalidSocket;
-            return errnoToStatus(code, ErrorCode::SOCKET_CONNECT_FAILED, "connect failed");
-        }
-#else
         const int code = WSAGetLastError();
         if (code != WSAEWOULDBLOCK && code != WSAEINPROGRESS) {
             LUM_CLOSE(handle);
@@ -343,7 +291,6 @@ Status TcpSocket::connectToAddress(const ResolvedAddress& address, const Endpoin
             return Error(ErrorCode::SOCKET_CONNECT_FAILED,
                          "connect failed (WSA code " + std::to_string(code) + ')');
         }
-#endif
     }
 
     // Handshake in progress: wait for writability, then read SO_ERROR.
@@ -357,7 +304,6 @@ Status TcpSocket::connectToAddress(const ResolvedAddress& address, const Endpoin
         }
         const int slice = static_cast<int>(
             std::min<int64_t>(50, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
-#if defined(_WIN32)
         WSAPOLLFD descriptor{};
         descriptor.fd = static_cast<SOCKET>(handle);
         descriptor.events = POLLWRNORM;
@@ -372,16 +318,6 @@ Status TcpSocket::connectToAddress(const ResolvedAddress& address, const Endpoin
             fail(error);
             return error;
         }
-#else
-        struct pollfd descriptor {};
-        descriptor.fd = handle_;
-        descriptor.events = POLLOUT;
-        if (::poll(&descriptor, 1, slice) < 0 && errno != EINTR) {
-            const auto error = errnoToStatus(errno, ErrorCode::SOCKET_CONNECT_FAILED, "poll failed");
-            fail(error);
-            return error;
-        }
-#endif
         int code = 0;
         socket_length_type length = sizeof(code);
         if (::getsockopt(LUM_SOCKET_HANDLE(handle_), SOL_SOCKET, SO_ERROR,
@@ -460,11 +396,7 @@ void TcpSocket::shutdownSend() {
     if (handle_ == kInvalidSocket) {
         return;
     }
-#if defined(_WIN32)
     ::shutdown(static_cast<SOCKET>(handle_), SD_SEND);
-#else
-    ::shutdown(handle_, SHUT_WR);
-#endif
 }
 
 bool TcpSocket::peerClosed() const {
@@ -472,11 +404,7 @@ bool TcpSocket::peerClosed() const {
         return true;
     }
     u_char probe = 0;
-#if defined(_WIN32)
     const int result = ::recv(static_cast<SOCKET>(handle_), reinterpret_cast<char*>(&probe), 1, MSG_PEEK);
-#else
-    const ssize_t result = ::recv(handle_, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
-#endif
     return result == 0;
 }
 
@@ -487,27 +415,9 @@ Result<size_t> TcpSocket::send(std::span<const uint8_t> data) {
     if (data.empty()) {
         return static_cast<size_t>(0);
     }
-#if defined(_WIN32)
     const int result = ::send(static_cast<SOCKET>(handle_), reinterpret_cast<const char*>(data.data()),
                               static_cast<int>(data.size()), 0);
-#else
-    const ssize_t result = ::send(handle_, data.data(), data.size(), MSG_NOSIGNAL);
-#endif
     if (result < 0) {
-#if !defined(_WIN32)
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return static_cast<size_t>(0);
-        }
-        if (errno == EINTR) {
-            return static_cast<size_t>(0);
-        }
-        if (errno == EPIPE || errno == ECONNRESET) {
-            const auto error = errnoToStatus(errno, ErrorCode::SOCKET_CLOSED, "peer closed the connection");
-            fail(error);
-            return error;
-        }
-        return errnoToStatus(errno, ErrorCode::SOCKET_CLOSED, "send failed");
-#else
         const int code = WSAGetLastError();
         if (code == WSAEWOULDBLOCK) {
             return static_cast<size_t>(0);
@@ -516,7 +426,6 @@ Result<size_t> TcpSocket::send(std::span<const uint8_t> data) {
                                  "send failed (WSA code " + std::to_string(code) + ')');
         fail(error);
         return error;
-#endif
     }
     accountSent(static_cast<size_t>(result));
     return static_cast<size_t>(result);
@@ -526,23 +435,11 @@ bool TcpSocket::waitReadable(int timeoutMs) const {
     if (handle_ == kInvalidSocket) {
         return false;
     }
-#if defined(_WIN32)
     WSAPOLLFD descriptor{};
     descriptor.fd = handle_;
     descriptor.events = POLLRDNORM;
     const int result = ::WSAPoll(&descriptor, 1, timeoutMs);
-#else
-    struct pollfd descriptor {};
-    descriptor.fd = handle_;
-    descriptor.events = POLLIN;
-    const int result = ::poll(&descriptor, 1, timeoutMs);
-#endif
     if (result < 0) {
-#if !defined(_WIN32)
-        if (errno == EINTR) {
-            return waitReadable(timeoutMs);
-        }
-#endif
         return false;
     }
     return result > 0 && (descriptor.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
@@ -552,23 +449,11 @@ bool TcpSocket::waitWritable(int timeoutMs) const {
     if (handle_ == kInvalidSocket) {
         return false;
     }
-#if defined(_WIN32)
     WSAPOLLFD descriptor{};
     descriptor.fd = handle_;
     descriptor.events = POLLWRNORM;
     const int result = ::WSAPoll(&descriptor, 1, timeoutMs);
-#else
-    struct pollfd descriptor {};
-    descriptor.fd = handle_;
-    descriptor.events = POLLOUT;
-    const int result = ::poll(&descriptor, 1, timeoutMs);
-#endif
     if (result < 0) {
-#if !defined(_WIN32)
-        if (errno == EINTR) {
-            return waitWritable(timeoutMs);
-        }
-#endif
         return false;
     }
     return result > 0 && (descriptor.revents & (POLLOUT | POLLHUP | POLLERR)) != 0;
@@ -585,14 +470,9 @@ Result<size_t> TcpSocket::sendBlocking(std::span<const uint8_t> data, int timeou
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     size_t written = 0;
     while (written < data.size()) {
-#if defined(_WIN32)
         const int result = ::send(static_cast<SOCKET>(handle_),
                                   reinterpret_cast<const char*>(data.data() + written),
                                   static_cast<int>(data.size() - written), 0);
-#else
-        const ssize_t result =
-            ::send(handle_, data.data() + written, data.size() - written, MSG_NOSIGNAL);
-#endif
         if (result > 0) {
             written += static_cast<size_t>(result);
             accountSent(static_cast<size_t>(result));
@@ -601,12 +481,8 @@ Result<size_t> TcpSocket::sendBlocking(std::span<const uint8_t> data, int timeou
         if (result == 0) {
             return written;
         }
-#if !defined(_WIN32)
-        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-#else
         const int code = WSAGetLastError();
         if (code == WSAEINTR || code == WSAEWOULDBLOCK) {
-#endif
             const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                                        deadline - std::chrono::steady_clock::now())
                                        .count();
@@ -618,21 +494,10 @@ Result<size_t> TcpSocket::sendBlocking(std::span<const uint8_t> data, int timeou
             }
             continue;
         }
-#if !defined(_WIN32)
-        if (errno == EPIPE || errno == ECONNRESET) {
-            const auto error = errnoToStatus(errno, ErrorCode::SOCKET_CLOSED, "peer closed the connection");
-            fail(error);
-            return error;
-        }
-        const auto error = errnoToStatus(errno, ErrorCode::SOCKET_CLOSED, "send failed");
-        fail(error);
-        return error;
-#else
         const auto error = Error(ErrorCode::SOCKET_CLOSED,
                                  "send failed (WSA code " + std::to_string(code) + ')');
         fail(error);
         return error;
-#endif
     }
     return written;
 }
@@ -647,27 +512,9 @@ Result<size_t> TcpSocket::receiveBlocking(std::span<uint8_t> buffer, int timeout
     if (!waitReadable(timeoutMs)) {
         return Error(ErrorCode::SOCKET_TIMEOUT, "timed out waiting for data");
     }
-#if defined(_WIN32)
     const int result = ::recv(static_cast<SOCKET>(handle_), reinterpret_cast<char*>(buffer.data()),
                               static_cast<int>(buffer.size()), 0);
-#else
-    const ssize_t result = ::recv(handle_, buffer.data(), buffer.size(), 0);
-#endif
     if (result < 0) {
-#if !defined(_WIN32)
-        if (errno == EINTR) {
-            return receiveBlocking(buffer, timeoutMs);
-        }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return receiveBlocking(buffer, timeoutMs);
-        }
-        if (errno == ECONNRESET) {
-            const auto error = errnoToStatus(errno, ErrorCode::SOCKET_CLOSED, "connection reset by peer");
-            fail(error);
-            return error;
-        }
-        return errnoToStatus(errno, ErrorCode::SOCKET_CLOSED, "receive failed");
-#else
         const int code = WSAGetLastError();
         if (code == WSAEWOULDBLOCK) {
             return receiveBlocking(buffer, timeoutMs);
@@ -676,7 +523,6 @@ Result<size_t> TcpSocket::receiveBlocking(std::span<uint8_t> buffer, int timeout
             Error(ErrorCode::SOCKET_CLOSED, "receive failed (WSA code " + std::to_string(code) + ')');
         fail(error);
         return error;
-#endif
     }
     return static_cast<size_t>(result);
 }
@@ -688,24 +534,9 @@ Result<size_t> TcpSocket::receive(std::span<uint8_t> buffer) {
     if (buffer.empty()) {
         return static_cast<size_t>(0);
     }
-#if defined(_WIN32)
     const int result = ::recv(static_cast<SOCKET>(handle_), reinterpret_cast<char*>(buffer.data()),
                               static_cast<int>(buffer.size()), 0);
-#else
-    const ssize_t result = ::recv(handle_, buffer.data(), buffer.size(), 0);
-#endif
     if (result < 0) {
-#if !defined(_WIN32)
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-            return static_cast<size_t>(0);
-        }
-        if (errno == ECONNRESET) {
-            const auto error = errnoToStatus(errno, ErrorCode::SOCKET_CLOSED, "connection reset by peer");
-            fail(error);
-            return error;
-        }
-        return errnoToStatus(errno, ErrorCode::SOCKET_CLOSED, "receive failed");
-#else
         const int code = WSAGetLastError();
         if (code == WSAEWOULDBLOCK) {
             return static_cast<size_t>(0);
@@ -714,7 +545,6 @@ Result<size_t> TcpSocket::receive(std::span<uint8_t> buffer) {
             Error(ErrorCode::SOCKET_CLOSED, "receive failed (WSA code " + std::to_string(code) + ')');
         fail(error);
         return error;
-#endif
     }
     if (result == 0) {
         // Clean EOF. Keep the handle so the reactor can flush pending writes.
@@ -733,11 +563,7 @@ bool TcpSocket::readable() const {
     FD_ZERO(&set);
     FD_SET(LUM_SOCKET_HANDLE(handle_), &set);
     timeval timeout{0, 0};
-#if defined(_WIN32)
     return ::select(0, &set, nullptr, nullptr, &timeout) > 0;
-#else
-    return ::select(LUM_SOCKET_HANDLE(handle_) + 1, &set, nullptr, nullptr, &timeout) > 0;
-#endif
 }
 
 bool TcpSocket::writable() const {
@@ -748,22 +574,14 @@ bool TcpSocket::writable() const {
     FD_ZERO(&set);
     FD_SET(LUM_SOCKET_HANDLE(handle_), &set);
     timeval timeout{0, 0};
-#if defined(_WIN32)
     return ::select(0, nullptr, &set, nullptr, &timeout) > 0;
-#else
-    return ::select(LUM_SOCKET_HANDLE(handle_) + 1, nullptr, &set, nullptr, &timeout) > 0;
-#endif
 }
 
 Result<TcpSocketPtr> TcpSocket::accept() {
     if (handle_ == kInvalidSocket) {
         return Error(ErrorCode::SOCKET_CLOSED, "accept on a closed listener");
     }
-#if defined(_WIN32)
     const SOCKET accepted = ::accept(static_cast<SOCKET>(handle_), nullptr, nullptr);
-#else
-    const int accepted = ::accept(handle_, nullptr, nullptr);
-#endif
     if (accepted == INVALID_SOCKET) {
         return static_cast<TcpSocketPtr>(nullptr);
     }

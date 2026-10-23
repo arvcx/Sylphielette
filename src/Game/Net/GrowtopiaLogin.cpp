@@ -150,6 +150,8 @@ Result<std::vector<std::string>> applyIdentityOverrides(GrowtopiaConstants& cons
     overrideString(value, "val_key", constants.valKey, applied);
     overrideString(value, "web_platform_ids", constants.webPlatformIds, applied);
     overrideString(value, "redirect_platform_ids", constants.redirectPlatformIds, applied);
+    overrideString(value, "mobile_platform_ids", constants.mobilePlatformIds, applied);
+    overrideString(value, "mobile_device_version", constants.mobileDeviceVersion, applied);
     overrideString(value, "browser_user_agent", constants.browserUserAgent, applied);
     overrideString(value, "services_user_agent", constants.servicesUserAgent, applied);
 
@@ -256,12 +258,16 @@ core::Result<ServerData> parseServerData(const std::string& body) {
             data.server = value;
         } else if (key == "port") {
             // Parsed by hand: the body is attacker-adjacent input and stoul
-            // throws on anything that is not a number.
-            if (value.empty()) {
-                continue;
-            }
+            // throws on anything that is not a number -- including, on a
+            // nineteen digit run of digits, std::out_of_range, which nothing
+            // between here and the task-pool worker catches. A port is at most
+            // five digits, so the length is the check that makes stoul safe.
             unsigned long parsed = 0;
-            if (std::ranges::all_of(value, [](unsigned char c) { return std::isdigit(c) != 0; })) {
+            const bool digits = !value.empty() &&
+                                std::ranges::all_of(value, [](unsigned char c) {
+                                    return std::isdigit(c) != 0;
+                                });
+            if (digits && value.size() <= 5) {
                 parsed = std::stoul(value);
             }
             data.port = parsed > 0xFFFF ? 0 : static_cast<uint16_t>(parsed);
@@ -535,42 +541,81 @@ LoginCooldown classifyGameServerRefusal(const std::string& message) {
         return text.find(needle) != std::string::npos;
     };
 
+    // The server reports a refusal as two lines:
+    //
+    //   action|log
+    //   msg|`4Sorry, this account is currently banned...
+    //
+    // The `msg|` line is the only place the real message lives -- the first line
+    // is just the verb. Keep it (colour codes stripped) on every branch below so
+    // the UI can show Growtopia's own words instead of a category label; the
+    // ban duration in particular only exists in that text.
+    std::string detail;
+    {
+        const size_t at = text.find("msg|");
+        if (at != std::string::npos) {
+            detail = message.substr(at + 4);
+            // Trim the trailing newline(s) the pipe frame carries.
+            while (!detail.empty() &&
+                   (detail.back() == '\n' || detail.back() == '\r' || detail.back() == ' ')) {
+                detail.pop_back();
+            }
+            // Strip Growtopia colour codes: a backtick or backslash followed by
+            // one selector character. Requires a backtick/backslash to appear at
+            // all, which a plain sentence does not.
+            std::string clean;
+            clean.reserve(detail.size());
+            for (size_t i = 0; i < detail.size(); ++i) {
+                if ((detail[i] == '`' || detail[i] == '\\') && i + 1 < detail.size()) {
+                    ++i;
+                    continue;
+                }
+                clean.push_back(detail[i]);
+            }
+            detail = std::move(clean);
+        }
+    }
+    const auto withDetail = [&detail](LoginCooldown cooldown) {
+        cooldown.detail = detail;
+        return cooldown;
+    };
+
     // A required update cannot be retried: the client is too old.
     if (has("update required") || has("update_required") || has("please update")) {
-        return LoginCooldown{"update_required", 0, true, "client update required"};
+        return withDetail({"update_required", 0, true, "client update required", {}});
     }
     // Banned / suspended: permanent, no retry at all.
     if (has("banned") || has("suspended") || has("account is disabled")) {
-        return LoginCooldown{"banned", 0, true, "the account is banned or suspended"};
+        return withDetail({"banned", 0, true, "the account is banned or suspended", {}});
     }
     // Wrong password / invalid credentials: retrying locks the account.
     if (has("invalid credentials") || has("mismatched") || has("wrong password") ||
         has("invalid password")) {
-        return LoginCooldown{"wrong_credentials", 0, true, "wrong credentials"};
+        return withDetail({"wrong_credentials", 0, true, "wrong credentials", {}});
     }
     // Advanced Account Protection: 2FA, the longest ordinary wait.
     if (has("advanced account protection") || has("2fa") || has("two-factor")) {
-        return LoginCooldown{"two_factor", 120, false, "account needs 2FA"};
+        return withDetail({"two_factor", 120, false, "account needs 2FA", {}});
     }
     // Server maintenance: wait ten minutes, matching Mori's 600 s.
     if (has("maintenance")) {
-        return LoginCooldown{"maintenance", 600, false, "server maintenance"};
+        return withDetail({"maintenance", 600, false, "server maintenance", {}});
     }
     // Overloaded server: short wait.
     if (has("overloaded") || has("server overloaded")) {
-        return LoginCooldown{"server_overload", 30, false, "server overloaded"};
+        return withDetail({"server_overload", 30, false, "server overloaded", {}});
     }
     // Too many logins in the window: the shortest wait, matching Mori's 5 s.
     if (has("too many people logging in") || has("too many logins") ||
         has("too many login")) {
-        return LoginCooldown{"too_many_logins", 5, false, "too many logins"};
+        return withDetail({"too_many_logins", 5, false, "too many logins", {}});
     }
     // A generic logon_fail with no recognisable reason: back off a little rather
     // than hammering, which is the default that keeps a soft block from growing.
     if (has("logon_fail") || has("try again") || has("login again")) {
-        return LoginCooldown{"rate_limited", 15, false, "the server asked us to slow down"};
+        return withDetail({"rate_limited", 15, false, "the server asked us to slow down", {}});
     }
-    return LoginCooldown{};
+    return withDetail(LoginCooldown{});
 }
 
 } // namespace sylphie::game

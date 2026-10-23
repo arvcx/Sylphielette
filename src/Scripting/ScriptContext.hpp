@@ -20,6 +20,10 @@ class Bot;
 class BotManager;
 }
 
+namespace sylphie::game {
+class ItemDatabase;
+}
+
 namespace sylphie::scripting {
 
 class LuaRuntime;
@@ -35,6 +39,10 @@ struct ScriptContext {
     core::EventBus* bus = nullptr;
     core::TaskManager* tasks = nullptr;
     net::HttpClient* http = nullptr;
+    /// The item catalogue, so `getInfo(id)` and `getInfo("Dirt")` can answer.
+    /// Null when scripting runs without one (a bare test harness), in which case
+    /// both report nil rather than crashing.
+    const game::ItemDatabase* items = nullptr;
     LuaEventDispatcher* events = nullptr;
     std::string scriptName;
     std::string scriptRoot;

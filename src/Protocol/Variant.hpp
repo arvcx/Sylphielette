@@ -21,6 +21,12 @@ namespace sylphie::protocol {
 
 class VariantList;
 
+/// Deepest nesting a variant list may reach before the parser refuses it. The
+/// real game nests one list inside another at most a couple of levels; the
+/// limit exists so a payload of repeated list tags is an error rather than a
+/// stack overflow.
+inline constexpr int kMaxVariantDepth = 32;
+
 /// Two and three component float vectors, which the game carries as their own
 /// variant types rather than as repeated scalars.
 struct Vec2 {
@@ -113,7 +119,9 @@ public:
     [[nodiscard]] std::string toHex() const;
 
     void serialize(ByteWriter& writer) const;
-    static Result<Variant> parse(ByteReader& reader);
+    /// `depth` is the nesting level this value sits at, used to stop a crafted
+    /// packet of repeated list tags from recursing until the stack is gone.
+    static Result<Variant> parse(ByteReader& reader, int depth = 0);
 
     bool operator==(const Variant& other) const;
     bool operator!=(const Variant& other) const { return !(*this == other); }

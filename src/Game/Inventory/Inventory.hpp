@@ -49,6 +49,20 @@ public:
     [[nodiscard]] size_t freeSlots() const;
     [[nodiscard]] bool isFull() const;
 
+    /// One entry per distinct item id, with the total across every slot.
+    ///
+    /// This is the shape the reference clients keep (Mori's `Inventory` is a
+    /// `HashMap<u16, InventoryItem>`): the wire's `SendInventoryState` carries no
+    /// slot numbers, only a run of (id, amount) pairs, so "which slot" is not a
+    /// fact the game ever sends. The flat 200-slot array here is a local
+    /// addressing convenience for `setItem`/`applyUpdate`; a display that numbers
+    /// slots is showing an invention. Iterating this instead keeps the UI honest.
+    struct Entry {
+        uint16_t id = 0;
+        uint32_t count = 0;
+    };
+    [[nodiscard]] std::vector<Entry> entries() const;
+
     [[nodiscard]] uint16_t equipped(size_t slot) const;
     [[nodiscard]] Status equip(size_t slot, uint16_t itemId);
 

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <thread>
@@ -39,6 +40,106 @@ std::string lower(std::string_view text) {
     return out;
 }
 
+// Finds a header in the raw header block (everything before the blank line) and
+// returns its value. Names go through `lower`, the same helper the response
+// parser uses, so the two cannot disagree about what `content-length` means.
+bool findHeader(std::string_view headerText, std::string_view name, std::string& out) {
+    const std::string wanted = lower(name);
+    size_t cursor = 0;
+    while (cursor <= headerText.size()) {
+        const size_t lineEnd = headerText.find("\r\n", cursor);
+        const std::string_view line = headerText.substr(
+            cursor, lineEnd == std::string_view::npos ? std::string_view::npos : lineEnd - cursor);
+        const size_t colon = line.find(':');
+        if (colon != std::string_view::npos && lower(line.substr(0, colon)) == wanted) {
+            std::string_view value = line.substr(colon + 1);
+            while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0) {
+                value.remove_prefix(1);
+            }
+            out.assign(value);
+            return true;
+        }
+        if (lineEnd == std::string_view::npos) {
+            return false;
+        }
+        cursor = lineEnd + 2;
+    }
+    return false;
+}
+
+// Walks the chunk-size lines of a chunked body and reports whether the
+// terminating zero-length chunk has arrived. The size line is parsed exactly the
+// way the decoder further down parses it (strtoul base 16), so a `;ext` suffix
+// stops the number in the same place in both.
+bool chunkedBodyComplete(std::string_view body) {
+    size_t cursor = 0;
+    while (true) {
+        const size_t lineEnd = body.find("\r\n", cursor);
+        if (lineEnd == std::string_view::npos) {
+            return false;
+        }
+        const std::string sizeText(body.substr(cursor, lineEnd - cursor));
+        const size_t chunkSize = static_cast<size_t>(std::strtoul(sizeText.c_str(), nullptr, 16));
+        cursor = lineEnd + 2;
+        if (chunkSize == 0) {
+            return true;
+        }
+        if (cursor + chunkSize + 2 > body.size()) {
+            return false;
+        }
+        cursor += chunkSize + 2;
+    }
+}
+
+// Whether the bytes after the header separator already form a complete body.
+// `perform` holds the method, so HEAD is decided from it rather than guessed; a
+// HEAD response carries no body and waiting for one spends the whole deadline.
+bool bodyComplete(std::string_view raw, size_t headerEnd, HttpRequest::Method method) {
+    const std::string_view headerText = raw.substr(0, headerEnd);
+    const std::string_view body = raw.substr(headerEnd + 4);
+
+    // 1xx, 204 and 304 are defined to carry no body, so the headers are the
+    // whole response.
+    int status = 0;
+    {
+        const size_t lineEnd = headerText.find("\r\n");
+        const std::string_view statusLine =
+            lineEnd == std::string_view::npos ? headerText : headerText.substr(0, lineEnd);
+        const size_t firstSpace = statusLine.find(' ');
+        if (firstSpace != std::string_view::npos && firstSpace + 4 <= statusLine.size()) {
+            const std::string_view digits = statusLine.substr(firstSpace + 1, 3);
+            bool numeric = true;
+            for (const char c : digits) {
+                numeric = numeric && std::isdigit(static_cast<unsigned char>(c)) != 0;
+            }
+            if (numeric) {
+                status = (digits[0] - '0') * 100 + (digits[1] - '0') * 10 + (digits[2] - '0');
+            }
+        }
+    }
+    if (method == HttpRequest::Method::Head || (status >= 100 && status < 200) || status == 204 ||
+        status == 304) {
+        return true;
+    }
+
+    std::string value;
+    // Chunked is checked first because a response with both headers is chunked by
+    // definition (RFC 7230 §3.3.3), which is also the order the decoder below
+    // uses; asking them in opposite orders would frame one thing and decode
+    // another.
+    if (findHeader(headerText, "Transfer-Encoding", value) &&
+        lower(value).find("chunked") != std::string::npos) {
+        return chunkedBodyComplete(body);
+    }
+    if (findHeader(headerText, "Content-Length", value)) {
+        return body.size() >= static_cast<size_t>(std::strtoull(value.c_str(), nullptr, 10));
+    }
+    // Neither length nor chunking, i.e. HTTP/1.0 read-until-close. There is no
+    // announced end, so only the socket going away ends it. The caller checks
+    // `connected()` for that; a zero read is not a close.
+    return false;
+}
+
 Result<std::vector<uint8_t>> gunzip(std::span<const uint8_t> data, size_t limit) {
     std::vector<uint8_t> output(std::min<size_t>(limit, 1u << 20));
     z_stream stream{};
@@ -58,10 +159,18 @@ Result<std::vector<uint8_t>> gunzip(std::span<const uint8_t> data, size_t limit)
                 if (output.size() >= limit) {
                     break;
                 }
+                const size_t produced = output.size() - stream.avail_out;
                 const size_t grown = std::min<size_t>(limit, output.size() * 2);
                 output.resize(grown);
-                stream.next_out = output.data() + (grown - stream.avail_out);
-                stream.avail_out = static_cast<uInt>(grown - (output.size() - stream.avail_out));
+                // Offsets taken from `produced`, captured before the resize. The
+                // old arithmetic used the post-resize size, so on a full buffer
+                // (`avail_out == 0`) it aimed next_out one past the end and left
+                // avail_out unchanged: zlib wrote nothing, the loop doubled to the
+                // limit and a >1 MB body came back as a full-length buffer of
+                // zeros reported as success. With input exhausted it handed back a
+                // body with a hole in the middle and the tail written at the end.
+                stream.next_out = output.data() + produced;
+                stream.avail_out = static_cast<uInt>(grown - produced);
                 continue;
             }
             if (stream.avail_in == 0) {
@@ -340,15 +449,31 @@ Result<HttpResponse> HttpClient::perform(const HttpRequest& request) {
             }
             if (read.value() > 0) {
                 raw.append(reinterpret_cast<const char*>(chunk.data()), read.value());
-                continue;
             }
+            // `receive` is non-blocking, so 0 means "nothing on this pass", not
+            // "the body is over". The previous loop broke on the first zero read
+            // after the headers, which made any gap between TLS records look like
+            // the end of the body: the atlas download stopped after 15,892 of
+            // 277,123 bytes and reported success, because the gap after the
+            // header record read as a clean close.
+            //
+            // So the end of the body is taken from what the headers announce and
+            // nothing else. Before the terminator arrives there is nothing to
+            // compare against, which is why a zero read keeps looping rather than
+            // breaking; the deadline stays the overall bound for a stalled server.
+            const size_t headerEnd = raw.find("\r\n\r\n");
+            if (headerEnd != std::string::npos && bodyComplete(raw, headerEnd, attempt.method)) {
+                break;
+            }
+            // A socket that has gone away ends a read-until-close response, and is
+            // also how a truncated peer is noticed.
             if (!socket->connected()) {
                 break;
             }
-            if (raw.find("\r\n\r\n") != std::string::npos && read.value() == 0) {
-                break;
+            // Open, with no new bytes: not an error, just not yet.
+            if (read.value() == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
 
         HttpResponse response;

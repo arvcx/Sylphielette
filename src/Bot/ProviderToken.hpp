@@ -2,19 +2,23 @@
 
 // Parses the token records a seller / provider hands out.
 //
-// Two shapes are accepted, matching the ones the reference clients document:
+// Three shapes are accepted:
 //
-//   1. Positional four-field:  token|rid|mac|wk
-//   2. Keyed:                  token:...|rid:...|mac:...|wk:...|vid:...|...
+//   1. The official export:   CODE|TOKEN|MAC|RID|PLATFORM[|VID]
+//      (the platform digits the official client uses: 0/1 = desktop, 2 = macOS,
+//      4 = Android, and desktop may carry a `0,1,1` telemetry triple)
+//   2. Positional (legacy):   TOKEN|RID|MAC|WK
+//   3. Keyed:                 TOKEN:...|RID:...|MAC:...|WK:...|VID:...|...
 //      (also `refreshToken:` as the token key, `platformID:`/`platform:`,
 //      `name:`/`username:`, `cbits:`, `playerAge:`)
 //
-// `wk` may be the literal `NONE0` (some providers ship it that way and the
-// server keeps it literally), so the wk check accepts 32 chars or NONE0.
+// `WK` is absent from the official export, so it defaults to the literal
+// `NONE0`, which the server keeps as-is. It may also be `NONE0` in a positional
+// record.
 //
 // The parse is deliberately permissive about unknown keys and ordering, and
-// strict about the fields that matter: a record missing the token, or with a
-// rid that is not 32 characters, is not a token — returning an error keeps a
+// strict about the fields that matter: a record missing the token, or with an
+// RID that is not 32 characters, is not a token — returning an error keeps a
 // mistyped paste from becoming a bot that silently never logs in.
 
 #include <string>
@@ -26,11 +30,25 @@
 namespace sylphie::bot {
 
 /// True when `text` looks like a provider record rather than a bare ltoken: it
-/// carries keyed `token:`/`refreshToken:` fields, or exactly four `|`-parts.
+/// carries keyed `token:`/`refreshToken:` fields, or the positional shapes (an
+/// official `CODE|TOKEN|MAC|RID|PLATFORM` export or a 4-part `TOKEN|RID|MAC|WK`).
 [[nodiscard]] bool looksLikeProviderToken(std::string_view text);
 
 /// Parses a provider record into `out.provider` and sets the kind/token fields.
 /// Returns false (leaving `out` unchanged) when the text is not a usable record.
 [[nodiscard]] bool parseProviderToken(std::string_view text, BotCredentials& out);
+
+/// Builds the provider record a phone's `save.dat` implies.
+///
+/// The file carries a refresh token and the account's own device identity is not
+/// in it, so the record gets a freshly minted `rid`/`mac` and the literal `NONE0`
+/// for `wk` — the value the server keeps for an install that has none. The
+/// platform is left empty so the caller's default (the mobile triple) applies;
+/// hardcoding one here would make every imported account claim the same device.
+///
+/// Returns an empty string when `blob` holds no refresh token, which is the only
+/// failure worth distinguishing: a missing field means "this is not a save.dat",
+/// not "the token was refused".
+[[nodiscard]] std::string providerRecordFromSaveDat(std::string_view blob);
 
 } // namespace sylphie::bot

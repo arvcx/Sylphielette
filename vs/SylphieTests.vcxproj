@@ -13,11 +13,21 @@
   <PropertyGroup>
     <SylphieRoot Condition="'$(SylphieRoot)'==''">$([MSBuild]::GetDirectoryNameOfFileAbove($(MSBuildThisFileDirectory), Sylphie.sln))\</SylphieRoot>
   </PropertyGroup>
-  <PropertyGroup><OutDir>$(SylphieRoot)build-vs\$(Platform)\$(Configuration)\</OutDir><IntDir>$(SylphieRoot)build-vs\obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir></PropertyGroup>
-<ItemDefinitionGroup><ClCompile><PreprocessorDefinitions>SYLPHIE_SOURCE_DIR_QUOTED=\&quot;$(SylphieRoot)\&quot;;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile></ItemDefinitionGroup>
+    <PropertyGroup>
+    <OutDir>$(SylphieRoot)build-vs\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(SylphieRoot)build-vs\obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir>
+    <SylphieRootNoSlash>$(SylphieRoot.TrimEnd('\').Replace('\','/'))</SylphieRootNoSlash>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PreprocessorDefinitions>SYLPHIE_SOURCE_DIR=&quot;$(SylphieRootNoSlash)&quot;;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <ItemGroup><ClCompile Include="$(SylphieRoot)tests\CoreTests.cpp" /><ClCompile Include="$(SylphieRoot)tests\ProtocolTests.cpp" /><ClCompile Include="$(SylphieRoot)tests\NetworkTests.cpp" /><ClCompile Include="$(SylphieRoot)tests\GameTests.cpp" /><ClCompile Include="$(SylphieRoot)tests\ScriptingTests.cpp" /><ClCompile Include="$(SylphieRoot)tests\LicenseTests.cpp" /><ClCompile Include="$(SylphieRoot)tests\UITests.cpp" /></ItemGroup>
   <ItemGroup><ProjectReference Include="Sylphie.vcxproj"><Project>{A5138D0C-D773-46D8-B48F-4A02B3DD1404}</Project><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference></ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
+
+
 
 

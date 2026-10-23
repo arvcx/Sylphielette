@@ -38,15 +38,21 @@ JsonValue makeAppearance() {
 /// Points the renderer at the game's own files.
 ///
 /// `game_asset_root` is empty by default, which means "detect it". The client
-/// puts `cache/items.dat` and `cache/game/*.rttex` in its install directory;
-/// nothing here bundles or downloads those, so an empty value is honest rather
-/// than broken. See GameLocator for the search.
+/// puts `cache/items.dat` and `cache/game/*.rttex` in its install directory.
+/// `items.dat` is still never bundled or downloaded -- the running client's own
+/// copy is the only honest source for it. The common tile atlases are compiled
+/// into the executable (see vs/SylphieAtlases.rc), so a machine with no install
+/// and no network still draws real sprites; nothing is fetched at run time.
 JsonValue makeAssets() {
     JsonValue assets = JsonValue::object();
     assets.set("game_asset_root", "");
     assets.set("auto_detect", true);
     assets.set("atlas_load_budget", 2);
-    assets.set("atlas_cache_size", 24);
+    // Must match UIManager's fallback (512). A small cap evicts and re-uploads
+    // atlases mid-frame, which is what made the world canvas blink: the cache is
+    // keyed per composite sprite, not per file, so a single tile can hold several
+    // entries and 24 thrashed on any real world.
+    assets.set("atlas_cache_size", 512);
     return assets;
 }
 
@@ -68,21 +74,10 @@ JsonValue makeNetwork() {
 
 JsonValue makeProxy() {
     JsonValue proxy = JsonValue::object();
-    proxy.set("http_enabled", true);
-    proxy.set("http_host", "127.0.0.1");
-    proxy.set("http_port", 18080);
-    proxy.set("https_enabled", false);
-    proxy.set("https_port", 18443);
-    proxy.set("tcp_enabled", false);
-    proxy.set("tcp_port", 18081);
-    proxy.set("tcp_upstream_host", "");
-    proxy.set("tcp_upstream_port", 1701);
-    proxy.set("capture_packets", true);
-    proxy.set("packet_retention", 10000);
-    proxy.set("mitm_enabled", false);
-    proxy.set("mitm_hosts", "");
     // SOCKS5 outbound pool (PRD2 §7.6). The pool itself lives under proxy.pool;
-    // these keys configure the health check that keeps its status fresh.
+    // these keys configure the health check that keeps its status fresh. The local
+    // MITM listeners that used to be configured here are gone: every bot's traffic
+    // goes through its own SOCKS5 proxy.
     proxy.set("health_check_enabled", true);
     proxy.set("health_interval_seconds", 15);
     proxy.set("health_max_concurrent", 8);
@@ -279,7 +274,7 @@ Status Config::loadFromString(std::string_view json) {
 }
 
 void Config::setLocked(std::string_view key, const JsonValue& value) {
-    // Dotted keys address nested sections, e.g. "proxy.http_port".
+    // Dotted keys address nested sections, e.g. "network.socks5_host".
     const size_t dot = key.find('.');
     if (dot == std::string_view::npos) {
         root_.set(std::string(key), value);

@@ -78,7 +78,7 @@ core::LicenseData makeLicense(int maxBots, std::string machineId = std::string()
     data.issuedAt = nowSeconds();
     data.expiresAt = 0;
     data.machineId = std::move(machineId);
-    data.features = {core::Feature::SingleBot, core::Feature::MultiBot, core::Feature::Proxy};
+    data.features = {core::Feature::SingleBot, core::Feature::MultiBot, core::Feature::Automation};
     data.schemaVersion = 1;
     data.maxBots = maxBots;
     return data;
@@ -100,6 +100,36 @@ LUM_TEST(License, maxBotsSurvivesTheJsonRoundTrip) {
     LUM_CHECK(!parsed.hasError());
     LUM_CHECK_EQ(parsed.value().maxBots, 37);
     LUM_CHECK_EQ(parsed.value().licensee, std::string("tester"));
+}
+
+LUM_TEST(License, aRetiredFeatureNameDoesNotInvalidateTheLicense) {
+    // The local proxy, packet inspector and MITM features were removed from the
+    // client on 2026-10-21, but licenses minted before that — and server builds
+    // that still list them — carry the names. Refusing the whole payload locked
+    // every such customer out of an otherwise valid license. An unknown name can
+    // only grant a capability this build does not have, so it is skipped.
+    core::Result<core::JsonValue> parsed = core::JsonValue::parse(makeLicense(4).toJson());
+    LUM_CHECK(!parsed.hasError());
+    core::JsonValue payload = parsed.value();
+    payload["features"].asArray().push_back(core::JsonValue(std::string("proxy")));
+    payload["features"].asArray().push_back(core::JsonValue(std::string("packet_inspector")));
+    payload["features"].asArray().push_back(core::JsonValue(std::string("mitm")));
+
+    const std::string text = payload.dump();
+    const core::Result<std::vector<uint8_t>> signature =
+        crypto::signRsaSha256(text, TestKeys::instance().privateKey);
+    LUM_CHECK(!signature.hasError());
+    core::JsonValue wrapper = core::JsonValue::object();
+    wrapper.set("payload", core::base64Encode(text));
+    wrapper.set("signature", core::base64Encode(signature.value()));
+
+    core::LicenseManager manager = makeManager();
+    LUM_CHECK(manager.activate(wrapper.dump()).isOk());
+    LUM_CHECK(manager.hasFeature(core::Feature::MultiBot));
+    LUM_CHECK_EQ(manager.maxBots(), 4);
+    // The three known features survive; the retired names grant nothing because
+    // there is no enum value to ask about.
+    LUM_CHECK_EQ(manager.data().features.size(), size_t{3});
 }
 
 LUM_TEST(License, aPayloadWithoutMaxBotsIsUnlimitedNotZeroBots) {
@@ -648,7 +678,10 @@ LUM_TEST(License, aRefusedHeartbeatStopsTheLicense) {
 
     const net::LicenseState beat = service.heartbeat();
     LUM_CHECK(!beat.active);
-    LUM_CHECK_EQ(beat.reason, std::string("expired"));
+    // The reason is the server's own token, not a fixed string: "revoked" and
+    // "expired" call for different things to be said to the user, and the answer
+    // already arrives on the wire.
+    LUM_CHECK_EQ(beat.reason, std::string("revoked"));
     LUM_CHECK(!manager.isActive());
 
     // And the stored envelope is gone, so a restart cannot restore it.
