@@ -183,8 +183,12 @@ ProxyCheckOutcome ProxyHealth::checkOne(const ProxyEntry& entry, const std::stri
         outcome.udpOk = true;
         break;
     case net::ProxyCapability::NoUdpAssociation:
+    case net::ProxyCapability::UdpFiltered:
         // Alive but cannot carry the game. Capable=false, tcpOk=true: the
-        // columns have to say "up but no UDP", not "down".
+        // columns have to say "up but no UDP", not "down". UdpFiltered is the
+        // subtler one -- the association was granted and HTTPS works, but only
+        // DNS/NTP-style UDP is relayed (measured 2026-10-30), so ENet would get
+        // zero packets; it is exactly as unusable for a bot as a refusal.
         outcome.tcpOk = true;
         outcome.udpOk = false;
         break;

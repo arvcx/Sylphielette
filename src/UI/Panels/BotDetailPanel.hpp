@@ -26,12 +26,14 @@ private:
     void drawWorld(sylphie::bot::Bot& bot, PanelContext& context);
     void drawInventory(sylphie::bot::Bot& bot);
     void drawPlayers(sylphie::bot::Bot& bot);
-    /// Sub-tabs over the three automations, the reach grid (auto-farm only) and
-    /// the history the queue keeps for all of them.
+    /// Sub-tabs over the bot's automations: PnB (place and break, with the
+    /// position grid first), AutoPlant, AutoFishing and the chat spammer.
     void drawAutomation(sylphie::bot::Bot& bot, PanelContext& context);
-    void drawAutoFarming(sylphie::bot::Bot& bot, PanelContext& context);
+    void drawPnB(sylphie::bot::Bot& bot, PanelContext& context);
     void drawAutoPlant(sylphie::bot::Bot& bot);
     void drawAutoFishing(sylphie::bot::Bot& bot, PanelContext& context);
+    /// The chat spammer, its own sub-tab since 2026-10-30.
+    void drawChatSpam(sylphie::bot::Bot& bot, PanelContext& context);
     /// The reach grid, always visible in the automation tab.
     void drawReachGrids(sylphie::bot::Bot& bot);
     /// The per-bot proxy editor on the Session tab. Applies through
@@ -100,12 +102,6 @@ private:
     std::string chatSpamMessages_;
     std::string chatSpamStatus_;
     StatusKind chatSpamStatusKind_ = StatusKind::Neutral;
-
-    /// The auto-warp-loop world list, one world per row, and which bot it
-    /// belongs to. Seeded once per bot for the same reason the chat lines are:
-    /// rewriting the field every frame fights the cursor.
-    uint32_t rotationBotId_ = 0;
-    std::string rotationWorlds_;
 
     /// Seed selected in the Auto-plant tab. It is an id from the bot's own bag,
     /// 0 = nothing picked, which is why Plant starts disabled: the tab plants the

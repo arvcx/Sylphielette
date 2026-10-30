@@ -71,6 +71,20 @@ enum class LoginGateDecision : uint8_t {
 
 [[nodiscard]] const char* toString(LoginGateDecision decision) noexcept;
 
+/// Turns what a web handshake reported into the gate's five-way outcome.
+///
+/// `classified` is `LoginFailure` from the login page itself; a value that is
+/// neither `None` nor `Other` wins, because it is already an answer. `None` is
+/// deliberately NOT propagated from the caller's default: the gate reads it as
+/// "this login worked" and clears every counter, so a failure path that forgot
+/// to classify itself would erase the sign of a real soft block. Only
+/// `rate_limited` and `too_many_logins` become the 60 second soft-block
+/// treatment -- maintenance, 2FA and a required update are refusals of a
+/// different kind, and charging them the soft-block wait would make the gate
+/// lock itself after three server restarts.
+[[nodiscard]] game::LoginFailure gateFailureFor(game::LoginFailure classified,
+                                               const game::LoginCooldown& refusal);
+
 /// Snapshot for the UI, so a user can see why a bot is not logging in.
 struct LoginGateStats {
     uint32_t attempts = 0;

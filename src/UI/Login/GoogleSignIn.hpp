@@ -93,10 +93,11 @@ public:
     /// whether `startUrl` came from the live dashboard before suspecting the
     /// token probe.
     ///
-    /// `email` and `password` used to be typed into the Google form
-    /// automatically. They are not any more: the pane only leaves the account
-    /// chooser through "Use another account" and then leaves the email and the
-    /// password to the user, so Sylphie never holds a Google credential.
+    /// `email` is typed into Google's own form, one character at a time with a
+    /// randomised pause (a longer one after '@' and '.'). It is never submitted
+    /// for the user: Next is their press, so a typo is visible before the page
+    /// moves on. The password is always the user's — the pane never receives it.
+    /// An empty `email` leaves the whole form to the user.
     ///
     /// Returns false when a sign-in is already running or the browser could not
     /// be started; `result().detail` explains which.
@@ -108,7 +109,7 @@ public:
     /// the form to the user, which is what the pane did before this existed.
     /// `result().accountName` reports the name once it has actually been
     /// submitted.
-    bool start(std::string startUrl, std::string newAccountName = {});
+    bool start(std::string startUrl, std::string email, std::string newAccountName = {});
 
     /// The current result. Safe to call every frame from the UI thread.
     [[nodiscard]] GoogleSignInResult result() const;

@@ -44,6 +44,19 @@ const char* toString(LoginGateDecision decision) noexcept {
     return "unknown";
 }
 
+game::LoginFailure gateFailureFor(game::LoginFailure classified, const game::LoginCooldown& refusal) {
+    if (classified != game::LoginFailure::None && classified != game::LoginFailure::Other) {
+        return classified;
+    }
+    if (refusal.kind == "rate_limited" || refusal.kind == "too_many_logins") {
+        return game::LoginFailure::RateLimited;
+    }
+    if (refusal.kind == "wrong_credentials") {
+        return game::LoginFailure::WrongCredentials;
+    }
+    return game::LoginFailure::Other;
+}
+
 LoginGate::LoginGate(Policy policy, ClockFn clock, WaitFn wait)
     : policy_(policy),
       clock_(clock ? std::move(clock) : ClockFn(&systemNow)),

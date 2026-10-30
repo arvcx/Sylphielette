@@ -87,13 +87,24 @@ struct GrowtopiaConstants {
     ///
     /// protocol is the same 227 the dashboard sends: the 211 the pre-227
     /// references used is gone from the current client, and the door only
-    /// accepts the identity that authenticated. GDPR is 3 here against 1 above;
-    /// that is the one value the captured client raises on a redirect.
+    /// accepts the identity that authenticated.
+    ///
+    /// Two redirect kinds exist and one value differs between them: the login
+    /// door carries `GDPR|1` (the web value) while the world-entry redirect of
+    /// the same captured session carried `GDPR|3`. `lmode` tells them apart (1
+    /// vs 3), so both values are named instead of one constant misfiring on the
+    /// other packet. `cbits` is **0** on the captured door login -- 1024 is the
+    /// checktoken body's value, not the redirect's, and the door login that kept
+    /// sending 1024 drew eight seconds of silence from the door host (live log
+    /// 2026-10-30 20:56, wanstonks).
     uint32_t redirectProtocol = 227;
     int32_t redirectFz = 23883768;
-    int32_t redirectCbits = 1024;
+    int32_t redirectCbits = 0;
     int32_t redirectPlayerAge = 25;
-    int32_t redirectGdpr = 3;
+    int32_t redirectGdpr = 1;
+    /// The value the world-entry redirect carries (`lmode|3`); the login door
+    /// sends `redirectGdpr` instead.
+    int32_t redirectWorldEntryGdpr = 3;
     int32_t redirectZf = 1575712169;
     std::string redirectPlatformIds = "0,1,1";
 

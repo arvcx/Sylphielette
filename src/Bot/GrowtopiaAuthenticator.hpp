@@ -83,6 +83,14 @@ public:
     /// had the fallback, would have logged in.
     core::Result<game::ServerData> fetchServerDataWithFallback();
 
+    /// The sentence a two-host server_data failure produces: both host names,
+    /// both reasons, and -- only when the handshake ran through a proxy and both
+    /// hosts refused that exit -- the shadowban verdict. Pure (no sockets) so the
+    /// message can be pinned by a test; `proxy` is "" for a direct session.
+    [[nodiscard]] static std::string serverDataFailureReport(const std::string& primaryError,
+                                                             const std::string& alternateError,
+                                                             const std::string& proxy);
+
     /// The build the stores currently publish, read from the public listing.
     ///
     /// Only called after the game server demanded an update: a version probe is

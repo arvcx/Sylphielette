@@ -177,6 +177,96 @@ JsonValue makeLicense() {
     return license;
 }
 
+/// Deep equality for the diff below. JsonValue has no operator==; the
+/// alternative (comparing dumps) would also work but re-encodes both subtrees.
+bool jsonValueEqual(const JsonValue& a, const JsonValue& b) {
+    using Type = JsonValue::Type;
+    if (a.type() != b.type()) {
+        return false;
+    }
+    switch (a.type()) {
+    case Type::Null:
+        return true;
+    case Type::Bool:
+        return a.asBool() == b.asBool();
+    case Type::Int:
+    case Type::Double:
+        return a.asDouble() == b.asDouble();
+    case Type::String:
+        return a.asString() == b.asString();
+    case Type::Array: {
+        const auto& left = a.asArray();
+        const auto& right = b.asArray();
+        if (left.size() != right.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            if (!jsonValueEqual(left[i], right[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case Type::Object: {
+        const auto& left = a.asObject();
+        const auto& right = b.asObject();
+        if (left.size() != right.size()) {
+            return false;
+        }
+        for (const auto& [key, value] : left) {
+            const auto it = right.find(key);
+            if (it == right.end() || !jsonValueEqual(value, it->second)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    }
+    return false;
+}
+
+/// The curated copy written to disk: everything that differs from the compiled
+/// defaults, plus the leaves the loaded file named (pinned), plus any key the
+/// defaults do not know at all (a section a newer or older build wrote stays
+/// intact rather than being silently dropped). Returns Null when a subtree is
+/// identical to the defaults and nothing inside it is pinned.
+JsonValue diffConfig(const JsonValue& node, const JsonValue& base,
+                     const std::set<std::string>& pinned, const std::string& path) {
+    if (!node.isObject() || !base.isObject()) {
+        return jsonValueEqual(node, base) ? JsonValue() : node;
+    }
+    JsonValue out = JsonValue::object();
+    for (const auto& [key, value] : node.asObject()) {
+        const std::string childPath = path.empty() ? key : path + "." + key;
+        if (!base.contains(key)) {
+            out.set(key, value);
+            continue;
+        }
+        JsonValue sub = diffConfig(value, base[key], pinned, childPath);
+        if (!sub.isNull()) {
+            out.set(key, std::move(sub));
+        } else if (pinned.contains(childPath)) {
+            out.set(key, value);
+        }
+    }
+    // An unchanged object contributes nothing; returning it would print
+    // `"discord": {}` for every untouched section.
+    return out.asObject().empty() ? JsonValue() : out;
+}
+
+/// Records every leaf path of a parsed document, so a line the user left at
+/// its default value is still written back on the next save.
+void collectLeafPaths(const JsonValue& node, const std::string& path,
+                      std::set<std::string>& out) {
+    if (node.isObject()) {
+        for (const auto& [key, value] : node.asObject()) {
+            collectLeafPaths(value, path.empty() ? key : path + "." + key, out);
+        }
+        return;
+    }
+    out.insert(path);
+}
+
 } // namespace
 
 const char* toString(ConfigCategory category) noexcept {
@@ -204,6 +294,7 @@ const char* Config::sectionName(ConfigCategory category) noexcept {
 
 Config::Config() {
     applyDefaultsLocked();
+    defaults_ = root_;
 }
 
 void Config::applyDefaultsLocked() {
@@ -252,6 +343,11 @@ Status Config::loadFromString(std::string_view json) {
 
     {
         std::lock_guard lock(mutex_);
+        // The pins come from the file as written, before the merge over
+        // defaults, so lines the user deliberately left at default values stay
+        // in the file across saves.
+        pinnedPaths_.clear();
+        collectLeafPaths(parsed.value(), "", pinnedPaths_);
         JsonValue defaults = root_;
         // Merge file over defaults so partial files stay valid.
         for (const auto& [key, value] : parsed.value().asObject()) {
@@ -318,7 +414,61 @@ Status Config::save(const std::string& path) const {
 
 std::string Config::serialize() const {
     std::lock_guard lock(mutex_);
-    return root_.dump(2) + "\n";
+    // Diff against the compiled schema: the file only ever holds what differs
+    // from the defaults plus the lines the user's own file named. Hardcoded
+    // values (version, presence identity, protocol constants) never appear.
+    return diffConfig(root_, defaults_, pinnedPaths_, "").dump(2) + "\n";
+}
+
+std::string freshInstallConfigText() {
+    // Written beside the executable on a machine that has never run Sylphie
+    // (AppContext::configPath). Everything is at its default value on purpose:
+    // the knobs exist to be found and edited, and `Config::serialize` keeps
+    // them (pinned) instead of emptying the file on the first save. Anything
+    // not listed here -- Discord presence (compiled in via
+    // Core/DiscordConstants.hpp), the version, protocol identity, internal
+    // limits -- stays hardcoded and is deliberately absent.
+    return R"JSON(// Sylphie configuration.
+//
+// Only the knobs you are likely to change are listed. Every other value
+// (Discord presence, the version, protocol constants, internal limits) is a
+// compiled-in default and is deliberately not written here. Deleting a line
+// means "use the default".
+{
+  "general": {
+    "language": "en",
+    "theme": "dark"
+  },
+  "appearance": {
+    "accent": "#D4D4DA",
+    "ui_scale": 1.0
+  },
+  "bots": {
+    "tick_rate_ms": 50,
+    "max_bots": 16,
+    "auto_start": false,
+    "reconnect_delay_ms": 5000,
+    "reconnect_max_delay_ms": 60000,
+    "default_world": "FARM",
+    "pathfinding_max_nodes": 20000
+  },
+  "proxy": {
+    "health_interval_seconds": 15,
+    "failover": "stop"
+  },
+  "network": {
+    "connect_timeout_ms": 10000,
+    "read_timeout_ms": 15000
+  },
+  "assets": {
+    "game_asset_root": "",
+    "auto_detect": true
+  },
+  "logging": {
+    "level": "info"
+  }
+}
+)JSON";
 }
 
 Status Config::applyOverrides(const std::vector<std::pair<std::string, std::string>>& overrides) {

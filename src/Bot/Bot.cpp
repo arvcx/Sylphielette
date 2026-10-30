@@ -10,6 +10,7 @@
 
 #include "Bot/Automation/AutomationManager.hpp"
 #include "Bot/Automation/FleetModule.hpp"
+#include "Bot/Automation/TutorialTask.hpp"
 #include "Bot/BotEvents.hpp"
 #include "Bot/FleetState.hpp"
 #include "Bot/ProviderToken.hpp"
@@ -563,6 +564,23 @@ core::Status Bot::resolveCredentials(BotCredentials& out) const {
 
 core::Status Bot::start() {
     log(core::LogLevel::Info, "bot %u (%s) start() called", id_, name_.c_str());
+    // Refused *before* anything is reset: a login attempt still finishing (its
+    // Stop was requested but its worker is inside a web step, up to the 20 s
+    // HTTP timeout) owns the flags below. Clearing them or clearing its stop
+    // request is what let two logins for one bot run at once -- the second
+    // kicked the first with "ALREADY ON?!" while both shared one socket.
+    if (loginInFlight_.exchange(true)) {
+        log(core::LogLevel::Warn,
+            "bot %u (%s): the previous login attempt is still finishing; refusing this Start",
+            id_, name_.c_str());
+        return Error(ErrorCode::ALREADY_RUNNING,
+                     "a login attempt is still finishing; try again in a moment")
+            .with("bot", name_);
+    }
+    struct FlightGuard {
+        std::atomic<bool>& flag;
+        ~FlightGuard() { flag.store(false); }
+    } flightGuard{loginInFlight_};
     // A fresh session: whatever the previous logon did, this one starts from
     // "nothing has answered the logon yet".
     logonHandled_.store(false);
@@ -581,6 +599,14 @@ core::Status Bot::start() {
         const std::lock_guard lock(serverTextMutex_);
         pendingRefusal_.reset();
         lastServerLog_.clear();
+    }
+    // A fresh session is not a tutorial session until the server flags it; the
+    // flag arrives right after enter_game, not at connect time.
+    ftueActive_.store(false);
+    {
+        const std::lock_guard lock(tutorialMutex_);
+        tutorialCompletions_.clear();
+        seedDiaryShown_ = false;
     }
     if (state_.load() == BotState::InWorld || connection_.connected()) {
         return Error(ErrorCode::ALREADY_RUNNING, "bot is already running").with("bot", name_);
@@ -1408,6 +1434,31 @@ core::Status Bot::respawn() {
         return paced;
     }
     return connection_.sendText(protocol::netid::GameMessage, "action|respawn\n");
+}
+
+std::vector<std::string> Bot::consumeTutorialCompletions() {
+    const std::lock_guard lock(tutorialMutex_);
+    return std::move(tutorialCompletions_);
+}
+
+bool Bot::consumeSeedDiaryShown() {
+    const std::lock_guard lock(tutorialMutex_);
+    const bool shown = seedDiaryShown_;
+    seedDiaryShown_ = false;
+    return shown;
+}
+
+core::Status Bot::sendTutorialVerb(std::string_view verb) {
+    if (verb.empty()) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "sendTutorialVerb requires a verb");
+    }
+    const core::Status paced = gate(ActionKind::Tile);
+    if (!paced.isOk()) {
+        return paced;
+    }
+    // GENERIC_TEXT, exactly as the retail client sent both tutorial verbs
+    // (capture L1390 complete_seeddiary_tutorial, L2701 on_use_door_tutorial).
+    return connection_.sendText(protocol::netid::Text, std::string(verb) + "\n");
 }
 
 std::string Bot::dialogReturnText(std::string_view name, std::string_view fields) {
@@ -2408,6 +2459,31 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         return;
     }
 
+    if (function == protocol::callFunction::kFTUESetBeginingState) {
+        // A fresh account is marked as being in the first-time-user experience;
+        // this arrives right after enter_game (capture L0004; a four-state body,
+        // no recognised data). The flag is what decides whether automation
+        // queues a TutorialTask -- the session stays in the tutorial world
+        // until the server offers a real world-select menu.
+        ftueActive_.store(true);
+        log(core::LogLevel::Info,
+            "bot %u: server flagged this session as being in the tutorial world", id_);
+        return;
+    }
+
+    if (function == protocol::callFunction::kOnDialogRequestRML) {
+        // The tutorial's Seed Diary arrives as an RML push, not a pipe-map dialog
+        // (capture L1388). Record it for the seed-diary step; any other RML push
+        // is recognised but not acted on -- nothing here wants one.
+        const protocol::VariantList& data = update.objectData();
+        const std::string ui = data.size() > 1 ? data.at(1).asString() : std::string();
+        if (ui.find("seed_diary") != std::string::npos) {
+            const std::lock_guard lock(tutorialMutex_);
+            seedDiaryShown_ = true;
+        }
+        return;
+    }
+
     if (function == protocol::callFunction::kOnConsoleMessage) {
         // A console message arrives in two shapes: a pipe map, which is how
         // say() sends it (`action|say\nmsg|...`), or the raw line the server
@@ -2442,6 +2518,15 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
                 }
             } else {
                 logGame(text);
+                // Server lines also carry tutorial progress ("Congratulations,
+                // You have completed the task: X"), which is what the
+                // TutorialTask stage machine reads. Chat was parsed out above,
+                // so these titles can only come from the server.
+                std::string completionTitle;
+                if (TutorialTask::completionTitleFrom(text, completionTitle)) {
+                    const std::lock_guard lock(tutorialMutex_);
+                    tutorialCompletions_.push_back(std::move(completionTitle));
+                }
                 // A ban does not arrive as `action|logon_fail` on a live
                 // session. A real 60-day ban (2026-10-22) came as server console
                 // lines -- "Warning from System: You've been BANNED from
@@ -2465,11 +2550,12 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
                     // tutorial first!"). The account and the session are fine, so
                     // this ends nothing -- but the world request must stop, or the
                     // 6 s join retry keeps asking a question the server has
-                    // already refused. Finishing the tutorial needs the retail
-                    // client; nothing here can play it.
+                    // already refused. The way out used to be the retail client;
+                    // the Auto Tutorial switch plays it instead.
                     log(core::LogLevel::Error,
                         "bot %u: the server refused the world request: this account must finish "
-                        "the tutorial first (sign in with the real client once)",
+                        "the tutorial first (turn Auto Tutorial on in the bot's Preferences, "
+                        "or sign in with the real client once)",
                         id_);
                     const std::lock_guard lock(warpMutex_);
                     pendingWarpWorld_.clear();
@@ -2525,6 +2611,10 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         // complete the tutorial first!"). With nothing pending the bot stays on
         // the menu, which is where a real client waits for its player.
         log(core::LogLevel::Info, "bot %u: server asked for a world", id_);
+        // Arriving at the menu is also how a tutorial session ends: the retail
+        // capture shows the menu offered right after the Set-Home task, and a
+        // session under the tutorial flag then plays the last beats of it.
+        ftueActive_.store(false);
         world_.reset("");
         players_.clear();
 
@@ -2601,7 +2691,6 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         // FTUE and May 2019 skin pushes: same class as the rest, and they are the
         // ones the live log still showed at Debug.
         "ShowStartFTUEPopup",
-        "FTUESetBeginingState",
         "OnPaw2018SkinColor1Changed",
         "OnPaw2018SkinColor2Changed",
     };
@@ -3065,6 +3154,18 @@ void Bot::tick(uint64_t now) {
     // A click-to-walk target advances one step per tick, which is what lets the
     // whole route ride the walk pacer instead of a click buying one tile.
     static_cast<void>(pumpWalk());
+    // The auto tutorial. The flag is set at most once per session, right after
+    // enter_game, and the task is enqueued exactly once: completed/cancelled
+    // exits are full stops, so the session ends at the world-select menu either
+    // way. maxAttempts 1: a second TutorialTask would replay steps whose server
+    // titles are already spent.
+    if (config_.autoTutorial && ftueActive_.load() && hasWorld() && automation_ != nullptr &&
+        !automation_->hasTaskNamed("auto-tutorial")) {
+        log(core::LogLevel::Info,
+            "bot %u: auto tutorial queued (server flagged the session, world '%s' loaded)", id_,
+            world_.name().c_str());
+        static_cast<void>(automation_->enqueue(std::make_shared<TutorialTask>(), 1));
+    }
     if (automation_) {
         automation_->tick(now);
     }

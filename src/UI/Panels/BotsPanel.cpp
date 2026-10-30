@@ -609,9 +609,12 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
             showPassword_ = !showPassword_;
         }
     } else if (loginMode_ == static_cast<int>(LoginMode::Google)) {
-        // Google: no credential is collected. The user types the email and the
-        // password into the browser pane themselves, so this form only needs the
-        // email to name the bot and the Grow ID it belongs to.
+        // Google: the email is typed into the pane's Google form for you
+        // (character by character with a randomised pause), so it has to be
+        // right here. The password is yours alone — it is typed in the pane and
+        // never reaches Sylphie. The Grow ID doubles as the fallback bot name
+        // and, for an email with no Growtopia account, the name submitted to the
+        // creation form.
         textField("google_email", googleEmail_, "Google email", 0, formFieldWidth);
         // The Grow ID is the account signed into -- and, when this email has no
         // Growtopia account yet, the name to create. The pane submits it so an
@@ -725,7 +728,7 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
                          "[google] no Grow ID typed; the creation form will be given %s",
                          googleAccountName_.c_str());
             }
-            googleSignIn_->start(url, googleAccountName_);
+            googleSignIn_->start(url, googleEmail_, googleAccountName_);
         }
     }
     GoogleSignInResult signIn = googleSignIn_->result();

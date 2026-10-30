@@ -13,7 +13,48 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-10-30e (a live 5.61 capture
+**Newest work is the block "Finished as of 2026-10-30i (a browser token is the
+desktop client, and claiming Android got a fresh account AUTO-BANNED — read
+before touching `greetingPlatformId`, `doorIdentity`, or the greeting's
+`mobile` flag)** below.** It records a live ban one second after spawn of a
+fresh Google account, why the AutoTutorial never ran (the ban is not gameplay),
+the two identity defects that made a PC Google session claim the Android
+client, and the one-line-family fix. The 2026-10-27b rule "every non-password
+kind is mobile" is superseded for browser tokens — only a save.dat provider
+record is mobile. Read the block before changing any platformID.
+
+**The block below is "Finished as of 2026-10-30h (a first launch on a
+clean machine writes a curated config beside the exe, and config files only
+ever hold what differs from the compiled defaults — read before touching
+`Config::serialize`, `Config::loadFromString`, `freshInstallConfigText`,
+`AppContext::configPath`, or `defaults_`/`pinnedPaths_`)".** It records the
+diff-based config save (so `version`, Discord presence, protocol identity and
+every untouched default never reach disk), the pin rule that keeps first-run
+template lines alive, and the fresh-machine bootstrap that makes a clean VPS
+self-contained from the first launch.
+
+**The block below is "Finished as of 2026-10-30g (a fresh account can now
+play its tutorial itself — read before touching `TutorialTask`, the FTUE
+handlers in `Bot::applyCallFunction`, or the Preferences card's Auto Tutorial
+switch)".** It records the GrowTrace capture of a real fresh Google
+account running the whole Welcome-to-Growtopia questline, what the server
+actually grants and asks for (a free My First World Lock 9640, the FTUE flag on
+`enter_game`, completion only announced on console lines), how the task gates
+on those lines instead of local assumptions, and the two things unverified.
+Read `docs/tutorial-capture.md` for the packet-level evidence.
+
+**The block below is "Finished as of 2026-10-30f (a failed token login
+now reaches the shared login gate, and a redirect presents the device the
+handshake did…)".** It records two ban-risk defects: every non-password
+login path reported `LoginFailure::None` to the gate (which *resets* the
+soft-block/backoff counters, so token failures neither accumulated the latch
+nor left a password bot's streak intact), and a bare ltoken's redirect minted a
+fresh rid/mac/wk, presenting a different device at the door than checktoken one
+hop earlier. Read it before touching `LoginGateTurn`, `gateFailureFor`,
+`applyRedirectIdentity`, `redirectIdentityFor` or `BotConnection`'s
+`sessionRid_`/`sessionMac_`/`sessionWk_`.
+
+**The block below, "Finished as of 2026-10-30e (a live 5.61 capture
 settled the login identity: protocol 227 and a SHA-256 KLV…)" below.** It
 records that GrowTrace showed the retail client sending protocol 227 at
 `server_data`, in the web dashboard, in the ENet greeting and in the redirect;
@@ -236,6 +277,495 @@ Verified: Release refuses to launch from a non-elevated shell
 (`The requested operation requires elevation`), the Release manifest contains
 `requireAdministrator` while the Debug one does not, every old flag exits 2, and a
 Debug run honours `SYLPHIE_HOME`, loads the saved bot and does not connect.
+
+====================================================================
+=Finished as of 2026-10-30i (a browser token is the desktop client, and
+claiming Android got a fresh account AUTO-BANNED — read before touching
+`greetingPlatformId`, `doorIdentity`, or the greeting's `mobile` flag)
+
+**A fresh Google account was banned one second after spawn, and the tutorial
+never ran.** Live log 2026-10-30 20:00:35..20:01:01 (`SilentOtter38`, user
+232364820, created through the in-app Google flow): logon accepted after one
+hop, the server flagged the session as FTUE, `SEND_MAP_DATA` for the account's
+own tutorial world arrived, the spawn arrived — and at 20:01:01 the console
+said "You've been BANNED from Growtopia for 60 days" / "AUTO-BANNED BY
+SYSTEM". Between spawn and ban the bot sent **nothing** (no `auto tutorial
+queued` line, no `TILE_CHANGE_REQ`): the ban is not gameplay, not the Auto
+Tutorial, and nothing in the client can see the server's reason. Three
+candidate causes were examined; one was ours and is fixed.
+
+**Defect: the browser token presented itself as the Android client.** The
+2026-10-27b rule "every non-`Credentials` kind is mobile" was derived from six
+*provider* (save.dat) refusals and then applied to **every** token session. So a
+Google sign-in from this desktop app sent `platformID|3,1,1` +
+`deviceVersion|29` in the greeting (the mobile branch of
+`buildLoginGreeting` adds `game_version`/`deviceVersion`), claimed `3,1,1` on
+the game socket and at the door — while the retail 5.61 client with the same
+kind of fresh Google account (GrowTrace capture 2026-10-30 18:18,
+`captures/logs.txt` §2/§4) sends **`platformID|0,1,1`, `deviceVersion|0`**, and
+the four-line greeting (`protocol|ltoken|platformID|adc`, no build fields).
+A desktop session claiming the Android client, from a Windows network stack,
+is the client-side lie a fresh-account ban can act on within a second. What it
+is now:
+
+- `BotCredentials::greetingPlatformId(mobile, web)` replaces `platformId`:
+  a **provider** record is mobile (`3,1,1`, or its own `platform` when the
+  record names one); a **browser ltoken** is the desktop client
+  (`webPlatformIds` = `0,1,1`); a password session keeps the historical `2`.
+- `doorIdentity` keeps only `ProviderToken` on the mobile pair (`3,1,1`/`29`);
+  `Ltoken` and `Credentials` send the desktop pair (`redirectPlatformIds` =
+  `0,1,1`, deviceVersion `0`) — exactly what the captured client sent at the
+  door.
+- The greeting's `mobile` flag is `credentials.isProvider()`; it used to be
+  `kind != Credentials`, which put `game_version`/`deviceVersion` into every
+  browser-token greeting.
+
+**Causes the client cannot control, recorded so the next ban report is read
+correctly.** (1) The bot had `proxy_host: ""` and logged in from this machine's
+IP, where eight accounts were already auto-banned on 2026-10-22 — a fresh
+account from a flagged address is the largest remaining risk, and it is the
+user's call to give it a proxy. (2) `checktoken` refresh timed out
+(`TLS_HANDSHAKE_FAILED`, 19 s), so the login fell back to the bare token. That
+fallback is by design and the identity was **not** re-minted: the bot's
+`clientRid`/`clientMac`/`clientWk` are handed to the authenticator before the
+token branch (`BotConnection::connect` line ~271), so the session kept the same
+device. Do not "fix" that path because of this ban.
+
+**Two captured-vs-sent differences were left alone on purpose**: the capture's
+login body carries `cbits|0` (Sylphie sends `webCbits` 1024 on checktoken and
+`redirectCbits` on the door) and an `aat|2>` field Sylphie never sends. Two
+captures disagree on `cbits` (the 2026-10-30e capture recorded 1024), and
+neither field is evidenced as a gate — changing either on one capture would be
+guessing with a live account.
+
+**A two-host server_data failure now names itself** (same day, follow-on
+request). `fetchServerDataWithFallback` already tried growtopia1 and then
+growtopia2 — that is the documented per-host-and-exit-IP edge block — but a
+double failure returned only the *alternate's* raw error, so a blocked exit
+read as a generic "server_data could not be reached". It now keeps both
+attempts and composes one sentence through the pure
+`GrowtopiaAuthenticator::serverDataFailureReport(primary, alternate, proxy)`:
+both host names with their own reasons, and — **only when the handshake ran
+through a proxy** — the explicit verdict that both hosts refused the proxy's
+exit IP, i.e. a shadowbanned exit, with its address (also carried as the
+`proxy` context). A direct session's double failure deliberately gets no
+shadowban wording: that is this machine's route, not an exit IP. Note this is
+not "fall back only now" — the fallback predates it; what is new is that the
+verdict is honest about *which* layer failed. Measured on the owner's proxy
+`104.207.42.209:1081`: growtopia1 timeout (20 s, 0 bytes) while growtopia2
+answered 200 with a complete body, and its SOCKS5 UDP ASSOCIATE was granted —
+a working exit whose primary host is blackholed, exactly the case the fallback
+exists for.
+
+**The login door's redirect identity was wrong for the door** (same day,
+`wanstonks` 20:56). The log shows hop 0 accepted, a redirect to
+`213.179.209.176:17050`, the second ServerHello answered — then the door sent
+nothing for eight seconds (`packets=3`, `functions=OnSendToServer`) and the
+login died as "never accepted the login". The captured door login
+(`captures/logs.txt` §4) carries `cbits|0` and `GDPR|1`; the code sent
+`redirectCbits` **1024** and `redirectGdpr` **3**. The 2026-10-30e block had
+taken GDPR 3 from the *world-entry* redirect (`lmode|3`) and applied it to the
+login-door packet, where the capture says 1 — and 1024 is the checktoken
+body's value, not the redirect's. Now `redirectCbits` is 0, `redirectGdpr` is
+1 for the login door, and `redirectWorldEntryGdpr` (3) is sent only when
+`redirect.lmode == 3`. This is the first live password login on protocol 227,
+and it is the only login path that has not been observed accepted since the
+227 rewrite; the identity pins moved with it
+(`ClientIdentity.theTwoLoginPacketsDifferWhereTheyShouldAndAgreeWhereTheyShould`
+now asserts cbits 0, GDPR 1 and world-entry 3).
+
+**server_data remembers which host answered last** (process-wide). A proxy
+whose exit cannot reach growtopia1 (measured on the owner's proxy: primary
+timed out at 20 s with 0 bytes while the alternate answered 200) would pay
+that timeout before every single login. The first login still probes both;
+after a success the working host is tried first and the other stays the
+fallback, and a failed preferred host flips the preference back. The
+two-host failure report from earlier is unchanged.
+
+**The Debug deploy target tolerates a running app.** `Sylphielette\DEBUG\
+Sylphie.exe` being open locks the destination file; the copy now retries 3× and
+then warns (`ContinueOnError`) instead of failing the build — the link already
+succeeded, and the deployed copy refreshes on the next build once the app is
+closed. Do not "fix" this by making the build depend on the copy.
+
+**Whether a session is proxied is now stated, not inferred** (user request,
+same day). `BotConnection::connect` logs `connecting direct: no proxy on this
+session` whenever `settings_.useSocks5` is false; the proxied case already
+logged `routed through <proxy>:<port> via the local relay on <local>`. The bot
+detail page's Session → Proxy card appends the live routing under Apply —
+`live session: proxied via host:port`, `live session: direct from this
+machine`, or `not connected: the line above is what the next start will use` —
+read from the snapshot's live `socks5`/`activeProxy`, not from the form: the
+form is what the *next* connect will use, and mixing the two is exactly the
+confusion this fixes. The Switch page's Proxy column keeps showing the
+fail-closed view via `resolveProxyStatus`. Do not re-derive routing from
+`BotConfig` in a draw path.
+
+**The proxy Test now proves UDP carries a datagram** (same day,
+`osuwardika@gmial.com` 21:25). That login ran through the proxy (the relay
+line was present) and the game server answered with `packets=0 bytes=0`: the
+UDP association was granted, HTTPS worked, and not one ENet datagram came
+back. Controlled tests settled it: through the proxy, DNS (8.8.8.8:53) and
+NTP (162.159.200.1:123) round-trip normally, while a STUN binding request to
+74.125.250.129:19302 gets nothing — and the same request answers directly from
+this machine. This proxy forwards UDP only for DNS/NTP-style ports and drops
+the game port silently. `probeProxyUdp` no longer settles for "association
+granted": it starts a real relay against that STUN target, sends a 20-byte
+binding request to the relay's loopback endpoint (exactly what ENet does) and
+requires a reply within 2.5 s. No reply → the new
+`ProxyCapability::UdpFiltered` ("granted a UDP association but a datagram to a
+high port did not round-trip -- this proxy relays only DNS/NTP-style UDP, so
+the game session cannot use it"), which `ProxyHealth::checkOne` maps to
+`tcp=1 udp=0` like a refusal — the Test press now says this before a login
+burns a session. Verified with a throwaway `cl` harness linked against
+`SylphieEngine.lib`: the owner's proxy reports `UDP filtered to DNS/NTP`.
+The STUN anycast IP is a probe target, not protocol data; if it ever moves,
+every proxy will read filtered, so the detail text hedges ("only DNS/NTP-style
+UDP" is a conclusion, "the probe endpoint is unreachable" is the alternative).
+
+**The same log's 29 s web step is the host preference learning.** The
+process-wide hint starts at growtopia1, which this exit cannot reach: the first
+login paid its 20 s timeout before growtopia2 answered; later logins go
+straight to growtopia2. `checktoken` also failed ("the token refresh reply
+could not be read") and the bare-token fallback carried the login — through
+this proxy that is expected of a filtered exit and is not a separate defect.
+
+**The bot detail page's Connect froze the window** (user report, same day).
+`BotDetailPanel` called `bots->start(id)` **synchronously on the UI thread**, so
+the entire login — web handshake, login-gate wait (up to a minute on a soft
+block) and ENet — ran inside one frame and Windows marked the window "Not
+Responding" until it finished. The Bots page never had this because its Start
+goes through `startBotAsync`. Connect now queues
+`sylphie::ui::startBotAsync(*context.app, bot.id())`, is disabled while
+`botIsBusy(snapshot.state)` (the same rule as the Bots table) and reports
+"login queued"; Disconnect stays synchronous on purpose — it closes a socket
+and joins an idle reactor, exactly like the Bots page's Stop. **Do not call
+`bots->start`/`reconnect` from a draw path**; if another panel grows a Connect
+button it uses the same helper.
+
+**A Stop during a web step used to be undone by the next Start, and two
+logins ran at once** (live log 2026-10-30 22:14, `osuwardika@gmail.com`). The
+user pressed Disconnect 18 s into a login; the worker was inside the
+`server_data`/checktoken step, so it kept running. Two seconds later Start
+called `clearStopRequest()` — the flag the old worker was polling — and that
+attempt completed its login too. The second login drew
+`msg|ALREADY ON?! ... kicking it off`, the first session was kicked, and its
+reactor teardown closed the **shared** `BotConnection` socket the second
+session was using, so the newer one died too and its `join_request` came back
+`BOT_DISCONNECTED: no open socket`. `Bot::start` now takes a
+`loginInFlight_` latch (RAII-cleared on every exit) and refuses a second Start
+with `ALREADY_RUNNING` — "a login attempt is still finishing; try again in a
+moment" — *before* it resets any session flag; a stop therefore stays seen by
+the running attempt, which aborts at its next checkpoint (there is one right
+after the ENet connect, before the login packet). `UIAsync::isUserStop` now
+counts `ALREADY_RUNNING` as a non-fault, so a reflected double click is not an
+ERROR line. This is not the token: the same log shows the first refresh failing
+with "the token refresh reply could not be read" (a 20 s read timeout) and the
+stored token being used **by design**, while the second attempt refreshed and
+stored the new ltoken.
+
+**The Automation tab is PnB / AutoPlant / AutoFishing / Chat** (owner request,
+2026-10-30). The first sub-tab was renamed **PnB** and its layout reordered:
+the **Place and break position** 3x3 grid is now the first card (it used to be
+drawn by `drawAutomation` *below* three other cards), then **PnB Settings**
+(the former AutoFarm Settings: Enabled, AutoCollect + its radius ring, the two
+ignore filters), then Cancel all, Automation stats, Fleet automation and Action
+pacing. The **Presets** toolbar and the **World rotation** card were removed
+from the tab on request — `rotation_worlds` and `preset` builds still exist in
+the engine (`PresetLibrary`, `setRotationWorlds`), they simply have no control
+here any more. The **chat spammer** is its own **Chat** sub-tab
+(`drawChatSpam`), out of the farm tab where it sat under the pacing sliders.
+`rotationBotId_`/`rotationWorlds_` are gone from the panel. **The grid is still
+a stored setting only**: no task consumes `placeBreakMask` (see the 2026-10-19
+block), so do not describe it as a running behaviour.
+
+**Verified 2026-10-30i:** Debug `SylphieEngine`, `GameTests`, `SylphieUI` and
+`Sylphie` build with no new warning (the pre-existing `C4100`s, the
+`C4244` at `Bot.cpp:3085` and GameTests' `C4834`s stand); the Debug build was
+also deployed to `Sylphielette\DEBUG` by the new `DeployDebugToSylphielette`
+target. **GameTests 196/196**, with the identity cases reworked:
+`ClientIdentity.aBrowserTokenPresentsTheDesktopClientAndAProviderTheMobileOne`
+(password `2`, browser `0,1,1`, provider `3,1,1`, record platform wins),
+`ClientIdentity.theDoorHearsTheSameClientTheGreetingPresented` (browser door
+`0,1,1`/`0` agreeing with its greeting; provider door `3,1,1`/`29`; password
+unchanged),
+`ClientIdentity.theTwoLoginPacketsDifferWhereTheyShouldAndAgreeWhereTheyShould`
+(cbits 0, login-door GDPR 1, world-entry GDPR 3) and
+`GrowtopiaLogin.serverDataFailureNamesBothHostsAndFlagsAShadowbannedProxy`
+(both host names and reasons in the report; the shadowban verdict only with a
+proxy). A Debug smoke run exited 0 with 0 `imgui-error`/ERROR/FATAL.
+**Not verified: a live login with the corrected identity** — the account that
+proved the defect is banned, and every other account here is banned too; the
+next fresh Google account (ideally behind a proxy) is the test. If it still
+bans within seconds, the remaining hypotheses are IP reputation and the
+`cbits`/`aat` differences above, in that order. **Not verified either: the
+corrected door packet** — the next password/token login that reaches a door is
+what proves `cbits|0` + `GDPR|1`; the previous door behaviour (silence for 8 s)
+is also consistent with a stalled host, so a single success or a second silent
+failure both matter.
+
+====================================================================
+=Finished as of 2026-10-30h (a first launch on a clean machine writes a
+curated config beside the exe, and config files only ever hold what
+differs from the compiled defaults — read before touching
+`Config::serialize`, `Config::loadFromString`, `freshInstallConfigText`,
+`AppContext::configPath`, or `defaults_`/`pinnedPaths_`)
+
+**The config file used to be a full dump of the schema.** `Config` initialises
+`root_` from the complete 14-section default tree and `serialize()` dumped all
+of it, so the first save wrote ~70 keys, most of them at their default values —
+a file full of "settings" nobody should touch (`version`, the Discord identity,
+internal timeouts, cosmetic switches). Owner request 2026-10-30h: only real
+knobs belong in the file; presence and the version are hardcoded.
+
+**Saves are now a diff against the compiled schema.** `defaults_` captures the
+default tree once at construction, and `serialize()` returns
+`diffConfig(root_, defaults_, pinnedPaths_, "")`: everything that differs from
+the defaults, plus the leaves the loaded file named, plus any key the defaults
+do not know at all (a section written by a newer build survives a save
+wholesale rather than being dropped). `version`, the whole `discord` section
+(presence is always on via `Core/DiscordConstants.hpp`), untouched sections and
+every unchanged default never reach disk. An unchanged object contributes
+nothing — the first cut returned `{}` for it, which printed `"discord": {}`
+for every untouched section (pinned by the test).
+
+**Lines the user left at their default value stay in the file (pins).**
+`loadFromString` records every leaf path of the parsed document into
+`pinnedPaths_` *before* merging over defaults, and the diff re-emits a pinned
+leaf even while it equals the default. That is what keeps the first-run
+template discoverable instead of vanishing on the first save; deleting a line
+from the file means "use the default" again. Overrides applied by
+`applyOverrides`/`set()` are not pinned, so a value the user never wrote into
+the file disappears once it is set back to the default.
+
+**A fresh machine writes the curated template beside the exe.**
+`AppContext::configPath()` resolves: beside-exe `config.json` (when it exists)
+→ profile `config/sylphie.json` (when it exists) → **write
+`freshInstallConfigText()` beside the exe and use it** (when neither exists and
+the exe directory is writable; otherwise fall back to the profile path with the
+same defaults in memory). So the first launch on a clean VPS keeps the shipped
+folder self-contained (exe + items.dat + scripts/ + config.json) instead of
+hiding the config under AppData, while any machine with an existing profile
+behaves exactly as before. The template lists only the knobs a user has reason
+to touch — `general.language/theme`, `appearance.accent/ui_scale`,
+`bots.tick_rate_ms/max_bots/auto_start/reconnect delays/default_world/
+pathfinding_max_nodes`, `proxy.health_interval_seconds/failover`,
+`network.connect/read timeouts`, `assets.game_asset_root/auto_detect`,
+`logging.level` — each at its default value, with a header saying that
+everything else is a compiled-in default. Per-bot pacing ms remains per bot in
+bots.json, not a config key.
+
+**Verified 2026-10-30h:** Debug `SylphieEngine`, `GameTests`, `SylphieUI` and
+`Sylphie` build with no new warning (the `C4244` now reported at `Bot.cpp:3085`
+is the pre-existing world-retry one, line-shifted by the tutorial work).
+**GameTests 195/195**, including `Config.savesOnlyWhatDiffersFromTheDefaults`
+(changed values written, `"version"`/`"discord"`/`"appearance"`/`"license"`
+absent, round trip restores defaults), `Config.keepsTheLinesTheUserLeftInTheFile`
+(pin rule), `Config.preservesSectionsTheDefaultsDoNotKnow` and
+`Config.theFreshInstallTemplateIsSmallAndParses` (template has the knobs, none
+of the hardcoded keys, and loads into a fresh Config). A Debug smoke run
+against a throwaway `SYLPHIE_HOME` with **no** config anywhere: the run wrote
+the curated config beside the exe in the build dir, the log read
+`configuration: ...\build-vs\x64\Debug\config.json`, exit 0 with 0
+`imgui-error`/ERROR/FATAL — and the created file was deleted afterwards so
+Debug runs on this machine keep using the real profile (a stray beside-exe
+config shadows the profile on every later run). **Not verified:** Release
+launch on a genuinely clean VPS (needs elevation + a license), and the
+unwritable-exe-dir fallback (code path only).
+
+====================================================================
+=Finished as of 2026-10-30g (a fresh account can now play its tutorial
+itself — read before touching `TutorialTask`, the FTUE handlers in
+`Bot::applyCallFunction`, or the Preferences card's Auto Tutorial switch)
+
+**A fresh account is put in a tutorial world by the server, not by a join.**
+GrowTrace MITM of a real retail client (5.61, protocol 227) signing in with a
+fresh Google account that had no Growtopia account behind it (2026-10-30,
+`captures/trace-20261030-181823.log`): `action|enter_game` alone is answered
+with `FTUESetBeginingState`, a `ShowStartFTUEPopup` "Welcome to Growtopia!"
+from Crazy Jim, and `SendMapData` for a tutorial world **named after the
+account** (uppercased). The client never sent a `join_request` in the entire
+session. The server also grants, unprompted, **My First World Lock (item 9640)
+×1 and Cave Background Seed (15) ×2** via `MODIFY_INVENTORY jc=1`. At the end
+it offers `OnRequestWorldSelectMenu` + "Where would you like to go?" — the
+normal menu. Packet-level evidence, item ids and the two open questions are in
+**`docs/tutorial-capture.md`**; the raw trace holds live credentials and stays
+local. `Tools/redact-trace.mjs` (new, in GrowTrace) writes a safe timeline: it
+masks credential values and drops every `HEX` line, because a hex dump reprints
+the whole frame and no regex can redact inside one.
+
+**The feature is `Bot/Automation/TutorialTask`, behind a per-bot switch.**
+`BotConfig::autoTutorial` (`auto_tutorial` in bots.json, default off) is the
+switch on the bot detail page's Overview → Preferences card. It is a setting;
+whether the task runs is session state. `Bot::tick` enqueues the task (once,
+`maxAttempts` 1, `restartable()` false) when the config says on, the server has
+flagged the session, and the tutorial world is loaded; the flag flips off in
+`kOnRequestWorldSelectMenu`, which is both the tutorial's ending and the normal
+login menu. After the tutorial the bot waits at the menu like any other client
+(the 2026-10-30 rule: only a world the user asked for is answered — warp it).
+
+**Progress is gated on the server's console lines, not on local assumptions.**
+The server announces every task with `Congratulations, You have completed the
+task: `o<Title>``.` `TutorialTask::completionTitleFrom` parses the title out of
+that (colour codes and the trailing period stripped) and also folds
+`You have completed <name> questline!` into `<name> questline`. The task's 15
+stages are the server's titles in the server's order (Lock the World, Punch
+Dirt Trees, Collect Dirt Block, Build Dirt Blocks, Punch Dirt Blocks, Collect
+Dirt Seeds, Plant Dirt Seeds, Dig Down and Break Rock Blocks, Break Rocks to
+Collect Rock Seeds, Open Seed Diary, Break Cave Background to Collect Cave
+Background Seeds, Splice Rock and Cave Background Seeds, Dig Down and Break
+Lava Blocks, Discover 5 items!, Set your World Lock as a Home). A stage is done
+when its title was seen; an untouched/duplicated session skips titles already
+seen; a stage that sees no line for **300 s** advances with a log line rather
+than failing the task, because a deep dig is legitimately minutes of paced
+punches and the seen-set keeps a late line harmless. One action per tick, every
+packet through the existing pacer gates (`punch`/`place` pre-walk, `wrench`
+pre-walks, collect rides the Tile clock, `sendTutorialVerb` gates on Tile).
+
+**Five wire facts worth keeping, each captured:**
+
+- **A wrench click on a tile is `TILE_CHANGE_REQ` with item 32** (the wrench),
+  which is how the `LockEdit` dialog opens — `action|wrench \|netid\|<id>` is
+  the *player* wrench and does not open a lock's dialog.
+- **Seed Diary**: `action|wrench` on yourself → WrenchMenu `popup` dialog →
+  `dialog_return` with `netID|<id>|` **twice** (the popup embeds it twice) and
+  `buttonClicked|seed_diary_customization`, then a trailing blank line → the
+  server pushes `OnDialogRequestRML "show_seed_diary_ui"` → client sends
+  `action|complete_seeddiary_tutorial`. All of it `GENERIC_TEXT`.
+- **Set Home**: the Set-Home questline only starts after `action|
+  on_use_door_tutorial` (sent when the client respawns out of the tutorial's
+  lava); then `action|respawn`, then the wrench click above, then a
+  `dialog_return` for `lock_edit` with `tilex|X|`, `tiley|Y|`,
+  `buttonClicked|set_as_home_world`, a blank line, then
+  `checkbox_public|0`, `checkbox_disable_music|0`, `tempo|100`,
+  `checkbox_disable_music_render|0`, `minimum_entry_level|1`.
+- **Item ids** (verified against gtools/items.db v27): Dirt 2 / Dirt Seed 3
+  (the dirt tree's foreground is 3), Lava 4 / Lava Seed 5, Rock 10 / Rock Seed
+  11, Cave Background 14 (background layer) / Cave Background Seed 15, Sign 20,
+  Wrench 32, My First World Lock 9640. The observed splice is *rock 10 then
+  cave-seed 15 on one tile, rock seed 11 then cave-seed 15 on a second*.
+- `FTUESetBeginingState` was in `kBenignFunctions` ("cosmetic push") and is now
+  handled: it is the only signal that a session is a tutorial. Do not move it
+  back.
+
+**Verified 2026-10-30g:** Debug `SylphieEngine`, `GameTests`, `SylphieUI` and
+`Sylphie` build with no new warning (the `C4100` in `AutomationManager.hpp:43`,
+`GameUpdatePacket.cpp:347`, the `C4834`s in GameTests and the enet warnings are
+older). **GameTests 191/191**, including the four new cases:
+`Tutorial.wireFormsMatchTheCapturedFrames` (the seed-diary and lock-edit
+answers byte for byte through `Bot::dialogReturnText`),
+`Tutorial.readsTheServersOwnProgressLines` (task title, "Discover 5 items!",
+questline line, and collected-chatter/player lines rejected),
+`Tutorial.findsTheTutorialTargets` (nearest-first box search, background vs
+foreground, the own lock found anywhere) and
+`Bot.flagsTutorialSessionsAndRecordsTheirProgress` (FTUE flag, console title
+captured once and drained, RML seed-diary flag consumed once). A Debug run
+through `tools/shutdown-repro.ps1` against a throwaway `SYLPHIE_HOME` ran 192
+frames and exited 0 with 0 `imgui-error`, 0 WARN, 0 ERROR and 0 FATAL. The
+Auto Tutorial switch itself was not drawn: the Preferences card needs a bot
+selected on the detail page, which a smoke run never reaches.
+**Not verified: the feature against a live fresh account through Sylphie** —
+the account from the capture is now tutored and every other account on this
+machine is banned, so the capture plus the unit cases are the ceiling, the same
+ceiling as every other login-path claim in this file. In particular: whether
+**Set Home / the door use** is strictly required before the server allows
+normal worlds (the capture did the whole chain; no mid-tutorial join was
+attempted), whether `on_use_door_tutorial` is accepted without an actual lava
+death (the task sends it then respawns, which is the capture's order), and the
+RML seed-diary push has been seen exactly once.
+
+====================================================================
+=Finished as of 2026-10-30f (a failed token login now reaches the shared login
+gate, and a redirect presents the device the handshake did — read before
+touching `LoginGateTurn`, `gateFailureFor`, `applyRedirectIdentity`,
+`redirectIdentityFor` or `BotConnection`'s `sessionRid_`/`sessionMac_`/`sessionWk_`)
+
+**Two defects, both of the shape "one login tells the server two different
+things".** They were found by auditing the ban-prone factors named after the
+2026-10-22 fleet ban: per-login device churn, retry/login storms, and fleet
+starts from one IP. The third was already closed (`BotManager::
+preflightStartAll`, its three doors and `includePaused` — verified, not
+changed); `bots.auto_reconnect` was left not restarting a login after socket
+loss, because reviving it raises login frequency, which is the opposite of what
+this pass is for.
+
+**1. Every non-password login failure reported `None` to the shared gate, and
+`None` resets it.** `LoginGateTurn` hands one `game::LoginFailure` to
+`sharedLoginGate().report()` on every exit path. Only the password web branch
+ever wrote that variable; the token, provider-token and ENet/refusal paths
+returned from their own bodies with it still `None`, and `report(None)` clears
+`transientFailures_`, `softBlockStrikes_` and `notBefore_` by design (a
+completed login). So a token login that failed for any reason read as a
+*success* to the gate: it neither accumulated the 8-failure / 3-strike latch
+the gate exists for, nor left a password bot's streak intact — one failed
+token login wiped it. That is a retry-storm shaped hole in the one component
+whose whole job is preventing one.
+
+What it is now, in `src/Bot/BotConnection.cpp`:
+
+- `failure` starts at `Other`, so a path that forgets to classify itself costs
+  a backoff slot instead of resetting the gate. Only two outcomes report
+  `None`: a completed login, and a user stop (a stopped login is not a failed
+  login — the 2026-10-25b rule).
+- Everything else goes through `gateFailureFor(classified, refusalCooldown())`,
+  now a public free function in `Bot/LoginGate.{hpp,cpp}` so the mapping is
+  pinned without a socket. A classification the login page already made wins
+  (`RateLimited`, `WrongCredentials`, `Exhausted`). `rate_limited` and
+  `too_many_logins` become `RateLimited` (60 s and a strike — the soft-block
+  treatment), `wrong_credentials` becomes `WrongCredentials` (terminal), and
+  everything else — maintenance, 2FA, overload, update-required, banned, proxy,
+  network, empty — becomes `Other` (3 s → 15 s transient backoff). Charging
+  maintenance the soft-block wait would let three ordinary server restarts
+  lock the gate; a ban and an update requirement already get their permanent
+  hold in `Bot::start`, and extending `LoginFailure` for them was not needed.
+- Deliberately unchanged: the gate's counters are process-wide and `reset()`
+  still has no production caller, so eight shared transient failures can wedge
+  logins until one succeeds. That is pre-existing and conservative (it refuses
+  logins rather than retrying), and widening it into a per-account gate is a
+  design change, not this fix.
+
+**2. A bare ltoken's redirect minted a new device.** `applyRedirectIdentity`
+split `token|rid|mac|wk` when the checktoken step returned the pipe form, but a
+bare token (the Google/provider flow) had nothing to split, so it generated a
+fresh `rid`/`mac`/`wk` at the door. One login therefore arrived at checktoken as
+the bot's stored device and at the door as a different machine one hop later —
+exactly the identity churn the 2026-10-22 block flagged as "the change to
+test". The web handshake's own identity was available the whole time
+(`GrowtopiaAuthenticator::identity()`) and was thrown away.
+
+- `connectOnce` now captures it into `sessionRid_`/`sessionMac_`/`sessionWk_`/
+  `sessionHash2_` right after the handshake, unconditionally (an authenticator
+  with no identity clears the previous session's rather than inheriting it).
+- `BotConnection::redirectIdentityFor(ltoken, sessionRid, sessionMac, sessionWk,
+  sessionHash2)` is the pure precedence, static for the same reason
+  `buildLoginGreeting` is: no suite here can open a socket. The pipe form wins
+  (the server remembers what the token was issued with); a bare token reuses
+  the handshake identity unchanged; only a redirect with no handshake behind it
+  generates one, so the packet stays well formed. `hash` is always
+  `growtopiaHash(mac + "RT")` over the *final* mac, and `hash2` echoes the
+  session's value because a real client does not roll a new one mid-session.
+- `applyRedirectIdentity` is now just the session fields plus that helper.
+
+Verified 2026-10-30f: Debug `SylphieEngine` + `Sylphie` and the Release
+solution build with no new warning (the `C4100` in `AutomationManager.hpp:43`,
+the `C4244` at `Bot.cpp:3013`, the `LNK4006` import duplicates and Release's
+`sign-sylphie.ps1` exiting 1 without `ARVC_PFX_PASSWORD` are older).
+**GameTests 187/187**, including `ClientIdentity.
+aRedirectEchoesTheIdentityTheHandshakePresented` (pipe form wins, bare token
+reuses the session identity, nothing generates a well-formed one, a partial
+pipe form falls back as a whole rather than going out half-empty, `hash`
+follows the final mac, `hash2` echoes) and `LoginGate.
+aFailureIsClassifiedBeforeTheGateCountsIt` (rate-limit kinds become
+`RateLimited`, wrong credentials terminal, maintenance/2FA/overload/
+update/banned/proxy/network/empty stay `Other`, and `None` + a refusal never
+returns `None`). **UITests 24/24** (unaffected, re-run). A Debug run through
+`tools/shutdown-repro.ps1` against a throwaway `SYLPHIE_HOME` ran 195 frames
+and exited 0 with 0 `imgui-error`, 0 ERROR and 0 FATAL (the 2 WARN are the
+expected missing proxy password). **CoreTests was not re-run** — `LoginGate.cpp`
+gained only a pure function and its `LoginGate.*` cases cover `acquire`/`report`,
+which did not change. **Not verified: any of this against a live login** —
+every account on this machine is banned, so the unit cases and the code path
+are the ceiling, the same ceiling as every other login-path claim in this file.
 
 ====================================================================
 =Finished as of 2026-10-30e (a live 5.61 capture settled the login identity:
@@ -3079,15 +3609,34 @@ resulting ltoken.
   `vs\Sylphie.vcxproj` (link). The static loader needs `advapi32.lib ole32.lib
   oleaut32.lib user32.lib shlwapi.lib` — already in the link line.
 - `src/UI/Login/GoogleSignIn.{hpp,cpp}` — its **own Win32 window + message loop on
-  a worker thread** (GLFW's loop must not be blocked). `start(url, email, password)`;
+  a worker thread** (GLFW's loop must not be blocked). `start(url, email, newAccountName)`;
   worker runs, UI polls `result()`. Non-Windows / no-SDK build compiles to a stub
-  that reports "no WebView2 support".
-- Flow: fetch the live Google URL from the dashboard (`optionChose('Google')`),
-  open the pane, auto-type the email (CDP `Input.insertText`, not `value=`, to look
-  like typing), click **Next** (`#identifierNext button`, fallback submit), and
-  only when the **password page has actually loaded** (URL contains
-  `/challenge/pwd`) type the password and click Next again. A blind timer used to
-  race the page load; do not reintroduce one.
+  that reports "no WebView2 support". **Superseded 2026-10-30i (twice; this is
+  the final state): the email is typed in for the user, the password never is.**
+  The pane opens on Google's blank email form with a **fresh WebView2 profile
+  per run**; when the identifier field appears, `typeEmailIfNeeded` fills it
+  from `BotsPanel`'s "Google email" field **one character at a time through
+  `execCommand('insertText')`**, each after a random 35–129 ms pause and with a
+  120–299 ms extra pause after `@` and `.` (`kEmailTypeScript`), so the address
+  arrives like a person typing it. It never presses Next — that is the user's
+  press, so a typo is visible before the page moves on — and it never touches
+  the password: the old `start(url, email, password)` auto-type/Next/double-MFA
+  flow stays deleted because automating the Google form is fragile and actively
+  fought by Google. `input.value` alone is not enough (the field is controlled),
+  hence `execCommand` with a `value` + synthetic `input` fallback, and a field
+  that already holds text is left alone ('filled'). `tools/check-google-typing.mjs`
+  lifts the script out of the C++ and runs it against a fake DOM (order, pacing
+  ranges, prefilled, noinput, execCommand-fails fallback, no submit); run it
+  after touching the script. Still automatic: the dashboard sign-in URL, the
+  Growtopia "choose your name" submit (`newAccountName`, the 2026-10-30b block),
+  the token scrape, and bot creation.
+- Flow (historical, superseded by the note above): fetch the live Google URL
+  from the dashboard (`optionChose('Google')`), open the pane, auto-type the
+  email (CDP `Input.insertText`, not `value=`, to look like typing), click
+  **Next** (`#identifierNext button`, fallback submit), and only when the
+  **password page has actually loaded** (URL contains `/challenge/pwd`) type the
+  password and click Next again. The password half is gone for good; the email
+  half came back in script form (see above), with no Next click.
 - **The account chooser is handled** (`chooseAccountOrAddNew`): once a Google
   session exists, `prompt=select_account` lands on a page whose rows are
   `[data-identifier]` and which has **no email field**, so the old code left the
@@ -3108,9 +3657,10 @@ resulting ltoken.
   a frame and the handler then sees only the form — see the head block. If the
   pane ever hangs open again, that probe and the timer are the first two things to
   check.
-- The Google password is typed then `SecureZeroMemory`'d; it never enters
-  `bots.json`. Manual 2FA/captcha is the user's job in the pane — there is **no**
-  TOTP or captcha automation and none should be added without the owner.
+- **Superseded 2026-10-30i:** no Google password enters the app at all — the
+  pane is manual, so there is nothing to `SecureZeroMemory`. Manual 2FA/captcha
+  is the user's job in the pane; there is **no** TOTP or captcha automation and
+  none should be added without the owner.
 
 **ltoken-only login path.** `BotCredentials::ltoken` + `tokenOnly()`;
 `BotConnection::connect` skips the password handshake and goes straight to ENet

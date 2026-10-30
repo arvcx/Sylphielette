@@ -97,6 +97,14 @@ inline constexpr const char* kOnCountryState = "OnCountryState";
 // Only the client reads it: nothing is sent back (Mori core.rs, nxrth
 // bot_handlers.cpp and GTBot-JS client.js all do exactly that).
 inline constexpr const char* kSetHasGrowID = "SetHasGrowID";
+// The server flagging this session as being in the first-time-user experience.
+// A fresh account gets it on the way into its tutorial world (live capture
+// 2026-10-30: it arrives right after `action|enter_game`, before the map).
+inline constexpr const char* kFTUESetBeginingState = "FTUESetBeginingState";
+// An RML UI push rather than a pipe-map dialog: the tutorial's Seed Diary
+// arrives as `OnDialogRequestRML "show_seed_diary_ui"` (capture 2026-10-30).
+// The pipe dialogs still come as OnDialogRequest.
+inline constexpr const char* kOnDialogRequestRML = "OnDialogRequestRML";
 
 } // namespace callFunction
 

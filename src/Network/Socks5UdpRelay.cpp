@@ -119,6 +119,7 @@ const char* toString(ProxyCapability capability) noexcept {
     case ProxyCapability::Unknown: return "unknown";
     case ProxyCapability::UdpCapable: return "UDP capable";
     case ProxyCapability::NoUdpAssociation: return "no UDP association";
+    case ProxyCapability::UdpFiltered: return "UDP filtered to DNS/NTP";
     case ProxyCapability::AuthenticationFailed: return "authentication failed";
     case ProxyCapability::Unreachable: return "unreachable";
     }
@@ -128,19 +129,62 @@ const char* toString(ProxyCapability capability) noexcept {
 ProxyProbeResult probeProxyUdp(const Socks5Options& options) {
     ProxyProbeResult result;
     Socks5UdpRelay relay;
-    // Probing against loopback keeps the test harmless: the association is opened
-    // and torn down without any real traffic, and a proxy that grants UDP
-    // ASSOCIATE for one destination grants it for the game server too.
-    if (relay.start(options, Endpoint{"127.0.0.1", 1})) {
-        result.capability = ProxyCapability::UdpCapable;
-        result.detail = "the proxy granted a UDP association";
-        relay.stop();
+    // The probe target is a public STUN responder on a **high** port, because
+    // the failure this check exists to catch is a proxy that grants UDP
+    // ASSOCIATE but forwards only DNS (53) and NTP (123): the game port is
+    // dropped and ENet receives zero packets (measured 2026-10-30 on a real
+    // proxy -- association granted, DNS and NTP round-tripped, STUN on 19302
+    // and the game's own ENet got nothing). Probing loopback (the old check)
+    // proves only the grant, and a DNS query on 53 is inside the allowed set;
+    // neither can see the difference. Google's anycast STUN answers a bare
+    // 20-byte binding request; verified from this machine both direct and
+    // through the filtered proxy.
+    static const Endpoint kRoundTripTarget{"74.125.250.129", 19302};
+    if (!relay.start(options, kRoundTripTarget)) {
+        result.capability = relay.probe().capability == ProxyCapability::Unknown
+                                ? ProxyCapability::Unreachable
+                                : relay.probe().capability;
+        result.detail = relay.lastError();
         return result;
     }
-    result.capability = relay.probe().capability == ProxyCapability::Unknown
-                            ? ProxyCapability::Unreachable
-                            : relay.probe().capability;
-    result.detail = relay.lastError();
+    // Act exactly like ENet: send to the relay's loopback endpoint and wait for
+    // the answer on the same socket. That exercises the real path -- pump,
+    // wrapping, the proxy's relay address -- rather than only the handshake.
+    bool roundTrip = false;
+    NativeUdp probe = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (probe != kInvalidUdp) {
+        sockaddr_in target{};
+        target.sin_family = AF_INET;
+        target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        target.sin_port = htons(relay.localEndpoint().port);
+        // STUN binding request: type 0x0001, length 0, magic cookie 0x2112A442,
+        // 12-byte transaction id (fixed, so the check is deterministic).
+        const std::array<uint8_t, 20> request{
+            0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42,
+            0x51, 0x4C, 0x59, 0x46, 0x48, 0x49, 0x45, 0x53,
+            0x50, 0x52, 0x4F, 0x42};
+        const int sent = ::sendto(probe, reinterpret_cast<const char*>(request.data()),
+                                  static_cast<int>(request.size()), 0,
+                                  reinterpret_cast<sockaddr*>(&target), sizeof(target));
+        if (sent == static_cast<int>(request.size())) {
+            DWORD timeoutMs = 2500;
+            ::setsockopt(probe, SOL_SOCKET, SO_RCVTIMEO,
+                         reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+            std::array<char, 512> reply{};
+            roundTrip = ::recv(probe, reply.data(), static_cast<int>(reply.size()), 0) > 0;
+        }
+        closeUdp(probe);
+    }
+    if (roundTrip) {
+        result.capability = ProxyCapability::UdpCapable;
+        result.detail = "granted a UDP association and a datagram round-tripped";
+    } else {
+        result.capability = ProxyCapability::UdpFiltered;
+        result.detail =
+            "granted a UDP association but a datagram to a high port did not round-trip -- "
+            "this proxy relays only DNS/NTP-style UDP, so the game session cannot use it";
+    }
+    relay.stop();
     return result;
 }
 

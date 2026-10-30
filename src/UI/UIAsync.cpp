@@ -36,8 +36,13 @@ namespace {
 /// A login the user stopped is not a failed login. Reporting one as an ERROR is
 /// what made pressing Stop look like a fault in the log, and it also buried the
 /// real failures among them.
+///
+/// `ALREADY_RUNNING` is the same kind of non-fault: it is what a Start press
+/// gets while the previous attempt is still finishing (the guard in
+/// `Bot::start`), i.e. a reflected double click, not a login that failed.
 bool isUserStop(const core::Status& status) {
-    return status.error().code() == core::ErrorCode::BOT_DISCONNECTED;
+    const core::ErrorCode code = status.error().code();
+    return code == core::ErrorCode::BOT_DISCONNECTED || code == core::ErrorCode::ALREADY_RUNNING;
 }
 
 core::Status queueBotAction(core::AppContext& app, uint32_t botId, bool reconnect) {

@@ -166,6 +166,17 @@ struct BotConfig {
         }
     };
     AutoFishSettings autoFish;
+
+    /// Play the tutorial automatically when the server puts this session in one.
+    ///
+    /// A fresh account (a Google sign-in with no Growtopia account behind it) is
+    /// dropped into its own tutorial world by `enter_game` alone, and the server
+    /// refuses to let it join any other world until the questline is done ("You
+    /// must complete the tutorial first!"). With this on, `TutorialTask` plays
+    /// that questline; with it off the bot sits in the tutorial world and says
+    /// so. The flag is a setting, not a task: the task exists only while the
+    /// server has flagged the session.
+    bool autoTutorial = false;
     /// Place-and-break target cells in the 3x3 square around the bot, one bit per
     /// cell, bit index `row * 3 + col` (bit 4 = the centre = the bot's own tile).
     /// A mask rather than a single cell because a user wants to farm a *shape*,
@@ -523,6 +534,19 @@ public:
     /// The GrowID the server reported for this session (`SetHasGrowID`). Empty
     /// until it does; an ltoken login knows the account name from nowhere else.
     [[nodiscard]] std::string growId() const;
+
+    // -- tutorial -----------------------------------------------------------
+    /// Whether the server flagged this session as a tutorial (FTUESetBeginingState).
+    [[nodiscard]] bool isFtueSession() const noexcept { return ftueActive_.load(); }
+    /// Drains the tutorial-completion titles the server has sent since the last
+    /// call. Each title is the exact task name from the "completed the task: X"
+    /// console line, colour codes stripped.
+    [[nodiscard]] std::vector<std::string> consumeTutorialCompletions();
+    /// Returns true once and resets: the server pushed the Seed Diary RML UI.
+    [[nodiscard]] bool consumeSeedDiaryShown();
+    /// Sends a one-shot tutorial verb (e.g. `action|complete_seeddiary_tutorial`)
+    /// through the Tile pacer gate, as GENERIC_TEXT.
+    core::Status sendTutorialVerb(std::string_view verb);
     /// Activates a tile (door, switch, …): a TileActivateRequest carrying the
     /// player's pixel position and the target tile (Mori core.rs::active_tile).
     core::Status activateTile(int32_t x, int32_t y);
@@ -741,6 +765,12 @@ private:
     /// until the server reports one.
     std::atomic<int32_t> buildRange_{0};
     std::atomic<int32_t> punchRange_{0};
+    /// Tutorial state, driven by CallFunction handlers on the reactor thread and
+    /// consumed by TutorialTask on the tick thread.
+    std::atomic<bool> ftueActive_{false};
+    mutable std::mutex tutorialMutex_;
+    std::vector<std::string> tutorialCompletions_;
+    bool seedDiaryShown_ = false;
     std::atomic<uint64_t> startedAtMs_{0};
     /// Wall-clock time of each login attempt still inside the one-hour window,
     /// oldest first. Mutable because the accessor is what prunes it: a bot that
@@ -754,6 +784,15 @@ private:
     /// duplicate join it used to send was answered with a world load that was
     /// then discarded.
     std::atomic<bool> logonHandled_{false};
+    /// One login attempt at a time per bot. A Stop makes the attempt return as
+    /// soon as it reaches its next checkpoint, but a worker inside a web step
+    /// (an HTTP timeout is 20 s) can outlive the Stop; a second Start in that
+    /// window used to clear the stop flag the old attempt was polling, so BOTH
+    /// logins went out and the server answered the second with "ALREADY ON?!",
+    /// kicking the first while it shared this bot's single socket (live log
+    /// 2026-10-30 22:14). start() refuses while this is set and clears it on
+    /// every exit path.
+    std::atomic<bool> loginInFlight_{false};
     /// How many times the world join has been re-sent while waiting for the map
     /// data. Reset whenever the bot enters a world or starts a fresh session.
     uint32_t worldRetryCount_ = 0;

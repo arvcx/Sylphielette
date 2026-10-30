@@ -269,8 +269,31 @@ public:
                                                         std::string_view gameVersion,
                                                         std::string_view deviceVersion, bool mobile);
 
-    /// Splits `token|rid|mac|wk` and stores the pieces on `redirect`, plus the
-    /// per session identity from the authenticator.
+    /// The device identity a redirect answers the door with.
+    struct RedirectIdentity {
+        std::string rid;
+        std::string mac;
+        std::string wk;
+        int32_t hash = 0;
+        int32_t hash2 = 0;
+    };
+
+    /// Resolves the identity a redirect presents. The `token|rid|mac|wk` form
+    /// wins when the ltoken carries one; otherwise the identity the web
+    /// handshake presented (the bot's stored device, or the one checktoken
+    /// generated) is reused, and only a redirect with no handshake behind it
+    /// generates a fresh one. Minting a new device at the door is exactly the
+    /// churn a login is refused for. `hash2` echoes the session's, because a
+    /// real client does not roll a new value mid-session. Static and pure so
+    /// the precedence is pinned by a test with no socket.
+    [[nodiscard]] static RedirectIdentity redirectIdentityFor(std::string_view ltoken,
+                                                              std::string_view sessionRid,
+                                                              std::string_view sessionMac,
+                                                              std::string_view sessionWk,
+                                                              int32_t sessionHash2);
+
+    /// Applies `redirectIdentityFor` to `redirect` and fills the rest of the
+    /// redirect from the session (ltoken, meta, country, platform identity).
     void applyRedirectIdentity(PendingRedirect& redirect) const;
 
     /// Consumes a CallFunction named `OnSendToServer`. `data` is the whole
@@ -400,6 +423,15 @@ private:
     /// instead of the logon-accepted).
     std::string sessionPlatformIds_;
     std::string sessionDeviceVersion_;
+    /// The device identity the web handshake presented. A redirect has to echo
+    /// it: restoring the bot's saved rid/mac/wk and then answering the door
+    /// with freshly generated ones made one login arrive as two different
+    /// machines. Captured from the authenticator once the handshake is done;
+    /// empty until then, so a redirect with nothing behind it still generates.
+    std::string sessionRid_;
+    std::string sessionMac_;
+    std::string sessionWk_;
+    int32_t sessionHash2_ = 0;
 
     mutable std::mutex mutex_;
     std::atomic<uint64_t> packetsSent_{0};

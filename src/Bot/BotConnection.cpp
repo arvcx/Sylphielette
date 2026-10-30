@@ -237,8 +237,12 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
         return Status(refused);
     }
     // The turn is taken; `failure` is what the attempt reports back, and the
-    // guard releases the gate however this function returns.
-    game::LoginFailure failure = game::LoginFailure::None;
+    // guard releases the gate however this function returns. It starts at
+    // `Other` on purpose: a failure path that forgets to classify itself then
+    // costs a backoff slot instead of resetting the gate. Only a completed
+    // login and a user stop report `None`; the password branch overwrites this
+    // with the page's own classification.
+    game::LoginFailure failure = game::LoginFailure::Other;
     const LoginGateTurn gateTurn(failure);
 
     // 1. The web handshake. Growtopia does not accept credentials on the game
@@ -305,8 +309,8 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
         // A browser sign-in (the Google flow) already produced the ltoken, so the
         // password handshake is skipped. server_data is still fetched: the ENet
         // socket needs a host and port, and only the server reports those. The
-        // gate is not consulted because no web login is being attempted here --
-        // the browser already did that, once, by hand.
+        // gate is still taken, because the ENet login spends a login attempt
+        // against the account and its IP whatever minted the token.
         Result<game::ServerData> serverData = authenticator.fetchServerDataWithFallback();
         if (serverData.hasError()) {
             connecting_.store(false);
@@ -397,6 +401,20 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
     session_.serverPort = handshake.port;
     meta_ = handshake.meta;
 
+    // The identity the web steps actually presented, kept for the redirect. A
+    // bare ltoken has no rid/mac/wk to split, and minting a fresh set at the
+    // door (what `applyRedirectIdentity` used to do) made the second hop of one
+    // login present a different device than the checktoken form one hop
+    // earlier. Assigned unconditionally: an authenticator that somehow has no
+    // identity must clear the previous session's, not inherit it.
+    {
+        const GrowtopiaAuthenticator::SessionIdentity identity = authenticator.identity();
+        sessionRid_ = identity.rid;
+        sessionMac_ = identity.mac;
+        sessionWk_ = identity.wk;
+        sessionHash2_ = identity.hash2;
+    }
+
     // The ltoken from the checktoken step is `token|rid|mac|wk`. It is sent
     // whole on the login, and split for a redirect, so both forms have to work.
     log(core::LogLevel::Debug, "bot %u web handshake done: %s:%u, ltoken is %s", botId_,
@@ -421,6 +439,12 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
     //    unchanged.
     console("Located server, connecting...");
     net::Endpoint gameEndpoint{session_.serverHost, session_.serverPort};
+    if (!settings_.useSocks5) {
+        // Said out loud on every connect: "why is my IP on Growtopia's side" is
+        // the one question this line answers, and its absence used to be the
+        // only evidence that a session was direct.
+        log(core::LogLevel::Info, "bot %u connecting direct: no proxy on this session", botId_);
+    }
     if (settings_.useSocks5) {
         if (!relay_.start(settings_.socks5, gameEndpoint)) {
             // Fail-closed. Continuing here would connect the game socket straight
@@ -462,6 +486,9 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
         connecting_.store(false);
         gameSocket_.close();
         relay_.stop();
+        // Stopped by the user: nothing was refused, so the gate learns nothing
+        // and must not pace the next Start for it.
+        failure = game::LoginFailure::None;
         return Error(ErrorCode::BOT_DISCONNECTED, "connection stopped before login");
     }
 
@@ -481,6 +508,12 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
     if (!loginStatus.isOk()) {
         connecting_.store(false);
         gameSocket_.close();
+        // A stop is the user's decision, not a refusal: report `None` so the
+        // gate spends nothing. Everything else is classified from the refusal
+        // this attempt recorded, or from the password branch's own verdict.
+        failure = loginStatus.error().code() == ErrorCode::BOT_DISCONNECTED
+                      ? game::LoginFailure::None
+                      : gateFailureFor(failure, refusalCooldown());
         return loginStatus;
     }
 
@@ -491,6 +524,9 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
     sessionStartTicks_.store(
         std::chrono::steady_clock::now().time_since_epoch().count());
     pingMs_.store(0);
+    // The one outcome that proves the account and the address are fine: it
+    // clears the gate's failure streak.
+    failure = game::LoginFailure::None;
     log(core::LogLevel::Info, "bot %u online as '%s' (net id %d)", botId_, session_.username.c_str(),
         owner_ != nullptr ? owner_->localPlayerNetId() : 0);
     return Status::ok();
@@ -551,6 +587,58 @@ bool isRefusalText(std::string_view text) {
 
 } // namespace
 
+BotConnection::RedirectIdentity BotConnection::redirectIdentityFor(std::string_view ltoken,
+                                                                   std::string_view sessionRid,
+                                                                   std::string_view sessionMac,
+                                                                   std::string_view sessionWk,
+                                                                   int32_t sessionHash2) {
+    RedirectIdentity out;
+
+    // The checktoken step hands back `token|rid|mac|wk` as one string. The
+    // redirect has to echo the same four values, so they are split back out
+    // rather than regenerated: the server remembers the ones it was given.
+    std::string_view rest = ltoken;
+    const size_t first = rest.find('|');
+    if (first != std::string_view::npos) {
+        rest.remove_prefix(first + 1);
+        const size_t second = rest.find('|');
+        if (second != std::string_view::npos) {
+            out.rid = std::string(rest.substr(0, second));
+            rest.remove_prefix(second + 1);
+            const size_t third = rest.find('|');
+            if (third != std::string_view::npos) {
+                out.mac = std::string(rest.substr(0, third));
+                out.wk = std::string(rest.substr(third + 1));
+            }
+        }
+    }
+
+    if (out.rid.empty() || out.mac.empty() || out.wk.empty()) {
+        // The token was not in the pipe form, so there is no identity on it to
+        // echo. Reuse the one the web handshake presented -- the bot's stored
+        // device, or the one checktoken generated -- before minting a new one:
+        // a redirect that names a different machine than the form one hop
+        // earlier is exactly the device churn a login is refused for.
+        out.rid = std::string(sessionRid);
+        out.mac = std::string(sessionMac);
+        out.wk = std::string(sessionWk);
+    }
+    if (out.rid.empty() || out.mac.empty() || out.wk.empty()) {
+        // Nothing established at all (a redirect with no web handshake behind
+        // it): generate once so the packet is well formed.
+        out.rid = game::generateRid();
+        out.mac = game::randomMac();
+        out.wk = game::randomHex(32);
+    }
+    out.hash = game::growtopiaHash(out.mac + "RT");
+    // `hash2` is per session telemetry the server does not validate, but a
+    // real client echoes the one it opened the session with rather than
+    // rolling a new value at the door.
+    out.hash2 = sessionHash2 != 0 ? sessionHash2
+                                  : game::growtopiaHash(game::randomHex(16) + "RT");
+    return out;
+}
+
 void BotConnection::applyRedirectIdentity(PendingRedirect& redirect) const {
     redirect.ltoken = session_.token;
     redirect.meta = meta_;
@@ -559,36 +647,13 @@ void BotConnection::applyRedirectIdentity(PendingRedirect& redirect) const {
         sessionPlatformIds_.empty() ? game::growtopiaConstants().redirectPlatformIds : sessionPlatformIds_;
     redirect.deviceVersion = sessionDeviceVersion_.empty() ? std::string("0") : sessionDeviceVersion_;
 
-    // The checktoken step hands back `token|rid|mac|wk` as one string. The
-    // redirect has to echo the same four values, so they are split back out
-    // rather than regenerated: the server remembers the ones it was given.
-    const std::string& ltoken = session_.token;
-    std::string_view rest(ltoken);
-    const size_t first = rest.find('|');
-    if (first != std::string_view::npos) {
-        rest.remove_prefix(first + 1);
-        const size_t second = rest.find('|');
-        if (second != std::string_view::npos) {
-            redirect.rid = std::string(rest.substr(0, second));
-            rest.remove_prefix(second + 1);
-            const size_t third = rest.find('|');
-            if (third != std::string_view::npos) {
-                redirect.mac = std::string(rest.substr(0, third));
-                redirect.wk = std::string(rest.substr(third + 1));
-            }
-        }
-    }
-
-    if (redirect.rid.empty() || redirect.mac.empty() || redirect.wk.empty()) {
-        // The token was not in the pipe form, so the session identity has to be
-        // established locally. A mismatch here is why the redirect is answered
-        // with a hash that does not match anything: hash is derived from mac.
-        redirect.rid = game::generateRid();
-        redirect.mac = game::randomMac();
-        redirect.wk = game::randomHex(32);
-    }
-    redirect.hash = game::growtopiaHash(redirect.mac + "RT");
-    redirect.hash2 = game::growtopiaHash(game::randomHex(16) + "RT");
+    const RedirectIdentity identity =
+        redirectIdentityFor(session_.token, sessionRid_, sessionMac_, sessionWk_, sessionHash2_);
+    redirect.rid = identity.rid;
+    redirect.mac = identity.mac;
+    redirect.wk = identity.wk;
+    redirect.hash = identity.hash;
+    redirect.hash2 = identity.hash2;
 }
 
 bool BotConnection::handleSendToServer(const protocol::VariantList& data) {
@@ -724,7 +789,10 @@ std::string BotConnection::buildRedirectPacket(const PendingRedirect& redirect) 
     appendField(data, "fz", c.redirectFz);
     appendField(data, "cbits", c.redirectCbits);
     appendField(data, "player_age", c.redirectPlayerAge);
-    appendField(data, "GDPR", c.redirectGdpr);
+    // The login door answers `GDPR|1` (the web value); only the world-entry
+    // redirect of the same captured session raised it to 3, and lmode is what
+    // separates the two kinds (capture 2026-10-30, `logs.txt` §3/§4).
+    appendField(data, "GDPR", redirect.lmode == 3 ? c.redirectWorldEntryGdpr : c.redirectGdpr);
     appendField(data, "FCMToken", "");
     appendField(data, "category", "_-5100");
     appendField(data, "totalPlaytime", 0);
@@ -851,21 +919,23 @@ core::Status BotConnection::performLogin(const BotCredentials& credentials) {
     // `OnSetRoleSkinsAndTitles` and then silence instead of the logon-accepted,
     // which is what four consecutive provider logins did on 2026-10-25 while
     // every ltoken login on the same client got in.
-    const std::string loginPlatform = credentials.platformId(constants.mobilePlatformIds, "2");
+    //
+    // And only a *provider* record is the mobile client. A browser ltoken is the
+    // desktop client the Google sign-in ran in: the retail 5.61 capture sent
+    // `platformID|0,1,1` and `deviceVersion|0` in the greeting and at the door
+    // (2026-10-30), and the fresh account that presented `3,1,1` from this code
+    // was AUTO-BANNED one second after spawn (live log, 20:01:01). The greeting
+    // shape follows the same rule: the mobile branch adds game_version and
+    // deviceVersion, which the captured desktop greeting never carries.
+    const std::string loginPlatform =
+        credentials.greetingPlatformId(constants.mobilePlatformIds, constants.webPlatformIds);
     const BotCredentials::DoorIdentity door = credentials.doorIdentity(
         constants.mobilePlatformIds, constants.mobileDeviceVersion, constants.redirectPlatformIds);
     sessionPlatformIds_ = door.platformId;
     sessionDeviceVersion_ = door.deviceVersion;
-    // `platformID` is not cosmetic: it is how the server decides which client is
-    // logging on. A token from a Google/provider sign-in is a *mobile* account,
-    // and presenting the desktop value against one draws `action|set_url`
-    // "Download Latest Version" + `action|logon_fail` instead of a logon (the
-    // 2026-10-24 run got a macOS `.dmg`, because `2` reads as a Mac client).
-    // `platformId` keeps the password path on the value it has always sent.
     std::string answer =
         buildLoginGreeting(std::to_string(constants.protocol), session_.token, loginPlatform,
-                           constants.gameVersion, door.deviceVersion,
-                           credentials.kind != BotCredentials::Kind::Credentials);
+                           constants.gameVersion, door.deviceVersion, credentials.isProvider());
 
     // The client's own words for this step, printed once even though a redirect
     // makes the login text go out more than once: the account is still the same

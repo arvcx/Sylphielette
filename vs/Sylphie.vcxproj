@@ -54,6 +54,20 @@
     <Exec Command="powershell -ExecutionPolicy Bypass -NonInteractive -File &quot;$(SylphieRoot)tools\sign-sylphie.ps1&quot; -Exe &quot;$(TargetPath)&quot;"
           ContinueOnError="true" />
   </Target>
+  <!-- Debug-only: copy only the built executable to Sylphielette\DEBUG for portable testing.
+       No intermediate files, PDBs, or asset folders are copied there. A running
+       copy of the deployed exe holds the file open, which must not fail the
+       build: the link already succeeded and the next build (or manual copy)
+       refreshes it once the app is closed. -->
+  <Target Name="DeployDebugToSylphielette" AfterTargets="Build" Condition="'$(Configuration)'=='Debug'">
+    <PropertyGroup>
+      <SylphieletteDebugDir Condition="Exists('$(SylphieRoot)..\Sylphielette')">$(SylphieRoot)..\Sylphielette\DEBUG</SylphieletteDebugDir>
+      <SylphieletteDebugDir Condition="'$(SylphieletteDebugDir)'==''">C:\Users\Oka\Desktop\Project\Sylphielette\DEBUG</SylphieletteDebugDir>
+    </PropertyGroup>
+    <MakeDir Directories="$(SylphieletteDebugDir)" Condition="!Exists('$(SylphieletteDebugDir)')" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(SylphieletteDebugDir)"
+          Retries="3" RetryDelayMilliseconds="300" ContinueOnError="true" />
+  </Target>
   <ItemGroup><ProjectReference Include="SylphieEngine.vcxproj"><Project>{1537DCD5-6F6A-416B-88C7-C159827D76C4}</Project><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference><ProjectReference Include="SylphieUI.vcxproj"><Project>{F9E5D3D1-2E1E-4F64-85DA-83BCE05DA8B5}</Project><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference></ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

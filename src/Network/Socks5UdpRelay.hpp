@@ -53,11 +53,19 @@ inline constexpr NativeUdpSocket kInvalidUdpSocket = static_cast<NativeUdpSocket
 enum class ProxyCapability : uint8_t {
     /// Not tested yet.
     Unknown = 0,
-    /// The handshake completed and UDP ASSOCIATE was granted.
+    /// The handshake completed, UDP ASSOCIATE was granted, **and** a datagram
+    /// round-tripped to a high port. The only state that can carry ENet.
     UdpCapable,
     /// The proxy answered but refused the association (REP != 0). It works for
     /// HTTP and cannot carry ENet.
     NoUdpAssociation,
+    /// The association was granted, but a probe datagram to a high port never
+    /// came back. Measured on a real proxy (2026-10-30): DNS (53) and NTP
+    /// (123) are relayed, a high port is silently dropped — so the game port
+    /// (170xx) is dropped too and ENet receives zero packets. Granting the
+    /// association alone proves nothing; this is the "bought a proxy and
+    /// Growtopia times out" class.
+    UdpFiltered,
     /// Credentials rejected (RFC 1929 reply != 0). A credential problem, not a
     /// capability one, and worth saying so: it looks identical to a dead proxy
     /// otherwise.

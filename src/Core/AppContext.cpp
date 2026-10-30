@@ -30,16 +30,27 @@ std::string AppContext::configPath() const {
     // (the `sylphielette` folder: exe + items.dat + scripts/ + config.json). When
     // it is there it wins, and it is also the file the app writes back to, so an
     // edit in it cannot be shadowed by a stale copy in the profile above.
-    //
-    // It is gated on the file existing: an installed build, or a run straight out
-    // of `build-vs/`, must keep using the profile config rather than silently
-    // creating a second one next to the exe and reading defaults out of it.
     const std::string exeDir = Storage::executableDirectory();
     if (!exeDir.empty()) {
         std::error_code error;
         const std::filesystem::path beside = std::filesystem::path(exeDir) / "config.json";
         if (std::filesystem::is_regular_file(beside, error)) {
             return beside.string();
+        }
+        error.clear();
+        const std::filesystem::path profile =
+            std::filesystem::path(storage.path("config/sylphie.json"));
+        if (!std::filesystem::is_regular_file(profile, error)) {
+            // Fresh machine: nothing is configured anywhere yet, so the first
+            // launch writes the curated template beside the exe and the folder
+            // stays self-contained from the start (a clean VPS ships exe +
+            // items.dat + scripts/ + config.json, no AppData spelunking). An
+            // existing profile keeps winning as it always has, and an exe
+            // directory that is not writable falls back to the profile path
+            // with the same defaults in memory.
+            if (storage.writeFileAtomic(beside.string(), freshInstallConfigText()).isOk()) {
+                return beside.string();
+            }
         }
     }
     return storage.path("config/sylphie.json");

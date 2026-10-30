@@ -5,10 +5,13 @@
 #include "Bot/BotConnection.hpp"
 #include "Bot/BotEvents.hpp"
 #include "Bot/BotManager.hpp"
+#include "Bot/GrowtopiaAuthenticator.hpp"
+#include "Bot/LoginGate.hpp"
 #include "Core/EventBus.hpp"
 #include "Scripting/LuaEvents.hpp"
 #include "Scripting/LuaManager.hpp"
 #include "Bot/Automation/Presets.hpp"
+#include "Bot/Automation/TutorialTask.hpp"
 #include "Bot/Farming/FarmingEngine.hpp"
 #include "Bot/Farming/NoTileFarming.hpp"
 #include "Bot/Pathfinding/Pathfinder.hpp"
@@ -1248,6 +1251,24 @@ protocol::GameUpdatePacket setHasGrowIdPacket(const char* growId) {
     data.push_back(protocol::Variant(int32_t{1}));
     data.push_back(protocol::Variant(std::string(growId)));
     data.push_back(protocol::Variant(std::string("not-the-real-password")));
+    ByteWriter writer;
+    data.serialize(writer);
+    protocol::GameUpdatePacket update;
+    update.setPacketType(protocol::packetType::kCallFunction);
+    update.setExtraData(writer.take());
+    return update;
+}
+
+/// A CallFunction carrying a variant list: `[name, args...]`, which is how the
+/// tutorial pushes travel (FTUESetBeginingState `[name, 1]`, OnDialogRequestRML
+/// `[name, "show_seed_diary_ui"]`, OnConsoleMessage `[name, "<line>"]`).
+protocol::GameUpdatePacket variantCallFunction(const char* name,
+                                               std::vector<protocol::Variant> args) {
+    protocol::VariantList data;
+    data.push_back(protocol::Variant(std::string(name)));
+    for (protocol::Variant& arg : args) {
+        data.push_back(std::move(arg));
+    }
     ByteWriter writer;
     data.serialize(writer);
     protocol::GameUpdatePacket update;
@@ -3082,6 +3103,146 @@ LUM_TEST(Bot, recordsTheGrowIdTheServerReports) {
     LUM_CHECK_EQ(fixture.bot.growId(), std::string("SirRuiii2"));
 }
 
+// ---------------------------------------------------------------------------
+// Auto tutorial (capture 2026-10-30: a fresh Google account running the whole
+// Welcome-to-Growtopia questline through GrowTrace; docs/tutorial-capture.md)
+// ---------------------------------------------------------------------------
+
+LUM_TEST(Tutorial, wireFormsMatchTheCapturedFrames) {
+    // The exact bytes the retail client sent, so a refactor that "tidies" a
+    // field order or drops the blank line fails here instead of at the server.
+    LUM_CHECK_EQ(bot::TutorialTask::seedDiaryReturnFields(1),
+                 std::string("netID|1|\nnetID|1|\nbuttonClicked|seed_diary_customization\n\n"));
+    LUM_CHECK_EQ(
+        bot::Bot::dialogReturnText("popup", bot::TutorialTask::seedDiaryReturnFields(1)),
+        std::string("action|dialog_return\ndialog_name|popup\nnetID|1|\nnetID|1|\n"
+                    "buttonClicked|seed_diary_customization\n\n"));
+
+    const std::string home = bot::TutorialTask::lockHomeReturnFields(43, 22);
+    LUM_CHECK_EQ(home, std::string("tilex|43|\ntiley|22|\nbuttonClicked|set_as_home_world\n\n"
+                                   "checkbox_public|0\ncheckbox_disable_music|0\ntempo|100\n"
+                                   "checkbox_disable_music_render|0\nminimum_entry_level|1\n"));
+    LUM_CHECK_EQ(bot::Bot::dialogReturnText("lock_edit", home),
+                 std::string("action|dialog_return\ndialog_name|lock_edit\ntilex|43|\n"
+                             "tiley|22|\nbuttonClicked|set_as_home_world\n\ncheckbox_public|0\n"
+                             "checkbox_disable_music|0\ntempo|100\n"
+                             "checkbox_disable_music_render|0\nminimum_entry_level|1\n"));
+}
+
+LUM_TEST(Tutorial, readsTheServersOwnProgressLines) {
+    // The task advances on these lines, not on local assumptions, so the parse
+    // has to survive exactly the shapes the capture shows.
+    std::string title;
+    LUM_CHECK(bot::TutorialTask::completionTitleFrom(
+        "Congratulations, You have completed the task: `oLock the World``.", title));
+    LUM_CHECK_EQ(title, std::string("Lock the World"));
+
+    LUM_CHECK(bot::TutorialTask::completionTitleFrom(
+        "Congratulations, You have completed the task: `oDiscover 5 items!``.", title));
+    LUM_CHECK_EQ(title, std::string("Discover 5 items!"));
+
+    LUM_CHECK(bot::TutorialTask::completionTitleFrom(
+        "Congratulations, You have completed the task: `oSet your World Lock as a Home``.",
+        title));
+    LUM_CHECK_EQ(title, std::string("Set your World Lock as a Home"));
+
+    LUM_CHECK(
+        bot::TutorialTask::completionTitleFrom("You have completed Welcome to Growtopia questline!",
+                                               title));
+    LUM_CHECK_EQ(title, std::string("Welcome to Growtopia questline"));
+
+    // Collected-item chatter and player lines are not progress.
+    LUM_CHECK(!bot::TutorialTask::completionTitleFrom(
+        "Collected `w10 Dirt``. Rarity: `w1``", title));
+    LUM_CHECK(!bot::TutorialTask::completionTitleFrom("AnandaKhan: hello", title));
+    LUM_CHECK(!bot::TutorialTask::completionTitleFrom("", title));
+}
+
+LUM_TEST(Tutorial, findsTheTutorialTargets) {
+    // The searches the stage machine acts on: nearest-first, clamped to the
+    // world, and able to tell a foreground block from a background item.
+    WorldBuilder builder;
+    builder.begin("tutorial", 8, 4, 32);
+    for (int32_t y = 0; y < 4; ++y) {
+        for (int32_t x = 0; x < 8; ++x) {
+            uint16_t fg = 0;
+            uint16_t bg = 2;  // dirt background, so "empty over background" exists
+            if (x == 2 && y == 2) fg = 3;      // dirt tree (the seed id is the tree)
+            if (x == 5 && y == 1) fg = 10;     // rock
+            if (x == 6 && y == 3) fg = 4;      // lava
+            if (x == 7 && y == 2) fg = 9640;   // own first world lock
+            if (x == 4 && y == 2) bg = 14;     // cave background (a background item)
+            WorldBuilder::tile(builder.writer, fg, bg, 0, 0);
+        }
+    }
+    World world;
+    static ItemDatabase items;
+    if (!items.loaded()) {
+        items.loadBuiltIn();
+    }
+    world.setItems(&items);
+    LUM_CHECK(world.parse(builder.finish()).isOk());
+
+    int32_t x = -1, y = -1;
+    LUM_CHECK(bot::TutorialTask::findNearestForeground(world, 4, 2, 8, 3, x, y));
+    LUM_CHECK_EQ(x, 2);
+    LUM_CHECK_EQ(y, 2);
+    LUM_CHECK(bot::TutorialTask::findNearestForeground(world, 4, 2, 8, 10, x, y));
+    LUM_CHECK_EQ(x, 5);
+    LUM_CHECK_EQ(y, 1);
+    // The box is Chebyshev (diagonals included), like every other range in the
+    // tree: from (0,0) a radius-2 box cannot see the rock at (5,1).
+    LUM_CHECK(!bot::TutorialTask::findNearestForeground(world, 0, 0, 2, 10, x, y));
+
+    LUM_CHECK(bot::TutorialTask::findNearestBackground(world, 4, 2, 8, 14, x, y));
+    LUM_CHECK_EQ(x, 4);
+    LUM_CHECK_EQ(y, 2);
+    // A cave background's own tile is empty foreground over a background: the
+    // nearest place to drop a block or lock.
+    LUM_CHECK(bot::TutorialTask::findNearestEmptyOverBackground(world, 4, 2, 8, x, y));
+    LUM_CHECK_EQ(x, 4);
+    LUM_CHECK_EQ(y, 2);
+
+    LUM_CHECK(bot::TutorialTask::findForeground(world, 9640, x, y));
+    LUM_CHECK_EQ(x, 7);
+    LUM_CHECK_EQ(y, 2);
+    LUM_CHECK(!bot::TutorialTask::findForeground(world, 999, x, y));
+}
+
+LUM_TEST(Bot, flagsTutorialSessionsAndRecordsTheirProgress) {
+    // Three facts the auto tutorial needs and nothing else sets: the FTUE flag,
+    // the server's own progress lines, and the Seed Diary RML push.
+    CollectingBot fixture;
+    LUM_CHECK(!fixture.bot.isFtueSession());
+    LUM_CHECK(!fixture.bot.config().autoTutorial);
+
+    fixture.bot.dispatchPacket(
+        variantCallFunction(protocol::callFunction::kFTUESetBeginingState,
+                            {protocol::Variant(int32_t{1})}));
+    LUM_CHECK(fixture.bot.isFtueSession());
+
+    fixture.bot.dispatchPacket(variantCallFunction(
+        protocol::callFunction::kOnConsoleMessage,
+        {protocol::Variant(
+            std::string("Congratulations, You have completed the task: `oLock the World``."))}));
+    // Collected chatter must not be mistaken for progress.
+    fixture.bot.dispatchPacket(variantCallFunction(
+        protocol::callFunction::kOnConsoleMessage,
+        {protocol::Variant(std::string("Collected `w10 Dirt``. Rarity: `w1``"))}));
+
+    const std::vector<std::string> completions = fixture.bot.consumeTutorialCompletions();
+    LUM_CHECK_EQ(completions.size(), size_t{1});
+    LUM_CHECK_EQ(completions.at(0), std::string("Lock the World"));
+    // Consumed means drained: a second call has nothing left.
+    LUM_CHECK(fixture.bot.consumeTutorialCompletions().empty());
+
+    fixture.bot.dispatchPacket(variantCallFunction(
+        protocol::callFunction::kOnDialogRequestRML,
+        {protocol::Variant(std::string("show_seed_diary_ui"))}));
+    LUM_CHECK(fixture.bot.consumeSeedDiaryShown());
+    LUM_CHECK(!fixture.bot.consumeSeedDiaryShown());
+}
+
 LUM_TEST(Bot, keepsOneDeviceIdentityAcrossSessions) {
     // The web handshake echoes rid/mac/wk and the server compares them across a
     // session. Minting a fresh set per login makes one account arrive as a new
@@ -3777,12 +3938,18 @@ LUM_TEST(ClientIdentity, theTwoLoginPacketsDifferWhereTheyShouldAndAgreeWhereThe
     const auto& c = sylphie::game::growtopiaConstants();
     // A live 5.61 capture on 2026-10-30 sent 227 at server_data, in the web
     // dashboard body, in every ENet login, and in the redirect, so the protocols
-    // agree now. The one per-hop difference that remains is GDPR: the door
-    // login carried 1, the world-entry redirect carried 3.
+    // agree now. The one per-hop value that still differs is GDPR between the
+    // two redirect *kinds*: the login door carried 1 (the web value), and only
+    // the world-entry redirect (lmode 3) of the same session carried 3.
     LUM_CHECK_EQ(c.protocol, 227u);
     LUM_CHECK_EQ(c.redirectProtocol, 227u);
     LUM_CHECK_EQ(c.webGdpr, 1);
-    LUM_CHECK_EQ(c.redirectGdpr, 3);
+    LUM_CHECK_EQ(c.redirectGdpr, 1);
+    LUM_CHECK_EQ(c.redirectWorldEntryGdpr, 3);
+    // The captured door login sent cbits 0; 1024 belongs to the checktoken
+    // body, not to the redirect, and the door that kept receiving 1024 answered
+    // with silence (live log 2026-10-30 20:56, wanstonks).
+    LUM_CHECK_EQ(c.redirectCbits, 0);
     // Everything that has nothing to do with the handshake agrees, because
     // divergence there would mean the same client claiming two identities.
     LUM_CHECK_EQ(c.gameVersion, std::string("5.61"));
@@ -3791,12 +3958,13 @@ LUM_TEST(ClientIdentity, theTwoLoginPacketsDifferWhereTheyShouldAndAgreeWhereThe
 }
 
 LUM_TEST(ClientIdentity, aMobileTokenClaimsTheAndroidClient) {
-    // A provider token came from a Google/Apple sign-in, which registers the
-    // account as mobile. Presenting the PC triple against one draws
+    // A provider token lifted from a phone's save.dat belongs to an account
+    // registered as mobile. Presenting the PC triple against one draws
     // `Authentication_error|28` ("UPDATE REQUIRED") instead of a logon, so the
-    // provider clientData has to default to the mobile identity. The password
-    // path must keep the PC values it has always sent, which is why these are
-    // separate fields rather than one.
+    // provider clientData defaults to the mobile identity. A browser Google
+    // sign-in is NOT that case: it runs in the desktop client and presents
+    // `0,1,1` (2026-10-30 capture). The password path keeps the PC values it has
+    // always sent, which is why these are separate fields rather than one.
     const auto& c = sylphie::game::growtopiaConstants();
     LUM_CHECK_EQ(c.mobilePlatformIds, std::string("3,1,1"));
     LUM_CHECK_EQ(c.mobileDeviceVersion, std::string("29"));
@@ -3819,25 +3987,37 @@ LUM_TEST(ClientIdentity, aMobileTokenClaimsTheAndroidClient) {
     LUM_CHECK_EQ(identity.redirectPlatformIds, std::string("0,1,1"));
 }
 
-LUM_TEST(ClientIdentity, aTokenLoginPresentsAMobileClientOnTheGameSocket) {
-    // The game socket carries its own platformID, and it has to match the account
-    // type. A Google/provider token sent as `platformID|2` drew
-    // `action|set_url` "Download Latest Version" (a macOS `.dmg`, i.e. the server
-    // read the session as a desktop client) followed by a bare
-    // `action|logon_fail`; the password path has always logged on with 2.
+LUM_TEST(ClientIdentity, aBrowserTokenPresentsTheDesktopClientAndAProviderTheMobileOne) {
+    // The game socket carries its own platformID, and it has to match the client
+    // the account really is.
+    //
+    // A *provider* record (a save.dat token lifted from a phone) is a mobile
+    // account: presenting the PC triple draws `Authentication_error|28`
+    // ("UPDATE REQUIRED") instead of a logon.
+    //
+    // A browser ltoken (the Google flow) is the **desktop** client the sign-in
+    // ran in. The retail 5.61 capture of a fresh Google account (2026-10-30)
+    // sent `platformID|0,1,1` at the greeting and at the door; the same account
+    // presented as `3,1,1` by this code was AUTO-BANNED one second after spawn
+    // (live log 2026-10-30 20:01:01, SilentOtter38). The password path keeps
+    // the historical `2`.
     const auto& c = sylphie::game::growtopiaConstants();
     sylphie::bot::BotCredentials credentials;
-    LUM_CHECK_EQ(credentials.platformId(c.mobilePlatformIds, "2"), std::string("2"));
+    LUM_CHECK_EQ(credentials.greetingPlatformId(c.mobilePlatformIds, c.webPlatformIds),
+                 std::string("2"));
 
     credentials.kind = sylphie::bot::BotCredentials::Kind::Ltoken;
-    LUM_CHECK_EQ(credentials.platformId(c.mobilePlatformIds, "2"), std::string("3,1,1"));
+    LUM_CHECK_EQ(credentials.greetingPlatformId(c.mobilePlatformIds, c.webPlatformIds),
+                 std::string("0,1,1"));
 
     credentials.kind = sylphie::bot::BotCredentials::Kind::ProviderToken;
-    LUM_CHECK_EQ(credentials.platformId(c.mobilePlatformIds, "2"), std::string("3,1,1"));
+    LUM_CHECK_EQ(credentials.greetingPlatformId(c.mobilePlatformIds, c.webPlatformIds),
+                 std::string("3,1,1"));
     // A record that names its own platform wins, so an exported token keeps the
     // identity it was issued under.
     credentials.provider.platform = "15,1,0";
-    LUM_CHECK_EQ(credentials.platformId(c.mobilePlatformIds, "2"), std::string("15,1,0"));
+    LUM_CHECK_EQ(credentials.greetingPlatformId(c.mobilePlatformIds, c.webPlatformIds),
+                 std::string("15,1,0"));
 }
 
 LUM_TEST(ClientIdentity, aDesktopGreetingCarriesAdcAndAMobileOneAlsoNamesTheBuild) {
@@ -3857,35 +4037,49 @@ LUM_TEST(ClientIdentity, aDesktopGreetingCarriesAdcAndAMobileOneAlsoNamesTheBuil
                                      "game_version|5.61\ndeviceVersion|29\nadc|1\n"));
 }
 
-LUM_TEST(ClientIdentity, aTokenSessionKeepsTheMobileIdentityOnTheDoor) {
+LUM_TEST(ClientIdentity, theDoorHearsTheSameClientTheGreetingPresented) {
     // The redirect packet is the second time the server is told what this
-    // session is, and it is a different host that decides whether to accept it.
-    // A token session says `3,1,1` at hop 0, so the door has to hear the same:
-    // the live 2026-10-27 run accepted the password login (hop 0 `2`, door
-    // `0,1,1`) and refused six token logins (hop 0 `3,1,1`, door `0,1,1`) at
-    // four door hosts, each after `OnOverrideGDPRFromServer` +
-    // `OnSetRoleSkinsAndTitles` and no logon-accepted.
+    // session is, and it is a different host that decides whether to accept it,
+    // so it must hear exactly what hop 0 said.
+    //
+    // The provider half is the 2026-10-27b story: six provider logins that
+    // reached four door hosts as `0,1,1` while hop 0 said `3,1,1` got
+    // `OnOverrideGDPRFromServer` + `OnSetRoleSkinsAndTitles` and no
+    // logon-accepted. The browser-token half is the captured desktop identity:
+    // the retail 5.61 client with a fresh Google account sent `0,1,1` / `0` at
+    // the door, and a bot claiming `3,1,1` was auto-banned a second after spawn
+    // (2026-10-30).
     const auto& c = sylphie::game::growtopiaConstants();
 
     sylphie::bot::BotCredentials password;
     const auto desktop = password.doorIdentity(c.mobilePlatformIds, c.mobileDeviceVersion,
                                                c.redirectPlatformIds);
-    // The password path keeps the pair it has always sent, and hop 0 agrees:
-    // `platformId` gives it `2` and the door `0,1,1`.
+    // The password path keeps the door pair it has always sent; hop 0 is `2`.
     LUM_CHECK_EQ(desktop.platformId, std::string("0,1,1"));
     LUM_CHECK_EQ(desktop.deviceVersion, std::string("0"));
+    LUM_CHECK_EQ(password.greetingPlatformId(c.mobilePlatformIds, c.webPlatformIds),
+                 std::string("2"));
 
-    for (const auto kind : {sylphie::bot::BotCredentials::Kind::Ltoken,
-                            sylphie::bot::BotCredentials::Kind::ProviderToken}) {
-        sylphie::bot::BotCredentials token;
-        token.kind = kind;
-        const auto mobile =
-            token.doorIdentity(c.mobilePlatformIds, c.mobileDeviceVersion, c.redirectPlatformIds);
-        LUM_CHECK_EQ(mobile.platformId, std::string("3,1,1"));
-        LUM_CHECK_EQ(mobile.deviceVersion, std::string("29"));
-        // The point of the whole case: the door is told exactly what hop 0 was told.
-        LUM_CHECK_EQ(mobile.platformId, token.platformId(c.mobilePlatformIds, "2"));
-    }
+    // A browser ltoken is the desktop client: greeting `0,1,1` (no build fields),
+    // door `0,1,1` / `0`. Both agree, which is the point.
+    sylphie::bot::BotCredentials browser;
+    browser.kind = sylphie::bot::BotCredentials::Kind::Ltoken;
+    const auto browserDoor = browser.doorIdentity(c.mobilePlatformIds, c.mobileDeviceVersion,
+                                                  c.redirectPlatformIds);
+    LUM_CHECK_EQ(browserDoor.platformId, std::string("0,1,1"));
+    LUM_CHECK_EQ(browserDoor.deviceVersion, std::string("0"));
+    LUM_CHECK_EQ(browser.greetingPlatformId(c.mobilePlatformIds, c.webPlatformIds),
+                 browserDoor.platformId);
+
+    // A provider record is mobile at both hops.
+    sylphie::bot::BotCredentials token;
+    token.kind = sylphie::bot::BotCredentials::Kind::ProviderToken;
+    const auto mobile =
+        token.doorIdentity(c.mobilePlatformIds, c.mobileDeviceVersion, c.redirectPlatformIds);
+    LUM_CHECK_EQ(mobile.platformId, std::string("3,1,1"));
+    LUM_CHECK_EQ(mobile.deviceVersion, std::string("29"));
+    LUM_CHECK_EQ(mobile.platformId,
+                 token.greetingPlatformId(c.mobilePlatformIds, c.webPlatformIds));
 
     // An exported token that named its own platform keeps it at the door too.
     sylphie::bot::BotCredentials provider;
@@ -3895,6 +4089,99 @@ LUM_TEST(ClientIdentity, aTokenSessionKeepsTheMobileIdentityOnTheDoor) {
                                        c.redirectPlatformIds)
                      .platformId,
                  std::string("15,1,0"));
+}
+
+LUM_TEST(ClientIdentity, aRedirectEchoesTheIdentityTheHandshakePresented) {
+    // One login is one device to the server. The checktoken form names a
+    // rid/mac/wk and the redirect has to echo them; minting a fresh set at the
+    // door (what the code used to do for a bare ltoken) made the second hop of
+    // one login arrive as a different machine, which is a refusal the user
+    // cannot see the cause of.
+    using sylphie::bot::BotConnection;
+    const std::string sessionRid = "0123456789ABCDEF0123456789ABCDEF";
+    const std::string sessionMac = "02:11:22:33:44:55";
+    const std::string sessionWk = "FEDCBA9876543210FEDCBA9876543210";
+    const int32_t sessionHash2 = 1781021156;
+
+    // The pipe form on the token wins: those are the values the token was
+    // issued with, and the server remembers them.
+    const auto piped = BotConnection::redirectIdentityFor(
+        "token|AAAABBBBCCCCDDDDAAAABBBBCCCCDDDD|02:AA:BB:CC:DD:EE|00112233445566778899AABBCCDDEEFF",
+        sessionRid, sessionMac, sessionWk, sessionHash2);
+    LUM_CHECK_EQ(piped.rid, std::string("AAAABBBBCCCCDDDDAAAABBBBCCCCDDDD"));
+    LUM_CHECK_EQ(piped.mac, std::string("02:AA:BB:CC:DD:EE"));
+    LUM_CHECK_EQ(piped.wk, std::string("00112233445566778899AABBCCDDEEFF"));
+    LUM_CHECK_EQ(piped.hash, sylphie::game::growtopiaHash(piped.mac + "RT"));
+    LUM_CHECK_EQ(piped.hash2, sessionHash2);
+
+    // A bare token carries no identity, so the handshake's is reused unchanged.
+    const auto bare =
+        BotConnection::redirectIdentityFor("bare-token", sessionRid, sessionMac, sessionWk, sessionHash2);
+    LUM_CHECK_EQ(bare.rid, sessionRid);
+    LUM_CHECK_EQ(bare.mac, sessionMac);
+    LUM_CHECK_EQ(bare.wk, sessionWk);
+    LUM_CHECK_EQ(bare.hash, sylphie::game::growtopiaHash(sessionMac + "RT"));
+    LUM_CHECK_EQ(bare.hash2, sessionHash2);
+
+    // Nothing behind it at all: generated once, so the packet stays well formed.
+    const auto generated = BotConnection::redirectIdentityFor("", "", "", "", 0);
+    LUM_CHECK_EQ(generated.rid.size(), size_t(32));
+    LUM_CHECK_EQ(generated.mac.size(), size_t(17));
+    LUM_CHECK_EQ(generated.wk.size(), size_t(32));
+    LUM_CHECK_EQ(generated.hash, sylphie::game::growtopiaHash(generated.mac + "RT"));
+    LUM_CHECK(generated.hash2 != 0);
+    // A partial token (two fields, not three) is not half-echoed: the missing
+    // field would go out as empty, so the whole identity falls back together.
+    const auto partial =
+        BotConnection::redirectIdentityFor("token|AAAABBBBCCCCDDDDAAAABBBBCCCCDDDD|02:AA:BB:CC:DD:EE",
+                                           sessionRid, sessionMac, sessionWk, sessionHash2);
+    LUM_CHECK_EQ(partial.rid, sessionRid);
+    LUM_CHECK_EQ(partial.mac, sessionMac);
+    LUM_CHECK_EQ(partial.wk, sessionWk);
+}
+
+LUM_TEST(LoginGate, aFailureIsClassifiedBeforeTheGateCountsIt) {
+    // Every login path reports to the one process-wide gate, so an outcome that
+    // arrives unclassified must cost a backoff slot rather than read as success.
+    // `None` resets the gate's counters by design, and a token login used to
+    // report it for every failure -- wiping a password bot's soft-block streak.
+    using sylphie::bot::gateFailureFor;
+    using sylphie::game::LoginCooldown;
+    using sylphie::game::LoginFailure;
+
+    // A classification the page already made wins.
+    LUM_CHECK(gateFailureFor(LoginFailure::RateLimited, LoginCooldown{}) == LoginFailure::RateLimited);
+    LUM_CHECK(gateFailureFor(LoginFailure::WrongCredentials, LoginCooldown{}) ==
+              LoginFailure::WrongCredentials);
+    LUM_CHECK(gateFailureFor(LoginFailure::Exhausted, LoginCooldown{}) == LoginFailure::Exhausted);
+
+    // The two login-rate refusals become the soft-block treatment: 60 s and a
+    // strike, because that is what a `Fail to login. Please try again in N
+    // seconds` answer is.
+    LoginCooldown rateLimited;
+    rateLimited.kind = "rate_limited";
+    rateLimited.seconds = 15;
+    LUM_CHECK(gateFailureFor(LoginFailure::None, rateLimited) == LoginFailure::RateLimited);
+    LUM_CHECK(gateFailureFor(LoginFailure::Other, rateLimited) == LoginFailure::RateLimited);
+    LoginCooldown tooMany;
+    tooMany.kind = "too_many_logins";
+    LUM_CHECK(gateFailureFor(LoginFailure::None, tooMany) == LoginFailure::RateLimited);
+
+    LoginCooldown wrong;
+    wrong.kind = "wrong_credentials";
+    LUM_CHECK(gateFailureFor(LoginFailure::None, wrong) == LoginFailure::WrongCredentials);
+
+    // Everything else is an ordinary failure. Charging maintenance or a server
+    // restart the soft-block wait would let three of them lock the gate for an
+    // account that never did anything wrong.
+    for (const auto* kind : {"maintenance", "two_factor", "server_overload", "update_required",
+                             "banned", "proxy", "network", ""}) {
+        LoginCooldown refusal;
+        refusal.kind = kind;
+        LUM_CHECK(gateFailureFor(LoginFailure::Other, refusal) == LoginFailure::Other);
+        // Even a caller that forgot its own classification cannot produce None.
+        LUM_CHECK(gateFailureFor(LoginFailure::None, refusal) == LoginFailure::Other);
+    }
 }
 
 LUM_TEST(GrowtopiaLogin, aSetUrlBeforeLogonFailIsAnUpdateNotASlowdown) {
@@ -3916,6 +4203,99 @@ LUM_TEST(GrowtopiaLogin, aSetUrlBeforeLogonFailIsAnUpdateNotASlowdown) {
     const auto bare = sylphie::game::classifyGameServerRefusal("action|logon_fail");
     LUM_CHECK_EQ(bare.kind, std::string("rate_limited"));
     LUM_CHECK(!bare.stop);
+}
+
+// ---------------------------------------------------------------------------
+// Config: the file on disk only holds what differs from the compiled defaults
+// ---------------------------------------------------------------------------
+
+LUM_TEST(Config, savesOnlyWhatDiffersFromTheDefaults) {
+    core::Config config;
+    config.setInt("bots.max_bots", 999);
+    config.setBool("general.first_run", false);
+    const std::string text = config.serialize();
+
+    // Changed values are written...
+    LUM_CHECK(text.find("\"max_bots\": 999") != std::string::npos);
+    LUM_CHECK(text.find("\"first_run\": false") != std::string::npos);
+    // ...while hardcoded things stay out of the file whatever they hold in
+    // memory: the version, the presence identity, untouched sections.
+    LUM_CHECK(text.find("\"version\"") == std::string::npos);
+    LUM_CHECK(text.find("\"discord\"") == std::string::npos);
+    LUM_CHECK(text.find("\"appearance\"") == std::string::npos);
+    LUM_CHECK(text.find("\"license\"") == std::string::npos);
+
+    // A round trip loses nothing: loading the curated text merges it over the
+    // same defaults the original held.
+    core::Config round;
+    LUM_CHECK(round.loadFromString(text).isOk());
+    LUM_CHECK_EQ(round.getInt("bots.max_bots", 0), int64_t{999});
+    LUM_CHECK(round.getBool("appearance.compact_rows", false));
+    LUM_CHECK_EQ(round.getString("bots.default_world", ""), std::string("FARM"));
+}
+
+LUM_TEST(Config, keepsTheLinesTheUserLeftInTheFile) {
+    core::Config config;
+    LUM_CHECK(config.loadFromString("{ \"logging\": { \"level\": \"info\" } }").isOk());
+    const std::string text = config.serialize();
+    // The loaded line equals its default, but it was named by the user's file,
+    // so it stays discoverable instead of vanishing on the first save...
+    LUM_CHECK(text.find("\"logging\"") != std::string::npos);
+    LUM_CHECK(text.find("\"level\": \"info\"") != std::string::npos);
+    // ...and nothing else leaked in.
+    LUM_CHECK(text.find("\"discord\"") == std::string::npos);
+    LUM_CHECK(text.find("\"appearance\"") == std::string::npos);
+    LUM_CHECK(text.find("\"version\"") == std::string::npos);
+}
+
+LUM_TEST(Config, preservesSectionsTheDefaultsDoNotKnow) {
+    // A section a different build wrote must survive a save unchanged; a diff
+    // that dropped it would silently erase the newer build's settings.
+    core::Config config;
+    LUM_CHECK(config.loadFromString("{ \"future\": { \"flag\": 1 } }").isOk());
+    const std::string text = config.serialize();
+    LUM_CHECK(text.find("\"future\"") != std::string::npos);
+    LUM_CHECK(text.find("\"flag\": 1") != std::string::npos);
+}
+
+LUM_TEST(Config, theFreshInstallTemplateIsSmallAndParses) {
+    const std::string text = core::freshInstallConfigText();
+    // The knobs a fresh VPS operator actually reaches for...
+    LUM_CHECK(text.find("pathfinding_max_nodes") != std::string::npos);
+    LUM_CHECK(text.find("tick_rate_ms") != std::string::npos);
+    LUM_CHECK(text.find("max_bots") != std::string::npos);
+    // ...and none of the hardcoded things: presence, version, internal limits.
+    LUM_CHECK(text.find("\"discord\"") == std::string::npos);
+    LUM_CHECK(text.find("\"app_id\"") == std::string::npos);
+    LUM_CHECK(text.find("\"version\"") == std::string::npos);
+    // Every listed key is a real default, so a fresh Config reads it cleanly.
+    core::Config config;
+    LUM_CHECK(config.loadFromString(text).isOk());
+    LUM_CHECK_EQ(config.getInt("bots.pathfinding_max_nodes", 0), int64_t{20000});
+    LUM_CHECK_EQ(config.getInt("bots.tick_rate_ms", 0), int64_t{50});
+    LUM_CHECK_EQ(config.getBool("proxy.health_check_enabled", false), true);
+}
+
+LUM_TEST(GrowtopiaLogin, serverDataFailureNamesBothHostsAndFlagsAShadowbannedProxy) {
+    // The discovery step always tries growtopia1 and then growtopia2 before it
+    // reports anything, so by the time a user reads an error both hosts have
+    // already failed. The sentence has to say which host failed and why -- and
+    // only a proxy session gets the shadowban verdict: a direct session that
+    // fails both hosts has this machine's route to blame, not an exit IP.
+    const std::string proxied = sylphie::bot::GrowtopiaAuthenticator::serverDataFailureReport(
+        "www.growtopia1.com server_data could not be reached: SOCKET_TIMEOUT",
+        "www.growtopia2.com server_data returned HTTP 403", "104.207.42.209:1081");
+    LUM_CHECK(proxied.find("growtopia1") != std::string::npos);
+    LUM_CHECK(proxied.find("SOCKET_TIMEOUT") != std::string::npos);
+    LUM_CHECK(proxied.find("growtopia2") != std::string::npos);
+    LUM_CHECK(proxied.find("403") != std::string::npos);
+    LUM_CHECK(proxied.find("shadowbanned") != std::string::npos);
+    LUM_CHECK(proxied.find("104.207.42.209:1081") != std::string::npos);
+
+    const std::string direct =
+        sylphie::bot::GrowtopiaAuthenticator::serverDataFailureReport("a", "b", "");
+    LUM_CHECK(direct.find("growtopia1") != std::string::npos);
+    LUM_CHECK(direct.find("shadowbanned") == std::string::npos);
 }
 
 LUM_TEST(GrowtopiaLogin, aRateLimitUsesTheServersOwnWait) {

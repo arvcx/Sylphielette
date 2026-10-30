@@ -93,12 +93,11 @@ std::string GrowtopiaAuthenticator::buildClientData(const std::string& rid, cons
 core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerData(bool alternate) {
     const auto& c = growtopiaConstants();
     const std::string host = alternate ? "www.growtopia2.com" : "www.growtopia1.com";
-    const std::string url = "https://" + host + "/growtopia/server_data.php";
 
     net::HttpClient client = makeClient();
     net::HttpRequest request;
     request.method = net::HttpRequest::Method::Post;
-    request.url = url;
+    request.url = "https://" + host + "/growtopia/server_data.php";
     request.timeoutMs = kHttpTimeoutMs;
     request.userAgent = c.servicesUserAgent;
     request.formFields = {
@@ -110,27 +109,84 @@ core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerData(bool alte
     core::Result<net::HttpResponse> response = client.perform(request);
     if (response.hasError()) {
         return core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
-                           "server_data could not be reached: " + response.error().toString());
+                           host + " server_data could not be reached: " +
+                               response.error().toString());
     }
     if (!response.value().ok()) {
         return core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
-                           "server_data returned HTTP " + std::to_string(response.value().statusCode))
-            .with("status", std::to_string(response.value().statusCode));
+                           host + " server_data returned HTTP " +
+                               std::to_string(response.value().statusCode))
+            .with("status", std::to_string(response.value().statusCode))
+            .with("host", host);
     }
     return game::parseServerData(response.value().body);
 }
 
-core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerDataWithFallback() {
-    core::Result<game::ServerData> serverData = fetchServerData(false);
-    if (serverData.hasError()) {
-        // The alternate host is the documented fallback, not a guess: the primary
-        // is sometimes unreachable, and its edge also answers an IP that has been
-        // bursting with 403 Access Denied while the alternate answers normally.
-        LUM_DEBUG(kSubsystem, "primary server_data failed (%s), trying the alternate",
-                  serverData.error().toString().c_str());
-        serverData = fetchServerData(true);
+std::string GrowtopiaAuthenticator::serverDataFailureReport(const std::string& primaryError,
+                                                            const std::string& alternateError,
+                                                            const std::string& proxy) {
+    std::string text = "server_data failed on both Growtopia hosts (growtopia1: " + primaryError +
+                       "; growtopia2: " + alternateError + ")";
+    if (!proxy.empty()) {
+        // Only a proxy session has an exit IP of its own; a direct session that
+        // fails both hosts is this machine's route, not a shadowban.
+        text += ". Both hosts refused the proxy's exit IP, which is what a shadowbanned "
+                "exit looks like -- try another proxy exit (" + proxy + ")";
     }
-    return serverData;
+    return text;
+}
+
+core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerDataWithFallback() {
+    // Which host answered last is remembered process-wide. A proxy whose exit
+    // cannot reach growtopia1 (measured 2026-10-30 on the owner's proxy: the
+    // primary timed out at 20 s while the alternate answered 200) would
+    // otherwise pay that full timeout before every single login. The first
+    // login still probes both; from then on the working host goes first and the
+    // other stays as the fallback, so a host that recovers wins the preference
+    // back on the next failed attempt.
+    static std::atomic<int> preferredAlternate{0};
+    const bool alternateFirst = preferredAlternate.load() == 1;
+    std::optional<core::Result<game::ServerData>> primary;    // growtopia1
+    std::optional<core::Result<game::ServerData>> alternate;  // growtopia2
+    if (alternateFirst) {
+        alternate = fetchServerData(true);
+        if (!alternate->hasError()) {
+            return std::move(*alternate);
+        }
+        LUM_DEBUG(kSubsystem, "alternate server_data failed (%s), trying the primary",
+                  alternate->error().toString().c_str());
+        primary = fetchServerData(false);
+        if (!primary->hasError()) {
+            preferredAlternate.store(0);
+            return std::move(*primary);
+        }
+    } else {
+        primary = fetchServerData(false);
+        if (!primary->hasError()) {
+            return std::move(*primary);
+        }
+        // The alternate host is the documented fallback, not a guess: the
+        // primary is sometimes unreachable, and its edge also answers an IP
+        // that has been bursting with 403 Access Denied while the alternate
+        // answers normally.
+        LUM_DEBUG(kSubsystem, "primary server_data failed (%s), trying the alternate",
+                  primary->error().toString().c_str());
+        alternate = fetchServerData(true);
+        if (!alternate->hasError()) {
+            preferredAlternate.store(1);
+            return std::move(*alternate);
+        }
+    }
+    // Both refused. Name both attempts and, when this ran through a proxy, say
+    // what that combination means: the exit IP is blocked by Growtopia's edge.
+    std::string proxyAddress;
+    if (proxy_.has_value()) {
+        proxyAddress = proxy_->host + ":" + std::to_string(proxy_->port);
+    }
+    return core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
+                       serverDataFailureReport(primary->error().toString(),
+                                               alternate->error().toString(), proxyAddress))
+        .with("proxy", proxyAddress);
 }
 
 core::Result<std::string> GrowtopiaAuthenticator::fetchLatestGameVersion() {

@@ -79,34 +79,42 @@ struct BotCredentials {
     }
     [[nodiscard]] bool isProvider() const { return kind == Kind::ProviderToken; }
 
-    /// The `platformID` this session must present on the game socket.
+    /// The `platformID` the login greeting carries.
     ///
-    /// A token that came from a Google/provider sign-in belongs to a *mobile*
-    /// account, and the game server tells the clients apart by this field: a
-    /// desktop identity against a mobile account draws `action|set_url`
-    /// "Download Latest Version" + `action|logon_fail` instead of a logon. The
-    /// measured pair lives on `GrowtopiaConstants::mobilePlatformIds`; the
-    /// record's own platform wins when it carries one, which is how an exported
-    /// token keeps the identity it was issued under.
-    [[nodiscard]] std::string platformId(std::string_view mobileDefault,
-                                        std::string_view desktopDefault) const {
-        if (kind == Kind::ProviderToken && !provider.platform.empty()) {
-            return provider.platform;
+    /// A *provider* record is a save.dat token lifted from a phone: that account
+    /// is mobile, and the measured pair is `GrowtopiaConstants::mobilePlatformIds`
+    /// (`3,1,1`); a record that names its own platform wins, which is how an
+    /// exported token keeps the identity it was issued under.
+    ///
+    /// A browser-obtained ltoken (the Google flow) is the **desktop** client the
+    /// sign-in ran in, not a phone: the live 5.61 capture of a fresh Google
+    /// account (2026-10-30) sent `platformID|0,1,1` and `deviceVersion|0` in the
+    /// greeting and at the door. The same shape presented as `3,1,1` by a bot
+    /// was `AUTO-BANNED BY SYSTEM` one second after spawn (live log 2026-10-30
+    /// 20:01:01, `SilentOtter38`), so the desktop value is the captured one and
+    /// the mobile triple must not be claimed by a browser token.
+    ///
+    /// A password session keeps the historical `2` it has always logged on with.
+    [[nodiscard]] std::string greetingPlatformId(std::string_view mobilePlatformIds,
+                                                 std::string_view webPlatformIds) const {
+        if (kind == Kind::ProviderToken) {
+            return provider.platform.empty() ? std::string(mobilePlatformIds) : provider.platform;
         }
-        return std::string(kind == Kind::Credentials ? desktopDefault : mobileDefault);
+        return std::string(kind == Kind::Ltoken ? webPlatformIds : "2");
     }
 
     /// The identity the *door* server must be told, in the redirect packet.
     ///
     /// A redirect is the same account arriving at another host, and the door
-    /// applies the same account-type check the first host did. Hop 0 already
-    /// says the mobile pair for a token session (`platformId()` above), so the
-    /// door has to say it too. A live 2026-10-27 run is the evidence: the one
-    /// password login (hop 0 `2`, door `0,1,1`) was accepted, and six token
-    /// logins (hop 0 `3,1,1`, door `0,1,1`) reached four different door hosts
-    /// which answered `OnOverrideGDPRFromServer` + `OnSetRoleSkinsAndTitles` and
-    /// then never sent the logon-accepted. `lucifer-linux` presents `3,1,1` at
-    /// both hops for a mobile account for the same reason.
+    /// applies the same account-type check the first host did, so the door must
+    /// hear exactly what the greeting said.
+    ///
+    /// A provider record is mobile and names the build (`3,1,1` / `29`): six
+    /// provider logins that reached four door hosts with `OnOverrideGDPRFromServer`
+    /// + `OnSetRoleSkinsAndTitles` and no logon-accepted were arriving as the
+    /// desktop pair (2026-10-27b). Everything else is a desktop client and sends
+    /// the captured pair `0,1,1` / `0` — that is also what the retail 5.61 client
+    /// sent at the door for the fresh Google account (2026-10-30).
     struct DoorIdentity {
         std::string platformId;
         std::string deviceVersion;
@@ -115,8 +123,8 @@ struct BotCredentials {
     [[nodiscard]] DoorIdentity doorIdentity(std::string_view mobilePlatformIds,
                                             std::string_view mobileDeviceVersion,
                                             std::string_view desktopPlatformIds) const {
-        if (kind != Kind::Credentials) {
-            return DoorIdentity{platformId(mobilePlatformIds, "2"),
+        if (kind == Kind::ProviderToken) {
+            return DoorIdentity{greetingPlatformId(mobilePlatformIds, desktopPlatformIds),
                                 std::string(mobileDeviceVersion)};
         }
         return DoorIdentity{std::string(desktopPlatformIds), std::string("0")};

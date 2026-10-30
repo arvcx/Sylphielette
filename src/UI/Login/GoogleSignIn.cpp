@@ -79,6 +79,45 @@ constexpr wchar_t kPageTextProbe[] =
     L"for(var i=0;i<f.length;i++){try{push(f[i].contentDocument);}catch(e){}}"
     L"return parts.join('\\n');})()";
 
+/// Types `SYLPHE_EMAIL` into Google's identifier field, one character at a
+/// time, each after a randomised pause (35..129 ms), with a longer pause
+/// (120..299 ms extra) after '@' and '.' so the address arrives in pieces like
+/// a person typing it. The field is a controlled component: assigning `.value`
+/// alone does not update the page's model, so each character goes through
+/// `execCommand('insertText')` (which fires the right input events) with a
+/// `.value` + synthetic `input` fallback. It never presses Next — that press is
+/// the user's, so a typo is visible before the page moves on.
+///
+/// Kept as plain JS with no backslashes and no escapes so
+/// `tools/check-google-typing.mjs` can lift it out of this file and run it
+/// against a fake DOM, the same way the chooser script is checked.
+constexpr wchar_t kEmailTypeScript[] =
+    L"(function(){"
+    L"var input=document.querySelector('input[type=email]')"
+    L"||document.querySelector('input[name=identifier]')"
+    L"||document.querySelector('input[type=text]');"
+    L"if(!input){return 'noinput';}"
+    L"if(input.value){return 'filled';}"
+    L"var text=SYLPHE_EMAIL;"
+    L"if(!text){return 'noinput';}"
+    L"input.focus();"
+    L"var i=0;"
+    L"function tick(){"
+    L"if(i>=text.length){return;}"
+    L"var ch=text.charAt(i++);"
+    L"var done=false;"
+    L"try{done=document.execCommand('insertText',false,ch);}catch(e){done=false;}"
+    L"if(!done){input.value+=ch;"
+    L"try{input.dispatchEvent(new Event('input',{bubbles:true}));}catch(e){}}"
+    L"try{input.setSelectionRange(input.value.length,input.value.length);}catch(e){}"
+    L"var delay=35+Math.floor(Math.random()*95);"
+    L"if(ch==='@'||ch==='.'){delay+=120+Math.floor(Math.random()*180);}"
+    L"setTimeout(tick,delay);"
+    L"}"
+    L"setTimeout(tick,250+Math.floor(Math.random()*350));"
+    L"return 'typing';"
+    L"})()";
+
 } // namespace
 
 /// The whole browser lives behind this. It is a Win32 top-level window (not a
@@ -97,6 +136,12 @@ struct GoogleSignIn::Impl {
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> webview;
     std::string startUrl;
+    /// Typed into Google's identifier field when the pane reaches it; empty
+    /// leaves the form to the user. Never submitted.
+    std::string email;
+    /// Latches once the address is in the field, so a later navigation within
+    /// accounts.google.com (the password page, a chooser) does not type again.
+    bool emailTyped = false;
     /// Submitted to the account-creation form when the Google account has no
     /// Growtopia account. Empty means the user types it in the pane.
     std::string newAccountName;
@@ -176,9 +221,10 @@ struct GoogleSignIn::Impl {
         CoTaskMemFree(src);
 
         if (url.find(L"accounts.google.com") != std::wstring::npos) {
-            // Every Google page, chooser included. The email and the password are
-            // the user's to type; the only thing done here is leaving the account
-            // chooser through "Use another account".
+            // Every Google page, chooser included. The email is typed in when
+            // the identifier field appears (typeEmailIfNeeded); the password is
+            // always the user's. The account chooser, when it appears at all, is
+            // left through "Use another account".
             onGooglePage(sender);
             return;
         }
@@ -263,9 +309,48 @@ struct GoogleSignIn::Impl {
                 .Get());
     }
 
-    /// Called on every navigation within accounts.google.com. Nothing is typed:
-    /// the email and password are the user's.
-    void onGooglePage(ICoreWebView2* sender) { chooseAccountOrAddNew(sender); }
+    /// Called on every navigation within accounts.google.com.
+    void onGooglePage(ICoreWebView2* sender) {
+        typeEmailIfNeeded(sender);
+        chooseAccountOrAddNew(sender);
+    }
+
+    /// Types the configured address into Google's identifier field, one
+    /// character at a time with a randomised pause (kEmailTypeScript). The
+    /// password is never touched, and Next is never pressed: those stay the
+    /// user's.
+    void typeEmailIfNeeded(ICoreWebView2* sender) {
+        if (email.empty() || emailTyped) {
+            return;
+        }
+        ComPtr<ICoreWebView2_2> webview2;
+        if (FAILED(sender->QueryInterface(IID_PPV_ARGS(&webview2))) || webview2 == nullptr) {
+            return;
+        }
+        // escapeJson cannot close the string literal, so an address carrying a
+        // quote or a backslash arrives as data.
+        const std::wstring script =
+            L"var SYLPHE_EMAIL=\"" + escapeJson(widen(email)) + L"\";\n" +
+            std::wstring(kEmailTypeScript);
+        webview2->ExecuteScript(
+            script.c_str(),
+            Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+                [this](HRESULT result, LPCWSTR json) -> HRESULT {
+                    if (FAILED(result) || json == nullptr) {
+                        return S_OK;
+                    }
+                    const std::string outcome = decodeScriptResult(std::wstring(json));
+                    // 'typing' and 'filled' both mean the field exists and holds
+                    // (or is about to hold) the address. 'noinput' is a password
+                    // page, a chooser, or markup drift: leave the latch open so a
+                    // later identifier page still gets the text.
+                    if (outcome == "typing" || outcome == "filled") {
+                        emailTyped = true;
+                    }
+                    return S_OK;
+                })
+                .Get());
+    }
 
     /// Leaves Google's account chooser through "Use another account".
     ///
@@ -648,7 +733,7 @@ GoogleSignIn::~GoogleSignIn() {
     }
 }
 
-bool GoogleSignIn::start(std::string startUrl, std::string newAccountName) {
+bool GoogleSignIn::start(std::string startUrl, std::string email, std::string newAccountName) {
     if (impl_ == nullptr || impl_->running.load()) {
         return false;
     }
@@ -662,6 +747,8 @@ bool GoogleSignIn::start(std::string startUrl, std::string newAccountName) {
     }
     impl_->cancelRequested.store(false);
     impl_->startUrl = std::move(startUrl);
+    impl_->email = std::move(email);
+    impl_->emailTyped = false;
     impl_->newAccountName = std::move(newAccountName);
     impl_->nameSubmitted = false;
     {
@@ -705,7 +792,7 @@ struct GoogleSignIn::Impl {
 GoogleSignIn::GoogleSignIn() : impl_(std::make_unique<Impl>()) {}
 GoogleSignIn::~GoogleSignIn() = default;
 
-bool GoogleSignIn::start(std::string, std::string) {
+bool GoogleSignIn::start(std::string, std::string, std::string) {
     std::lock_guard lock(impl_->resultMutex);
     impl_->result.state = GoogleSignInState::Failed;
     impl_->result.detail = "this build has no WebView2 support";

@@ -2,6 +2,7 @@
 #include "UI/Components/DataTable.hpp"
 #include "UI/Components/WorldCanvas.hpp"
 #include "UI/Panels/BotStatusText.hpp"
+#include "UI/UIAsync.hpp"
 #include "UI/UIIcons.hpp"
 #include "UI/UIChrome.hpp"
 #include "UI/UITheme.hpp"
@@ -468,14 +469,24 @@ void BotDetailPanel::drawOverview(sylphie::bot::Bot& bot, PanelContext& context)
         // Connect and Disconnect. They go through BotManager so the login gate,
         // the proxy failover and the manager's bookkeeping still apply; a panel
         // calling Bot::start directly would be a second door with other rules.
+        //
+        // Connect is *queued* on the app task pool, exactly like the Bots page's
+        // Start: the web handshake plus the ENet login (and any login-gate wait,
+        // up to a minute on a soft block) is blocking work, and running it on
+        // this thread froze the window until the login finished -- the
+        // "Not Responding" report of 2026-10-30. The manager still receives the
+        // start, so its rules are unchanged. Disconnect stays synchronous: it
+        // only closes a socket and joins a reactor that is already idle.
+        const bool connectBusy = sylphie::ui::botIsBusy(snapshot.state);
         const float halfVerb = (ImGui::GetContentRegionAvail().x - spacing) * 0.5f;
-        ImGui::BeginDisabled(online || bots == nullptr);
+        ImGui::BeginDisabled(online || connectBusy || bots == nullptr || context.app == nullptr);
         if (ImGui::Button("Connect", ImVec2(halfVerb, 0.0f))) {
-            reportAction(bots->start(bot.id()), nullptr);
+            reportAction(sylphie::ui::startBotAsync(*context.app, bot.id()), "login queued");
         }
         ImGui::EndDisabled();
-        setTooltip("The web login, then the game session. Serialised by the shared login "
-                   "gate so a fleet does not log in all at once.");
+        setTooltip("The web login, then the game session, run in the background so the window "
+                   "stays responsive. Serialised by the shared login gate so a fleet does not "
+                   "log in all at once.");
         ImGui::SameLine();
         ImGui::BeginDisabled(!online || bots == nullptr);
         if (ImGui::Button("Disconnect", ImVec2(halfVerb, 0.0f))) {
@@ -564,8 +575,8 @@ void BotDetailPanel::drawOverview(sylphie::bot::Bot& bot, PanelContext& context)
     // -- Preferences ---------------------------------------------------------
     //
     // Only what is truly a preference. "Auto accept", "auto disconnect on mod",
-    // an anti-ban mode, a tutorial skipper and the like have no backing feature
-    // in this app; a switch that does nothing is the worst kind of dummy data.
+    // an anti-ban mode and the like have no backing feature in this app; a
+    // switch that does nothing is the worst kind of dummy data.
     if (beginCard("overview_prefs", icon::label(icon::Settings, "Preferences"), cardWidth)) {
         sylphie::bot::BotConfig config = bot.config();
         bool changed = false;
@@ -579,6 +590,13 @@ void BotDetailPanel::drawOverview(sylphie::bot::Bot& bot, PanelContext& context)
         setTooltip("Leave the world as soon as a moderator or super-moderator spawns in it, "
                    "or a player spawns invisible. Off by default because leaving is visible "
                    "behaviour and a hidden player is not always a moderator.");
+        changed |= toggleSwitch("pref_auto_tutorial", "Auto Tutorial", config.autoTutorial);
+        setTooltip("A fresh account (a Google sign-in with no Growtopia account behind it) is "
+                   "put in its own tutorial world and cannot join any other world until the "
+                   "questline is done. With this on, the bot plays it: lock the world, dig, "
+                   "plant, splice, the Seed Diary, and set your first world lock as home. It "
+                   "only runs while the server flags the session as a tutorial, so an account "
+                   "that already finished one is never touched.");
         if (changed && bots != nullptr) {
             // One door for a config change, then persist: updateConfig writes the
             // durable copy the next save() serializes, and clears a permanent
@@ -707,6 +725,23 @@ void BotDetailPanel::drawSession(sylphie::bot::Bot& bot, PanelContext& context) 
                 mutedText("a live bot is re-connected: the address is fixed when its socket opens");
             } else {
                 mutedText("takes effect the next time this bot starts");
+            }
+            // What the *live session* is doing, read from the connection rather
+            // than the form above: the fields seed the next connect, this line
+            // answers "am I proxied right now". The log says the same thing on
+            // every connect ("connecting direct: no proxy" or "routed through
+            // ... via the local relay").
+            if (online) {
+                if (snapshot.socks5) {
+                    coloredText(snapshot.activeProxy.empty()
+                                    ? std::string("live session: proxied")
+                                    : "live session: proxied via " + snapshot.activeProxy,
+                                StatusKind::Success);
+                } else {
+                    coloredText("live session: direct from this machine", StatusKind::Neutral);
+                }
+            } else {
+                mutedText("not connected: the line above is what the next start will use");
             }
             if (!proxyStatus_.empty()) {
                 coloredText(proxyStatus_, proxyStatusKind_);
@@ -967,25 +1002,28 @@ void BotDetailPanel::drawAutomation(sylphie::bot::Bot& bot, PanelContext& contex
         return;
     }
 
-    // Three sub-tabs in the same toggle style as the row above, without glyphs:
+    // Four sub-tabs in the same toggle style as the row above, without glyphs:
     // the row above is the page's navigation and this one is a section of it, and
     // dropping the icons is what makes the difference read at a glance. The row
     // wraps, so a narrow panel puts them on two lines rather than cutting the
     // last one off.
     //
-    // There is no AutoCollect sub-tab: collecting is one switch and a radius on
-    // the AutoFarm card, and its Collect button is also on the Overview card
-    // ("AutoCollect Settings"), so a whole sub-tab for it was a third copy of the
-    // same two controls.
-    static const char* kAutoLabels[] = {"AutoFarm", "AutoPlant", "AutoFishing"};
+    // PnB is the place-and-break farm and leads with its position grid, because
+    // that grid is the first thing a user reaches for (2026-10-30 rework). The
+    // chat spammer lives in its own sub-tab now: it was a card at the bottom of
+    // this tab, three screens below the controls it has nothing to do with.
+    static const char* kAutoLabels[] = {"PnB", "AutoPlant", "AutoFishing", "Chat"};
     const int picked =
-        drawTabRow("##botdetail_autotabs", nullptr, kAutoLabels, 3, automationTab_, 30.0f);
+        drawTabRow("##botdetail_autotabs", nullptr, kAutoLabels, 4, automationTab_, 30.0f);
     if (picked >= 0) {
         automationTab_ = picked;
     }
     ImGui::Dummy(ImVec2(0.0f, 4.0f));
 
     switch (automationTab_) {
+    case 3:
+        drawChatSpam(bot, context);
+        break;
     case 2:
         drawAutoFishing(bot, context);
         break;
@@ -994,15 +1032,8 @@ void BotDetailPanel::drawAutomation(sylphie::bot::Bot& bot, PanelContext& contex
         break;
     case 0:
     default:
-        drawAutoFarming(bot, context);
+        drawPnB(bot, context);
         break;
-    }
-
-    // The place-and-break grid belongs to auto-farm and is shown only there. It
-    // used to be drawn after the switch, on every sub-tab, which put a
-    // place-and-break control under AutoFishing.
-    if (automationTab_ == 0) {
-        drawReachGrids(bot);
     }
 
     // sectionHeader draws its own rule, so a separator above it would double up.
@@ -1012,20 +1043,26 @@ void BotDetailPanel::drawAutomation(sylphie::bot::Bot& bot, PanelContext& contex
     }
 }
 
-void BotDetailPanel::drawAutoFarming(sylphie::bot::Bot& bot, PanelContext& context) {
-    // -- AutoFarm Settings ---------------------------------------------------
+void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
+    // The place-and-break positions lead: before the farm switches, before the
+    // history, because picking the tiles is what a user opens this tab to do.
+    // They used to be drawn after the sub-tab switch, which put them under three
+    // cards of everything else.
+    drawReachGrids(bot);
+
+    // -- PnB Settings --------------------------------------------------------
     //
     // The master switch is a real task toggle, not a UI gate: `Enabled` queues
-    // the composite AutoFarmTask ("auto-farm", farm + optional collector) and
-    // switching it off cancels it. Everything under it edits the bot's persisted
-    // config, which that task re-reads every tick, so a filter flipped while the
-    // farm runs takes effect without anything being re-queued -- and until
-    // Enabled is on, every one of those controls is disabled, because a setting
-    // for a farm that is not running is a setting nobody can observe.
+    // the composite farm task ("auto-farm") and switching it off cancels it.
+    // Everything under it edits the bot's persisted config, which that task
+    // re-reads every tick, so a filter flipped while the farm runs takes effect
+    // without anything being re-queued -- and until Enabled is on, every one of
+    // those controls is disabled, because a setting for a farm that is not
+    // running is a setting nobody can observe.
     const bool running = bot.automation() != nullptr &&
                          bot.automation()->hasTaskNamed("auto-farm");
     const sylphie::bot::BotConfig farmConfig = bot.config();
-    if (beginCard("autofarm_settings", "AutoFarm Settings")) {
+    if (beginCard("autofarm_settings", "PnB Settings")) {
         bool settingsChanged = false;
         sylphie::bot::BotConfig::AutoFarmSettings settings = farmConfig.autoFarm;
 
@@ -1149,72 +1186,6 @@ void BotDetailPanel::drawAutoFarming(sylphie::bot::Bot& bot, PanelContext& conte
         setTooltip("Stop every queued and running automation task on this bot.");
     }
     endToolbarRow();
-
-    // Presets queue several tasks in one go, so they replace the individual
-    // buttons rather than sitting beside them: "auto-farm" is farming *and*
-    // collecting, and offering both that and a separate Collect button invites
-    // queueing the same work twice.
-    sectionHeader("Presets", "queue a whole automation instead of one task");
-    if (beginToolbarRow("presets")) {
-        const std::vector<std::string> presetNames = sylphie::bot::PresetLibrary::names();
-        for (size_t i = 0; i < presetNames.size(); ++i) {
-            if (i > 0) {
-                ImGui::SameLine();
-            }
-            const std::string& name = presetNames[i];
-            // The auto-farm preset *is* the Enabled switch above: queuing a
-            // second composite while one runs would park it behind a farm that
-            // never completes, so the button says so instead.
-            const bool alreadyQueued =
-                name == "auto-farm" && bot.automation()->hasTaskNamed("auto-farm");
-            ImGui::BeginDisabled(alreadyQueued);
-            if (ImGui::Button(name.c_str(), ImVec2(0.0f, 0.0f))) {
-                const auto built = sylphie::bot::PresetLibrary::build(name, bot);
-                if (built.hasError()) {
-                    mutedText(built.error().toString());
-                } else {
-                    for (const sylphie::bot::TaskPtr& task : built.value()) {
-                        const core::Status queued = bot.automation()->enqueue(task);
-                        if (!queued.isOk()) {
-                            mutedText(queued.error().toString());
-                            break;
-                        }
-                    }
-                }
-            }
-            ImGui::EndDisabled();
-        }
-    }
-    endToolbarRow();
-
-    // The auto-warp-loop world list. It belongs to the user: the preset used to
-    // rotate through three names compiled into it ("FARM", "BLAZE", "PENJORY"),
-    // which warps a bot into worlds nobody configured.
-    if (beginCard("world_rotation", "World rotation")) {
-        mutedText("Worlds the auto-warp-loop preset cycles through, one per row. "
-                  "It needs at least two.");
-        if (rotationBotId_ != bot.id()) {
-            rotationBotId_ = bot.id();
-            rotationWorlds_.clear();
-            for (const std::string& name : bot.config().rotationWorlds) {
-                if (!rotationWorlds_.empty()) {
-                    rotationWorlds_.push_back('\n');
-                }
-                rotationWorlds_ += name;
-            }
-        }
-        if (textArea("##rotation_worlds", rotationWorlds_, ImVec2(0.0f, 60.0f))) {
-            // One door: this writes config_.rotationWorlds, which is what save()
-            // serializes, so a later save cannot drop the edit.
-            bot.setRotationWorlds(splitChatLines(rotationWorlds_));
-        }
-        if (ImGui::IsItemDeactivatedAfterEdit() && context.app != nullptr &&
-            context.app->bots != nullptr) {
-            static_cast<void>(context.app->bots->save());
-        }
-        propertyRow("worlds", std::to_string(bot.config().rotationWorlds.size()));
-    }
-    endCard();
 
     const sylphie::bot::AutomationStats stats = bot.automation()->stats();
     if (beginCard("automation_stats", "Automation")) {
@@ -1348,9 +1319,14 @@ void BotDetailPanel::drawAutoFarming(sylphie::bot::Bot& bot, PanelContext& conte
     }
     endCard();
 
+}
+
+void BotDetailPanel::drawChatSpam(sylphie::bot::Bot& bot, PanelContext& context) {
     // Chat spammer (owner request 2026-10-19). Values persist per bot; *running*
     // is session state, so nothing is sent until Start is pressed — the same rule
-    // as `bots.auto_start`.
+    // as `bots.auto_start`. Its own sub-tab since 2026-10-30: it used to be the
+    // last card of the PnB tab, under the farm switches and the pacing sliders,
+    // with nothing to do with either.
     if (beginCard("chat_spam", "Chat spammer")) {
         mutedText("Repeats these lines in chat, one per row. The per-bot chat "
                   "pacing still applies, so the interval is a floor.");

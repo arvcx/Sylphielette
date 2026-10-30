@@ -641,6 +641,10 @@ core::Status BotManager::save() const {
         entry.set("auto_reconnect", config.autoReconnect);
         entry.set("start_paused", config.startPaused);
     entry.set("auto_leave_on_mod", config.autoLeaveOnMod);
+        // Play the tutorial when the server puts a fresh session in one. A
+        // setting, not a task: whether it is running is session state, the same
+        // rule as the farm and the chat spammer.
+        entry.set("auto_tutorial", config.autoTutorial);
         // The password is never written here: it lives in SecureStorage.
         entry.set("credential_key", config.credentialKey);
         // The SecureStorage key for a browser-obtained ltoken, not the token
@@ -782,6 +786,7 @@ core::Status BotManager::load() {
         config.autoReconnect = entry.getBool("auto_reconnect", true);
         config.startPaused = entry.getBool("start_paused", false);
     config.autoLeaveOnMod = entry.getBool("auto_leave_on_mod", false);
+        config.autoTutorial = entry.getBool("auto_tutorial", false);
         config.pacing = ActionPacer::settingsFromJson(entry["pacing"]);
         // The chat spammer. A missing object keeps the defaults, so an old
         // bots.json loads unchanged; the interval is clamped because a hand-edited
