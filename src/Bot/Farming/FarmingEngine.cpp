@@ -258,6 +258,16 @@ TaskState FarmingTask::update(Bot& bot, uint64_t now) {
     planting_ = tile->foreground == 0;
     currentItem_ = planting_ ? profile_.plantItem : profile_.targetItem;
 
+    // The pass was built from the map, and the map moves: another player can
+    // break or replace the crop before this tile's turn arrives. Acting on what
+    // the pass *remembered* punches a tile that no longer holds the target, so
+    // the live tile decides (auto_break re-reads the block before every action
+    // for the same reason).
+    if (!planting_ && profile_.targetItem != 0 && tile->foreground != profile_.targetItem) {
+        ++passIndex_;
+        return TaskState::Waiting;
+    }
+
     const TaskState state = planting_ ? plant(bot, target, now) : collectOrHarvest(bot, target, now);
     if (isTerminal(state)) {
         ++passIndex_;
@@ -481,6 +491,13 @@ TaskState ReplantTask::update(Bot& bot, uint64_t now) {
     // leaves the tile in front of the cursor so the next tick retries the same
     // tile instead of silently skipping it.
     const auto [x, y] = tiles_[index_];
+    // Somebody filled this tile since start(): placing now would replace their
+    // block, which is the case auto_break refuses before every place.
+    if (const game::Tile* live = bot.world().world().tile(x, y);
+        live == nullptr || live->foreground != 0) {
+        ++index_;
+        return TaskState::Waiting;
+    }
     bot.setActivity(ActivityState::Replanting);
     const core::Status status = bot.place(x, y, plantItem_);
     if (pacedOut(status)) {

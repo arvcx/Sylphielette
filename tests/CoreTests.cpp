@@ -190,7 +190,7 @@ LUM_TEST(Storage, atomicWriteAndRead) {
     LUM_CHECK_EQ(contents, std::string("payload"));
     LUM_CHECK(storage.exists(path));
 
-    LUM_CHECK(storage.removeFile(path).isOk());
+    LUM_CHECK(std::filesystem::remove(path));
     LUM_CHECK(!storage.exists(path));
 }
 
@@ -306,7 +306,6 @@ LUM_TEST(Logger, sinksReceiveRecords) {
     };
 
     auto sink = std::make_shared<CountingSink>();
-    logger.clearSinks();
     logger.addSink(sink);
     LUM_INFO("test", "hello from the test suite");
     // Polled rather than asserted straight after drain(): the logger has its own
@@ -721,10 +720,106 @@ LUM_TEST(CrashHandler, writesReportAndReraisesSignal) {
 
 #else
 
-LUM_TEST(CrashHandler, unavailableOnThisPlatform) {
-    // Windows has no POSIX signal disposition; the terminate hook still applies.
+LUM_TEST(CrashHandler, writesReportWithStackTraceAndMinidump) {
+    // The child re-executes this binary with --crash, which installs the handler
+    // and dereferences null. The parent verifies the report contains stack trace,
+    // registers, modules, and that a minidump file was written.
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path() / "sylphie-crash-test-win";
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+    std::filesystem::create_directories(directory, ignored);
+
+    // The child branch: install, then crash on purpose.
+    if (std::getenv("SYLPHIE_CRASH_CHILD") != nullptr) {
+        CrashHandler::install(directory.string());
+        std::fflush(nullptr);
+        volatile int* nothing = nullptr;
+        *nothing = 1;
+        std::abort();
+    }
+
+    const std::filesystem::path self = std::filesystem::absolute(g_argv0);
+    
+    // Build the command line: the child needs the environment variable set.
+    std::string cmdLine = "\"" + self.string() + "\" CrashHandler.writesReport";
+    
+    // Set the environment variable for the child.
+    ::SetEnvironmentVariableA("SYLPHIE_CRASH_CHILD", "1");
+    
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    
+    const BOOL created = ::CreateProcessA(
+        nullptr,
+        const_cast<char*>(cmdLine.c_str()),
+        nullptr, nullptr, FALSE,
+        0, nullptr, nullptr,
+        &si, &pi);
+    
+    LUM_CHECK(created);
+    
+    // Wait for the child to crash.
+    ::WaitForSingleObject(pi.hProcess, INFINITE);
+    
+    DWORD exitCode = 0;
+    ::GetExitCodeProcess(pi.hProcess, &exitCode);
+    
+    ::CloseHandle(pi.hProcess);
+    ::CloseHandle(pi.hThread);
+    
+    // The child should have crashed (non-zero exit code).
+    LUM_CHECK(exitCode != 0);
+    
+    // Clear the environment variable.
+    ::SetEnvironmentVariableA("SYLPHIE_CRASH_CHILD", nullptr);
+    
+    // Verify the crash report was written.
+    bool foundReport = false;
+    bool foundMinidump = false;
+    std::string reportBody;
+    
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        const std::string filename = entry.path().filename().string();
+        if (filename.rfind("sylphie-crash-", 0) == 0) {
+            if (filename.find(".txt") != std::string::npos) {
+                foundReport = true;
+                std::ifstream stream(entry.path());
+                reportBody.assign(std::istreambuf_iterator<char>(stream),
+                                 std::istreambuf_iterator<char>());
+            } else if (filename.find(".dmp") != std::string::npos) {
+                foundMinidump = true;
+            }
+        }
+    }
+    
+    LUM_CHECK(foundReport);
+    LUM_CHECK(foundMinidump);
+    
+    // Verify the report contains the expected sections.
+    LUM_CHECK(reportBody.find("fatal exception") != std::string::npos);
+    LUM_CHECK(reportBody.find("exception:") != std::string::npos);
+    LUM_CHECK(reportBody.find("ACCESS_VIOLATION") != std::string::npos);
+    LUM_CHECK(reportBody.find("registers:") != std::string::npos);
+    LUM_CHECK(reportBody.find("stack:") != std::string::npos);
+    LUM_CHECK(reportBody.find("modules:") != std::string::npos);
+    
+    // Verify at least one stack frame was captured.
+    LUM_CHECK(reportBody.find("#0") != std::string::npos);
+    
+    // Verify register state was captured (x64 or x86).
+    LUM_CHECK(reportBody.find("rip=") != std::string::npos ||
+              reportBody.find("eip=") != std::string::npos);
+    
+    // The path is composed in install() and dropped in uninstall(), so it is
+    // only meaningful while a handler is actually armed.
+    CrashHandler::install(directory.string());
+    LUM_CHECK(!CrashHandler::lastReportPath().empty());
+    LUM_CHECK(!CrashHandler::lastMinidumpPath().empty());
     CrashHandler::uninstall();
     LUM_CHECK(CrashHandler::lastReportPath().empty());
+    LUM_CHECK(CrashHandler::lastMinidumpPath().empty());
 }
 
 #endif
@@ -950,6 +1045,27 @@ LUM_TEST(LoginGate, terminalRefusalsDoNotPaceRetries) {
     // And the next attempt goes straight through, because neither refusal counts
     // toward the transient budget.
     LUM_CHECK(gate.acquire() == LoginGateDecision::Proceed);
+}
+
+LUM_TEST(LoginGate, aStopCancelsTheWaitAndSpendsNoAttempt) {
+    // Pressing Stop while a bot waits its turn used to be invisible: the gate
+    // kept sleeping out the soft block and then handed out a login the user had
+    // already cancelled. The cancel predicate is what makes the wait end there,
+    // and a cancelled wait must leave the pacing exactly as it found it -- a
+    // stopped login is not a failed login.
+    FakeClock fake;
+    LoginGate gate(LoginGate::Policy{}, fake.clock(), fake.wait());
+    LUM_CHECK(gate.acquire() == LoginGateDecision::Proceed);
+    gate.report(LoginFailure::RateLimited); // 60 s soft block, turn released
+    const size_t waitsBefore = fake.waits();
+
+    LUM_CHECK(gate.acquire([] { return true; }) == LoginGateDecision::Cancelled);
+    LUM_CHECK_EQ(gate.stats().attempts, uint32_t{1});
+    LUM_CHECK_EQ(fake.waits(), waitsBefore);
+
+    // The turn was not taken, so the next caller still gets its own.
+    LUM_CHECK(gate.acquire() == LoginGateDecision::ProceedAfterSoftBlock);
+    LUM_CHECK_EQ(gate.stats().attempts, uint32_t{2});
 }
 
 LUM_TEST(LoginGate, resetClearsTheStrikes) {

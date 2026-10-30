@@ -42,12 +42,24 @@ namespace sylphie::ui {
     }
 }
 
+/// The colour a login hold is drawn in. A ban is the one hold that is not a
+/// wait -- no retry will bring it back until the sentence ends -- so it is red
+/// where every other hold is yellow.
+[[nodiscard]] inline StatusKind loginHoldKind(const bot::BotSnapshot& snapshot) {
+    return snapshot.loginHoldKind == "banned" ? StatusKind::Error : StatusKind::Warning;
+}
+
 /// A short label for a login hold, or empty when the bot is not held.
 ///
 /// `BotSnapshot::loginHoldKind` is a stable token; this is the sentence a user
 /// reads instead of a bare "error". A hold with a known end carries its
 /// countdown, because "you can retry in 40s" is the difference between waiting
 /// and thinking the bot is broken.
+///
+/// A ban is the exception: the server's own sentence runs to a full line (it is
+/// the ban broadcast, `** <name>AUTO-BANNED BY SYSTEM **`), so the cell shows
+/// "Banned" and the sentence -- which is where a named duration lives -- goes on
+/// the tooltip.
 [[nodiscard]] inline std::string loginHoldLabel(const bot::BotSnapshot& snapshot) {
     const std::string& kind = snapshot.loginHoldKind;
     if (kind.empty()) {
@@ -68,13 +80,7 @@ namespace sylphie::ui {
         return std::string(label) + " " + std::to_string(secs) + "s";
     };
     if (kind == "banned") {
-        // The server's own message names the ban and its duration, so show that
-        // rather than the bare word. It is one line and callers ellipsise it,
-        // with the full text on the tooltip.
-        if (!snapshot.loginHoldReason.empty()) {
-            return snapshot.loginHoldReason;
-        }
-        return "banned";
+        return "Banned";
     }
     if (kind == "wrong_credentials") {
         return "wrong password";

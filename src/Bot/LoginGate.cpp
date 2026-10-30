@@ -39,6 +39,7 @@ const char* toString(LoginGateDecision decision) noexcept {
     case LoginGateDecision::RefuseFatal: return "refused: fatal";
     case LoginGateDecision::RefuseExhausted: return "refused: too many failures";
     case LoginGateDecision::RefuseSoftBlocked: return "refused: soft blocked";
+    case LoginGateDecision::Cancelled: return "cancelled";
     }
     return "unknown";
 }
@@ -61,24 +62,31 @@ void LoginGate::addWaited(std::chrono::milliseconds duration) {
 }
 
 void LoginGate::waitUntil(std::unique_lock<std::mutex>& lock,
-                          std::chrono::steady_clock::time_point deadline) {
+                          std::chrono::steady_clock::time_point deadline,
+                          const std::function<bool()>& cancelled) {
     const auto started = clock_();
     const uint64_t generation = generation_;
-    wait_(lock, deadline, [this, generation] { return generation_ != generation; });
+    wait_(lock, deadline, [this, generation, &cancelled] {
+        return generation_ != generation || (cancelled && cancelled());
+    });
     addWaited(std::chrono::duration_cast<std::chrono::milliseconds>(clock_() - started));
 }
 
-LoginGateDecision LoginGate::acquire() {
+LoginGateDecision LoginGate::acquire(std::function<bool()> cancelled) {
     std::unique_lock lock(mutex_);
     // The generation this caller queued under. reset() bumps it, which is how a
     // waiter learns it was cancelled rather than merely given its turn.
     const uint64_t queuedAt = generation_;
+    const auto cancelledNow = [&cancelled] { return cancelled && cancelled(); };
 
     // Two things to wait for: the previous attempt must have finished, and any
     // pacing deadline must have passed. Either can change under us, so both are
     // re-checked on every wake. The deadline is clamped to a short poll so a
     // reset() does not have to wait out the rest of a 60 second soft block.
     for (;;) {
+        if (cancelledNow()) {
+            return LoginGateDecision::Cancelled;
+        }
         if (generation_ != queuedAt) {
             // reset() ran while queued; the old cycle is void, so start clean.
             transientFailures_ = 0;
@@ -95,12 +103,18 @@ LoginGateDecision LoginGate::acquire() {
             if (now >= notBefore_) {
                 break;
             }
-            waitUntil(lock, notBefore_);
+            waitUntil(lock, notBefore_, cancelled);
             continue;
         }
         // An attempt is in flight. There is no deadline to aim at, only the turn,
         // so a short poll is what notices the release.
-        waitUntil(lock, now + std::chrono::milliseconds(50));
+        waitUntil(lock, now + std::chrono::milliseconds(50), cancelled);
+    }
+
+    // Checked once more before the turn is taken: a stop that landed on the same
+    // wake as the deadline must not buy an attempt.
+    if (cancelledNow()) {
+        return LoginGateDecision::Cancelled;
     }
 
     if (transientFailures_ >= policy_.maxTransientAttempts) {

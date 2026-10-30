@@ -5,6 +5,8 @@
 
 #include "Bot/Bot.hpp"
 #include "Bot/BotManager.hpp"
+#include "Bot/Automation/AutomationManager.hpp"
+#include "Bot/Automation/Presets.hpp"
 #include "Bot/Pathfinding/Pathfinder.hpp"
 #include "Core/Logger.hpp"
 #include "Protocol/GameUpdatePacket.hpp"
@@ -21,6 +23,10 @@ namespace sylphie::scripting {
 using core::Error;
 using core::ErrorCode;
 using core::Status;
+// The pacing settings and the farm config live in the bot layer; the file only
+// ever reads and writes whole structs of these two, so name them locally.
+using bot::ActionPacer;
+using bot::BotConfig;
 
 namespace {
 
@@ -839,6 +845,165 @@ int getBots(lua_State* lua) {
 /// Property read for `bot.NAME`. Fields resolve to live values; anything not a
 /// field falls through to the method table, so both `bot.name` and `bot:say()`
 /// work on the same object.
+
+// -- Per-bot settings from Lua ---------------------------------------------
+///
+/// The pacing card on the Automation tab edits one door and persists through
+/// one door: read the bot's settings, change one field, `Bot::setPacing`
+/// (which also updates the durable `config_.pacing` copy), then
+/// `BotManager::save()`. These bindings are that same door from Lua, so
+/// `bot:walkms(500)` survives a restart in bots.json exactly like the slider.
+/// The ranges are the sliders' own (drawAutoFarming); a value outside them is
+/// refused rather than silently clamped, because a script should know when the
+/// number it asked for is not the number stored.
+
+int setPacingField(lua_State* lua, uint32_t max, void (*apply)(ActionPacer::Settings&, uint32_t),
+                   const char* what) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    const lua_Integer requested = luaL_checkinteger(lua, 2);
+    if (requested < 0 || requested > static_cast<lua_Integer>(max)) {
+        std::string message = std::string("bot:") + what + " accepts 0.." +
+                              std::to_string(max) + " ms";
+        return pushError(lua, ErrorCode::INVALID_ARGUMENT, message.c_str());
+    }
+    ActionPacer::Settings settings = bot->config().pacing;
+    apply(settings, static_cast<uint32_t>(requested));
+    // One door: this writes config_.pacing too, which is what the save
+    // below serializes. Editing the pacer alone left the durable copy at
+    // the startup numbers (see the pacing slider in BotDetailPanel).
+    bot->setPacing(settings);
+    if (ScriptContext* context = fetchContext(lua);
+        context != nullptr && context->bots != nullptr) {
+        static_cast<void>(context->bots->save());
+    }
+    return pushStatus(lua, Status::ok());
+}
+
+int botWalkMs(lua_State* lua) {
+    return setPacingField(lua, 3000, [](ActionPacer::Settings& s, uint32_t ms) { s.walkMs = ms; },
+                          "walkms");
+}
+
+int botTileMs(lua_State* lua) {
+    return setPacingField(lua, 2000, [](ActionPacer::Settings& s, uint32_t ms) { s.tileMs = ms; },
+                          "tilems");
+}
+
+int botChatMs(lua_State* lua) {
+    return setPacingField(lua, 5000, [](ActionPacer::Settings& s, uint32_t ms) { s.chatMs = ms; },
+                          "chatms");
+}
+
+/// The Inventory clock covers drop / wear / collect, which is what the UI
+/// calls "drop / wear". `bot:dropms` names it by what it actually paces.
+int botDropMs(lua_State* lua) {
+    return setPacingField(lua, 2000,
+                          [](ActionPacer::Settings& s, uint32_t ms) { s.inventoryMs = ms; },
+                          "dropms");
+}
+
+int botWarpMs(lua_State* lua) {
+    return setPacingField(lua, 30000, [](ActionPacer::Settings& s, uint32_t ms) { s.warpMs = ms; },
+                          "warpms");
+}
+
+/// `bot:jitterms(n)` is the Dynamic delay switch: the same switch is exactly
+/// `jitterMs > 0`, so 0 disables it and n > 0 enables it with the window n.
+int botJitterMs(lua_State* lua) {
+    return setPacingField(lua, 2000,
+                          [](ActionPacer::Settings& s, uint32_t ms) { s.jitterMs = ms; },
+                          "jitterms");
+}
+
+/// bot:pacing() — the live settings of this bot, in the same keys the config
+/// file uses. A dead reference returns nil rather than an empty table, which
+/// would read as "configured to nothing".
+int botPacing(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        lua_pushnil(lua);
+        return 1;
+    }
+    const ActionPacer::Settings& settings = bot->config().pacing;
+    lua_createtable(lua, 0, 6);
+    lua_pushinteger(lua, static_cast<lua_Integer>(settings.walkMs));
+    lua_setfield(lua, -2, "walk_ms");
+    lua_pushinteger(lua, static_cast<lua_Integer>(settings.tileMs));
+    lua_setfield(lua, -2, "tile_ms");
+    lua_pushinteger(lua, static_cast<lua_Integer>(settings.chatMs));
+    lua_setfield(lua, -2, "chat_ms");
+    lua_pushinteger(lua, static_cast<lua_Integer>(settings.inventoryMs));
+    lua_setfield(lua, -2, "inventory_ms");
+    lua_pushinteger(lua, static_cast<lua_Integer>(settings.warpMs));
+    lua_setfield(lua, -2, "warp_ms");
+    lua_pushinteger(lua, static_cast<lua_Integer>(settings.jitterMs));
+    lua_setfield(lua, -2, "jitter_ms");
+    return 1;
+}
+
+/// bot:autofarm(true|false) — the AutoFarm master switch, the same composite
+/// task the Enabled switch queues: PresetLibrary::build("auto-farm") on, and
+/// cancelTaskNamed off. Not a field write (bot.auto_farm.enabled would set a
+/// field nothing reads); it is the same task toggle the panel makes.
+///
+/// Disabling when nothing runs is the state the call asked for, so the
+/// NOT_RUNNING refusal is swallowed and only a real refusal is returned.
+int botAutoFarm(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    if (!lua_isboolean(lua, 2)) {
+        return pushError(lua, ErrorCode::INVALID_ARGUMENT, "bot:autofarm(true|false)");
+    }
+    if (bot->automation() == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "this bot has no automation queue");
+    }
+    if (lua_toboolean(lua, 2) == 0) {
+        const core::Status cancelled = bot->automation()->cancelTaskNamed("auto-farm");
+        if (cancelled.error().code() == ErrorCode::NOT_RUNNING) {
+            return pushStatus(lua, Status::ok());
+        }
+        return pushStatus(lua, cancelled);
+    }
+    if (!bot->hasWorld()) {
+        return pushError(lua, ErrorCode::INVALID_ARGUMENT, "the bot needs to be in a world");
+    }
+    const auto built = bot::PresetLibrary::build("auto-farm", *bot);
+    if (built.hasError()) {
+        return pushStatus(lua, Error(ErrorCode::INVALID_ARGUMENT, built.error().toString()));
+    }
+    if (built.value().empty()) {
+        return pushStatus(lua, Error(ErrorCode::INVALID_ARGUMENT, "the auto-farm preset is empty"));
+    }
+    return pushStatus(lua, bot->automation()->enqueue(built.value().front()));
+}
+
+/// bot:autocollect(true|false) — the AutoCollect filter of the farm config.
+/// Config overwrites it live: the composite farm task re-reads it every tick,
+/// so a farm already running picks it up without being re-queued. The change
+/// persists through the same one-door save as the sliders.
+int botAutoCollect(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    if (!lua_isboolean(lua, 2)) {
+        return pushError(lua, ErrorCode::INVALID_ARGUMENT, "bot:autocollect(true|false)");
+    }
+    BotConfig::AutoFarmSettings settings = bot->config().autoFarm;
+    settings.autoCollect = lua_toboolean(lua, 2) == 1;
+    bot->setAutoFarmSettings(settings);
+    if (ScriptContext* context = fetchContext(lua);
+        context != nullptr && context->bots != nullptr) {
+        static_cast<void>(context->bots->save());
+    }
+    return pushStatus(lua, Status::ok());
+}
+
 int botIndex(lua_State* lua) {
     // Stack: self, key.
     if (lua_type(lua, 2) != LUA_TSTRING) {
@@ -895,9 +1060,18 @@ int botIndex(lua_State* lua) {
     } else if (key == "level") {
         lua_pushnil(lua);
     } else if (key == "auto_collect") {
-        lua_pushboolean(lua, bot->automation() != nullptr ? 1 : 0);
+        // The real filter this bot's farm config carries, not "does an
+        // automation object exist" -- the two are unrelated.
+        lua_pushboolean(lua, bot->config().autoFarm.autoCollect ? 1 : 0);
+    } else if (key == "auto_farm") {
+        // The AutoFarm master switch, derived from the task queue the same way
+        // the Enabled switch on the AutoFarm card is.
+        lua_pushboolean(lua, bot->automation() != nullptr &&
+                                 bot->automation()->hasTaskNamed("auto-farm")
+                             ? 1
+                             : 0);
     } else if (key == "collect_range") {
-        lua_pushinteger(lua, 1);
+        lua_pushinteger(lua, static_cast<lua_Integer>(bot->collectRangeTiles()));
     } else {
         // A field the script set on this object (botNewIndex stored it in the
         // user value table). An unset one is nil, which is what an unknown key
@@ -908,12 +1082,41 @@ int botIndex(lua_State* lua) {
     return 1;
 }
 
-/// Property write for `bot.auto_collect = true`. Only the pacing/automation
-/// toggles are honoured; every other field is stored in the object's user value
-/// table (see pushObject) so a script that keeps its own state on the bot does
-/// not error, and reads it back through botIndex.
+/// Property write for `bot.auto_collect = true`, `bot.collect_range = 3` (and
+/// the `bot.auto_farm` read above). The two writeable keys go through the same
+/// doors the AutoFarm card uses -- `setAutoFarmSettings` / `setCollectRangeTiles`
+/// -- and persist through the same one-door save; every other field is stored
+/// in the object's user value table (see pushObject) so a script that keeps
+/// its own state on the bot does not error, and reads it back through botIndex.
 int botNewIndex(lua_State* lua) {
     // Stack: self, key, value.
+    const std::string key = lua_type(lua, 2) == LUA_TSTRING ? std::string(lua_tostring(lua, 2))
+                                                           : std::string();
+    if (key == "auto_collect" || key == "collect_range") {
+        bot::Bot* bot = resolveBot(lua, 1);
+        if (bot == nullptr) {
+            return luaL_error(lua, "no bot is bound to this script");
+        }
+        if (key == "auto_collect") {
+            if (!lua_isboolean(lua, 3)) {
+                return luaL_error(lua, "bot.auto_collect takes a boolean");
+            }
+            BotConfig::AutoFarmSettings settings = bot->config().autoFarm;
+            settings.autoCollect = lua_toboolean(lua, 3) == 1;
+            bot->setAutoFarmSettings(settings);
+        } else {
+            const lua_Integer tiles = luaL_checkinteger(lua, 3);
+            if (tiles < 1 || tiles > 5) {
+                return luaL_error(lua, "bot.collect_range accepts 1..5");
+            }
+            bot->setCollectRangeTiles(static_cast<int32_t>(tiles));
+        }
+        if (ScriptContext* context = fetchContext(lua);
+            context != nullptr && context->bots != nullptr) {
+            static_cast<void>(context->bots->save());
+        }
+        return 0;
+    }
     lua_getiuservalue(lua, 1, 1);          // the object's field table
     if (!lua_istable(lua, -1)) {
         // No table to write into (an object from another path); swallowing the
@@ -976,6 +1179,15 @@ const luaL_Reg kBotMethods[] = {
     {"getActiveTime", botGetActiveTime},
     {"getSignal", botGetSignal},
     {"getCaptcha", botGetCaptcha},
+    {"walkms", botWalkMs},
+    {"tilems", botTileMs},
+    {"chatms", botChatMs},
+    {"dropms", botDropMs},
+    {"warpms", botWarpMs},
+    {"jitterms", botJitterMs},
+    {"pacing", botPacing},
+    {"autofarm", botAutoFarm},
+    {"autocollect", botAutoCollect},
     {"setSkin", botSetSkin},
     {"setCountry", botSetCountry},
     {"setMac", botNoOpOk},

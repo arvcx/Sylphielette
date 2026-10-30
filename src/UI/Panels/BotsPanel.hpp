@@ -56,8 +56,6 @@ private:
     /// SecureStorage when the bot is created, never in bots.json, and cleared
     /// from this panel as soon as the bot is made.
     std::string googleEmail_;
-    std::string googlePassword_;
-    bool showGooglePassword_ = false;
 
     /// A manually pasted ltoken.
     std::string manualLtoken_;
@@ -109,6 +107,14 @@ private:
     /// result object itself stays "Success" until the next sign-in; this flag is
     /// what makes the store happen once.
     bool googleTokenStored_ = false;
+    /// The GrowID a Google sign-in is creating.
+    ///
+    /// Before the pane opens, this is the name it will submit when the account
+    /// has no Growtopia account yet (`generateGrowId`), or the Grow ID typed
+    /// into the form. After the sign-in, it is the name the pane reported it
+    /// actually submitted, so the bot is named the account's real GrowID instead
+    /// of the Google email. Empty when the account already had one.
+    std::string googleAccountName_;
     /// Set once the automatic Google create has run for the current sign-in, so
     /// it happens once rather than every frame the result stays "Success".
     bool googleAutoCreated_ = false;

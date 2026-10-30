@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace sylphie::bot {
 
@@ -77,6 +78,49 @@ struct BotCredentials {
         return kind != Kind::Credentials && !ltoken.empty();
     }
     [[nodiscard]] bool isProvider() const { return kind == Kind::ProviderToken; }
+
+    /// The `platformID` this session must present on the game socket.
+    ///
+    /// A token that came from a Google/provider sign-in belongs to a *mobile*
+    /// account, and the game server tells the clients apart by this field: a
+    /// desktop identity against a mobile account draws `action|set_url`
+    /// "Download Latest Version" + `action|logon_fail` instead of a logon. The
+    /// measured pair lives on `GrowtopiaConstants::mobilePlatformIds`; the
+    /// record's own platform wins when it carries one, which is how an exported
+    /// token keeps the identity it was issued under.
+    [[nodiscard]] std::string platformId(std::string_view mobileDefault,
+                                        std::string_view desktopDefault) const {
+        if (kind == Kind::ProviderToken && !provider.platform.empty()) {
+            return provider.platform;
+        }
+        return std::string(kind == Kind::Credentials ? desktopDefault : mobileDefault);
+    }
+
+    /// The identity the *door* server must be told, in the redirect packet.
+    ///
+    /// A redirect is the same account arriving at another host, and the door
+    /// applies the same account-type check the first host did. Hop 0 already
+    /// says the mobile pair for a token session (`platformId()` above), so the
+    /// door has to say it too. A live 2026-10-27 run is the evidence: the one
+    /// password login (hop 0 `2`, door `0,1,1`) was accepted, and six token
+    /// logins (hop 0 `3,1,1`, door `0,1,1`) reached four different door hosts
+    /// which answered `OnOverrideGDPRFromServer` + `OnSetRoleSkinsAndTitles` and
+    /// then never sent the logon-accepted. `lucifer-linux` presents `3,1,1` at
+    /// both hops for a mobile account for the same reason.
+    struct DoorIdentity {
+        std::string platformId;
+        std::string deviceVersion;
+    };
+
+    [[nodiscard]] DoorIdentity doorIdentity(std::string_view mobilePlatformIds,
+                                            std::string_view mobileDeviceVersion,
+                                            std::string_view desktopPlatformIds) const {
+        if (kind != Kind::Credentials) {
+            return DoorIdentity{platformId(mobilePlatformIds, "2"),
+                                std::string(mobileDeviceVersion)};
+        }
+        return DoorIdentity{std::string(desktopPlatformIds), std::string("0")};
+    }
 };
 
 /// What the connection ended up with. `token` is the ltoken.

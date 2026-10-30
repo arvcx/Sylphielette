@@ -241,9 +241,21 @@ LicenseState LicenseService::heartbeat() {
         code = code_;
     }
     if (code.empty()) {
-        // The license arrived as a pasted envelope, so there is no code to ask
-        // the server about and nothing to revoke. Reported as still active
-        // rather than as a failure: it is a limitation, not a problem.
+        // This beat runs on its own instance (Application constructs one per
+        // beat), so only a beat in the same instance that activated has a code
+        // here. extendWithKey hit the same shape and reads storage; do that,
+        // because a relaunch must keep asking the server -- this is the window
+        // in which a revoked license would otherwise keep working forever.
+        const Result<std::string> stored = secrets_.load(kCodeStorageKey);
+        if (stored.hasValue()) {
+            code = stored.value();
+        }
+    }
+    if (code.empty()) {
+        // No code in this instance and none in storage: the license arrived as
+        // a pasted envelope, so there is no code to ask the server about and
+        // nothing to revoke. Reported as still active rather than as a failure:
+        // it is a limitation, not a problem.
         LicenseState state = describeActive();
         state.message.clear();
         return state;

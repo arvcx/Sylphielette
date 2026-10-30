@@ -1,5 +1,6 @@
 #include "UI/Panels/BotsPanel.hpp"
 #include "UI/Panels/BotStatusText.hpp"
+#include "UI/Login/GrowIdGenerator.hpp"
 #include "UI/UIAsync.hpp"
 #include "UI/UITheme.hpp"
 #include "UI/UIChrome.hpp"
@@ -135,19 +136,36 @@ void BotsPanel::draw(PanelContext& context) {
     // documented minimum size the last button and the whole search field were
     // clipped away -- `Save` read "Sav" and the filter could not be reached.
     const bool narrowToolbar = ImGui::GetContentRegionAvail().x < 640.0f;
-    if (narrowToolbar) {
-        // Row 1: the counts, then the filter, which needs the width to be usable.
-        const sylphie::bot::ManagerStats toolbarStats = app.bots->stats();
+    const sylphie::bot::ManagerStats toolbarStats = app.bots->stats();
+    // Start all is refused before it spends a login when every bot would leave
+    // through this machine's own address. The same call decides whether the
+    // button is enabled, so the rule lives in one place and the button cannot
+    // disagree with it. `true` because this button starts every bot, including a
+    // `start_paused` one, so those count as logins here.
+    const core::Status fleetStart = app.bots->preflightStartAll(true);
+    const auto drawFleetCounts = [&toolbarStats] {
         mutedText(std::to_string(toolbarStats.total) + " bot(s), " +
                   std::to_string(toolbarStats.online) + " online, " +
-                  std::to_string(toolbarStats.inWorld) + " in world");
+                  std::to_string(toolbarStats.inWorld) + " in world, " +
+                  std::to_string(toolbarStats.loginsLastHour) + " logins/h");
+        if (ImGui::IsItemHovered()) {
+            setTooltip("logins/h counts every login attempt in the last hour, all bots summed. "
+                       "The server counts logins per account, so this is the budget a Start "
+                       "press is about to spend.");
+        }
+    };
+    if (narrowToolbar) {
+        // Row 1: the counts, then the filter, which needs the width to be usable.
+        drawFleetCounts();
         searchInput("bots_filter", filter_, "Filter");
         // Row 2: the verbs, each sized to its label.
         const float third = std::max((ImGui::GetContentRegionAvail().x -
                                       ImGui::GetStyle().ItemSpacing.x * 2.0f) / 3.0f, 1.0f);
+        ImGui::BeginDisabled(!fleetStart.isOk());
         if (ImGui::Button("Start all", ImVec2(third * 1.2f, 0.0f))) {
             static_cast<void>(startAllBotsAsync(app));
         }
+        ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::Button("Stop all", ImVec2(third * 1.1f, 0.0f))) {
             static_cast<void>(app.bots->stopAll());
@@ -160,14 +178,13 @@ void BotsPanel::draw(PanelContext& context) {
             }
         }
     } else if (beginToolbarRow("bots_toolbar")) {
-        const sylphie::bot::ManagerStats toolbarStats = app.bots->stats();
-        mutedText(std::to_string(toolbarStats.total) + " bot(s), " +
-                  std::to_string(toolbarStats.online) + " online, " +
-                  std::to_string(toolbarStats.inWorld) + " in world");
+        drawFleetCounts();
         ImGui::SameLine();
+        ImGui::BeginDisabled(!fleetStart.isOk());
         if (ImGui::Button("Start all", ImVec2(96.0f, 0.0f))) {
             static_cast<void>(startAllBotsAsync(app));
         }
+        ImGui::EndDisabled();
         ImGui::SameLine();
         if (ImGui::Button("Stop all", ImVec2(92.0f, 0.0f))) {
             static_cast<void>(app.bots->stopAll());
@@ -182,6 +199,12 @@ void BotsPanel::draw(PanelContext& context) {
         ImGui::SameLine();
         searchInput("bots_filter", filter_, "Filter bots by name or world");
         endToolbarRow();
+    }
+    if (!fleetStart.isOk()) {
+        // A disabled button with no reason reads as a broken app, so the refusal
+        // is drawn where the button is. Wrapped: the sentence says what to do
+        // next, and a tooltip on a cut-off line is not where a user looks.
+        coloredText(std::string(fleetStart.error().message()), StatusKind::Warning, true);
     }
 
     sectionHeader("Your bots", "select a bot to view details, or use its row actions");
@@ -372,13 +395,14 @@ void BotsPanel::drawTable(PanelContext& context) {
                 // not come up. The hold's own label wins over the state name.
                 const std::string hold = loginHoldLabel(snapshot);
                 const bool held = !hold.empty();
-                statusDotSmall(held ? StatusKind::Warning : botStateKind(snapshot.state),
-                               held ? hold : sylphie::bot::toString(snapshot.state));
+                const StatusKind statusKind =
+                    held ? loginHoldKind(snapshot) : botStateKind(snapshot.state);
+                statusDotSmall(statusKind, held ? hold : sylphie::bot::toString(snapshot.state));
                 ImGui::SameLine(0.0f, 4.0f);
                 textEllipsized(held ? hold : sylphie::bot::toString(snapshot.state),
-                               ImGui::GetContentRegionAvail().x);
+                               ImGui::GetContentRegionAvail().x, statusKind);
                 if (held && ImGui::IsItemHovered()) {
-                    setTooltip(snapshot.loginHoldReason);
+                    setTooltip(snapshot.loginHoldReason.empty() ? hold : snapshot.loginHoldReason);
                 }
 
                 if (snapshot.worldName.empty()) {
@@ -585,16 +609,10 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
             showPassword_ = !showPassword_;
         }
     } else if (loginMode_ == static_cast<int>(LoginMode::Google)) {
-        // Google: the account's email and password are held only to type them
-        // into the browser's sign-in form, then wiped. The Grow ID is still
-        // wanted, because it names the bot and keys its stored token.
+        // Google: no credential is collected. The user types the email and the
+        // password into the browser pane themselves, so this form only needs the
+        // email to name the bot and the Grow ID it belongs to.
         textField("google_email", googleEmail_, "Google email", 0, formFieldWidth);
-        textField("google_password", googlePassword_, "Google password",
-                  showGooglePassword_ ? 0 : ImGuiInputTextFlags_Password, formFieldWidth);
-        ImGui::SameLine(0.0f, 4.0f);
-        if (ImGui::SmallButton(showGooglePassword_ ? "Hide" : "Show")) {
-            showGooglePassword_ = !showGooglePassword_;
-        }
         // The Grow ID is the account signed into -- and, when this email has no
         // Growtopia account yet, the name to create. The pane submits it so an
         // account with no Growtopia side is created without a second visit to
@@ -681,12 +699,33 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
                 const std::lock_guard lock(googleUrlMutex_);
                 googleStatus_.clear();
             }
-            // `username_` is handed over as the new-account name too: for an
-            // email with no Growtopia account yet, the Grow ID this bot will use
-            // *is* the name to create, so asking for it twice would be asking
-            // for the same string. When it is blank the creation form is left
-            // in the browser for the user to fill.
-            googleSignIn_->start(url, googleEmail_, googlePassword_, username_);
+            // The name handed to the creation form. A typed Grow ID is used as
+            // it is: for an email with no Growtopia account yet, the Grow ID this
+            // bot will use *is* the name to create, so asking for it twice would
+            // ask for the same string. A blank field used to leave the form to the
+            // user, which parks a finished Google sign-in on an empty Growtopia
+            // form; a player-shaped name is generated instead, and the bot this
+            // sign-in creates is named it (see `googleAccountName_`).
+            const bool generatedName = username_.empty();
+            googleAccountName_ = generatedName ? generateGrowId() : username_;
+            if (generatedName) {
+                // A bot's ltoken and password keys are derived from its name, and
+                // `performCreate` stores the captured token under that key before
+                // it calls `create` -- which is where a duplicate is refused. So a
+                // name already in the table would overwrite that bot's token and
+                // then fail to create anything. Draw again instead; the space is
+                // 128k wide, so this settles on the first or second try.
+                for (int attempt = 0;
+                     attempt < 8 && app.bots != nullptr &&
+                     app.bots->find(googleAccountName_) != nullptr;
+                     ++attempt) {
+                    googleAccountName_ = generateGrowId();
+                }
+                LUM_INFO("ui.bots",
+                         "[google] no Grow ID typed; the creation form will be given %s",
+                         googleAccountName_.c_str());
+            }
+            googleSignIn_->start(url, googleAccountName_);
         }
     }
     GoogleSignInResult signIn = googleSignIn_->result();
@@ -701,6 +740,11 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
             googleTokenStored_ = true;
             pendingLtokenKey_ = key;
             pendingLtokenUser_ = username_;
+            // What the pane actually named the account, which is empty when the
+            // account already had a GrowID and the creation form never appeared.
+            // The bot is named that, not the Google email, because that is the
+            // name the account now has.
+            googleAccountName_ = signIn.accountName;
             // No "now type the Grow ID" line: the bot is created below whether or
             // not the form carried a name, because the pane has already proved
             // which account this is and a second button press adds nothing.
@@ -745,6 +789,11 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
             ImGui::Button("Signing in...", ImVec2(-1.0f, 0.0f));
             ImGui::EndDisabled();
             coloredText("finish any captcha or 2FA in the browser window", StatusKind::Idle);
+            if (!googleAccountName_.empty()) {
+                coloredText("if this account has no Growtopia account yet, it is created as " +
+                                googleAccountName_,
+                            StatusKind::Idle);
+            }
         } else {
             // Which path the URL fetch will take, said plainly before the click:
             // the Add-bot proxy field, then the proxy pool, then direct. A user
@@ -760,6 +809,7 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
             if (ImGui::Button("Sign in with Google", ImVec2(-1.0f, 0.0f))) {
                 googleTokenStored_ = false;
                 googleAutoCreated_ = false;
+                googleAccountName_.clear();
                 pendingLtokenKey_.clear();
                 pendingLtokenUser_.clear();
                 {
@@ -833,11 +883,18 @@ core::Status BotsPanel::performCreate(core::AppContext& app, PanelContext& conte
     std::string effectiveUser = username_;
     if (effectiveUser.empty()) {
         if (loginMode_ == static_cast<int>(LoginMode::Google)) {
-            // The email names the bot when it was typed into the form. It often is
-            // not — a sign-in done entirely inside the pane (2FA, an account
-            // chooser) never needs it — so a generated name is the fallback rather
-            // than a refusal to create the bot the pane just earned.
-            effectiveUser = googleEmail_.empty() ? app.bots->uniqueTokenBotName() : googleEmail_;
+            // The name the pane created is the account's GrowID, so the bot takes
+            // it. Then the email, when one was typed: a sign-in done entirely
+            // inside the pane (2FA, an account chooser) never needs it, so a
+            // generated label is the last fallback rather than a refusal to create
+            // the bot the pane just earned.
+            if (!googleAccountName_.empty()) {
+                effectiveUser = googleAccountName_;
+            } else if (!googleEmail_.empty()) {
+                effectiveUser = googleEmail_;
+            } else {
+                effectiveUser = app.bots->uniqueTokenBotName();
+            }
         } else if (loginMode_ == static_cast<int>(LoginMode::Token)) {
             // "token_bot", then "token_bot2", ... so a second unnamed token bot
             // cannot take the first one's name — or its credential key.
@@ -895,19 +952,6 @@ core::Status BotsPanel::performCreate(core::AppContext& app, PanelContext& conte
             notify(message, StatusKind::Error);
         }
     }
-    // The Google account password, when the user asked for auto-fill, lives in
-    // SecureStorage under its own key. Nothing reads it back for display; only
-    // the sign-in flow needs it, when it is re-fetched from storage on demand.
-    if (rememberCredentials_ && !googleEmail_.empty() && !googlePassword_.empty()) {
-        const core::Status stored =
-            app.secrets.store("google." + config.credentialKey, googlePassword_);
-        if (!stored.isOk()) {
-            const std::string message =
-                "google credential store failed: " + stored.error().toString();
-            coloredText(message, StatusKind::Warning);
-            notify(message, StatusKind::Error);
-        }
-    }
     // The proxy password gets its own key rather than sharing the credential one,
     // so the two can be rotated independently and a proxy change does not
     // overwrite the grow id password.
@@ -954,7 +998,7 @@ core::Status BotsPanel::performCreate(core::AppContext& app, PanelContext& conte
     // The credentials of the just-created bot leave the form: a password shown
     // after it was already consumed is a leak waiting for a screenshot.
     googleEmail_.clear();
-    googlePassword_.clear();
+    googleAccountName_.clear();
     manualLtoken_.clear();
     pendingLtokenKey_.clear();
     pendingLtokenUser_.clear();

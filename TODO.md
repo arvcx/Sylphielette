@@ -4,7 +4,7 @@ Working list for this repository. `AGENTS.md` covers how the tree is shaped and
 which formats are verified; this file is only "what is done, what is half done,
 what is next", so it is the first thing to read when resuming.
 
-Last updated: 2026-10-22.
+Last updated: 2026-10-27.
 
 ---
 
@@ -166,6 +166,47 @@ throwaway copy of `vs\ProtocolTests.vcxproj` with its source swapped.
   and all 34 are in `integration-auth.test.ts` (10) and
   `integration-deposits.test.ts` (24), both unrelated and both carrying other
   people's uncommitted work. Left alone.
+
+- **Per-bot settings over Lua (2026-10-27, implemented — suites green).** Every pacing/farm settable from the Automation tab is now a Lua
+  door in `src/Scripting/Bindings/BotAPI.cpp`, all through the same one-door
+  write the UI uses (`Bot::setPacing` / `setAutoFarmSettings` /
+  `setCollectRangeTiles`, then `BotManager::save()`), so `bot:walkms(500)`
+  persists in `bots.json` exactly like the slider:
+  `bot:walkms/tilems/chatms/dropms/warpms/jitterms(ms)` (ranges are the sliders'
+  own: walk 0..3000, tile 0..2000, chat 0..5000, drop 0..2000, warp 0..30000,
+  jitter 0..2000; out-of-range is **refused** with `false, message` naming the
+  ceiling, not clamped; `dropms` is the Inventory clock the UI calls
+  "drop / wear"), `bot:pacing()` returns the config's own keys, and
+  `bot:autofarm(true|false)` is the AutoFarm card's **Enabled** switch from Lua —
+  queues the composite `auto-farm` task (refuses without a world), off cancels it;
+  disabling when nothing runs is success. `bot:autocollect(bool)`, `bot.auto_farm`
+  (read-back = the queue), `bot.auto_collect` and `bot.collect_range` (1..5,
+  refused outside) are the config-level writes. Two read-back lies fixed
+  (`botIndex`): `auto_collect` was reporting "an automation object exists", and
+  `collect_range` was hardcoded `1`; both read their real values now. Tests:
+  `BotApi.pacingSetterChangesTheBotAndPersists` and
+  `BotApi.autofarmTogglesFilterAndRange` in `tests/ScriptingTests.cpp`
+  (`SmokeTests` binary) — persistence is pinned through `bots.json` with
+  `Storage::setDefaultRoot` (first test to set it; it resets to `""` after).
+  Docs + `all-api.lua` (both copies) updated. Debug builds verified:
+  `SylphieEngine`, `SmokeTests`, `GameTests` clean Debug with only the
+  pre-existing `C4100`/`C4005`/`C4834` warnings; **SmokeTests 43/43** and
+  **GameTests 180/180**, 0 failed. `WorldBuilder` moved out of GameTests into
+  the shared `tests/WorldBuilder.hpp` so the two suites' bot fixtures build
+  worlds from one definition.
+
+- **License heartbeat after a relaunch (2026-10-27, fixed — LicenseTests 25/25
+  + live end-to-end).** The first live run against the localhost server
+  activated the license and then sent **zero** `POST /v1/heartbeat` in 336 s:
+  `Application::maybeHeartbeatLicense` builds a fresh `LicenseService` per
+  beat and a fresh instance's `code_` is empty (`restoreStored`/`signIn`
+  filled it only on their own instance), so `heartbeat()` returned
+  "still active" silently at its pasted-envelope branch. `heartbeat()` now
+  reads `kCodeStorageKey` when `code_` is empty — the read `extendWithKey`
+  already did. New test
+  `License.aHeartbeatWithoutARestoreStillAsksTheServer` (fresh instance beats,
+  `heartbeatCalls() == 1`); live rerun: activation → heartbeat 200, 63 ms
+  apart. Full write-up: the `Finished as of 2026-10-27` block in `AGENTS.md`.
 
 - Bot detail has 7 tabs (`Overview | Session | World | Inventory | Players |
   Automation | Logs`), `drawTabRow` wraps automatically.

@@ -13,15 +13,74 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-10-23 (a mobile token now
-claims the Android client, a phone's save.dat yields a credential, and Lucifer
-scripts get their names back…)" just below.** It records three ports from
+**Newest work is the block "Finished as of 2026-10-30e (a live 5.61 capture
+settled the login identity: protocol 227 and a SHA-256 KLV…)" below.** It
+records that GrowTrace showed the retail client sending protocol 227 at
+`server_data`, in the web dashboard, in the ENet greeting and in the redirect;
+that the KLV is four salted SHA-256 folds over protocol/version/rid (64
+lowercase hex, `hash` not consumed); and that the hex case inside the folds is
+load-bearing. Read it before touching `computeKlv`, `GrowtopiaConstants`'
+identity defaults, or `buildLoginGreeting`.
+
+**The block below, "Finished as of 2026-10-30d (a click now digs down
+through breakable blocks, and the main map zooms…)" below.** It records that
+click-to-walk already admitted diggable nodes but spent its per-block punch
+budget on refusals the pacer never sent and recomputed the budget from shrinking
+health, that `World::isDiggable` now accepts only ordinary foreground blocks,
+and that the World tab zooms under the cursor while the bot-detail picture stays
+pinned to the fit scale. Read it before touching `Bot::pumpWalk`'s dig branch,
+`World::isDiggable`, or `WorldCanvas::zoomedOffset`.
+
+**The block below, "Finished as of 2026-10-30c (the crash handler now
+writes a full diagnostic report…)".** It records that the crash handler
+used to write a minimal text file with only the exception code and address, and
+that it now captures stack trace with symbol resolution, register state, module
+list, and generates a minidump. Read it before touching `CrashHandler`,
+`handleUnhandledException`, or the crash report format.
+
+**The block below, "Finished as of 2026-10-30b (a Google sign-in with no
+Growtopia account now names itself…)" below.** It records that Growtopia stops a
+Google account with no Growtopia account on a "choose your name" form (not on the
+token reply), that the pane already had a submitter for it but nothing to put in
+it, and that a player-shaped name is now generated, submitted, and used as the
+bot's name. Read it before touching `GrowIdGenerator`, the name submit in
+`GoogleSignIn`, or the Google branch of `BotsPanel::performCreate`.
+
+**The block below, "Finished as of 2026-10-30 (a login no longer warps
+itself into a world, and a fleet start refuses to put the whole fleet on one
+IP…)".** It records that a login used to answer the server's
+world-select menu with `config_.world` (so every session was in a world one
+second after `logon accepted`, which gets an unfinished account kicked out for
+the tutorial), that only a world the user asked for is answered now, and that
+`BotManager::preflightStartAll()` refuses a Start all that would log several
+proxyless bots in from this machine's IP at once. Read it before touching
+`Bot::warp`, `pendingWarpWorld_`, `preflightStartAll`, or the Bots toolbar.
+
+**The block below, "Finished as of 2026-10-27b (every ltoken login died at
+the door…)",** records that the redirect packet was telling the
+door `0,1,1` (the desktop triple) for a session that had told hop 0 `3,1,1`, the
+six live refusals across four door hosts that pinned it, and the one-line change
+in `BotCredentials::doorIdentity`. Read it before touching `doorIdentity`,
+`platformId`, or the redirect packet's `platformID`.
+
+**Then the block "Finished as of 2026-10-27 (the license heartbeat
+never left the client after a relaunch…)".** It records why an
+activated license verified offline but sent zero `POST /v1/heartbeat` across a
+whole live session, the fresh-instance-per-beat cause in
+`Application::maybeHeartbeatLicense`, the one-line storage read that fixes it,
+the new LicenseTests case, and the live end-to-end proof against the localhost
+server (activation → heartbeat 200, 63 ms apart). Read it before touching
+`LicenseService::heartbeat`, `CodeStorageKey`, or the heartbeat schedule.
+
+**Newer work in the block after it, "Finished as of 2026-10-23 (a mobile token
+now claims the Android client, a phone's save.dat yields a credential, and
+Lucifer scripts get their names back…)"** records three ports from
 `lucifer-linux`, the one claim that was deliberately NOT ported and why, and the
 alias rule that made a duplicate `getInfo` impossible. Read it before touching
 `GrowtopiaConstants::mobilePlatformIds`, `Bot::SaveDat`, `ProviderToken`, or
 `Scripting/Bindings/LuciferCompat.cpp`.
 
-**The block after it, "Finished as of 2026-10-22 (one click now walks the
+**And the block after that, "Finished as of 2026-10-22 (one click now walks the
 whole way…)"** records that `walkPath` was a synchronous loop that
 died on its own pacer's interval, and that `positionEpoch_` cancelled the bot's
 own walk on the server's echo of its steps — so a click bought one tile. A walk is
@@ -177,6 +236,821 @@ Verified: Release refuses to launch from a non-elevated shell
 (`The requested operation requires elevation`), the Release manifest contains
 `requireAdministrator` while the Debug one does not, every old flag exits 2, and a
 Debug run honours `SYLPHIE_HOME`, loads the saved bot and does not connect.
+
+====================================================================
+=Finished as of 2026-10-30e (a live 5.61 capture settled the login identity:
+protocol 227 and a SHA-256 KLV — read before touching `computeKlv`,
+`GrowtopiaConstants`' identity defaults, or `buildLoginGreeting`)
+
+**The retail client of 2026-10-30 presents protocol 227 at every hop, and the
+KLV is four salted SHA-256 folds — not the MD5 chain this tree had pinned.** The
+evidence is a GrowTrace MITM capture of a real 5.61 login (`WanStonks`) that went
+all the way into a world and performed every tile action (respawn, drop, place,
+seed, splice, break, put). The redacted analysis is
+`Desktop/Project/GrowTrace/captures/logs.txt`; the raw trace beside it holds
+unredacted `ltoken`/`token`/`UUIDToken` and must stay local or be deleted.
+
+**Protocol 227, measured in four places, not one.** The `server_data` POST body
+was `version=5.61&protocol=227&platform=0`; the dashboard fill, the ENet greeting
+and the redirect all carried 227 as well. `GrowtopiaConstants::protocol` and
+`redirectProtocol` are both 227 now, and `gameVersion` stays 5.61. `fhash`
+(-716928004) and `valKey` are unchanged.
+
+**The KLV scheme, reconstructed from the captured value.** The client sends
+`klv` as **64 lowercase hex characters** built from exactly four salt constants
+and three inputs — protocol, game version, rid. `hash` is not consumed at all
+(the captured `hash` -587807298 differs from `growtopiaHash(mac+"RT")`
+1158102157, and that difference changes nothing). The folds are not symmetric:
+
+- protocol: `sha256 -> md5Upper -> sha256`
+- version: `sha256 -> sha256`
+- rid: `sha256 -> md5Upper -> sha256`
+- last piece: `sha256(protocolSha + salt4)`
+- final: `sha256(piece0 + salt1 + piece1 + salt2 + piece2 + salt3 + piece3)`
+
+**Hex case inside the folds is load-bearing, and getting it wrong is invisible
+until a live refusal.** Each fold's hex *text* is the next fold's input, and
+`crypto::sha256Hex` returns **uppercase** from `Core/Encoding.cpp`'s
+`kHexDigits` "0123456789ABCDEF". The captured vector only reproduces when every
+SHA-256 fold output is lowercased and only the MD5 fold stays uppercase
+(`md5Upper`). The first implementation used `sha256Hex` throughout and produced
+`E76CE57D…` where the client sent `fb4808ef…`; a local `sha256Lower` in
+`GrowtopiaLogin.cpp` fixes it. The pinned vector is
+`computeKlv("5.61","227","026B4CD527BFFC5907B1BD5402C00EA0") ==
+fb4808ef9672398d9842503f975a238d015e954e65efe8a3f9b099220900812c`, plus the
+older golden `computeKlv("5.59","227",…) == 4ec5fb24…1da3ec`. There is no `hash`
+argument any more; the three-argument form is the only one.
+
+**The identity defaults now come from the capture**, not from a reference
+client: `webFz` 23883768, `webCbits` 1024, `webPlayerAge` 25, `webGdpr` 1,
+`webZf` 1575712169. The door login sent `GDPR|1`; the world-entry redirect of
+the same session sent `GDPR|3`, so `redirectGdpr` is 3 while the rest of the
+redirect identity matches the web pair. `platformID` is `0,1,1` on both.
+**`fz` and `zf` are per-session telemetry** (the 2026-10-20 capture had fz
+22086136 / zf 1796136472) and the server does not validate them; `rid`/`mac`/`wk`
+are stable per device. `hash2` (1781021156) is a separate field the real client
+sends and nothing here sends — do not fold it into `hash`.
+
+**The desktop greeting is four lines and carries `adc|1`:**
+`protocol|227\nltoken|<token>\nplatformID|0,1,1\nadc|1\n`. A mobile session
+keeps `game_version`/`deviceVersion` before `adc`. The redirect packet keeps the
+same 227 and gains `lmode|3` where the first hop said 1; the second hop omits
+`doorID` (`arg4=3`, `"host||-1"`), while the first carries `doorID|0`
+(`arg4=1`). All of this is what `buildLoginGreeting`/`buildRedirectPacket` now
+emit, and the greeting test pins both variants byte for byte.
+
+**The in-world codec was reconfirmed, and no code changed.** Every action the
+session performed lands where §5.5e says: a punch is `TILE_CHANGE_REQ(3)` item
+18 followed by `STATE(0)` flags **0xA20**; a place is **0xC20**, and the client
+also emitted **0xC30** on some places, with the placed item id in `value`
+(observed 2, 3 and 15); S2C `TILE_APPLY_DAMAGE(8)` arrives with value 6; a drop
+is `action|drop` → `OnDialogRequest` → `dialog_return … count|N` →
+`MODIFY_INVENTORY(13)` → `ITEM_CHANGE_OBJ(14)`. The `0xC30` variant is worth
+knowing before "correcting" a place builder that never sends it.
+
+Files touched: `src/Game/Net/GrowtopiaLogin.{hpp,cpp}` (constants, `sha256Lower`,
+three-argument `computeKlv`, salt comments), `src/Bot/GrowtopiaAuthenticator.cpp`
+and `src/Bot/BotConnection.{hpp,cpp}` (three-argument calls, 227 comments, `adc`
+in the greeting), and six `tests/GameTests.cpp` sites (KLV vectors and case,
+identity defaults, both greetings, override pins, `constantsMatchTheClient`).
+
+Verified 2026-10-30e: Debug and Release solutions build with no new warning (the
+old `C4100` in `AutomationManager.hpp:43`, the enet `C4701/C4703` and Release's
+`sign-sylphie.ps1` exiting 1 without `ARVC_PFX_PASSWORD` are all older).
+**GameTests 185/185**, including the captured-vector case that failed against
+the uppercase implementation and passes only with lowercase SHA-256 folds. A
+Debug run through `tools/shutdown-repro.ps1` against a throwaway `SYLPHIE_HOME`
+ran 309 frames and exited 0 with 0 `imgui-error`, 0 WARN, 0 ERROR and 0 FATAL.
+**Not verified: a live Sylphie login carrying 227 with the new KLV** — that
+needs an unbanned account, and every account on this machine is banned; the
+capture proves what the real client sends, not that Sylphie's copy of it is
+accepted. The first live login is the test.
+
+====================================================================
+=Finished as of 2026-10-30d (a click now digs down through breakable blocks,
+and the main map zooms — read before touching `Bot::pumpWalk`'s dig branch,
+`World::isDiggable`, or `WorldCanvas::zoomedOffset`)
+
+**The dig itself was already plumbed; two accounting defects kept it from
+working, and each is invisible without the other.** `Pathfinder::findDirectional
+(..., true)` admitted diggable blocked nodes at `kDigCost = 20` and `pumpWalk`
+punched a non-walkable next step, but:
+
+- **`++walkDigTries_` ran before `punch()`**, so a paced refusal
+  (`BOT_ACTION_RATE_LIMITED`) spent a try it never sent — the pacer that exists
+  to slow the walk down was counting as a failed punch.
+- **The cap was `max(4, tileHealth(...))`, recomputed every tick.**
+  `tileHealth` returns *remaining* health, which shrinks after each landed hit,
+  so the cap fell faster than the tries rose and a block could be abandoned
+  with health left in it.
+
+`walkDigBudget_` is captured **once**, the first time a block is targeted
+(`max(4, initial tileHealth)`), and never recomputed. The try counter is
+incremented only when `punch()` returned something other than a paced refusal,
+and exhausting the budget stops the walk with `BOT_PATH_INVALIDATED` — `the
+block would not break` — rather than punching forever. `stopWalk()` (and the
+`walkPath` destination reset) clears `walkDigX_/Y_`, `walkDigTries_` and
+`walkDigBudget_`, so a new click cannot inherit a spent budget. There is **no
+optimistic tile removal**: `World::applyTileDamage` clears the foreground only
+when the server's damage reaches zero, and the next tick's `isWalkable` turns
+true from that authoritative update, so the replan walks through the hole that
+actually exists. The destination retention rule is unchanged — paced-out and
+`BOT_PATH_INVALIDATED` keep `walkActive_` for the next tick, anything else
+clears it, and `pumpWalk` still sends at most one action per tick.
+
+**`World::isDiggable` accepts ordinary foreground blocks only.** It used to take
+any tile with `blockHealth > 0` that was not walkable, not a lock, not parented
+and not bedrock — which would have let click-walk automatically smash doors,
+seeds and interactive objects. One condition was added to the existing chain:
+`item->actionType == itemType::kForegroundBlock`. Dirt (id 2 in the stub
+catalogue, 12/13 in the real one) qualifies, so the requested descent still
+plans; a seed, door, background-only tile or a block whose action type says it
+is something other than a block does not. A background tile is already refused
+by `foreground == 0`.
+
+**The map zoom is a live field, not the deleted camera.** `WorldCanvasState`
+gained `float zoomFactor = 1.0f;` and `bool allowZoom = false;`. The draw keeps
+the neutral scale exactly as before (`baseTile = clamp(fitTile,
+minTilePixels, kMaxTilePixels)`) and applies `tile = clamp(baseTile *
+zoomFactor, kMinZoomTilePixels, kMaxTilePixels)`. **`minTilePixels` is
+deliberately not reapplied after zooming**: on a world that overflows the view
+that would make zoom-out a no-op, which is the one case the feature exists for.
+The wheel zooms only when `allowZoom` and no Shift and no `MouseWheelH` (those
+still pan), bounded by `kMinZoom` 0.25 and `kMaxZoom` 8; with `allowZoom ==
+false` the whole wheel behaves exactly as it did before this block.
+
+The zoom is anchored under the cursor through **`WorldCanvas::zoomedOffset(pan,
+anchor, ratio, drawn, view)`**, a pure static helper for the same reason
+`scrolledOffset` is one: no suite here can open a window, so the arithmetic is
+the only part that can be pinned. `candidate = ratio * pan + (1 - ratio) *
+anchor`, then each axis is clamped with the existing `scrolledOffset`, so the
+view cannot leave the world. The readout appends `zoom %d%%` only while the
+zoom differs from 1.
+
+The two pages pin their intent every frame, like `allowClick`: `WorldPage::
+drawMap` sets `allowZoom = true` on its persistent `state_`, and `Fit` resets
+`zoomFactor = 1` plus `panX = panY = 0` (tooltip: "Reset zoom and recentre the
+map"); `BotDetailPanel::drawWorld` pins `allowZoom = false`, `zoomFactor = 1`,
+`minTilePixels = 0` and pan 0 beside the existing `allowClick = false`, so the
+detail picture is unchanged and cannot inherit a zoom from the main tab.
+
+Verified 2026-10-30d: Debug `SylphieEngine` + `Sylphie` and the Release solution
+build with no new warning (the `C4100` in `AutomationManager.hpp:43`, the enet
+`C4701/C4703` and Release's post-build `sign-sylphie.ps1` exiting 1 without
+`ARVC_PFX_PASSWORD` are older). **GameTests 185/185**, including the new
+`World.onlyOrdinaryForegroundBlocksAreDiggable` (dirt diggable; background, air,
+seed, door, lock, parented tile, a zero-health block and bedrock not; removing
+the item database refuses everything) and `Pathfinder.
+digsStraightDownAndReplansAfterEveryClearedBlock` (a 1x6 shaft: no-dig plan
+errors, the dig plan's first blocked node is the dirt directly below, and after
+each block's authoritative `applyTileDamage` a fresh plan names the next one;
+the destination is itself a diggable block and needs the dig flag like any other
+route through one). **UITests 24/24**, including
+`WorldCanvas.zoomingKeepsThePointUnderTheCursorStill` (exact anchor arithmetic
+at ratio 1.5, a ratio-1 no-op, the clamp at both edges, a zoom-out beyond fit
+collapsing to 0, and a non-positive ratio refusing to move) and
+`WorldCanvas.zoomChangesHowMuchOfTheWorldIsVisible` (176 -> 89 -> 200 tiles
+drawn at tile 4, 8 and 2 in a 700 px viewport, plus the constant bounds). A
+Debug run through `tools/shutdown-repro.ps1` against a throwaway `SYLPHIE_HOME`
+ran 307 frames and exited 0 with 0 `imgui-error`, 0 WARN, 0 ERROR and 0 FATAL.
+**Not verified: a real descent through dirt and the wheel zoom drawn in the
+window** — reaching either needs a bot in a world, i.e. a live login, and every
+account on this machine is banned. The unit cases and the code path are the
+ceiling, the same ceiling as every other login-path claim in this file.
+
+====================================================================
+=Finished as of 2026-10-30 (a login no longer warps itself into a world, and a
+fleet start refuses to put the whole fleet on one IP — read before touching
+`Bot::warp`, `kOnRequestWorldSelectMenu`, `BotManager::preflightStartAll`, or the
+Bots toolbar)
+
+**A login used to answer the server's world-select menu with `config_.world`**, so
+every session put itself in a world one second after `logon accepted` (live log
+2026-10-29: accepted 20:14:44, `answering with world 'FARM'` 20:14:45). A player
+does not do that, and an account that has not finished the tutorial is kicked out
+of whatever world it joins with "You must complete the tutorial first!".
+
+**Only a world the user asked for is answered now.** `Bot::pendingWarpWorld_`
+(under `warpMutex_`) is set by `warp()`, read by the world-select handler and by
+the 6 s join retry in `tick`, and cleared when the world loads, when the join
+fails, on `leaveWorld`, and at the top of `start()`. With nothing pending the
+handler logs `at the world-select menu; warp it to a world when you want one` and
+sends nothing, which is where a real client waits for its player. `config_.world`
+is still the bot's remembered destination for the UI and the suggested warps; it
+is no longer a thing the session does by itself.
+
+The tutorial refusal is recognised on the server-text path (`lower(...)` +
+`"tutorial"`), clears the pending destination, logs what to do, and returns the
+state to `Connected` — the account is fine, so nothing is disconnected and the
+retry loop stops asking. Finishing the tutorial needs the retail client.
+
+**A fleet start is refused before it spends a login when it would put more than
+one account on this machine's own address.** `BotManager::preflightStartAll()`
+counts the bots that are about to log in and have no proxy, and refuses above
+one. Both doors call it — `BotManager::startAll()` and
+`UIAsync::startAllBotsAsync` — because the panel's *Start all* never goes through
+the first one (it submits one `bots->start(id)` per bot), so a guard in only one
+place would be a guard in neither for the button users press.
+
+- **The test is `BotConfig::hasProxy()`, not `proxy.pool.routing`.** The mode is a
+  setting; the socket is the fact. A pool entry is only ever assigned in
+  `BotManager::create`, so a bot created before the pool was imported still
+  dials direct whatever the mode says, and a preflight that trusted the mode
+  would wave exactly those through.
+- **`includePaused` is which fleet start is asking, and it has to be.** The two
+  doors start different sets: `BotManager::startAll` (the launch/auto path) skips
+  a `start_paused` bot, while the UI's Start all submits a start for every bot
+  including the paused ones. Counting with the wrong set is not cosmetic — two
+  paused direct bots passed the launch preflight and then `startAllBotsAsync`
+  logged both in from one address, which is the exact hole the guard exists to
+  close. So `startAll` passes `false`, `startAllBotsAsync` and the toolbar pass
+  `true`, and the button's disabled state is built from the same call the button
+  will make.
+- **A connected bot, and one already `InWorld`, never count.** They are not about
+  to spend a login.
+- **The sentence is the error**, so the same refusal reaches the toolbars
+  verbatim: *"refusing to start N bots with no proxy: they would log in from this
+  machine's IP at once. Give each bot a proxy, or start one at a time"*. The
+  reason it exists is the 2026-10-22 ban: eight accounts auto-banned from one
+  address with routing `none`, each 0.4–2 s after spawning.
+
+**The login budget is shown, not enforced.** `Bot::recordLoginAttempt()` runs
+immediately before every `connection_.connect` (a Start, a reconnect, and the
+one reconnect `action|request_token` buys), `Bot::loginsLastHour()` prunes and
+counts under `loginTimesMutex_`, and the Bots toolbar draws
+`N bot(s), N online, N in world, N logins/h`. There is deliberately **no
+threshold**: no number is verified, and inventing one would refuse a login for a
+reason nobody could point at. It is the count the server keeps, made visible
+before another Start spends one.
+
+Two UI facts that came out of drawing it. `Start all` is disabled from the same
+`preflightStartAll()` result the guard uses, so the button cannot disagree with
+the rule, and the refusal is drawn under it as a warning line — a disabled button
+with no reason reads as a broken app. That line uses `coloredText(..., wrap=true)`
+because a one-line status hangs its full text on a tooltip and a tooltip is not
+where a user looks for "what do I do next"; the sentence is 4 lines at 690x540
+and 3 at 720x480, which is the tallest thing on the page and still leaves the bot
+table one row.
+
+Verified 2026-10-30: Debug solution and Release solution build with no new
+warning (the `C4100` in `AutomationManager.hpp:43`, the `C4244` at `Bot.cpp:2996`
+on `worldRetryCount_`, the `C4005` `APIENTRY` and the enet `C4701/C4703` are
+older; Release's post-build `sign-sylphie.ps1` still exits 1 without
+`ARCV_PFX_PASSWORD`). **GameTests 183/183**, including the new
+`BotManager.refusesAFleetStartThatWouldUseOneAddress` (a paused bot does not
+count, two direct bots are refused, a per-bot proxy lets the same fleet through,
+pausing the direct one passes again). Captured through `tools/capture-sylphie.ps1`
+against a throwaway `SYLPHIE_HOME` seeded with two proxyless bots: at 690x540 and
+at 720x480 the toolbar reads `2 bot(s), 0 online, 0 in world, 0 logins/h`,
+`Start all` is dimmed, the warning line wraps inside the panel, and the profile's
+log holds 0 `imgui-error`, 0 ERROR and 0 FATAL. With one bot seeded instead, the
+same toolbar has no warning and `Start all` is enabled. A third profile with one
+paused and one live bot is refused too, which is the point of `includePaused`:
+that button starts both. **Not verified: a live
+login that stops at the menu and a manual warp from there**, and the Switch page's
+*Connect all* refusal has not been drawn (it needs a second click in the same
+session, which the capture script does not do).
+
+====================================================================
+=Finished as of 2026-10-30c (the crash handler now writes a full diagnostic
+report — read before touching `CrashHandler`, `handleUnhandledException`, or
+the crash report format)
+
+**The crash handler used to write a minimal text file with only the exception
+code and address.** A crash report was one paragraph: version, time, pid,
+exception code, faulting address. That was enough to say *something* crashed,
+but not enough to say *where* or *why*. The stack trace, register state, and
+loaded modules were all missing — the three things a debugger needs to start
+from.
+
+**The handler now captures a full diagnostic report and generates a minidump.**
+`handleUnhandledException` calls `initSymbols()` at install time to warm the
+DbgHelp symbol handler, then on a crash it writes:
+
+- **Exception details**: code name (ACCESS_VIOLATION, STACK_OVERFLOW, etc.),
+  faulting address (absolute and module-relative), flags, and for access
+  violations the access type (read/write/execute) and target address.
+- **Register state**: all general-purpose registers for x64 (rip, rsp, rbp,
+  rax, rbx, rcx, rdx, rsi, rdi, r8-r15) and x86 (eip, esp, ebp, eax, ebx,
+  ecx, edx, esi, edi), plus eflags and segment registers.
+- **Stack trace**: up to 64 frames walked with `StackWalk64`, each resolved to
+  module name, symbol name with displacement, and source file:line when the
+  PDB is available. The format is `#N 0xADDRESS module!symbol+0xDISP (file:line)`.
+- **Module list**: every loaded module enumerated with
+  `CreateToolhelp32Snapshot(TH32CS_SNAPMODULE)`, showing base address, name,
+  and size. Capped at 128 entries to keep the report readable.
+- **Minidump**: a `.dmp` file written with `MiniDumpWriteDump` using
+  `MiniDumpWithDataSegs | MiniDumpWithHandleData |
+  MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory`. This
+  is the same dump a debugger loads, so a crash can be opened in WinDbg or
+  Visual Studio for full post-mortem analysis.
+
+**The implementation uses `#pragma comment(lib, "dbghelp.lib")` to auto-link
+DbgHelp**, so no vcxproj changes are needed. The symbol handler is initialised
+in `install()` with `SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES | SYMOPT_UNDNAME`
+and cleaned up in `uninstall()`.
+
+**The report format is machine-parseable on purpose.** Each section starts with
+a lowercase header followed by a colon (`exception:`, `registers:`, `stack:`,
+`modules:`), so a log parser can split on those markers. The stack frame format
+is the same one `llvm-symbolizer` and WinDbg produce, so the output is familiar
+to anyone who has read a crash dump before.
+
+**`CrashHandler::lastMinidumpPath()` is new.** It returns the path to the
+minidump file, or an empty string if no crash has occurred or minidump
+generation failed. The path is composed in `handleUnhandledException` and
+cleared in `uninstall()`, following the same lifetime rule as
+`lastReportPath()`.
+
+**The Windows test in `CoreTests.cpp` is real now.** It spawns a child process
+that installs the handler and dereferences null, then verifies the parent sees:
+a non-zero exit code, a `.txt` report containing `ACCESS_VIOLATION`,
+`registers:`, `stack:`, `modules:`, and at least one `#0` frame, and a `.dmp`
+file. The child runs with `SYLPHIE_CRASH_CHILD=1` in its environment so it
+knows to crash instead of running the test suite.
+
+Verified 2026-10-30c: Debug `SylphieEngine` builds with 0 errors and 0 warnings
+(the `#pragma comment(lib)` auto-links DbgHelp without touching the vcxproj).
+**Not verified: the child-process test** — `SylphieTests.vcxproj` is a Utility
+project that builds no binary, so running `CoreTests` needs a throwaway clone
+of `ProtocolTests.vcxproj` with its `ClCompile` swapped to `CoreTests.cpp`
+(see section 1). The implementation is the code path plus the format; the live
+crash is the next step.
+
+====================================================================
+=Finished as of 2026-10-30b (a Google sign-in with no Growtopia account now
+names itself — read before touching `GrowIdGenerator`, the name submit in
+`GoogleSignIn`, or the Google branch of `BotsPanel::performCreate`)
+
+**A Google account with no Growtopia account does not land on the JSON token
+reply: it lands on Growtopia's "choose your name" form first, and the token comes
+out of the POST that form makes.** The pane has had a submitter for that form
+since the initial commit (`GoogleSignIn::start`'s `newAccountName`, the
+`/player/growid/logon-name/` URL check and the `#loginForm` / `#login-name` script),
+but nothing ever passed it a name unless the user typed one into the Grow ID
+field — so a sign-in done entirely in the browser stopped on an empty Growtopia
+form after Google had already accepted the account.
+
+**What the flow does now.** With the Grow ID field blank, the Bots page draws a
+name from `ui::generateGrowId()` when it opens the pane, hands it to the pane, and
+the pane fills and submits the form. The bot the sign-in creates is named that
+same string instead of the Google email, because that is the name the account now
+has. It is still created without connecting; a Start is still the user's press.
+
+- **The name is player-shaped on purpose.** Two ordinary words in Pascal case plus
+  a 2..99 suffix (`MellowRaven42`, `CozyPanda7`), 32 adjectives x 32 nouns, no
+  entry containing `bot`, `token` or a tool name. The repository's own label for an
+  unnamed token bot is `token_bot`, and a GrowID that reads like that is a label a
+  moderator reads as automated. Nothing here is a server rule; it is a shape.
+- **A name is only believed when the pane's own script said `submitted`.**
+  `submitLogonName` now reads the `ExecuteScript` answer and records
+  `GoogleSignInResult::accountName` only for that value. `noform` means the page
+  is not the one those selectors were written for, the form is left to the user,
+  and the bot is not named something the account never received.
+- **The reported name wins over the email.** `performCreate`'s Google order is the
+  typed Grow ID, then the name the pane submitted, then the form's Google email,
+  then `uniqueTokenBotName()`. An account that already had a GrowID never reaches
+  the form, so the pane reports no name and the old fallback applies unchanged.
+- **A generated name is redrawn while a bot already has it.** A bot's ltoken and
+  password keys are derived from its name (`ltoken.bot.<name>`, `bot.<name>`), and
+  `performCreate` stores the captured token under that key *before* it calls
+  `BotManager::create`, which is the only place a duplicate name is refused. So a
+  collision would overwrite the existing bot's token and then fail to create
+  anything; the draw repeats (bounded at 8) instead. 32x32x98 combinations make
+  one collision unlikely and eight in a row vanishingly so.
+- **One submit, no retry loop.** A refused name (already taken) leaves the form in
+  the browser with the generated name in its field and the user in charge.
+  Retrying would need the page's refusal text, which has never been observed; a
+  loop on an unreadable answer is how a form gets posted twenty times.
+- **The `#loginForm` / `#login-name` / `input[name=logonName]` selectors and the
+  `/player/growid/logon-name/` URL are older than this block and have never been
+  checked against a live page.** Because of that the submitter does not depend on
+  the ids alone: on the same URL it falls back to `form[action*="logon-name"]`,
+  then the first `form`, and for the field to `input[name=logonName]`, then the
+  form's first `input[type=text]` / `input` with no type. A page with neither a
+  form nor a text field answers `noform`/`noinput` and nothing is submitted, which
+  is why the report is gated on `submitted` rather than assumed.
+
+Verified 2026-10-30b: the Debug and Release solutions build with no new warning
+(the `C4005` `APIENTRY`, the `C4244` in `decodeScriptResult` x2, `LNK4006`, the
+enet `C4701/C4703` and Release's `sign-sylphie.ps1` exiting 1 without
+`ARVC_PFX_PASSWORD` are all older), **UITests
+22/22** with the new `GrowId.aGeneratedNameLooksLikeAPlayersName` (500 draws from a
+fixed engine: 6..16 characters, upper-case first character, digit last, alnum only,
+no `bot`/`token`/`sylphie`, and at least 490 distinct). Eight sample names read
+`JollyPebble55`, `FancyMoss85`, `BoldNoodle42`, `CalmMoss68`, `NimblePuffin54`,
+`MistyPepper5`, `GrumpyRaven35`, `SnappyOlive31`. The submit script itself was
+extracted from the C++ and run against six fake DOMs — the documented ids, a page
+with the ids gone and only `form[action*="logon-name"]` plus a text field,
+`input[name=logonName]`, no form at all, a form with no text field, and a name
+carrying a quote, a backslash and a newline — 6/6: `submitted` with the value set
+where a form and field exist, `noform`/`noinput` and no submit where they do not,
+and the quoted name arrives escaped rather than injected. **GameTests 183/183**
+(the same run as the block above; the selector fallback after it touches
+`GoogleSignIn` only), and a Debug run through `tools/shutdown-repro.ps1` against a
+throwaway `SYLPHIE_HOME` exited 0 with 0 WARN, 0 ERROR, 0 FATAL and 0
+`imgui-error`. **Not verified: the live
+form.** Reaching it needs a Google account with no Growtopia account behind it, a
+WebView2 pane and a real sign-in; nothing here has seen that page, so the selector
+match, the name's acceptance and the token that follows are all unproven.
+
+====================================================================
+=Finished as of 2026-10-27c (every proxy in the pool read red — read before
+touching `Socks5.cpp`'s `readExact`/`writeAll`, `ProxyHealth::checkOne`, or
+`ProxyPool::recordCheck`)
+
+**Every proxy the owner bought read red on the GT column, and two of them were
+not dead.** The discrimination was to run a control client (PowerShell +
+`SslStream`, i.e. a stock SOCKS5 + TLS stack) against the same exits in the same
+minute as our path:
+
+| exit | control client | Sylphie before | verdict |
+| --- | --- | --- | --- |
+| `104.207.42.209:1081` | `example.com` 200, `growtopia1` **timeout**, `growtopia2` 200 | `SOCKS5 proxy closed the connection mid-handshake: SOCKET_TIMEOUT` | **our bug** |
+| `proxy.darusalfatah.id:9696` | both growtopia hosts 200 | same `mid-handshake: SOCKET_TIMEOUT` | **our bug** |
+| `209.50.160.207:1081` | `socks5 auth rejected (status=2)` | `rejected the credentials` | genuinely dead |
+| `216.26.227.240:1081` | `socks5 auth rejected (status=2)` | `rejected the credentials` | genuinely dead |
+
+**`readExact`/`writeAll` polled in 200 ms slices and treated the first silent
+slice as a closed socket.** The slice exists only so the loop can re-check its
+own deadline; aborting on `SOCKET_TIMEOUT` threw away the remaining budget and
+made any exit slower than 200 ms unusable — which is every residential proxy
+(300-1500 ms measured here). Both now `continue` on `ErrorCode::SOCKET_TIMEOUT`
+and let the outer deadline decide. `Socks5UdpRelay` already read with a 2000 ms
+budget, which is exactly why the UDP column went green while the HTTP column
+failed on the same proxy: that asymmetry was the tell.
+
+**The GT probe sent no `User-Agent`.** Akamai's edge answers 403 to an otherwise
+identical `POST /growtopia/server_data.php` without
+`game::growtopiaConstants().servicesUserAgent`, and the probe reported that as
+"403 - this exit IP is blocked" — a verdict about the proxy drawn from a missing
+header. The probe now sends the agent the real handshake sends, tries
+`www.growtopia1.com` then `www.growtopia2.com` (the same rule as
+`fetchServerDataWithFallback`, §5.9), and names the host it failed on in the
+detail line.
+
+**A rejected credential now counts as down.** `ProxyCapability::AuthenticationFailed`
+sets `tcpOk = false`, so `ProxyPool::recordCheck` increments `consecutiveFailures`
+and the entry leaves rotation after two. A proxy that refuses the login cannot
+carry a session whatever else it answers.
+
+Verified 2026-10-27c through `bot::ProxyHealth::checkOne` (the panel's Test
+button, not a reimplementation) against the owner's real pool: `104.207.42.209`
+→ `tcp=1 udp=1 http=1 gt=1`; `proxy.darusalfatah.id:9696` → `tcp=1 http=1 gt=1
+udp=0` (`the proxy refused the UDP association: general failure`, so it carries
+HTTPS but not the ENet session); the other two → `tcp=0 udp=0 http=0 gt=0`.
+`HttpClient.toleratesAProxySlowerThanTheReadSlice` (new, with a `replyDelayMs`
+knob on the `Socks5Server` fixture) pins the slice fix and was confirmed to
+**fail** against the old abort-on-timeout shape before the fix was restored.
+NetworkTests 54/54. Debug `SylphieEngine`+`Sylphie` and Release `SylphieEngine`
+build with no new warning. **Not verified: a proxy carrying a live game
+session** — every account here is banned.
+
+====================================================================
+=Finished as of 2026-10-27b (every ltoken login died at the door — read before
+touching `BotCredentials::doorIdentity`, `platformId`, or the redirect packet's
+`platformID`)
+
+**A token login reached the door and was silently refused, six times, on four
+different door hosts, while a password login on the same client got in.** The
+live log is the whole discrimination:
+
+| session | hop 0 `platformID` | door `platformID` | outcome |
+| --- | --- | --- | --- |
+| `GustiOk@)1` (Credentials) | `2` | `0,1,1` | `logon accepted after 1 hop(s)` |
+| `token_bot`, `token_bot2` ×6 (Ltoken) | `3,1,1` | `0,1,1` | `OnOverrideGDPRFromServer` + `OnSetRoleSkinsAndTitles`, no logon |
+
+The failures are `213.179.209.175:17002 / 17010 / 17025`, `...177:17113`,
+`...178:17154` — every one of them knocked off with the same two CallFunctions
+and `[hops=1] [packets=6] [bytes=1298]`. `GrowtopiaConstants::mobilePlatformIds`
+(`3,1,1`) has told hop 0 the mobile triple for every token session since
+2026-10-23, and `doorIdentity` returned the **desktop** pair for `Ltoken` — so
+the handshake changed client type halfway through, which is exactly the
+condition that draws `Authentication_error|28` at hop 0.
+
+`doorIdentity` now answers `platformId(...)` + `mobileDeviceVersion` for every
+non-`Credentials` kind; only a password session keeps `0,1,1` / `0`. The
+`ProviderToken` branch was already right and is now the same expression, and
+`lucifer-linux` presents the mobile pair at both hops for the same reason.
+
+`ClientIdentity.aProviderSessionKeepsTheMobileIdentityOnTheDoor` was pinning the
+old ltoken value with the comment "this is the pair the ltoken logins that do
+work send", which the log above contradicts. It is
+`ClientIdentity.aTokenSessionKeepsTheMobileIdentityOnTheDoor` and asserts both
+token kinds, plus that a password session is unchanged.
+
+**The identity on the door is NOT the problem, and that was checked first.** The
+password login above also sent a bare ltoken and therefore had `rid`/`mac`/`wk`
+regenerated by `applyRedirectIdentity`, and the door accepted it — so the
+"redirect must echo the authenticator's identity" contract in
+`GrowtopiaAuthenticator::identity()` is a real inconsistency but not this
+failure. Do not "fix" that one on the strength of this block.
+
+Verified 2026-10-27b: Debug `SylphieEngine` + `GameTests` and Release
+`SylphieEngine` build with no new warning; **GameTests 180/180**, the
+`ClientIdentity` cases 8/8. **Not verified: a live ltoken login reaching
+`logon accepted`** — that needs one unbanned token account, and the account that
+would prove it is the one the six refusals came from.
+
+====================================================================
+=Finished as of 2026-10-27 (the license heartbeat never left the client after
+a relaunch — read before touching `LicenseService::heartbeat`, `LicenseService::
+kCodeStorageKey`, or `Application::maybeHeartbeatLicense`)
+
+**The first live heartbeat-run against the localhost license server never
+produced a heartbeat.** The app log looked healthy — offline restore at
+`14:58:14`, activation logged, the app ran 336 s, shutdown clean — and the
+server log (`node --watch src/index.ts`, embedded PGlite + the legacy SQLite
+route) showed `POST /v1/activate` and `POST /v1/extend`, the
+`internal/notifications/*` poller, and **not one `POST /v1/heartbeat` across
+the whole session**. A license restored offline therefore sat active for the
+entire run without ever asking the server whether it was still entitled — the
+exact outcome §5.19 wrote the heartbeat to prevent.
+
+The cause is an instance seam, not a name or a key:
+
+- `Application::maybeHeartbeatLicense` (`src/Core/Application.cpp:574`)
+  constructs a **fresh** `net::LicenseService` for every beat, on the task
+  pool. A fresh instance's `code_` is empty: the member is filled only by
+  `restoreStored()` and `signIn()` on the *same* instance, and in a real
+  session both ran on whichever instance restored the license at startup — a
+  different object that is already gone.
+- `heartbeat()` therefore hit its `code.empty()` branch, which returns
+  "still active" **without sending anything** by design for pasted-envelope
+  licenses — the branch is correct for that case and silent for this one.
+- The comment inside `restoreStored` even documents the stakes ("a relaunch
+  would verify the cached envelope and then never ask the server anything
+  again, which is precisely the window in which a revoked license keeps
+  working") and loads `license.code` — into the wrong instance.
+
+The fix is one read, following the precedent already in the file:
+`extendWithKey` hit the same shape (gate relaunch never ran `restoreStored` on
+its instance) and reads the code from storage. `heartbeat()` now does too,
+falling through to the pasted-envelope branch only when storage has no code
+either. Nothing else changed; the beat still runs on a throwaway instance and
+the schedule still starts at `nextHeartbeatMs_ == 0`, i.e. the first beat
+after an activation is immediate.
+
+Two live facts worth keeping from this machine's session:
+
+- The second `POST /v1/activate` at `14:58:44` (`first_activation: false`,
+  edition `ultimate`, 999 bots, a different licensee) was **not** an automated
+  step: it is a manual key redeem from the test window (`/v1/extend` then
+  `/v1/activate`, 4 s apart), which overwrote the throwaway home's stored
+  envelope with another party's legacy key. The heartbeat verification rerun
+  wiped `SYLPHIE_HOME` and re-activated the `SYL-` test key instead.
+- The legacy route answers heartbeat 200 with its own cadence
+  (`next_in_seconds` 300 for the legacy store), so a rerun that closes before
+  +300 s sees exactly one beat.
+
+Verified 2026-10-27: Debug builds of `SylphieEngine` and `Sylphie` are clean
+with no new warning. The suite was run through a **throwaway runner**
+(`vs\LicenseTestsRunner.vcxproj`, a clone of `vs\ProtocolTests.vcxproj` with
+its one `ClCompile` swapped to `tests\LicenseTests.cpp` — it still carries the
+source-directory note and inherits the runner's output name
+`ProtocolTests.exe`; deleted immediately after):
+**LicenseTests 25/25**, including the new
+`License.aHeartbeatWithoutARestoreStillAsksTheServer` — service #1 signs in,
+destructor runs, service #2 is constructed over live manager/storage and beats
+**without** any `restore()` on it, and the pinned assertion is
+`server.heartbeatCalls() == 1`; the pre-fix shape of that beat returns 0 by
+construction, so the case cannot pass on the old code. The other suites were
+not re-run. End-to-end against the localhost server: fresh `SYLPHIE_HOME` →
+gate driven with posted messages → `SYL-G8777-…` typed → activation at
+`07:09:42.624Z` → **`legacy license heartbeat`** + `POST /v1/heartbeat` 200 at
+`07:09:42.685Z`, 63 ms later, on the first beat. **Not verified: a second beat
+on the server's 300 s cadence** (the run closed at +60 s; nothing here argues
+the schedule lies — `LicenseTests` pins the adopt-and-reschedule arithmetic on
+the fake server).
+
+====================================================================
+=Finished as of 2026-10-25b (Stop now stops — read before touching
+`LoginGate::acquire`, `BotConnection::connectOnce`, `Bot::start`, or anything
+that clears `stopRequested_`)
+
+**A Stop pressed during a login bought a login anyway, and then a five second
+cooldown on top.** Three separate things were wrong, and only the combination is
+visible: the user presses Stop while the bot is authenticating, the bot goes on to
+log in, then the UI swaps to `error` and says "wait 5s before trying to log in
+again" — which reads as the button doing nothing and then punishing the user for
+it.
+
+- **`stopRequested_` was cleared at the top of `connectOnce`.** That is one line
+  *after* the attempt was queued, so a Stop pressed while the login waited its
+  turn at the shared gate was erased before anyone looked at it. The flag is now
+  owned by `Bot::start()` (`connection_.clearStopRequest()`, immediately before
+  `connect`) and by nothing else. `BotConnection::start()` no longer clears it
+  either: a flag still set there means the reactor must not run at all, and
+  clearing it left a live socket with a pump that returns on its first tick.
+- **`LoginGate::acquire` could not be cancelled.** It sleeps out a pacing
+  deadline (60 s for a soft block) and a wake only re-checks the deadline and the
+  turn, so a stop was invisible for up to a minute. It now takes a
+  `std::function<bool()>` predicate, polls it beside its own wake condition, and
+  returns the new `LoginGateDecision::Cancelled`. A cancelled wait **spends
+  nothing**: `busy_` is untouched, no attempt is counted and no pacing moves,
+  because a stopped login is not a failed login.
+- **`Bot::start` mapped a user stop to a failure.** `connectOnce` returns
+  `BOT_DISCONNECTED` for it, and that fell into the same branch as a wrong
+  password: `setState(Error)`, a cooldown, a `BotErrorEvent` and an ERROR log.
+  `Bot::stop` had already set `Disconnected`, so the failure path was overriding
+  the user's own decision. `BOT_DISCONNECTED` now returns early with one INFO line
+  and nothing else. `connect()`'s version-retry path returns on it too, or a stop
+  would buy a second web handshake. `UIAsync::isUserStop` keeps the two background
+  login wrappers from logging a stopped login as a background failure.
+
+There is a narrower hole the same rule closes: a Stop can land between the logon
+being accepted and the reactor starting. `Bot::start` checks
+`connection_.stopRequested()` after `connection_.start()` and stops for real; a
+`Connected` with no reactor is a session the user cannot escape without
+restarting the app.
+
+**The login deadline is now per hop, and the timeout says what it saw.** A
+redirect starts a new conversation on a new host, but the deadline was computed
+once, so the second host was charged for the seconds the first one spent. It is
+re-armed after every `OnSendToServer`. The timeout's context also carries
+`functions`, the CallFunctions the server actually sent during the wait — a live
+failure read `[hops=1] [packets=6] [bytes=1325]`, which says how much arrived and
+nothing about what it was.
+
+That live failure is **not** explained by it: `213.179.209.175:17018` sent
+`OnOverrideGDPRFromServer` and `OnSetRoleSkinsAndTitles` and then never sent
+`OnSuperMainStartAcceptLogonHrdxs47254722215a`, which is the only packet all
+three references treat as "logged in" (Mori `core.rs`, GTBot-JS `client.js:793`,
+nxrth). Six seconds of silence from a door server is a stalled or refusing host,
+not a misread packet. Whether the wider per-hop budget recovers that case is
+unproven; the next occurrence will say which functions arrived.
+
+**`CoreTests` had rotted and could not compile at all**: `Storage::removeFile` and
+`Logger::clearSinks` have been gone for a while. Both call sites now use what
+exists (`std::filesystem::remove`; the singleton's `addSink` without a reset), so
+the suite runs again. It is still run through a throwaway clone of
+`vs\ProtocolTests.vcxproj` as §1 describes; that clone was deleted afterwards.
+
+Verified 2026-10-25b: Debug and Release solutions build with no new warning (the
+`C4100` in `AutomationManager.hpp:43`, `C4244` at `Bot.cpp:2883`, the `C4005`
+`APIENTRY`, the `LNK4006` import duplicates and the enet `C4701/C4703` are older;
+Release's `sign-sylphie.ps1` still exits 1 without `ARVC_PFX_PASSWORD`).
+**CoreTests 41/41** (`LoginGate.aStopCancelsTheWaitAndSpendsNoAttempt` pins the
+cancelled decision, that no attempt was counted and that the turn is not left
+held), GameTests 178/178, UITests 20/20, ProtocolTests 29/29, SmokeTests 41/41, 0
+failed in each; a Debug smoke run against a throwaway `SYLPHIE_HOME` ran 97 frames
+and exited 0 with 0 `imgui-error`, 0 ERROR and 0 FATAL (the WARN is the expected
+missing proxy password).
+**Not verified: a Stop pressed against a live login.** That needs an account
+mid-handshake; every claim above is the code path plus the gate's own unit case,
+the same ceiling as every other login-path claim in this file.
+
+====================================================================
+=Finished as of 2026-10-25 (a dialog has fields now, a drop is two frames, and
+fishing is a particle — read before touching `Bot::recordDialog`,
+`Bot::applyItemDialogAnswer`, `AutoFishTask`, or the farm's harvest guard)
+
+**The dialog grammar grew the parts a bot can be asked to fill in, not just
+read.** `Bot::recordDialog` already parsed the name, the text and the button
+labels; it now also keeps `add_textbox`, `add_text_input` (and
+`_password`/`add_text_box_input`, which are the same shape), `add_checkbox`,
+`embed_data`, and the `add_label_with_icon` item id, in
+`DialogRequest::Field` / `inputs` / `checked` / `embedded` / `iconItemId`. The
+splitter is a local `cells()` that respects the game's `|`-escaping, and numbers
+go through `std::from_chars`, so a malformed field is dropped rather than
+half-parsed. Nothing answers a dialog automatically; this only makes the
+question readable, and a script still decides. Grammar source:
+`gtools/docs/06_dialog`.
+
+**A drop is two frames, and the item does not leave the bag on the first one.**
+`Bot::drop` used to send `action|drop` and report success, so the UI said the
+item was gone while the server was still waiting for the amount. `action|drop`
+only opens the server's `drop_item` dialog; the item moves when that dialog is
+answered (`itemID|{id}|` + `count|{n}`), which is what Mori
+(`src/bot/core.rs::drop_item`) and gtools (`extension/auto_empty.py`) both do.
+The same holds for `action|trash` → `trash_item`.
+
+- `Bot::itemDialogFields(text)` pulls the item id, the amount and the two
+  checkbox states out of that dialog; `armItemDialog` remembers what was asked
+  and `applyItemDialogAnswer` sends the answer.
+- **The answer is sent from `Bot::tick`, never from the reactor.**
+  `recordDialog` runs on the network thread; answering there would drive the
+  pacer and the socket from a thread that must not. The pending answer is
+  published under `itemDialogMutex_` and `tick` drains it — after the
+  `config_.startPaused` early return, like the other session work.
+- **Only a dialog this bot opened is answered.** `pendingItemDialog_` is armed
+  by our own `drop`/`trash`, so anything the server volunteers — an access
+  prompt, a vending price — stays recorded and unanswered. A bot that answers
+  a question it did not ask is a policy decision nothing here should make.
+- The answer rides the **Inventory** pacer, because a drop is a bag verb.
+
+**Auto-fishing exists, and its bite is a particle, not a packet.** `GONE_FISHIN`
+(0x1F) is `(todo)` in gtools' own docs — reading the name as an implementation
+is the trap. What the server does send when a fish takes the hook is
+`SendParticleEffect` (0x11) whose `vector_x`/`vector_y` are the bobber's pixel
+position; gtools `extension/auto_fish.py` watches exactly that
+(`vector_x // 32`). So:
+
+- **The cast and the reel are the same packet.** Both are gtools'
+  `click_packet`: a `TILE_CHANGE_REQUEST` with the bait as `value` and the water
+  tile as the target, and `Bot::place` builds it. No new builder.
+- **`Bot::place` pre-walks**, so the task needs no walk logic — and both halves
+  ride the Tile pacer by construction, which is where the human-looking delay
+  comes from.
+- **`AutoFishTask::isBite(hit, castAtMs, tileX, tileY)` is the whole decision
+  and it is static on purpose**: a particle on the bobber's own tile that
+  arrived *after* the cast went out. No suite here can open a socket, so the
+  arithmetic is the part that can be pinned (`Bot.readsTheParticleThatSaysAFishBit`).
+- **The bait is any bag item, not a whitelist.** The server decides what counts
+  as bait; an id list here could only refuse a real bait the catalogue does not
+  label. The UI lists the bag and the water tile is the user's, because only
+  they know where the water is.
+- **The ceiling is real and is gtools' own**: `Bot::lastParticle()` keeps only
+  the most recent particle, so a foreign effect landing between the bite and the
+  next tick hides it. That converts into one wasted cast, not a lost session —
+  the 30 s no-bite timeout re-throws.
+
+**The farm and the replant task each cached a target list and then acted on a
+tile nobody re-checked.** `FarmingTask::update` now skips a harvest whose live
+tile no longer holds `profile_.targetItem`, and `ReplantTask::update` skips a
+tile whose live `foreground != 0`. Both are the same fact: between planting the
+queue and acting on it, a person, a physics drop or a second bot can change the
+tile, and a punch on a tile that no longer holds the crop is a packet the retail
+client would not send.
+
+**One preset now refuses until it is configured, and that is by design.**
+`PresetLibrary::buildsAQueuePerPreset` skips `auto-fish` and says why; the
+refusal is pinned in the fishing test instead. The rest still build on a bot
+that has never logged in.
+
+**NetWorld snapshot types 9/10/11 are deliberately not decoded, and this is a
+decision rather than a gap.** Type 11 is client *to* server input state (where
+the player is walking to), so it is not something to read at all. The snapshot
+types carry a `u8 net_id` that is a compact server-side handle, and no packet
+maps it back to a real player netId, so an entity decoded from one cannot be
+attributed to a player and would be a second, disagreeing player list. The
+existing `OnSpawn`/`OnRemove` path stays the only source.
+
+Verified 2026-10-25: Debug and Release solution build with no new warning (the
+`C4100` in `AutomationManager.hpp:43`, `C4244` at `Bot.cpp:2863`, the `C4005`
+`APIENTRY`, and the enet `C4701/C4703` are older); **GameTests 178/178**,
+UITests 20/20, ProtocolTests 29/29, SmokeTests 41/41, 0 failed in each; a Debug
+smoke run against a throwaway `SYLPHIE_HOME` ran 177 frames and exited 0 with
+0 `imgui-error`, 0 ERROR and 0 FATAL (the WARNs are the expected missing proxy
+password). **Not verified: every wire claim in this block** — a live drop
+confirmation, a live bite, and the AutoFishing card actually drawn — each needs
+a bot in a world, i.e. a real login, and every account on this machine is
+banned with ~50 days left. The unit case is the ceiling, the same ceiling as
+every other login-path claim in this file.
+
+====================================================================
+=Finished as of 2026-10-24 (the reach check now uses the range the server
+reports, measured from the pixel position — read before touching
+`Bot::sendTileAction`, `Bot::tileInReach`, or the `kSetCharacterState` case)
+
+**`SetCharacterState` (0x14) is still not a position, but it is the only packet
+that reports the account's build and punch range, and Sylphie was throwing it
+away.** Two independent decodes agree byte for byte: gtools
+(`gtools/proxy/state.py:586`) reads `build_range = jump_count - 128 + 2` and
+`punch_range = animation_type - 128 + 2`, Mori (`src/bot/core.rs`,
+SetCharacterState) reads `jump_count - 126` / `animation_type - 126`, and those
+are the same number. `value` is flags, `vector_x2`/`vector_y2` are
+gravity/velocity.
+
+What that means here: the reach check was `kTileReach = 4` for everything, and
+the client's own default is **2**. Every punch or place 3-4 tiles out was a
+packet the retail client would never send, which is the bucket it polices as
+`APP_INTEGRITY_FAIL` `LONG_PUNCH_HACK (28)` (`gtools/docs/02_packet:161`; the
+retail detector is `PunchHackDetector` at RVA `0x00AE7ED0`, per
+`growtopia-1/README.md`). `Bot::punch` and `Bot::place` walk adjacent first, so
+this bit the callers that do not — the click-walk dig and any script verb.
+
+- `Bot::buildRange_` / `punchRange_` are `std::atomic<int32_t>` written by the
+  `kSetCharacterState` branch and read by `sendTileAction`. **Zero means "the
+  server has not said yet"** and the four-tile fallback applies, so a session
+  that never receives 0x14 behaves exactly as before.
+- `Bot::tileInReach(worldX, worldY, fromX, fromY, tileX, tileY, reach)` is
+  public and static for the same reason `WorldCanvas::scrolledOffset` is: no
+  suite here can open a socket, so the arithmetic is the only part that can be
+  pinned.
+- **Reach is measured from the pixel position, not from tile centres.** A
+  player's collision box is 20 px inside its 32 px tile, so standing more than
+  12 px into the tile reaches one further on *that* side and no further on the
+  other. That is `gtools/.../sdk_utils.py:404` `in_range` to the letter; the
+  same rule written in tile centres refuses targets the real client accepts.
+- Do **not** turn the 0x14 case back into a position read. The 2026-10-22 block
+  below records the 128,128 bug that produced; positions still come from `State`
+  (0x00) and `OnSetPos` only.
+
+Verified 2026-10-24: Debug and Release solution build with no new warning (the
+`C4100` in `AutomationManager.hpp:43`, `C4244` at `Bot.cpp:2689`, the `C4005`
+`APIENTRY` and the enet `C4701/C4703` are older; Release's `sign-sylphie.ps1`
+still exits 1 without `ARVC_PFX_PASSWORD`, which is environmental). **GameTests
+177/177** (`Bot.takesItsReachFromTheServerAndMeasuresItFromThePixelPosition`
+drives a real 0x14 payload, pins both ranges, pins that three tiles is accepted
+where four is refused, and pins the sub-tile cases including that the standing
+offset does not help toward the opposite side), UITests 20/20, ProtocolTests
+29/29, SmokeTests 41/41; a Debug smoke run against a throwaway `SYLPHIE_HOME`
+exited 0 with 0 `imgui-error`, 0 ERROR and 0 FATAL.
+**Not verified: a live 0x14 arriving from the server**, and therefore whether
+the reported range is 2 or something a range mod raised — every account here is
+banned for another ~50 days, so the unit case is the ceiling, the same ceiling
+as every other login-path claim in this file.
 
 ====================================================================
 =Finished as of 2026-10-23 (a mobile token now claims the Android client, a
@@ -2343,6 +3217,11 @@ because the crash it fixed looked intermittent. GameTests gained two cases with
 the AutoFarm card. CoreTests and LicenseTests were not re-run, and no code they
 cover changed.**
 
+**2026-10-27: LicenseTests is 25/25** (the new
+`License.aHeartbeatWithoutARestoreStillAsksTheServer` pins the heartbeat that
+now reads a stored code on a fresh instance; see the block at the top for the
+defect it pins). The other five suites were not re-run.
+
 ```powershell
 & "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe" `
   'vs\GameTests.vcxproj' /p:Configuration=Debug /p:Platform=x64 /m:4
@@ -3515,6 +4394,7 @@ live body is in `GameTests` as `GrowtopiaLogin.parsesALiveServerDataBody`.
 | code exchange with the license server | `src/Network/LicenseClient.{hpp,cpp}` |
 | restore, redeem, sign out; shared by gate and popup | `src/Network/LicenseService.{hpp,cpp}` |
 | the compiled public key (the private key is not here) | `src/Core/LicenseKeys.hpp` |
+| crash handler: stack trace, registers, modules, minidump | `src/Core/CrashHandler.{hpp,cpp}` |
 | the login gate | `src/UI/UIManager.cpp` (`drawLicenseGate`) |
 | license popup, redeem, offline envelope, sign out | `src/UI/LicenseDialog.{hpp,cpp}` |
 | the global log page (filter, pause, export, timestamps) | `src/UI/Panels/ConsolePanel.{hpp,cpp}` |

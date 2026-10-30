@@ -206,8 +206,27 @@ name resolves as a method first, then as a live field. A script may set its own
 fields on the bot object; they are stored in a side table and do not error.
 
 **Properties:** `name`, `growid`/`username`, `status`, `world`, `netid`/`netId`,
-`x`, `y`, `ping`, `gem_count`, `auto_collect`, `collect_range`, and `level`
-(always `nil` — not tracked).
+`x`, `y`, `ping`, `gem_count`, `auto_collect`, `collect_range`, `auto_farm`, and
+`level` (always `nil` — not tracked).
+
+**Per-bot settings from Lua.** `bot:walkms(500)` (also `tilems`, `chatms`,
+`dropms` — the drop/wear clock, `warpms`, `jitterms`) is the same per-bot pacing
+the Automation tab's sliders edit: it changes the bot's live pacer and persists
+in `bots.json` like the sliders do. The ranges are the sliders' own (walk 0..3000,
+tile 0..2000, chat 0..5000, drop 0..2000, warp 0..30000, jitter 0..2000 ms); a
+value outside is refused (returns `false, message`) rather than clamped.
+`bot:pacing()` reads the settings back as a table with the config's own keys
+(`walk_ms`, `tile_ms`, `chat_ms`, `inventory_ms`, `warp_ms`, `jitter_ms`).
+
+`bot:autofarm(true|false)` is the AutoFarm card's **Enabled** switch — a real
+task toggle: on it queues the composite `auto-farm` task (needs a world; the
+refusal names that), off it cancels the one that runs. `bot.auto_farm` reads
+whether the task is in the queue, exactly what the card's switch reads. Disabling
+when nothing runs reports success, because that was the state the call asked
+for. `bot:autocollect(bool)` and `bot.auto_collect` write the farm's AutoCollect
+filter (the running farm re-reads it every tick), and `bot.collect_range = n`
+(1..5, refused outside) and `bot.collect_range` take the collect radius. Both
+writes persist like the sliders.
 
 **Methods:** `connect`, `disconnect`, `move`, `moveTile`, `moveTo`,
 `moveLeft`/`moveRight`/`moveUp`/`moveDown`, `isInWorld`, `walkTo`, `punch`,
@@ -219,7 +238,9 @@ fields on the bot object; they are stored in a side table and do not error.
 `getCaptcha`, `setSkin`, `setCountry`, `setMac`, `setRid`, `updateBot`,
 `runScript`, `stopScript`, `getPing`, `isWearing`, `collectObject`, `collect`,
 `clearConsole`, `sendPacket`, `sendPacketText`, `sendRaw`, `say`, `join`,
-`warp`, `leaveWorld`, `state`, `x`, `y`, `name`, `ping`, `getX`, `getY`.
+`warp`, `leaveWorld`, `state`, `x`, `y`, `name`, `ping`, `getX`, `getY`,
+`walkms`, `tilems`, `chatms`, `dropms`, `warpms`, `jitterms`, `pacing`,
+`autofarm`, `autocollect`.
 
 `bot:dialogReturn(name[, fields])` answers an `OnDialogRequest`, which is the
 only way the server asks a question (a door's passcode, a lock's access grant, a

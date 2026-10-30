@@ -21,6 +21,13 @@ Status writeAll(Socket& socket, std::span<const uint8_t> data, uint32_t timeoutM
         }
         Result<size_t> sent = socket.sendBlocking(data.subspan(written), 200);
         if (sent.hasError()) {
+            // A 200 ms stall is not a failure; it is a slice of the budget above.
+            // Aborting on it rejected every proxy whose reply is slower than the
+            // slice, which is every residential exit this client is meant to run
+            // through.
+            if (sent.error().code() == ErrorCode::SOCKET_TIMEOUT) {
+                continue;
+            }
             return sent.error();
         }
         if (sent.value() == 0) {
@@ -51,6 +58,17 @@ Status readExact(Socket& socket, std::span<uint8_t> buffer, uint32_t timeoutMs) 
         const int slice = static_cast<int>(std::min<int64_t>(remaining, 200));
         Result<size_t> got = socket.receiveBlocking(buffer.subspan(read), slice);
         if (got.hasError()) {
+            // A slice timeout means "silence so far", not "the proxy hung up".
+            // The slice is 200 ms only so this loop can re-check its deadline;
+            // treating the first quiet slice as a close made a handshake against
+            // any exit slower than 200 ms fail every time, and a residential
+            // proxy regularly takes 300-1500 ms to answer. Measured against the
+            // user's own pool on 2026-10-27: their SOCKS5 client succeeded and
+            // this one reported "closed the connection mid-handshake" on the
+            // same exit, the same minute.
+            if (got.error().code() == ErrorCode::SOCKET_TIMEOUT) {
+                continue;
+            }
             return Error(ErrorCode::SOCKS5_FAILED,
                          "SOCKS5 proxy closed the connection mid-handshake: " +
                              got.error().toString());

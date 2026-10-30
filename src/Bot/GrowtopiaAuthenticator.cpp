@@ -52,13 +52,13 @@ net::HttpClient GrowtopiaAuthenticator::makeClient() const {
 
 std::string GrowtopiaAuthenticator::buildClientData(const std::string& rid, const std::string& hash,
                                                     const std::string& hash2) const {
-    // The field set the real client sends on the checktoken call. Two of them,
-    // fz and zf, are constant on every request; cbits, GDPR and the platformID
-    // list are client telemetry and are copied verbatim, because inventing
-    // different values risks the server refusing the form.
+    // The field set the real client sends on the checktoken call, captured
+    // from the retail 5.61 client on 2026-10-30. fz and zf are per-session
+    // telemetry (they vary between captures) but the server does not validate
+    // them, so the verified pair is sent verbatim rather than invented.
     const auto& c = growtopiaConstants();
     const std::string klv =
-        game::computeKlv(c.gameVersion, std::to_string(c.protocol), rid, game::growtopiaHash(hash));
+        game::computeKlv(c.gameVersion, std::to_string(c.protocol), rid);
 
     std::string out;
     out += "tankIDName|\n";
@@ -133,8 +133,33 @@ core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerDataWithFallba
     return serverData;
 }
 
-core::Result<game::DashboardLinks> GrowtopiaAuthenticator::fetchDashboardLinks() {
-    // The dashboard needs the same session identity the login would send: the
+core::Result<std::string> GrowtopiaAuthenticator::fetchLatestGameVersion() {
+    // The App Store lookup is the public listing that answers one compact JSON
+    // object; the Play Store page is a heavy document whose shape changes with
+    // every redesign. Both describe the same build, so take the cheap one.
+    net::HttpClient client = makeClient();
+    net::HttpRequest request;
+    request.method = net::HttpRequest::Method::Get;
+    request.url =
+        "https://itunes.apple.com/lookup?bundleId=com.rtsoft.growtopia&country=us";
+    request.timeoutMs = kHttpTimeoutMs;
+    request.userAgent = growtopiaConstants().browserUserAgent;
+
+    core::Result<net::HttpResponse> response = client.perform(request);
+    if (response.hasError()) {
+        return core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
+                           "the store listing could not be reached: " +
+                               response.error().toString());
+    }
+    if (!response.value().ok()) {
+        return core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
+                           "the store listing returned HTTP " +
+                               std::to_string(response.value().statusCode));
+    }
+    return game::parseLatestGameVersion(response.value().body);
+}
+
+core::Result<game::DashboardLinks> GrowtopiaAuthenticator::fetchDashboardLinks() {    // The dashboard needs the same session identity the login would send: the
     // server compares rid/mac/wk/hash across the calls of one client session.
     // Values already set with setIdentity() win, so a bot that has one presents
     // it here as well; otherwise one is minted, which is what this always did.
@@ -274,9 +299,6 @@ core::Result<game::GameCredentials> GrowtopiaAuthenticator::authenticate(
     const game::ServerData& data = serverData.value();
     LUM_INFO(kSubsystem, "server data: %s:%u via %s", data.server.c_str(),
              static_cast<unsigned>(data.port), data.loginUrl.c_str());
-    if (!data.maintenance.empty()) {
-        LUM_WARN(kSubsystem, "the server reports maintenance: %s", data.maintenance.c_str());
-    }
 
     // --- Step 2: the KLV-signed dashboard, which hides the entry URL. ------
     step("requesting the dashboard");
@@ -451,6 +473,13 @@ core::Result<std::string> GrowtopiaAuthenticator::refreshToken(const std::string
     }
     core::Result<core::JsonValue> json = core::JsonValue::parse(response.value().body);
     if (json.hasError()) {
+        // Log what arrived. A parse failure with no body is undiagnosable: the
+        // server answers an expired token with an HTML page, and that is the same
+        // message as a reply this build cannot read. The body on this path carries
+        // no token (it is not the success reply), so nothing secret is logged.
+        const std::string& body = response.value().body;
+        LUM_WARN(kSubsystem, "token refresh reply was not JSON (status %d, %zu bytes): %.300s",
+                 response.value().statusCode, body.size(), body.c_str());
         return core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
                            "the token refresh reply could not be read");
     }
@@ -498,14 +527,14 @@ core::Result<std::string> GrowtopiaAuthenticator::validateProviderToken(
     const std::string playerAge = token.playerAge.empty() ? "20" : token.playerAge;
     // Two different facts that the official export's fifth field conflates. The
     // field is the *platform id* (0/1 desktop, 2 macOS, 4 Android, or a `3,1,1`
-    // telemetry triple), never the wire protocol, which is always 225. Passing
+    // telemetry triple), never the wire protocol, which is always 227. Passing
     // it as the protocol made the KLV and the `protocol|` line wrong for every
     // record whose platform was not literally a protocol number.
     const std::string platformId =
         token.platform.empty() ? c.mobilePlatformIds : token.platform;
     const std::string protocol = std::to_string(c.protocol);
     const std::string klv =
-        game::computeKlv(c.gameVersion, protocol, rid_, hash_);
+        game::computeKlv(c.gameVersion, protocol, rid_);
 
     std::string clientData;
     clientData += "tankIDName|\n";

@@ -33,6 +33,13 @@ bool botIsBusy(bot::BotState state) noexcept {
 
 namespace {
 
+/// A login the user stopped is not a failed login. Reporting one as an ERROR is
+/// what made pressing Stop look like a fault in the log, and it also buried the
+/// real failures among them.
+bool isUserStop(const core::Status& status) {
+    return status.error().code() == core::ErrorCode::BOT_DISCONNECTED;
+}
+
 core::Status queueBotAction(core::AppContext& app, uint32_t botId, bool reconnect) {
     if (app.shuttingDown.load()) {
         return core::Error(core::ErrorCode::SHUTTING_DOWN, "the app is shutting down");
@@ -55,7 +62,7 @@ core::Status queueBotAction(core::AppContext& app, uint32_t botId, bool reconnec
         }
         const core::Status status =
             reconnect ? bots->reconnect(botId) : bots->start(botId);
-        if (!status.isOk()) {
+        if (!status.isOk() && !isUserStop(status)) {
             // The snapshot carries the failure to the UI; this is the trail the
             // log needs when the user asks why a background login died.
             LUM_ERROR(kSubsystem, "bot %u %s failed in the background: %s", botId,
@@ -83,6 +90,14 @@ core::Status startAllBotsAsync(core::AppContext& app) {
     if (app.bots == nullptr) {
         return core::Error(core::ErrorCode::BOT_NOT_FOUND, "no bot manager yet");
     }
+    // The preflight lives on the manager so this path and `BotManager::startAll`
+    // cannot disagree: a Start all that would put several accounts on this
+    // machine's address at once is refused before any login is spent. `true`
+    // because this button starts every bot, `start_paused` ones included.
+    const core::Status preflight = app.bots->preflightStartAll(true);
+    if (!preflight.isOk()) {
+        return preflight;
+    }
     // One task per bot rather than one task looping over them all: several
     // workers can then run the web handshakes in parallel, keeping a fleet
     // start from occupying a single worker for the whole fleet.
@@ -95,7 +110,7 @@ core::Status startAllBotsAsync(core::AppContext& app) {
                 return;
             }
             const core::Status status = bots->start(botId);
-            if (!status.isOk()) {
+            if (!status.isOk() && !isUserStop(status)) {
                 LUM_ERROR(kSubsystem, "bot %u login failed in the background: %s", botId,
                           status.error().toString().c_str());
             }

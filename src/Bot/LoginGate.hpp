@@ -64,6 +64,9 @@ enum class LoginGateDecision : uint8_t {
     RefuseExhausted,
     /// Too many soft blocks. Give up and report.
     RefuseSoftBlocked,
+    /// The caller was stopped while it waited. Nothing was spent: no attempt is
+    /// counted, `busy_` is untouched and the next caller still gets its turn.
+    Cancelled,
 };
 
 [[nodiscard]] const char* toString(LoginGateDecision decision) noexcept;
@@ -106,7 +109,12 @@ public:
 
     /// Blocks until this caller may attempt a login, applying the pacing the
     /// previous attempt left behind. Thread safe.
-    LoginGateDecision acquire();
+    ///
+    /// `cancelled` is polled while waiting and is how a user's Stop reaches a
+    /// login that is queued behind the gate: without it a stop pressed during a
+    /// 60 s soft-block wait was invisible until the wait ended, so the bot went
+    /// on to log in after the user had already said no.
+    LoginGateDecision acquire(std::function<bool()> cancelled = {});
 
     /// Records how an attempt ended. `failure` is what the handshake reported;
     /// `None` means it worked and the pacing state resets.
@@ -120,9 +128,11 @@ public:
 
 private:
     [[nodiscard]] std::chrono::milliseconds backoffForAttempt(uint32_t attempt) const;
-    /// Sleeps until `deadline` unless reset() intervenes. The lock is held by the
-    /// caller on entry and on return.
-    void waitUntil(std::unique_lock<std::mutex>& lock, std::chrono::steady_clock::time_point deadline);
+    /// Sleeps until `deadline` unless reset() intervenes or the caller is
+    /// cancelled. The lock is held by the caller on entry and on return.
+    void waitUntil(std::unique_lock<std::mutex>& lock,
+                   std::chrono::steady_clock::time_point deadline,
+                   const std::function<bool()>& cancelled);
     void addWaited(std::chrono::milliseconds duration);
 
     Policy policy_{};

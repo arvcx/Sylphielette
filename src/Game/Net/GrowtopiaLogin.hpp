@@ -39,10 +39,18 @@ using core::Result;
 /// Constants the game client sends. They are not secret and they are not
 /// discovered at runtime; the real client hardcodes them and so does ours.
 struct GrowtopiaConstants {
-    /// Growtopia's wire protocol revision.
-    uint32_t protocol = 225;
+    /// Growtopia's wire protocol revision. Captured live from the retail 5.61
+    /// client on 2026-10-30: it sends 227 in every login packet, not the 225
+    /// the older references used.
+    uint32_t protocol = 227;
     /// The client version string sent in the web requests.
-    std::string gameVersion = "5.59";
+    /// Bumped 5.59 -> 5.61 on 2026-10-24: 5.59 drew `action|set_url`
+    /// "Download Latest Version" + `action|logon_fail`, and the store listings
+    /// published 5.61 on 2026-10-21. When this goes stale again the client
+    /// learns the current build itself (`parseLatestGameVersion`) instead of
+    /// waiting for a rebuild -- but the default here is what a fresh install
+    /// sends, so it has to be current.
+    std::string gameVersion = "5.61";
     /// The build hash the dashboard form has to agree with.
     int32_t fhash = -716928004;
     /// The valKey query argument the login endpoints expect.
@@ -53,39 +61,40 @@ struct GrowtopiaConstants {
     /// The Ubi services agent the game endpoints are fetched with.
     std::string servicesUserAgent = "UbiServices_SDK_2022.Release.9_PC64_ansi_static";
 
-    // -- the fields that differ between the two login packets ---------------
+    // -- the identity fields both login packets carry ------------------------
     //
     // These were inline literals in two different functions, which is how the
-    // redirect ended up sending protocol 211 while the dashboard call sent the
-    // main protocol.
-    // Both packets are the same client's identity, so the numbers live here
-    // together and are overridable as a set (PRD2 F-14, and the inconsistency
-    // §5.2.1 of the PRD asks to be cleaned up).
+    // redirect ended up sending a protocol the dashboard form did not.
     //
-    // The two sets genuinely differ: the redirect is the door handshake and the
-    // dashboard form is the browser-shaped one. Keeping them in one struct is
-    // the point - a mismatch should be a deliberate choice visible in one place,
-    // not two literals that drifted apart.
+    // Captured live from the retail 5.61 client on 2026-10-30 (protocol 227):
+    // both packets agree on protocol, fz, cbits, player_age and zf; the one
+    // field the client changes between hops is GDPR (1 on the first door login,
+    // 3 on a redirect). fz and zf are per-session telemetry rather than device
+    // facts -- the 2026-10-20 capture saw fz 22086136 / zf 1796136472 against
+    // this one's 23883768 / 1575712169 -- so the server does not validate
+    // them; what matters is that every packet in one session carries the same
+    // pair, which is why they live in one struct.
 
-    /// Dashboard / checktoken form (`buildClientData`).
-    int32_t webFz = 22243512;
+    /// Dashboard / checktoken form (`buildClientData`) and the first door login.
+    int32_t webFz = 23883768;
     int32_t webCbits = 1024;
-    int32_t webPlayerAge = 20;
-    int32_t webGdpr = 2;
-    int32_t webZf = 31631978;
+    int32_t webPlayerAge = 25;
+    int32_t webGdpr = 1;
+    int32_t webZf = 1575712169;
     std::string webPlatformIds = "0,1,1";
 
     /// Door redirect packet (`buildRedirectPacket`).
     ///
-    /// protocol is 211 here and 225 above, and that is not a typo: this is what
-    /// GTBot-JS and the real client send, verified in section 5. It is called out
-    /// here so nobody "fixes" it into consistency with the web form.
-    uint32_t redirectProtocol = 211;
-    int32_t redirectFz = 47142936;
-    int32_t redirectCbits = 1536;
-    int32_t redirectPlayerAge = 18;
-    int32_t redirectGdpr = 1;
-    int32_t redirectZf = -821693372;
+    /// protocol is the same 227 the dashboard sends: the 211 the pre-227
+    /// references used is gone from the current client, and the door only
+    /// accepts the identity that authenticated. GDPR is 3 here against 1 above;
+    /// that is the one value the captured client raises on a redirect.
+    uint32_t redirectProtocol = 227;
+    int32_t redirectFz = 23883768;
+    int32_t redirectCbits = 1024;
+    int32_t redirectPlayerAge = 25;
+    int32_t redirectGdpr = 3;
+    int32_t redirectZf = 1575712169;
     std::string redirectPlatformIds = "0,1,1";
 
     /// The identity a provider/Android token presents, which is a different
@@ -132,11 +141,13 @@ GrowtopiaConstants constantsFromJson(const JsonValue& value);
 /// which is how it goes on the wire.
 [[nodiscard]] int32_t growtopiaHash(std::string_view text);
 
-/// The `klv` field: an MD5 over five embedded keys interleaved with MD5s of
-/// the request's own values. Reproduces the client exactly; GrowNest's
-/// `compute_klv` is the reference implementation (MIT).
+/// The `klv` field: the four-salt SHA-256 scheme the retail client sends with
+/// protocol 227, captured live on 2026-10-30. Only protocol, game version and
+/// rid are inputs; the session's `hash` is not part of it. Returns 64
+/// lowercase hex characters. The 32-character five-key MD5 chain used by the
+/// pre-227 clients is not what the current server sees.
 [[nodiscard]] std::string computeKlv(const std::string& gameVersion, const std::string& protocol,
-                                     const std::string& rid, int32_t hash);
+                                     const std::string& rid);
 
 /// A 32 character uppercase hex request id, derived from the wall clock in
 /// nanoseconds. GrowNest uses the same source (MIT).
@@ -159,7 +170,9 @@ struct ServerData {
     std::string loginUrl;
     /// Opaque string echoed back in every login packet.
     std::string meta;
-    /// Present when the server reports an outage.
+    /// Present in bodies the host serves during normal operation too, so it is
+    /// recorded and never used to gate a login. The real signal is the door's
+    /// `action|log` text, classified by classifyGameServerRefusal.
     std::string maintenance;
 
     [[nodiscard]] bool usable() const noexcept { return !server.empty() && port != 0; }
@@ -170,6 +183,16 @@ struct ServerData {
 /// adds one does not break the parse. GrowNest's `ServerData::parse_from_response`
 /// is the reference (MIT).
 [[nodiscard]] core::Result<ServerData> parseServerData(const std::string& body);
+
+/// The current Growtopia build, read out of a public store listing.
+///
+/// The store lookup answers JSON, and the version is a plain `"version":"5.61"`
+/// key in it. Empty when the body carries no such key, so a listing that changes
+/// shape reports "unknown" rather than a made up number.
+///
+/// This is the only public source of the current build, and it is a fact about
+/// the game rather than about a proxy: the caller decides where the request goes.
+[[nodiscard]] core::Result<std::string> parseLatestGameVersion(const std::string& body);
 
 /// Pulls the CSRF token out of the login page HTML. GrowNest uses a CSS
 /// selector on `input[name='_token']`; this is the same thing without a HTML

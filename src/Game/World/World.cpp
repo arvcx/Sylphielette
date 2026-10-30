@@ -702,6 +702,7 @@ void World::clear() {
     currentWeather_ = 0;
     nextDroppedUid_ = 0;
     tiles_.clear();
+    damage_.clear();
     dropped_.clear();
     npcs_.clear();
 }
@@ -805,6 +806,7 @@ void World::reset(std::string name) {
     baseWeather_ = 0;
     currentWeather_ = 0;
     tiles_.clear();
+    damage_.clear();
     dropped_.clear();
     npcs_.clear();
     nextDroppedUid_ = 1;
@@ -846,9 +848,66 @@ void World::applyTileUpdate(int32_t x, int32_t y, const Tile& value) {
     }
     Tile& slot = tiles_[static_cast<size_t>(index(x, y))];
     slot = value;
+    // Whatever stood here was replaced, so hits landed on the old block say
+    // nothing about the new one.
+    damage_.erase(index(x, y));
     if (value.isLock()) {
         worldLockIndex_ = index(x, y);
     }
+}
+
+bool World::applyTileDamage(int32_t x, int32_t y, int32_t damage) {
+    std::unique_lock<std::shared_mutex> guard(mutex_);
+    if (!inBounds(x, y) || damage <= 0) {
+        return false;
+    }
+    const int32_t tileIndex = index(x, y);
+    Tile& found = tiles_[static_cast<size_t>(tileIndex)];
+    if (found.foreground == 0 || found.isLock() || found.hasParent()) {
+        return false;
+    }
+    const ItemDefinition* item = items_ != nullptr ? items_->find(found.foreground) : nullptr;
+    if (item == nullptr || item->blockHealth == 0 || item->actionType == itemType::kBedrock) {
+        // No health to spend: subtracting from a number this build does not know
+        // would invent one, so the tile is left standing.
+        return false;
+    }
+    const auto known = damage_.find(tileIndex);
+    int32_t health = known != damage_.end() ? known->second
+                                            : static_cast<int32_t>(item->blockHealth);
+    health -= damage;
+    if (health > 0) {
+        damage_[tileIndex] = health;
+        return false;
+    }
+    damage_.erase(tileIndex);
+    if (worldLockIndex_ == tileIndex) {
+        worldLockIndex_ = -1;
+    }
+    // The block is spent: it leaves the foreground and the background stays,
+    // which is what the client draws for a dug tile.
+    Tile cleared;
+    cleared.background = found.background;
+    found = std::move(cleared);
+    return true;
+}
+
+int32_t World::tileHealth(int32_t x, int32_t y) const {
+    std::shared_lock<std::shared_mutex> guard(mutex_);
+    if (!inBounds(x, y)) {
+        return 0;
+    }
+    const int32_t tileIndex = index(x, y);
+    const auto known = damage_.find(tileIndex);
+    if (known != damage_.end()) {
+        return known->second;
+    }
+    const Tile& found = tiles_[static_cast<size_t>(tileIndex)];
+    if (found.foreground == 0) {
+        return 0;
+    }
+    const ItemDefinition* item = items_ != nullptr ? items_->find(found.foreground) : nullptr;
+    return item != nullptr ? static_cast<int32_t>(item->blockHealth) : 0;
 }
 
 std::vector<DroppedItem> World::droppedItems() const {
@@ -1011,6 +1070,40 @@ bool World::canTraverse(int32_t fromX, int32_t fromY, int32_t toX, int32_t toY) 
     }
 }
 
+bool World::isBedrock(int32_t x, int32_t y) const {
+    if (items_ == nullptr || !inBounds(x, y)) {
+        return false;
+    }
+    const Tile* found = tile(x, y);
+    if (found == nullptr || found->foreground == 0) {
+        return false;
+    }
+    const ItemDefinition* item = items_->find(found->foreground);
+    return item != nullptr && item->actionType == itemType::kBedrock;
+}
+
+bool World::isDiggable(int32_t x, int32_t y) const {
+    if (items_ == nullptr || !inBounds(x, y) || isWalkable(x, y)) {
+        return false;
+    }
+    const Tile* found = tile(x, y);
+    if (found == nullptr || found->foreground == 0 || found->isLock() || found->hasParent()) {
+        return false;
+    }
+    const ItemDefinition* item = items_->find(found->foreground);
+    if (item == nullptr) {
+        return false;
+    }
+    // Only an ordinary foreground block is something a walk may break unasked.
+    // Doors, seeds and interactive objects can carry block health too, and
+    // punching one because it happened to sit on the route is a decision the
+    // pathfinder has no business making.
+    if (item->actionType != itemType::kForegroundBlock) {
+        return false;
+    }
+    return item->blockHealth > 0;
+}
+
 std::vector<int32_t> World::findItemPositions(uint16_t itemId) const {
     std::vector<int32_t> out;
     if (itemId == 0) {
@@ -1075,7 +1168,7 @@ bool World::findHarvestable(uint16_t itemId, int32_t fromX, int32_t fromY, int32
             if (candidate == nullptr || candidate->foreground != itemId) {
                 continue;
             }
-            if (candidate->isLock() || candidate->isDoor() || candidate->isBedrock()) {
+            if (candidate->isLock() || candidate->isDoor() || isBedrock(x, y)) {
                 continue;
             }
             const int64_t dx = static_cast<int64_t>(x) - fromX;

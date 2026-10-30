@@ -68,7 +68,11 @@ bool textArea(const std::string& id, std::string& value, const ImVec2& size,
               ImGuiInputTextFlags flags = 0);
 
 /// Text with a status colour.
-void coloredText(const std::string& text, StatusKind kind);
+///
+/// `wrap` is for a sentence a user has to read in full: a one-line status can
+/// hang its text on a tooltip, but a refusal that explains what to do next must
+/// not be cut at the panel edge.
+void coloredText(const std::string& text, StatusKind kind, bool wrap = false);
 
 /// Shortens `text` so it fits in `maxWidth`, ending in an ellipsis when it had
 /// to cut (PRD G-6). Never returns more than `maxWidth` wide, and never returns

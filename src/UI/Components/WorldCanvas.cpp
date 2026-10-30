@@ -116,6 +116,42 @@ float WorldCanvas::scrolledOffset(float offset, float delta, float drawn, float 
     return std::clamp(offset + delta, -limit, limit);
 }
 
+ImVec2 WorldCanvas::zoomedOffset(ImVec2 pan, ImVec2 anchor, float ratio, ImVec2 drawn,
+                                 ImVec2 view) {
+    if (!(ratio > 0.0f) || !std::isfinite(ratio)) {
+        return pan;
+    }
+    // The world's centre on screen is viewCentre + pan, and a point at `anchor`
+    // from that centre moves to anchor * ratio when the world is scaled. Solving
+    // for the pan that puts it back where it was gives this, per axis: the old
+    // pan scales with the world, the rest is the cursor's own displacement from
+    // the centre. Then the edge clamp wins over the anchor, because a world that
+    // cannot fill the view has nowhere else to sit.
+    const ImVec2 candidate(ratio * pan.x + (1.0f - ratio) * anchor.x,
+                           ratio * pan.y + (1.0f - ratio) * anchor.y);
+    return ImVec2(scrolledOffset(candidate.x, 0.0f, drawn.x, view.x),
+                  scrolledOffset(candidate.y, 0.0f, drawn.y, view.y));
+}
+
+std::pair<int32_t, int32_t> WorldCanvas::visibleTiles(float viewStart, float viewSize,
+                                                     float drawnOrigin, float tile,
+                                                     int32_t worldExtent) {
+    if (tile <= 0.0f || worldExtent <= 0) {
+        return {0, -1};
+    }
+    const float span = static_cast<float>(worldExtent);
+    // The view is measured in screen pixels, not from screen zero: the canvas is
+    // a child window offset from the top left of the app. Reading it from zero is
+    // what used to drop the right and bottom of every world that did not fit.
+    const int32_t first =
+        std::max(0, static_cast<int32_t>(std::floor((viewStart - drawnOrigin) / tile)) - 1);
+    const int32_t last =
+        std::max(first, std::min(worldExtent - 1,
+                                 static_cast<int32_t>(std::ceil((viewStart + viewSize - drawnOrigin) /
+                                                                tile))));
+    return {std::min(first, static_cast<int32_t>(span) - 1), last};
+}
+
 void WorldCanvas::addCategoryBlock(ImDrawList* drawList, uint16_t itemId, uint8_t actionType,
                                    const ImVec2& topLeft, float size, bool showId) {
     const ImU32 fill = blockColor(itemId, actionType);
@@ -243,23 +279,63 @@ void WorldCanvas::draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTex
     // size keeps the tiles readable and lets a bigger world run past the edge,
     // which the wheel below scrolls to; 0 lets the world shrink until every row
     // fits, which is what the bot detail picture needs.
-    const float tile = std::min(std::max(fitTile, state.minTilePixels), kMaxTilePixels);
-    const float drawnW = worldW * tile;
-    const float drawnH = worldH * tile;
+    //
+    // `baseTile` is the neutral scale. The zoom multiplies it and is clamped
+    // afterwards -- the floor is deliberately **not** reapplied after zooming,
+    // or zooming out of a world that overflows the view would do nothing.
+    const float baseTile = std::min(std::max(fitTile, state.minTilePixels), kMaxTilePixels);
+    if (state.zoomFactor < kMinZoom) {
+        state.zoomFactor = kMinZoom;
+    } else if (state.zoomFactor > kMaxZoom) {
+        state.zoomFactor = kMaxZoom;
+    }
+    // Normalise to the scale actually drawn, so a world resize or a tile clamp
+    // cannot leave the factor claiming a zoom the draw refused.
+    if (state.allowZoom) {
+        const float applied = std::clamp(baseTile * state.zoomFactor, kMinZoomTilePixels,
+                                         kMaxTilePixels);
+        state.zoomFactor = baseTile > 0.0f ? applied / baseTile : 1.0f;
+    }
+    float tile = std::min(std::max(baseTile * state.zoomFactor, kMinZoomTilePixels), kMaxTilePixels);
+    float drawnW = worldW * tile;
+    float drawnH = worldH * tile;
 
-    // The wheel scrolls the view, and only while the world is bigger than the
-    // area. Shift turns the vertical wheel into a horizontal scroll; a trackpad
-    // that reports its own horizontal wheel needs no modifier. The offset is
-    // clamped so the scroll stops at the world's edge instead of leaving it, and
-    // so a stale offset self-corrects after a resize or a smaller world.
+    // The wheel scrolls the view while the world is bigger than the area, and
+    // zooms it when the page owning the canvas allows that. Shift turns the
+    // vertical wheel into a horizontal scroll; a trackpad that reports its own
+    // horizontal wheel needs no modifier and never zooms. The offset is clamped
+    // so the scroll stops at the world's edge instead of leaving it, and so a
+    // stale offset self-corrects after a resize or a smaller world.
     if (ImGui::IsWindowHovered()) {
         const ImGuiIO& io = ImGui::GetIO();
+        const bool wheelHorizontal = io.MouseWheelH != 0.0f;
+        const float zoomStep = std::pow(kZoomStep, io.MouseWheel);
+        const bool zooms = state.allowZoom && !io.KeyShift && !wheelHorizontal &&
+                           io.MouseWheel != 0.0f;
         const float step = std::max(48.0f, tile * 3.0f);
-        const float dy = io.KeyShift ? 0.0f : io.MouseWheel;
-        const float dx =
-            io.MouseWheelH != 0.0f ? io.MouseWheelH : (io.KeyShift ? io.MouseWheel : 0.0f);
+        const float dx = wheelHorizontal ? io.MouseWheelH : (io.KeyShift ? io.MouseWheel : 0.0f);
         state.panX = scrolledOffset(state.panX, dx * step, drawnW, size.x);
-        state.panY = scrolledOffset(state.panY, dy * step, drawnH, size.y);
+        if (!zooms) {
+            state.panY = scrolledOffset(state.panY, io.KeyShift ? 0.0f : io.MouseWheel * step,
+                                        drawnH, size.y);
+        } else {
+            const float proposed = std::clamp(state.zoomFactor * zoomStep, kMinZoom, kMaxZoom);
+            const float zoomedTile = std::clamp(baseTile * proposed, kMinZoomTilePixels,
+                                                kMaxTilePixels);
+            if (zoomedTile != tile) {
+                const ImVec2 anchor(io.MousePos.x - (origin.x + size.x * 0.5f),
+                                    io.MousePos.y - (origin.y + size.y * 0.5f));
+                const ImVec2 panned =
+                    zoomedOffset(ImVec2(state.panX, state.panY), anchor, zoomedTile / tile,
+                                 ImVec2(worldW * zoomedTile, worldH * zoomedTile), size);
+                state.panX = panned.x;
+                state.panY = panned.y;
+                state.zoomFactor = baseTile > 0.0f ? zoomedTile / baseTile : 1.0f;
+                tile = zoomedTile;
+                drawnW = worldW * tile;
+                drawnH = worldH * tile;
+            }
+        }
     }
     const bool scrolls = drawnW > size.x + 0.5f || drawnH > size.y + 0.5f;
 
@@ -268,13 +344,13 @@ void WorldCanvas::draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTex
     const ImVec2 worldOrigin(originX, originY);
     static_cast<void>(local);
 
-    // Only the tiles that can land on screen are drawn.
-    const int32_t firstX = std::max(0, static_cast<int32_t>((0.0f - originX) / tile) - 1);
-    const int32_t firstY = std::max(0, static_cast<int32_t>((0.0f - originY) / tile) - 1);
-    const int32_t lastX =
-        std::min(world.width() - 1, static_cast<int32_t>((size.x - originX) / tile) + 1);
-    const int32_t lastY =
-        std::min(world.height() - 1, static_cast<int32_t>((size.y - originY) / tile) + 1);
+    // Only the tiles that can land on screen are drawn. The range is measured from
+    // the canvas's own screen origin, not from screen zero, or a child window that
+    // does not start at the top left clips the right and bottom of the world away.
+    const auto [firstX, lastX] =
+        visibleTiles(origin.x, size.x, originX, tile, world.width());
+    const auto [firstY, lastY] =
+        visibleTiles(origin.y, size.y, originY, tile, world.height());
 
     // Pixel art must not be filtered. The D3D11 backend's default sampler is
     // linear (imgui_impl_dx11.cpp:164), and the OpenGL renderer used to force
@@ -347,10 +423,15 @@ void WorldCanvas::draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTex
 
     // Coordinates readout, bottom left of the map.
     const Palette p = palette();
+    char zoom[32] = {};
+    if (state.allowZoom && std::fabs(state.zoomFactor - 1.0f) > 0.005f) {
+        std::snprintf(zoom, sizeof(zoom), "   zoom %d%%",
+                      static_cast<int>(std::lround(state.zoomFactor * 100.0f)));
+    }
     char readout[112];
-    std::snprintf(readout, sizeof(readout), "x %d  y %d   tile %dpx   world %dx%d%s%s", state.hoverX,
-                  state.hoverY, static_cast<int>(tile), world.width(), world.height(),
-                  scrolls ? "   wheel scrolls" : "",
+    std::snprintf(readout, sizeof(readout), "x %d  y %d   tile %dpx   world %dx%d%s%s%s",
+                  state.hoverX, state.hoverY, static_cast<int>(tile), world.width(),
+                  world.height(), scrolls ? "   wheel scrolls" : "", zoom,
                   state.allowClick ? "   click to walk" : "");
     drawList->AddText(ImVec2(origin.x + 8.0f, origin.y + size.y - 22.0f), toU32(p.textMuted, 1.0f),
                       readout);
@@ -572,8 +653,12 @@ void WorldCanvas::drawCharacter(const sylphie::game::Player& player, AtlasTextur
                                 const sylphie::game::ItemDatabase* items, const ImVec2& origin,
                                 float tile, bool isLocal, bool blocksOnly) const {
     ImDrawList* drawList = ImGui::GetWindowDrawList();
-    const ImVec2 topLeft(origin.x + static_cast<float>(player.x) * tile,
-                         origin.y + static_cast<float>(player.y) * tile);
+    // A player is drawn at least `kMinCharacterPixels` across, centred on their
+    // own tile, so they stay findable while the rest of the world is fitted down
+    // to a few pixels per tile.
+    const float body = std::max(tile, kMinCharacterPixels);
+    const ImVec2 topLeft(origin.x + (static_cast<float>(player.x) + 0.5f) * tile - body * 0.5f,
+                         origin.y + (static_cast<float>(player.y) + 0.5f) * tile - body * 0.5f);
 
     if (!blocksOnly && items != nullptr) {
         // The character is the sum of the items in each clothing slot, drawn back
@@ -608,13 +693,13 @@ void WorldCanvas::drawCharacter(const sylphie::game::Player& player, AtlasTextur
             AtlasTextures::EntryState status = AtlasTextures::EntryState::Missing;
             const AtlasRef ref = atlas.acquireSprite(*item, status);
             if (ref.ready()) {
-                addSprite(drawList, ref, topLeft, tile, IM_COL32_WHITE);
+                addSprite(drawList, ref, topLeft, body, IM_COL32_WHITE);
                 drawn = true;
             }
         }
         if (drawn) {
             if (!player.name.empty() && (isLocal || tile >= 10.0f)) {
-                const ImVec2 textPos(topLeft.x + tile * 0.05f, topLeft.y - ImGui::GetFontSize());
+                const ImVec2 textPos(topLeft.x + body * 0.05f, topLeft.y - ImGui::GetFontSize());
                 drawList->AddText(textPos, toU32(isLocal ? palette().accent : palette().info, 1.0f),
                                   player.name.c_str());
             }
@@ -627,16 +712,16 @@ void WorldCanvas::drawCharacter(const sylphie::game::Player& player, AtlasTextur
     // world is tellable apart at a glance and the local bot is still the accent.
     {
         const uint32_t marker = playerColor(player.name, player.netId, isLocal);
-        const ImVec2 centre(topLeft.x + tile * 0.5f, topLeft.y + tile * 0.5f);
-        drawList->AddRectFilled(topLeft, ImVec2(topLeft.x + tile, topLeft.y + tile),
+        const ImVec2 centre(topLeft.x + body * 0.5f, topLeft.y + body * 0.5f);
+        drawList->AddRectFilled(topLeft, ImVec2(topLeft.x + body, topLeft.y + body),
                                 static_cast<ImU32>(marker & 0x00FFFFFFu) | 0x60000000u, 2.0f);
-        drawList->AddCircleFilled(centre, std::max(2.0f, tile * 0.30f), marker, 12);
+        drawList->AddCircleFilled(centre, std::max(2.0f, body * 0.30f), marker, 12);
         if (isLocal) {
-            drawList->AddCircle(centre, std::max(3.0f, tile * 0.40f), IM_COL32(255, 255, 255, 220), 12,
+            drawList->AddCircle(centre, std::max(3.0f, body * 0.40f), IM_COL32(255, 255, 255, 220), 12,
                                 1.5f);
         }
         if (!player.name.empty() && (isLocal || tile >= 10.0f)) {
-            const ImVec2 textPos(topLeft.x + tile * 0.05f, topLeft.y - ImGui::GetFontSize());
+            const ImVec2 textPos(topLeft.x + body * 0.05f, topLeft.y - ImGui::GetFontSize());
             drawList->AddText(textPos, marker, player.name.c_str());
         }
     }

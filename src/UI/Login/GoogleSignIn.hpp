@@ -41,6 +41,12 @@ struct GoogleSignInResult {
     GoogleSignInState state = GoogleSignInState::Idle;
     /// The ltoken, when state is Success. Empty otherwise.
     std::string ltoken;
+    /// The Growtopia account name this run submitted to the "choose your name"
+    /// form, when it submitted one. The account now *is* that name, so the bot
+    /// created from this sign-in is named it too. Empty when the flow never
+    /// reached that form (the account already had a GrowID) or when the submit
+    /// script could not find the form and left it to the user.
+    std::string accountName;
     /// A human-readable reason when state is Failed.
     std::string detail;
     /// True when the pane was closed without a token: the user cancelled, or the
@@ -87,11 +93,10 @@ public:
     /// whether `startUrl` came from the live dashboard before suspecting the
     /// token probe.
     ///
-    /// `email` and `password`, when both are non-empty, are typed into the Google
-    /// sign-in form automatically (through CDP input events, not by assigning
-    /// values, so it looks like typing). They are held only for the life of the
-    /// sign-in and never logged. Any captcha or 2FA prompt is still the user's to
-    /// clear: this fills the form, it does not defeat Google's challenges.
+    /// `email` and `password` used to be typed into the Google form
+    /// automatically. They are not any more: the pane only leaves the account
+    /// chooser through "Use another account" and then leaves the email and the
+    /// password to the user, so Sylphie never holds a Google credential.
     ///
     /// Returns false when a sign-in is already running or the browser could not
     /// be started; `result().detail` explains which.
@@ -101,8 +106,9 @@ public:
     /// not land on the JSON token reply: it lands on that form first, and the
     /// token only comes out of the POST the form makes. Leaving it empty leaves
     /// the form to the user, which is what the pane did before this existed.
-    bool start(std::string startUrl, std::string email = {}, std::string password = {},
-               std::string newAccountName = {});
+    /// `result().accountName` reports the name once it has actually been
+    /// submitted.
+    bool start(std::string startUrl, std::string newAccountName = {});
 
     /// The current result. Safe to call every frame from the UI thread.
     [[nodiscard]] GoogleSignInResult result() const;

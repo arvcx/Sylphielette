@@ -397,8 +397,14 @@ void textEllipsizedCurrent(std::string_view text, StatusKind kind) {
     textEllipsized(text, ImGui::GetContentRegionAvail().x, kind);
 }
 
-void coloredText(const std::string& text, StatusKind kind) {
+void coloredText(const std::string& text, StatusKind kind, bool wrap) {
     const ImVec4 color = statusColor(kind);
+    if (wrap) {
+        ImGui::PushStyleColor(ImGuiCol_Text, color);
+        ImGui::TextWrapped("%s", text.c_str());
+        ImGui::PopStyleColor();
+        return;
+    }
     ImGui::TextColored(color, "%s", text.c_str());
     if (ImGui::IsItemHovered()) {
         setTooltip(text);

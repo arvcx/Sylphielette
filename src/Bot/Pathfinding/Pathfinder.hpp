@@ -57,9 +57,19 @@ public:
     /// one-way or platform tile behaves the way it does in the game. Used by
     /// the click-to-walk path so a click obeys the same movement rules the
     /// server enforces. `find` stays as-is for automation.
+    ///
+    /// `digThroughBlocks` lets a route cross a tile a fist punch can clear
+    /// (`World::isDiggable`, i.e. dirt and rock but not bedrock) at a cost of
+    /// `kDigCost` steps, so a short detour is still preferred over digging. The
+    /// caller is the one that has to break the tile; this only plans the route.
     static core::Result<PathResult> findDirectional(const game::World& world,
                                                     int32_t startX, int32_t startY, int32_t goalX,
-                                                    int32_t goalY, size_t maxNodes = 20000);
+                                                    int32_t goalY, size_t maxNodes = 20000,
+                                                    bool digThroughBlocks = false);
+    /// What one dug step costs against a walk step (1). Digging is a punch plus
+    /// the walk into the cleared tile, on two separate pacer clocks, so it is
+    /// priced above any detour shorter than this.
+    static constexpr int64_t kDigCost = 20;
 
     /// Convenience wrapper: true when a walkable tile sits next to the target,
     /// which is all the bot needs for punch/place style farming.

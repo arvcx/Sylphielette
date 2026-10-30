@@ -779,4 +779,37 @@ LUM_TEST(License, theCodeIsRestoredSoARestartCanStillHeartbeat) {
     std::filesystem::remove_all(root);
 }
 
+LUM_TEST(License, aHeartbeatWithoutARestoreStillAsksTheServer) {
+    // Application::maybeHeartbeatLicense builds one service per beat and only
+    // heartbeat() runs on it; restoreStored ran on whoever restored the
+    // license at startup. That is the case the previous test cannot see: a
+    // fresh instance, an already-active manager, no restore first. Without a
+    // storage read here every beat after a relaunch silently sends nothing and
+    // reports the license active -- the exact window a revocation exploits.
+    const std::string root = std::filesystem::temp_directory_path().string() +
+                             "/sylphie-license-hb-fresh";
+    std::filesystem::remove_all(root);
+
+    FakeLicenseServer server;
+    server.start();
+    net::HttpClient http;
+    core::SecureStorage storage(root + "/secrets.json");
+    core::LicenseManager manager;
+    manager.setVerificationKey(TestKeys::instance().publicKey);
+    net::LicenseService activating(manager, storage, http, serverUrl(server));
+    LUM_CHECK(activating.signIn("LUM-TEST-TEST-TEST").active);
+    LUM_CHECK_EQ(server.heartbeatCalls(), 0);
+
+    {
+        // The beat's own instance, exactly what the frame loop constructs.
+        net::LicenseService beat(manager, storage, http, serverUrl(server));
+        const net::LicenseState state = beat.heartbeat();
+        LUM_CHECK(state.active);
+        LUM_CHECK_EQ(state.nextHeartbeatSeconds, uint32_t{600});
+    }
+    LUM_CHECK_EQ(server.heartbeatCalls(), 1);
+
+    std::filesystem::remove_all(root);
+}
+
 LUM_TEST_MAIN()

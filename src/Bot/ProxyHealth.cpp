@@ -5,6 +5,7 @@
 
 #include "Core/Logger.hpp"
 #include "Core/TaskManager.hpp"
+#include "Game/Net/GrowtopiaLogin.hpp"
 #include "Network/HttpClient.hpp"
 #include "Network/Socks5.hpp"
 #include "Network/Socks5UdpRelay.hpp"
@@ -69,27 +70,49 @@ void probeHttpAndGrowtopia(const net::Socks5Options& options, ProxyCheckOutcome&
     //    list; a shadowbanned one gets a 403 from the edge, which is exactly the
     //    case this check exists to expose -- so a 403 is named, not left as a
     //    bare status number.
-    {
+    //
+    //    BOTH hosts, in the same order `fetchServerDataWithFallback` uses. The
+    //    edge block is per host *and* exit IP: measured 2026-10-27, growtopia1
+    //    timed out from exit IPs that growtopia2 served with a complete body in
+    //    the same minute. Probing the primary alone painted those proxies red
+    //    with a verdict about the wrong thing, and a login would have used the
+    //    fallback and succeeded.
+    std::string growtopiaDetail;
+    for (const char* host : {"www.growtopia1.com", "www.growtopia2.com"}) {
         net::HttpRequest request;
         request.method = net::HttpRequest::Method::Post;
-        request.url = "https://www.growtopia1.com/growtopia/server_data.php";
+        request.url = std::string("https://") + host + "/growtopia/server_data.php";
         request.timeoutMs = kHttpProbeTimeoutMs;
-        request.formFields = {{"platform", "0"}, {"protocol", "225"}, {"version", "5.59"}};
+        // The same agent the real handshake uses. Without it the edge answers
+        // 403 to a request that is otherwise identical, which reads as "this
+        // exit IP is blocked" -- a verdict about the proxy drawn from a missing
+        // header. growtopia2 answered 200 to the identical request with this
+        // agent and 403 without it, from the same exit, on 2026-10-27.
+        request.userAgent = game::growtopiaConstants().servicesUserAgent;
+        request.formFields = {{"platform", "0"},
+                              {"protocol", std::to_string(game::growtopiaConstants().protocol)},
+                              {"version", game::growtopiaConstants().gameVersion}};
         const core::Result<net::HttpResponse> response = client.perform(request);
         if (response.hasValue() && response.value().ok()) {
             const std::string& body = response.value().body;
-            outcome.gtOk = body.find("server|") != std::string::npos &&
-                           body.find("port|") != std::string::npos;
-            if (!outcome.gtOk) {
-                outcome.detail = "growtopia: unexpected body";
+            if (body.find("server|") != std::string::npos &&
+                body.find("port|") != std::string::npos) {
+                outcome.gtOk = true;
+                growtopiaDetail.clear();
+                break;
             }
+            growtopiaDetail = std::string(host) + ": unexpected body";
         } else if (response.hasError()) {
-            outcome.detail = "growtopia: " + response.error().toString();
+            growtopiaDetail = std::string(host) + ": " + response.error().toString();
         } else if (response.value().statusCode == 403) {
-            outcome.detail = "growtopia: 403 - this exit IP is blocked by Growtopia";
+            growtopiaDetail = std::string(host) + ": 403 - this exit IP is blocked";
         } else {
-            outcome.detail = "growtopia: status " + std::to_string(response.value().statusCode);
+            growtopiaDetail = std::string(host) + ": status " +
+                              std::to_string(response.value().statusCode);
         }
+    }
+    if (!outcome.gtOk && !growtopiaDetail.empty()) {
+        outcome.detail = "growtopia " + growtopiaDetail;
     }
 }
 } // namespace
@@ -166,8 +189,11 @@ ProxyCheckOutcome ProxyHealth::checkOne(const ProxyEntry& entry, const std::stri
         outcome.udpOk = false;
         break;
     case net::ProxyCapability::AuthenticationFailed:
-        // The proxy answered, so it is up; the credentials are wrong.
-        outcome.tcpOk = true;
+        // Down for our purposes. The socket answered, but a rejected credential
+        // cannot carry one byte of a session: every login through it fails closed
+        // with SOCKS5_FAILED. Reporting it as alive kept it in rotation (two
+        // failures are what marks an entry down) while nothing could use it.
+        outcome.tcpOk = false;
         outcome.udpOk = false;
         break;
     case net::ProxyCapability::Unreachable:

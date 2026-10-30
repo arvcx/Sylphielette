@@ -83,6 +83,15 @@ public:
     /// had the fallback, would have logged in.
     core::Result<game::ServerData> fetchServerDataWithFallback();
 
+    /// The build the stores currently publish, read from the public listing.
+    ///
+    /// Only called after the game server demanded an update: a version probe is
+    /// a request to someone else's server, and the login endpoints are the ones
+    /// that rate limit. It goes through this bot's proxy like every other web
+    /// step, so a client behind SOCKS5 does not leak its address to a CDN for a
+    /// number.
+    core::Result<std::string> fetchLatestGameVersion();
+
     /// Runs steps 1 and 2 and returns the three entry links the dashboard hides.
     /// Used by the Google sign-in, which needs the live Google URL rather than a
     /// hardcoded one: the server owns where browser sign-in begins, and a stale

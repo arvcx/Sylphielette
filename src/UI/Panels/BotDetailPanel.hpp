@@ -31,6 +31,7 @@ private:
     void drawAutomation(sylphie::bot::Bot& bot, PanelContext& context);
     void drawAutoFarming(sylphie::bot::Bot& bot, PanelContext& context);
     void drawAutoPlant(sylphie::bot::Bot& bot);
+    void drawAutoFishing(sylphie::bot::Bot& bot, PanelContext& context);
     /// The reach grid, always visible in the automation tab.
     void drawReachGrids(sylphie::bot::Bot& bot);
     /// The per-bot proxy editor on the Session tab. Applies through
@@ -127,6 +128,12 @@ private:
     /// one line of session text that is.
     std::string autoFarmStatus_;
     StatusKind autoFarmStatusKind_ = StatusKind::Neutral;
+
+    /// The AutoFishing card. Bait choice lives in the bot's own config (it is a
+    /// bag id, like the plant seed), so only the last queue outcome is session
+    /// state here.
+    std::string fishStatus_;
+    StatusKind fishStatusKind_ = StatusKind::Neutral;
 };
 
 } // namespace sylphie::ui

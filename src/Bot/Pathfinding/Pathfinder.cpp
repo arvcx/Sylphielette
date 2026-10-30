@@ -205,7 +205,7 @@ core::Result<PathResult> Pathfinder::find(const game::World& world, const PathRe
 
 core::Result<PathResult> Pathfinder::findDirectional(const game::World& world, int32_t startX,
                                                      int32_t startY, int32_t goalX, int32_t goalY,
-                                                     size_t maxNodes) {
+                                                     size_t maxNodes, bool digThroughBlocks) {
     const auto started = std::chrono::steady_clock::now();
 
     if (!world.loaded()) {
@@ -227,8 +227,11 @@ core::Result<PathResult> Pathfinder::findDirectional(const game::World& world, i
     }
     // The destination itself has to be standable. Mori returns "no path" for a
     // blocked goal rather than retargeting a neighbour, and a click on a block
-    // should say so instead of silently walking next to it.
-    if (!world.isWalkable(goalX, goalY)) {
+    // should say so instead of silently walking next to it. The one exception is
+    // a block the fist can clear: clicking a dirt tile means "put me there", and
+    // the dig that gets there is the caller's job.
+    if (!world.isWalkable(goalX, goalY) &&
+        !(digThroughBlocks && world.isDiggable(goalX, goalY))) {
         return Error(ErrorCode::PATHFIND_FAILED, "the target tile is not walkable")
             .with("goal", std::to_string(goalX) + ',' + std::to_string(goalY));
     }
@@ -286,15 +289,23 @@ core::Result<PathResult> Pathfinder::findDirectional(const game::World& world, i
         for (const auto& direction : kDirections) {
             const int32_t nextX = current.x + direction[0];
             const int32_t nextY = current.y + direction[1];
-            // The direction matters: canTraverse refuses a drop through a
-            // platform and a one-way tile's blocked side, exactly as Mori's
-            // is_tile_passable does with the move direction.
-            if (!world.inBounds(nextX, nextY) ||
-                !world.canTraverse(current.x, current.y, nextX, nextY)) {
+            if (!world.inBounds(nextX, nextY)) {
                 continue;
             }
+            // The direction matters: canTraverse refuses a drop through a
+            // platform and a one-way tile's blocked side, exactly as Mori's
+            // is_tile_passable does with the move direction. A tile a punch can
+            // clear is crossable at kDigCost, which keeps a detour cheaper than
+            // digging through unless the block is genuinely in the way.
+            int64_t stepCost = 1;
+            if (!world.canTraverse(current.x, current.y, nextX, nextY)) {
+                if (!digThroughBlocks || !world.isDiggable(nextX, nextY)) {
+                    continue;
+                }
+                stepCost = kDigCost;
+            }
             const int64_t nextKey = packKey(nextX, nextY);
-            const int64_t g = known->second + 1;
+            const int64_t g = known->second + stepCost;
             const auto existing = bestCost.find(nextKey);
             if (existing != bestCost.end() && existing->second <= g) {
                 continue;

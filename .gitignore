@@ -40,3 +40,6 @@ bots.json
 # launching the app from here writes the ImGui layout next to the sources.
 *.obj
 /imgui.ini
+
+# Local AI-assistant settings, machine specific.
+/.qoder/

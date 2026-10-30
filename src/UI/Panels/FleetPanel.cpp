@@ -323,13 +323,14 @@ void FleetPanel::draw(PanelContext& context) {
                 static_cast<void>(table.nextColumn(kColStatus));
                 const std::string hold = loginHoldLabel(snapshot);
                 const bool held = !hold.empty();
-                statusDotSmall(held ? StatusKind::Warning : botStateKind(snapshot.state),
-                               held ? hold : bot::toString(snapshot.state));
+                const StatusKind statusKind = held ? loginHoldKind(snapshot)
+                                                   : botStateKind(snapshot.state);
+                statusDotSmall(statusKind, held ? hold : bot::toString(snapshot.state));
                 ImGui::SameLine(0.0f, 4.0f);
                 textEllipsized(held ? hold : bot::toString(snapshot.state),
-                               ImGui::GetContentRegionAvail().x);
+                               ImGui::GetContentRegionAvail().x, statusKind);
                 if (held && ImGui::IsItemHovered()) {
-                    setTooltip(snapshot.loginHoldReason);
+                    setTooltip(snapshot.loginHoldReason.empty() ? hold : snapshot.loginHoldReason);
                 }
 
                 // Proxy: the live path, not the configuration. A bot whose

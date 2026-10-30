@@ -1,17 +1,21 @@
 // Scripting layer: Lua runtime, cooperative sleep, event dispatch, commands.
 
 #include "Commands/CommandRegistry.hpp"
+#include "Bot/Automation/AutomationManager.hpp"
 #include "Bot/BotEvents.hpp"
 #include "Bot/BotManager.hpp"
 #include "Core/AppContext.hpp"
 #include "Game/Net/GrowtopiaLogin.hpp"
 #include "Core/Config.hpp"
 #include "Core/EventBus.hpp"
+#include "Core/Json.hpp"
 #include "Core/Storage.hpp"
+#include "Game/World/World.hpp"
 #include "Scripting/LuaManager.hpp"
 #include "Scripting/LuaRuntime.hpp"
 #include "Scripting/LuaScript.hpp"
 #include "TestHarness.hpp"
+#include "WorldBuilder.hpp"
 
 extern "C" {
 #include <lauxlib.h>
@@ -37,6 +41,7 @@ extern "C" {
 
 using namespace sylphie;
 using namespace sylphie::scripting;
+using sylphie::testing::WorldBuilder;
 
 namespace {
 
@@ -1127,6 +1132,28 @@ LUM_TEST(ProviderToken, parsesKeyedAndPositionalRecords) {
     LUM_CHECK(!sylphie::bot::looksLikeProviderToken("just-a-plain-ltoken-string"));
     LUM_CHECK(!sylphie::bot::parseProviderToken(
         "token:x|rid:short|mac:m|wk:NONE0", bare));
+
+    // The official export with a signed number in the platform slot and the
+    // platform *name* after it, which is what a seller's list actually ships
+    // (2026-10-25). Reading the number as a platform put
+    // `platformID|-1961471292` on the socket; leaving it empty falls back to
+    // the mobile triple, which is the identity the export came from.
+    sylphie::bot::BotCredentials shifted;
+    const std::string exportLine =
+        "@neja_i0j8hvkkdx34ril1e9kya|" + std::string(300, 'A') +
+        "|02:64:B9:9F:89:D6|000000000000000018DD01C91ED13830|-1961471292|macos";
+    LUM_CHECK(sylphie::bot::parseProviderToken(exportLine, shifted));
+    LUM_CHECK(shifted.provider.platform.empty());
+    LUM_CHECK_EQ(shifted.provider.rid, std::string("000000000000000018DD01C91ED13830"));
+    LUM_CHECK_EQ(shifted.provider.wk, std::string("NONE0"));
+
+    // A real platform id in that slot is still honoured.
+    sylphie::bot::BotCredentials pinned;
+    LUM_CHECK(sylphie::bot::parseProviderToken(
+        "code|" + std::string(300, 'A') + "|02:64:B9:9F:89:D6|" +
+            "000000000000000018DD01C91ED13830|3,1,1",
+        pinned));
+    LUM_CHECK_EQ(pinned.provider.platform, std::string("3,1,1"));
 }
 
 // Builds the byte shape a phone writes for one field: the name, the flag bytes,
@@ -1483,6 +1510,214 @@ LUM_TEST(LoginCooldown, classifiesGameServerRefusalsLikeMori) {
     const auto unknown = classifyGameServerRefusal("something harmless");
     LUM_CHECK_EQ(unknown.seconds, uint32_t{0});
     LUM_CHECK_EQ(unknown.stop, false);
+}
+
+LUM_TEST(BotApi, pacingSetterChangesTheBotAndPersists) {
+    // bot:walkms(n) is the Lua door to the same per-bot pacing the Automation
+    // tab's sliders edit: Bot::setPacing (which keeps the durable config copy in
+    // step) plus BotManager::save(). The pins are the readback through
+    // bot:pacing(), the persisted BotConfig, the writer of bots.json and the
+    // refused range, whose message has to carry the ceiling: a script that set
+    // 4000 and read back 3000 must be able to see which one won.
+    TempDir dir("botapi-pacing");
+    core::Storage::setDefaultRoot(dir.path());
+
+    sylphie::game::ItemDatabase items;
+    items.loadBuiltIn();
+    sylphie::bot::BotManager manager(nullptr, nullptr, &items);
+    const auto created = manager.create([] {
+        sylphie::bot::BotConfig config;
+        config.name = "pacer";
+        config.username = "pacer";
+        config.world = "FARM";
+        return config;
+    }());
+    LUM_CHECK_MSG(!created.hasError(), created.error().toString().c_str());
+
+    ScriptRun run("botapi-pacing", R"(
+        local bots = getBots()
+        botCount = #bots
+        local b = bots[1]
+        b:walkms(500)
+        walkAfterSet = b:pacing().walk_ms
+        b:dropms(700)
+        dropAfterSet = b:pacing().inventory_ms
+        badWalkOk, badWalkMsg = b:walkms(4000)
+        walkStill = b:pacing().walk_ms
+    )", &items, &manager);
+    LUM_CHECK(run.loaded);
+
+    lua_State* lua = run.runtime()->state();
+    lua_getglobal(lua, "botCount");
+    LUM_CHECK_EQ(lua_tointeger(lua, -1), lua_Integer{1});
+    lua_pop(lua, 1);
+
+    lua_getglobal(lua, "walkAfterSet");
+    LUM_CHECK_EQ(lua_tointeger(lua, -1), lua_Integer{500});
+    lua_pop(lua, 1);
+
+    lua_getglobal(lua, "dropAfterSet");
+    LUM_CHECK_EQ(lua_tointeger(lua, -1), lua_Integer{700});
+    lua_pop(lua, 1);
+
+    // The refusal is the same two-value shape every method answers with, and it
+    // must name the ceiling rather than silently clamping.
+    lua_getglobal(lua, "badWalkOk");
+    LUM_CHECK(lua_toboolean(lua, -1) == 0);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "badWalkMsg");
+    LUM_CHECK(lua_tostring(lua, -1) != nullptr &&
+              std::string(lua_tostring(lua, -1)).find("3000") != std::string::npos);
+    lua_pop(lua, 1);
+
+    // The refused write changed nothing.
+    lua_getglobal(lua, "walkStill");
+    LUM_CHECK_EQ(lua_tointeger(lua, -1), lua_Integer{500});
+    lua_pop(lua, 1);
+
+    sylphie::bot::Bot* bot = manager.find(created.value());
+    LUM_CHECK(bot != nullptr);
+    LUM_CHECK_EQ(bot->config().pacing.walkMs, uint32_t{500});
+    LUM_CHECK_EQ(bot->config().pacing.inventoryMs, uint32_t{700});
+
+    // Persisted where the sliders persist: bots.json beside the run root.
+    const core::Storage storage(dir.path());
+    const auto document = storage.readJson(storage.path("bots/bots.json"));
+    LUM_CHECK(!document.hasError());
+    const core::JsonValue& entry = document.value()["bots"].asArray().front();
+    LUM_CHECK_EQ(entry["pacing"].getInt("walk_ms", -1), int64_t{500});
+    LUM_CHECK_EQ(entry["pacing"].getInt("inventory_ms", -1), int64_t{700});
+
+    core::Storage::setDefaultRoot(std::string());
+}
+
+LUM_TEST(BotApi, autofarmTogglesFilterAndRange) {
+    // bot:autofarm is the AutoFarm card's Enabled switch from Lua: a real task
+    // toggle (queue the composite / cancelTaskNamed), not a field write -- the
+    // readback is the queue, which is what the card reads too. auto_collect and
+    // collect_range are config through the card's own setters, and all of it
+    // persists through the same one-door save. The no-world refusal is the
+    // card's own wording, because it is the same rule.
+    TempDir dir("botapi-autofarm");
+    core::Storage::setDefaultRoot(dir.path());
+
+    sylphie::game::ItemDatabase items;
+    items.loadBuiltIn();
+    sylphie::bot::BotManager manager(nullptr, nullptr, &items);
+    const auto created = manager.create([] {
+        sylphie::bot::BotConfig config;
+        config.name = "farmer";
+        config.username = "farmer";
+        config.world = "FARM";
+        return config;
+    }());
+    LUM_CHECK_MSG(!created.hasError(), created.error().toString().c_str());
+
+    ScriptRun run("botapi-autofarm", R"(
+        local b = getBots()[1]
+        noWorldOk, noWorldMsg = b:autofarm(true)
+        stopIdleOk = b:autofarm(false)
+        defaultCollect = b.auto_collect
+        g_bot = b
+    )", &items, &manager);
+    LUM_CHECK(run.loaded);
+
+    lua_State* lua = run.runtime()->state();
+    lua_getglobal(lua, "noWorldOk");
+    LUM_CHECK(lua_toboolean(lua, -1) == 0);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "noWorldMsg");
+    LUM_CHECK(lua_tostring(lua, -1) != nullptr &&
+              std::string(lua_tostring(lua, -1)).find("world") != std::string::npos);
+    lua_pop(lua, 1);
+
+    // Cancelling when nothing runs is the state the call asked for: ok, no error.
+    lua_getglobal(lua, "stopIdleOk");
+    LUM_CHECK(lua_toboolean(lua, -1) == 1);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "defaultCollect");
+    LUM_CHECK(lua_toboolean(lua, -1) == 0);
+    lua_pop(lua, 1);
+
+    // The world arrives exactly the way world entry delivers it in the other
+    // farm tests: a full 24x24 tile map through loadWorldData.
+    sylphie::bot::Bot* bot = manager.find(created.value());
+    LUM_CHECK(bot != nullptr);
+    WorldBuilder builder;
+    builder.begin("START", 24, 24, 24 * 24);
+    for (int32_t y = 0; y < 24; ++y) {
+        for (int32_t x = 0; x < 24; ++x) {
+            WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+        }
+    }
+    LUM_CHECK(bot->loadWorldData(builder.finish()).isOk());
+
+    const auto followUp = run.runtime()->run(R"(
+        farmOn, farmMsg = g_bot:autofarm(true)
+        running = g_bot.auto_farm
+        collectOk, collectMsg = g_bot:autocollect(true)
+        collectNow = g_bot.auto_collect
+        rangeBefore = g_bot.collect_range
+        badRangeOk, badRangeMsg = pcall(function() g_bot.collect_range = 9 end)
+        g_bot.collect_range = 2
+        rangeNew = g_bot.collect_range
+        farmOff = g_bot:autofarm(false)
+        afterStop = g_bot.auto_farm
+    )", "botapi-autofarm-2");
+    LUM_CHECK_MSG(!followUp.hasError(), followUp.error().toString().c_str());
+
+    lua_getglobal(lua, "farmOn");
+    LUM_CHECK(lua_toboolean(lua, -1) == 1);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "running");
+    LUM_CHECK(lua_toboolean(lua, -1) == 1);
+    lua_pop(lua, 1);
+
+    lua_getglobal(lua, "collectOk");
+    LUM_CHECK(lua_toboolean(lua, -1) == 1);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "collectNow");
+    LUM_CHECK(lua_toboolean(lua, -1) == 1);
+    lua_pop(lua, 1);
+
+    // The struct default, before any write.
+    lua_getglobal(lua, "rangeBefore");
+    LUM_CHECK_EQ(lua_tointeger(lua, -1), lua_Integer{3});
+    lua_pop(lua, 1);
+
+    // The out-of-range write is a hard refusal (its message rises as an error),
+    // and the readback proves the stored value is untouched.
+    lua_getglobal(lua, "badRangeOk");
+    LUM_CHECK(lua_toboolean(lua, -1) == 0);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "badRangeMsg");
+    LUM_CHECK(lua_tostring(lua, -1) != nullptr &&
+              std::string(lua_tostring(lua, -1)).find("1..5") != std::string::npos);
+    lua_pop(lua, 1);
+
+    lua_getglobal(lua, "rangeNew");
+    LUM_CHECK_EQ(lua_tointeger(lua, -1), lua_Integer{2});
+    lua_pop(lua, 1);
+
+    lua_getglobal(lua, "farmOff");
+    LUM_CHECK(lua_toboolean(lua, -1) == 1);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "afterStop");
+    LUM_CHECK(lua_toboolean(lua, -1) == 0);
+    lua_pop(lua, 1);
+
+    LUM_CHECK_EQ(bot->config().collectRangeTiles, int32_t{2});
+    LUM_CHECK(bot->config().autoFarm.autoCollect);
+    LUM_CHECK(!bot->automation()->hasTaskNamed("auto-farm"));
+
+    const core::Storage storage(dir.path());
+    const auto document = storage.readJson(storage.path("bots/bots.json"));
+    LUM_CHECK(!document.hasError());
+    const core::JsonValue& entry = document.value()["bots"].asArray().front();
+    LUM_CHECK_EQ(entry["auto_farm"].getBool("auto_collect", false), true);
+    LUM_CHECK_EQ(entry.getInt("collect_range_tiles", -1), int64_t{2});
+
+    core::Storage::setDefaultRoot(std::string());
 }
 
 LUM_TEST_MAIN()

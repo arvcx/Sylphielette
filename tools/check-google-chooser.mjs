@@ -8,10 +8,11 @@
 //
 //   node tools/check-google-chooser.mjs
 //
-// What it proves: the script picks the account whose data-identifier equals the
-// typed email; otherwise it clicks the last account-less row ("Use another
-// account"), which is where a new email is entered; and on a page with no account
-// rows it reports `identifier` so the caller falls through to the email form.
+// What it proves: on a chooser the script always clicks the last account-less
+// row ("Use another account"), whatever accounts are listed -- continuing as an
+// already signed-in account is what made every sign-in look like the previous
+// one -- and on a page with no account rows it reports `identifier` and clicks
+// nothing, leaving the email form to the user.
 // What it does not prove: that Google's live DOM still looks like this.
 
 import { readFileSync } from 'node:fs';
@@ -21,14 +22,6 @@ const start = source.indexOf('void chooseAccountOrAddNew');
 const end = source.indexOf('webview2->ExecuteScript(', start);
 if (start < 0 || end < 0) {
     console.error('the chooser script could not be located in GoogleSignIn.cpp');
-    process.exit(1);
-}
-
-// C++ wide string literals concatenate into one JS string, with the email spliced
-// in where the source calls escapeJson(wanted).
-const parts = source.slice(start, end).split('+ escapeJson(wanted) +');
-if (parts.length !== 2) {
-    console.error('expected exactly one spliced email literal');
     process.exit(1);
 }
 
@@ -42,15 +35,14 @@ const literals = (text) => {
     return out.join('');
 };
 
-// The email is spliced lowercased because the C++ lowercases it first. Checked
-// rather than assumed: without the towlower loop the match below is
-// case-sensitive and would pick "Use another account" for a typed capital.
-if (!source.slice(start, end).includes('towlower')) {
-    console.error('GoogleSignIn.cpp no longer lowercases the typed email before the match');
+// The script must not depend on a typed email any more: no email is collected,
+// so a splice or a match on one is a leftover.
+const body = source.slice(start, end);
+if (body.includes('escapeJson(') || body.includes('towlower')) {
+    console.error('the chooser script still matches a typed email');
     process.exit(1);
 }
-
-const buildScript = (email) => literals(parts[0]) + email.toLowerCase() + literals(parts[1]);
+const script = literals(body);
 
 /// A stand-in for the chooser page: account rows carry data-identifier and are
 /// role=link, the last row is the account-less "Use another account".
@@ -97,9 +89,8 @@ function fakePage(accounts) {
     };
 }
 
-const run = (email, accounts) => {
+const run = (accounts) => {
     const page = fakePage(accounts);
-    const script = buildScript(email);
     // eslint-disable-next-line no-new-func -- the point is to run the extracted text
     const answer = new Function('document', `return (${script})`)(page.document);
     return { answer, clicked: page.clicked };
@@ -112,23 +103,18 @@ const expect = (label, actual, wanted) => {
     }
 };
 
-// 1. The typed account is one of the signed-in ones: pick it, not "another".
-let result = run('siuban204@gmail.com', ['kennofc@gmail.com', 'siuban204@gmail.com']);
-expect('listed account', result.answer, 'picked');
-expect('listed account clicked', result.clicked.join(','), 'siuban204@gmail.com');
+// 1. Even the account the user signed in with last time is not continued as.
+let result = run(['kennofc@gmail.com', 'siuban204@gmail.com']);
+expect('chooser', result.answer, 'another');
+expect('chooser clicked', result.clicked.join(','), 'use-another-account');
 
-// 2. The typed account is not listed: take the last account-less row.
-result = run('newbot@gmail.com', ['kennofc@gmail.com', 'siuban204@gmail.com']);
-expect('unlisted account', result.answer, 'another');
-expect('unlisted account clicked', result.clicked.join(','), 'use-another-account');
+// 2. One signed-in account, still "another".
+result = run(['kennofc@gmail.com']);
+expect('single account', result.answer, 'another');
+expect('single account clicked', result.clicked.join(','), 'use-another-account');
 
-// 3. Case is Google's: data-identifier is lowercase, the typed email may not be.
-result = run('Siuban204@Gmail.com', ['siuban204@gmail.com']);
-expect('case-insensitive match', result.answer, 'picked');
-expect('case-insensitive clicked', result.clicked.join(','), 'siuban204@gmail.com');
-
-// 4. No account rows: the ordinary email page, so the caller fills the form.
-result = run('newbot@gmail.com', []);
+// 3. No account rows: the ordinary email page, so the user types it.
+result = run([]);
 expect('email page', result.answer, 'identifier');
 expect('email page clicked nothing', result.clicked.join(','), '');
 
@@ -138,4 +124,4 @@ if (failures.length > 0) {
     }
     process.exit(1);
 }
-console.log('google chooser script: 4/4 ok');
+console.log('google chooser script: 3/3 ok');

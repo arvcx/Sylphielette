@@ -36,6 +36,11 @@ struct ManagerStats {
     /// shows; it is the ENet wire bytes, not the web-login bytes.
     uint64_t bytesSentTotal = 0;
     uint64_t ticks = 0;
+    /// Login attempts the fleet made in the last hour, summed. The server counts
+    /// logins per account, so a fleet behind one address that keeps retrying is
+    /// the pattern that gets accounts taken; the Bots toolbar shows this figure
+    /// so the budget is visible before another Start is pressed.
+    uint32_t loginsLastHour = 0;
 };
 
 class BotManager {
@@ -79,6 +84,17 @@ public:
     core::Status stop(uint32_t botId);
     core::Status stopAll();
     core::Status startAll();
+    /// Refuses a fleet start that would put more than one account on this
+    /// machine's own address at once. `startAll` and the UI's Start all both ask
+    /// it, so the rule cannot drift between them, and the toolbar uses the same
+    /// answer to disable the button and say why.
+    ///
+    /// `includePaused` is which fleet start is asking. `BotManager::startAll`
+    /// skips a `start_paused` bot (that is what the flag means at launch), while
+    /// the UI's Start all starts every bot including it -- so the count has to be
+    /// the set that will actually log in, or a fleet of paused bots passes the
+    /// guard and then logs in from one address.
+    [[nodiscard]] core::Status preflightStartAll(bool includePaused = false) const;
     core::Status reconnect(uint32_t botId);
 
     /// Sets or clears the SOCKS5 proxy of an existing bot, live.

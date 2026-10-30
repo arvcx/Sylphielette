@@ -198,7 +198,7 @@ void BotDetailPanel::draw(PanelContext& context) {
             if (!hold.empty()) {
                 ImGui::SameLine();
                 badge(ellipsize(hold, std::max(90.0f, ImGui::GetContentRegionAvail().x - 200.0f)),
-                      StatusKind::Warning);
+                      loginHoldKind(headerSnap));
                 setTooltip(headerSnap.loginHoldReason.empty() ? hold : headerSnap.loginHoldReason);
             }
 
@@ -283,6 +283,11 @@ void BotDetailPanel::drawWorld(sylphie::bot::Bot& bot, PanelContext& context) {
     // declared every frame rather than inherited, so the two pages cannot leave
     // each other's intent behind.
     context.worldCanvas.allowClick = false;
+    // This picture is a fit, not a viewer: the wheel must not zoom it, and the
+    // shared canvas state is reset so a zoom from the main World page cannot
+    // leak in. Same rule as allowClick -- each page declares its own intent.
+    context.worldCanvas.allowZoom = false;
+    context.worldCanvas.zoomFactor = 1.0f;
     // No floor on the tile size, so the world shrinks until every row fits its
     // box: the whole world is visible top to bottom at any window size, instead
     // of a readable-scale world running past the bottom of a small window.
@@ -719,7 +724,7 @@ void BotDetailPanel::drawSession(sylphie::bot::Bot& bot, PanelContext& context) 
         // row of zeroes and a bare "error" token.
         const std::string hold = loginHoldLabel(snapshot);
         if (!hold.empty()) {
-            badge(hold, StatusKind::Warning);
+            badge(hold, loginHoldKind(snapshot));
             if (!snapshot.loginHoldReason.empty() && snapshot.loginHoldReason != hold) {
                 ImGui::SameLine();
                 textEllipsizedCurrent(snapshot.loginHoldReason);
@@ -982,11 +987,7 @@ void BotDetailPanel::drawAutomation(sylphie::bot::Bot& bot, PanelContext& contex
 
     switch (automationTab_) {
     case 2:
-        // Honest empty state. No fishing task exists anywhere in this build --
-        // `GONE_FISHIN` is a chat line, not an implementation -- so the page says
-        // so instead of offering a control that cannot work.
-        emptyState("auto fishing is not implemented",
-                   "nothing in this build casts a line, so there is nothing to start here");
+        drawAutoFishing(bot, context);
         break;
     case 1:
         drawAutoPlant(bot);
@@ -999,8 +1000,7 @@ void BotDetailPanel::drawAutomation(sylphie::bot::Bot& bot, PanelContext& contex
 
     // The place-and-break grid belongs to auto-farm and is shown only there. It
     // used to be drawn after the switch, on every sub-tab, which put a
-    // place-and-break control under AutoFishing -- a tab whose entire content is
-    // "this is not implemented".
+    // place-and-break control under AutoFishing.
     if (automationTab_ == 0) {
         drawReachGrids(bot);
     }
@@ -1541,6 +1541,123 @@ void BotDetailPanel::drawAutoPlant(sylphie::bot::Bot& bot) {
     mutedText("Plants " + catalogue->nameOf(chosen->id) +
               " on every empty tile with a farmable background in the 3x3 square around the "
               "bot, and stops when the seeds run out.");
+}
+
+void BotDetailPanel::drawAutoFishing(sylphie::bot::Bot& bot, PanelContext& context) {
+    // The bait is any item in the bag, not a whitelist: the client sends the
+    // clicked item as the tile action's `value` and the server decides what is a
+    // bait, so an id list here could only refuse a real bait the catalogue does
+    // not label as one (gtools auto_fish reads the id out of the client's own
+    // click for exactly this reason). The tile is the user's, because only they
+    // know where the water is.
+    const sylphie::game::ItemDatabase* catalogue = bot.items();
+    sylphie::bot::BotConfig::AutoFishSettings settings = bot.config().autoFish;
+    bool changed = false;
+
+    if (beginCard("autofish", "Auto fishing")) {
+        mutedText("Throw bait at a water tile; when a fish takes it, click the same tile again.");
+
+        const std::vector<sylphie::game::Inventory::Entry> bait = bot.inventory().entries();
+        if (bait.empty()) {
+            emptyState("no items in the bag", "there is nothing to throw at the water yet");
+        } else {
+            DataTable table("##fish_bait",
+                            {{"Bait", 0.0f, true, true, false, false},
+                             {"Count", 70.0f, false, true, false, true}},
+                            ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollY);
+            if (table.begin(ImVec2(0.0f, 150.0f))) {
+                for (const sylphie::game::Inventory::Entry& entry : bait) {
+                    ImGui::PushID(static_cast<int>(entry.id));
+                    if (table.nextRow()) {
+                        const float nameWidth = table.nextColumn(0);
+                        const std::string name =
+                            catalogue != nullptr ? catalogue->nameOf(entry.id) : std::string();
+                        const std::string shown = ellipsize(
+                            name.empty() ? ("unknown item #" + std::to_string(entry.id)) : name,
+                            nameWidth);
+                        if (ImGui::Selectable(shown.c_str(), entry.id == settings.baitItem,
+                                              ImGuiSelectableFlags_None, ImVec2(nameWidth, 0.0f))) {
+                            settings.baitItem = entry.id;
+                            changed = true;
+                        }
+                        if (ImGui::IsItemHovered() && !name.empty()) {
+                            setTooltip(name);
+                        }
+                        table.numberCell(1, std::to_string(entry.count));
+                    }
+                    ImGui::PopID();
+                }
+            }
+            table.end();
+        }
+
+        int tileX = static_cast<int>(settings.tileX);
+        int tileY = static_cast<int>(settings.tileY);
+        ImGui::SetNextItemWidth(90.0f);
+        if (ImGui::InputInt("##fish_x", &tileX)) {
+            settings.tileX = tileX < 0 ? -1 : tileX;
+            changed = true;
+        }
+        ImGui::SameLine();
+        ImGui::TextUnformatted("X");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(90.0f);
+        if (ImGui::InputInt("##fish_y", &tileY)) {
+            settings.tileY = tileY < 0 ? -1 : tileY;
+            changed = true;
+        }
+        ImGui::SameLine();
+        ImGui::TextUnformatted("Y  water tile");
+        if (ImGui::IsItemHovered()) {
+            setTooltip("The tile to throw at. -1 means not chosen, and nothing runs until both are.");
+        }
+
+        if (changed) {
+            bot.setAutoFishSettings(settings);
+            if (context.app != nullptr && context.app->bots != nullptr) {
+                static_cast<void>(context.app->bots->save());
+            }
+        }
+
+        const bool running =
+            bot.automation() != nullptr && bot.automation()->hasTaskNamed("auto-fish");
+        ImGui::BeginDisabled(!settings.configured());
+        if (ImGui::Button(running ? "Stop" : "Start", ImVec2(90.0f, 0.0f))) {
+            if (running) {
+                const core::Status stopped = bot.automation()->cancelTaskNamed("auto-fish");
+                fishStatus_ = stopped.isOk() ? "stopped" : stopped.error().toString();
+                fishStatusKind_ = stopped.isOk() ? StatusKind::Idle : StatusKind::Error;
+            } else {
+                const auto built = sylphie::bot::PresetLibrary::build("auto-fish", bot);
+                if (built.hasError()) {
+                    fishStatus_ = built.error().toString();
+                    fishStatusKind_ = StatusKind::Warning;
+                } else {
+                    core::Status queued = core::Status::ok();
+                    for (const sylphie::bot::TaskPtr& task : built.value()) {
+                        queued = bot.automation()->enqueue(task);
+                        if (!queued.isOk()) {
+                            break;
+                        }
+                    }
+                    fishStatus_ = queued.isOk() ? "fishing" : queued.error().toString();
+                    fishStatusKind_ = queued.isOk() ? StatusKind::Success : StatusKind::Warning;
+                }
+            }
+        }
+        ImGui::EndDisabled();
+        if (!settings.configured()) {
+            ImGui::SameLine();
+            mutedText("pick a bait and a water tile first");
+        }
+        if (!fishStatus_.empty()) {
+            coloredText(fishStatus_, fishStatusKind_);
+        }
+        mutedText("The cast and the reel are the same click, so both ride the tile pacer. A new "
+                  "bait or tile applies the next time you press Start.");
+    }
+    endCard();
 }
 
 void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot) {

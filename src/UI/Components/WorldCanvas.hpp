@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Bot/Bot.hpp"
@@ -25,6 +26,20 @@ namespace sylphie::ui {
 /// Tile size limits, in screen pixels.
 inline constexpr float kMinTilePixels = 4.0f;
 inline constexpr float kMaxTilePixels = 160.0f;
+/// Zoom bounds: a multiplier over the fit/floor scale, and the smallest tile the
+/// zoom itself may draw. The multiplier is bounded so a world can never be
+/// zoomed into nothing, and the tile floor is separate because a multiplier
+/// alone means different things for a 20x20 world and a 500x500 one.
+inline constexpr float kMinZoom = 0.25f;
+inline constexpr float kMaxZoom = 8.0f;
+inline constexpr float kMinZoomTilePixels = 1.0f;
+/// One wheel notch multiplies the scale by this.
+inline constexpr float kZoomStep = 1.2f;
+/// Smallest a character is drawn, in screen pixels, centred on its own tile. A
+/// 100x60 world fitted into a panel is 4-8 px per tile, which is smaller than a
+/// name and all but invisible for a body; the floor keeps a player findable
+/// without changing the tile scale around them.
+inline constexpr float kMinCharacterPixels = 12.0f;
 
 struct WorldCanvasState {
     /// Smallest tile at the fit scale, in screen pixels. The tile size is derived
@@ -40,6 +55,14 @@ struct WorldCanvasState {
     /// the page's "Fit" action returns to.
     float panX = 0.0f;
     float panY = 0.0f;
+    /// Multiplier over the fit/floor scale: 1 is the neutral view, >1 closer,
+    /// <1 further out. The draw normalises it to what it actually applied, so
+    /// the readout cannot claim a zoom the tile clamp refused.
+    float zoomFactor = 1.0f;
+    /// When false the wheel only scrolls and `zoomFactor` is ignored. The main
+    /// World page owns the zoom; the bot detail picture is a fixed fit and pins
+    /// this off, the same way it owns `allowClick`.
+    bool allowZoom = false;
     bool showGrid = true;
     bool showDrops = true;
     bool showPlayers = true;
@@ -109,6 +132,24 @@ public:
     /// visible size, so a world that fits has no range and stays centred. Pure,
     /// so the clamp is checkable without a window.
     [[nodiscard]] static float scrolledOffset(float offset, float delta, float drawn, float view);
+
+    /// Where a zoom puts the view so the point under the cursor stays under the
+    /// cursor. `anchor` is the cursor measured from the view's centre, `ratio`
+    /// the new drawn size over the old one, and the result is the pan offset
+    /// after `scrolledOffset`'s edge clamp. Pure, like `scrolledOffset`, so the
+    /// arithmetic is checkable without a window.
+    [[nodiscard]] static ImVec2 zoomedOffset(ImVec2 pan, ImVec2 anchor, float ratio, ImVec2 drawn,
+                                             ImVec2 view);
+
+    /// The tiles a view actually shows, `{first, last}` inclusive and clamped to
+    /// `[0, worldExtent - 1]`. `viewStart` is the view's first *screen* pixel and
+    /// `drawnOrigin` the screen pixel tile 0 starts at; both matter, because the
+    /// canvas is a child window that does not begin at screen 0. Pure, so the
+    /// arithmetic that cut the right and bottom of every world is checkable
+    /// without a window.
+    [[nodiscard]] static std::pair<int32_t, int32_t> visibleTiles(float viewStart, float viewSize,
+                                                                float drawnOrigin, float tile,
+                                                                int32_t worldExtent);
 
 private:
     void drawTileGrid(sylphie::bot::Bot& bot, const WorldCanvasState& state, AtlasTextures& atlas,

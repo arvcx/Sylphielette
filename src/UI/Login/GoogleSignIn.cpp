@@ -16,7 +16,7 @@
 #include <wrl.h>
 
 #include <atomic>
-#include <cwctype>
+#include <filesystem>
 #include <thread>
 #include <vector>
 
@@ -54,9 +54,6 @@ std::wstring widen(const std::string& s) {
 /// Window messages the worker posts to itself to marshal work onto the UI thread
 /// WebView2 requires.
 constexpr UINT kRunOnUiThread = WM_APP + 1;
-/// Timer id for the click on the email step's "Next" button. Google requires a
-/// click to advance; pressing Enter alone does not always submit its form.
-constexpr UINT_PTR kNextTimer = 2;
 /// Timer id for re-reading the page while the pane is open.
 constexpr UINT_PTR kScrapeTimer = 3;
 /// How often the page is re-read. 400 ms makes the pane close within half a
@@ -100,9 +97,6 @@ struct GoogleSignIn::Impl {
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> webview;
     std::string startUrl;
-    /// Held only for the sign-in, never logged. Emptied when it finishes.
-    std::string email;
-    std::string password;
     /// Submitted to the account-creation form when the Google account has no
     /// Growtopia account. Empty means the user types it in the pane.
     std::string newAccountName;
@@ -182,11 +176,10 @@ struct GoogleSignIn::Impl {
         CoTaskMemFree(src);
 
         if (url.find(L"accounts.google.com") != std::wstring::npos) {
-            // Google's two-step form. The email page and the password page are the
-            // same host but different pages, and the password must be typed only
-            // once the password page has actually finished loading -- typing it on
-            // a timer raced the page load and typed into nothing.
-            onGooglePage(sender, url);
+            // Every Google page, chooser included. The email and the password are
+            // the user's to type; the only thing done here is leaving the account
+            // chooser through "Use another account".
+            onGooglePage(sender);
             return;
         }
         if (!isGrowtopiaHost(url)) {
@@ -228,73 +221,72 @@ struct GoogleSignIn::Impl {
         }
         const std::wstring script =
             L"(function(){"
-            L"var f=document.getElementById('loginForm');"
+            // The id-based pair is the form as it was described when this was
+            // written; the two fallbacks are for markup drift on the same URL, not
+            // for a different page -- this script only runs when the address is
+            // the account-creation one. A page with neither the form nor a text
+            // field answers 'noform'/'noinput' and nothing is submitted.
+            L"var f=document.getElementById('loginForm')"
+            L"||document.querySelector('form[action*=\"logon-name\"]')"
+            L"||document.getElementsByTagName('form')[0];"
+            L"if(!f){return 'noform';}"
             L"var e=document.getElementById('login-name')||document.querySelector('input[name=logonName]');"
-            L"if(!f||!e){return 'noform';}"
+            L"if(!e){e=f.querySelector('input[type=text],input:not([type])');}"
+            L"if(!e){return 'noinput';}"
             // escapeJson escapes the quote and the backslash, so the name cannot
             // close this string literal and change the script.
             L"e.value=\"" + escapeJson(widen(newAccountName)) + L"\";"
             L"f.submit();"
             L"return 'submitted';"
             L"})()";
-        webview2->ExecuteScript(script.c_str(), nullptr);
+        webview2->ExecuteScript(
+            script.c_str(),
+            Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+                [this](HRESULT result, LPCWSTR json) -> HRESULT {
+                    if (FAILED(result) || json == nullptr) {
+                        return S_OK;
+                    }
+                    // Only a `submitted` answer means the account is being
+                    // created. 'noform' (a different page than the one these
+                    // selectors were written for) leaves the form in the browser,
+                    // and reporting a name the server never saw would name the
+                    // bot something the account is not.
+                    if (decodeScriptResult(std::wstring(json)) != "submitted") {
+                        return S_OK;
+                    }
+                    {
+                        const std::lock_guard lock(resultMutex);
+                        this->result.accountName = newAccountName;
+                    }
+                    return S_OK;
+                })
+                .Get());
     }
 
-    /// Decides which Google page loaded and fills it, or clicks Next. Called on
-    /// every navigation within accounts.google.com.
-    void onGooglePage(ICoreWebView2* sender, const std::wstring& url) {
-        ComPtr<ICoreWebView2_2> webview2;
-        if (FAILED(sender->QueryInterface(IID_PPV_ARGS(&webview2))) || webview2 == nullptr) {
-            return;
-        }
-        // The challenge/password URL contains "/challenge/pwd". Only then is the
-        // password field present and ready -- this replaces the old blind timer.
-        const bool passwordPage = url.find(L"/challenge/pwd") != std::wstring::npos ||
-                                  url.find(L"challenge/pwd") != std::wstring::npos;
-        if (passwordPage) {
-            typePassword();
-            return;
-        }
-        // Otherwise it is either the identifier (email) page or the account
-        // chooser. The chooser has no email field, so tryAutoFill had nothing to
-        // fill and the pane sat there until the user closed it.
-        chooseAccountOrAddNew(sender);
-    }
+    /// Called on every navigation within accounts.google.com. Nothing is typed:
+    /// the email and password are the user's.
+    void onGooglePage(ICoreWebView2* sender) { chooseAccountOrAddNew(sender); }
 
-    /// Handles Google's account chooser.
+    /// Leaves Google's account chooser through "Use another account".
     ///
-    /// Once a Google session exists, `prompt=select_account` sends the flow here
-    /// instead of to the email form. The click is the one the user would make: the
-    /// account they typed, when it is listed, and otherwise the last row --
-    /// "Use another account" -- which is where a different email is entered. The
-    /// page has no email field to look for, so the check is the account rows
-    /// themselves; when there are none this is the normal email page and
-    /// tryAutoFill takes over.
+    /// A fallback now that `createWebView` wipes the browser profile per pane: no
+    /// cookie survives, so the chooser normally never appears. It still happens
+    /// when Google sends `prompt=select_account` with an account already named, and
+    /// continuing as that account is what made every later sign-in look like the
+    /// previous one. On the ordinary email page there are no account rows and this
+    /// does nothing.
+    ///
+    /// The "Use another account" row is located structurally (the last link
+    /// without a `data-identifier`) rather than by its text, which is translated.
     void chooseAccountOrAddNew(ICoreWebView2* sender) {
-        if (email.empty()) {
-            return;  // a manual sign-in: which account is the user's to pick
-        }
         ComPtr<ICoreWebView2_2> webview2;
         if (FAILED(sender->QueryInterface(IID_PPV_ARGS(&webview2))) || webview2 == nullptr) {
             return;
-        }
-        std::wstring wanted = widen(email);
-        // Google stores the address in lowercase here, and the match is exact:
-        // a partial match would pick the wrong account.
-        for (wchar_t& ch : wanted) {
-            ch = static_cast<wchar_t>(towlower(ch));
         }
         const std::wstring script =
             L"(function(){"
             L"var rows=document.querySelectorAll('[data-identifier]');"
             L"if(!rows||rows.length===0){return 'identifier';}"
-            L"var want='" + escapeJson(wanted) + L"';"
-            L"for(var i=0;i<rows.length;i++){"
-            L"var id=(rows[i].getAttribute('data-identifier')||'').toLowerCase();"
-            L"if(want&&id===want){rows[i].click();return 'picked';}}"
-            // No exact match: take the last link that is not an account, which is
-            // the chooser's "Use another account" row. Located structurally rather
-            // than by its text, which is translated.
             L"var links=document.querySelectorAll('div[role=\"link\"]');"
             L"var addNew=null;"
             L"for(var j=0;j<links.length;j++){"
@@ -302,20 +294,7 @@ struct GoogleSignIn::Impl {
             L"if(addNew){addNew.click();return 'another';}"
             L"return 'stuck';"
             L"})()";
-        webview2->ExecuteScript(
-            script.c_str(),
-            Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
-                [this, webview2](HRESULT result, LPCWSTR value) -> HRESULT {
-                    if (FAILED(result) || value == nullptr) {
-                        return S_OK;
-                    }
-                    const std::wstring answer(value);
-                    if (answer.find(L"identifier") != std::wstring::npos) {
-                        tryAutoFill(webview2.Get());
-                    }
-                    return S_OK;
-                })
-                .Get());
+        webview2->ExecuteScript(script.c_str(), nullptr);
     }
 
     /// The scrape timer's half of `scrapeTokenFromPage`: re-read the open page.
@@ -444,103 +423,6 @@ struct GoogleSignIn::Impl {
         return out;
     }
 
-    /// Types the stored email and password into the Google form, one step at a
-    /// time.
-    ///
-    /// This uses CDP input events (`Input.insertText`) rather than assigning
-    /// `element.value`. Assigning a value is what Google's bot detection is built
-    /// to catch: it sees a filled field with no keystrokes and refuses with "this
-    /// browser or app may not be secure". CDP input goes through the same path a
-    /// real keyboard does.
-    ///
-    /// It is deliberately best-effort and adds no failure state: Google's form
-    /// markup changes, its challenge is not something this defeats, and a user
-    /// who has to type the last field by hand is a far better outcome than a
-    /// hard failure. A short timer between steps keeps the form from being filled
-    /// in one paint frame, which is itself a bot signal.
-    void tryAutoFill(ICoreWebView2* sender) {
-        if (email.empty()) {
-            return;
-        }
-        ComPtr<ICoreWebView2_2> webview2;
-        if (FAILED(sender->QueryInterface(IID_PPV_ARGS(&webview2))) || webview2 == nullptr) {
-            return;
-        }
-        // Find the first visible email field and click it, so CDP's insertText has
-        // somewhere to land. The selector is Google's own input type, which has
-        // been stable far longer than its class names.
-        const std::wstring focusEmail = L"(function(){"
-                                        L"var e=document.querySelector('input[type=\"email\"]');"
-                                        L"if(e){e.focus();}"
-                                        L"})()";
-        webview2->ExecuteScript(focusEmail.c_str(), nullptr);
-        webview2->CallDevToolsProtocolMethod(
-            L"Input.insertText", (L"{\"text\":\"" + escapeJson(widen(email)) + L"\"}").c_str(),
-            nullptr);
-        // Click "Next" to advance to the password page. The password is typed by
-        // onGooglePage when that page has actually loaded -- a timer here raced
-        // the load and typed into nothing.
-        SetTimer(hwnd, kNextTimer, 700, nullptr);
-    }
-
-    /// Clicks the "Next" button on the current Google page. Tries the known ids
-    /// first and falls back to any submit button, because Google renames ids
-    /// between its own redesigns and a bare Enter is unreliable.
-    void clickNext() {
-        if (webview == nullptr) {
-            return;
-        }
-        ComPtr<ICoreWebView2_2> webview2;
-        if (FAILED(webview->QueryInterface(IID_PPV_ARGS(&webview2))) || webview2 == nullptr) {
-            return;
-        }
-        const std::wstring script =
-            L"(function(){"
-            L"var b=document.querySelector('#identifierNext button')"
-            L"||document.querySelector('#passwordNext button')"
-            L"||document.querySelector('button[type=submit]')"
-            L"||document.querySelector('[role=button]');"
-            L"if(b){b.click();return 'clicked';}return 'none';"
-            L"})()";
-        webview2->ExecuteScript(script.c_str(), nullptr);
-    }
-
-    /// The second half of auto-fill: focus the password field, type it, and press
-    /// Enter. Runs from the timer message, so it lands after the email step had a
-    /// moment to advance the form.
-    void typePassword() {
-        if (webview == nullptr || password.empty()) {
-            return;
-        }
-        ComPtr<ICoreWebView2_2> webview2;
-        if (FAILED(webview->QueryInterface(IID_PPV_ARGS(&webview2))) || webview2 == nullptr) {
-            return;
-        }
-        const std::wstring focusPassword = L"(function(){"
-                                           L"var e=document.querySelector('input[type=\"password\"]');"
-                                           L"if(e){e.focus();}"
-                                           L"})()";
-        webview2->ExecuteScript(focusPassword.c_str(), nullptr);
-        webview2->CallDevToolsProtocolMethod(
-            L"Input.insertText", (L"{\"text\":\"" + escapeJson(widen(password)) + L"\"}").c_str(),
-            nullptr);
-        // Click the submit the same way as the email step, then fall back to a
-        // keyed Enter so a page without a matching button still advances.
-        const std::wstring submit =
-            L"(function(){"
-            L"var b=document.querySelector('#passwordNext button')"
-            L"||document.querySelector('button[type=submit]')"
-            L"||document.querySelector('[role=button]');"
-            L"if(b){b.click();return 'clicked';}return 'none';"
-            L"})()";
-        webview2->ExecuteScript(submit.c_str(), nullptr);
-        webview2->CallDevToolsProtocolMethod(
-            L"Input.dispatchKeyEvent",
-            L"{\"type\":\"keyDown\",\"windowsVirtualKeyCode\":13,\"key\":\"Enter\"}", nullptr);
-        webview2->CallDevToolsProtocolMethod(
-            L"Input.dispatchKeyEvent",
-            L"{\"type\":\"keyUp\",\"windowsVirtualKeyCode\":13,\"key\":\"Enter\"}", nullptr);
-    }
 
     /// Minimal JSON string escaping for the CDP payloads above.
     static std::wstring escapeJson(const std::wstring& value) {
@@ -583,10 +465,19 @@ struct GoogleSignIn::Impl {
             options->put_AdditionalBrowserArguments(L"--disable-features=msWebOOUI,msPdfOOUI");
         }
 
+        // A fresh profile per pane, so no Google account is remembered between
+        // sign-ins: the pane opens on a blank email form and nothing about the
+        // previous account is left on disk. The cost is Google's own: an unknown
+        // browser profile can draw a verification/captcha that a known one does
+        // not, and there is no chooser to pick from. `start()` refuses while a
+        // pane is running, so this copy is never deleted under a live one.
         const std::wstring userData = [] {
             wchar_t buffer[MAX_PATH] = {};
             GetTempPathW(MAX_PATH, buffer);
-            return std::wstring(buffer) + L"sylphie_webview2";
+            std::wstring path = std::wstring(buffer) + L"sylphie_webview2";
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+            return path;
         }();
         const std::wstring userDataDir = userData;
 
@@ -670,13 +561,8 @@ struct GoogleSignIn::Impl {
         Impl* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         switch (msg) {
         case WM_TIMER:
-            if (self != nullptr) {
-                if (wparam == kNextTimer) {
-                    KillTimer(hwnd, kNextTimer);
-                    self->clickNext();
-                } else if (wparam == kScrapeTimer) {
-                    self->pollForToken();
-                }
+            if (self != nullptr && wparam == kScrapeTimer) {
+                self->pollForToken();
             }
             return 0;
         case WM_SIZE:
@@ -733,7 +619,6 @@ struct GoogleSignIn::Impl {
         UpdateWindow(hwnd);
 
         createWebView();
-
         MSG message = {};
         while (GetMessageW(&message, nullptr, 0, 0) > 0) {
             TranslateMessage(&message);
@@ -742,13 +627,6 @@ struct GoogleSignIn::Impl {
 
         controller = nullptr;
         webview = nullptr;
-        // The password lived only as long as the browser did. Overwrite it so it
-        // does not sit in freed memory for the rest of the process.
-        if (!password.empty()) {
-            SecureZeroMemory(password.data(), password.size());
-        }
-        password.clear();
-        email.clear();
         {
             std::lock_guard lock(resultMutex);
             if (result.state == GoogleSignInState::Running) {
@@ -770,8 +648,7 @@ GoogleSignIn::~GoogleSignIn() {
     }
 }
 
-bool GoogleSignIn::start(std::string startUrl, std::string email, std::string password,
-                         std::string newAccountName) {
+bool GoogleSignIn::start(std::string startUrl, std::string newAccountName) {
     if (impl_ == nullptr || impl_->running.load()) {
         return false;
     }
@@ -785,10 +662,13 @@ bool GoogleSignIn::start(std::string startUrl, std::string email, std::string pa
     }
     impl_->cancelRequested.store(false);
     impl_->startUrl = std::move(startUrl);
-    impl_->email = std::move(email);
-    impl_->password = std::move(password);
     impl_->newAccountName = std::move(newAccountName);
     impl_->nameSubmitted = false;
+    {
+        // A name reported by the previous run belongs to that run's account.
+        const std::lock_guard lock(impl_->resultMutex);
+        impl_->result.accountName.clear();
+    }
     impl_->worker = std::thread([impl = impl_.get()] { impl->run(); });
     return true;
 }
@@ -825,7 +705,7 @@ struct GoogleSignIn::Impl {
 GoogleSignIn::GoogleSignIn() : impl_(std::make_unique<Impl>()) {}
 GoogleSignIn::~GoogleSignIn() = default;
 
-bool GoogleSignIn::start(std::string, std::string, std::string, std::string) {
+bool GoogleSignIn::start(std::string, std::string) {
     std::lock_guard lock(impl_->resultMutex);
     impl_->result.state = GoogleSignInState::Failed;
     impl_->result.detail = "this build has no WebView2 support";

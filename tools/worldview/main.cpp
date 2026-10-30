@@ -79,8 +79,10 @@ using sylphie::ui::WorldCanvasState;
 
 namespace fs = std::filesystem;
 
-constexpr int32_t kWorldWidth = 30;
-constexpr int32_t kWorldHeight = 20;
+// Mutable only so WORLDVIEW_WORLD can resize the synthetic world; the diagnostic
+// needs a world larger than the view to exercise the cut-off.
+int32_t kWorldWidth = 30;
+int32_t kWorldHeight = 20;
 /// The grass line. Trees are planted in it, the stone and the platform sit on
 /// the row above, and the dirt band runs below.
 constexpr int32_t kGroundRow = 14;
@@ -742,6 +744,13 @@ int main() {
     // than it does and the diagnostic panel off the right edge.
     int windowWidth = 1600;
     int windowHeight = 900;
+    if (const std::string wh = envOr("WORLDVIEW_SIZE"); !wh.empty()) {
+        const size_t cross = wh.find('x');
+        if (cross != std::string::npos) {
+            windowWidth = std::max(320, std::atoi(wh.substr(0, cross).c_str()));
+            windowHeight = std::max(240, std::atoi(wh.substr(cross + 1).c_str()));
+        }
+    }
     if (GLFWmonitor* monitor = glfwGetPrimaryMonitor(); monitor != nullptr) {
         int workX = 0;
         int workY = 0;
@@ -796,6 +805,13 @@ int main() {
     Bot bot(1, config, &bus, &items);
 
     std::vector<std::string> worldNotes;
+    if (const std::string wh = envOr("WORLDVIEW_WORLD"); !wh.empty()) {
+        const size_t cross = wh.find('x');
+        if (cross != std::string::npos) {
+            kWorldWidth = std::max(4, std::atoi(wh.substr(0, cross).c_str()));
+            kWorldHeight = std::max(4, std::atoi(wh.substr(cross + 1).c_str()));
+        }
+    }
     const WorldIds ids = resolveIds(items, worldNotes);
     const std::vector<uint8_t> blob = buildWorldBlob(ids, worldNotes);
     const sylphie::core::Status worldStatus = bot.loadWorldData(blob);
@@ -827,6 +843,9 @@ int main() {
     WorldCanvasState state;
     state.showMissingIds = true;
     state.blocksOnly = false; // the flag we are trying to rule out
+    if (const std::string mt = envOr("WORLDVIEW_MIN_TILE"); !mt.empty()) {
+        state.minTilePixels = static_cast<float>(std::atof(mt.c_str()));
+    }
 
     /// Frames to warm up before the diagnostics are dumped. The render cache
     /// decodes two atlases a frame, so a few seconds is far more than the handful
@@ -863,7 +882,15 @@ int main() {
         const ImVec2 available = ImGui::GetContentRegionAvail();
         const float panelWidth = std::min(560.0f, available.x * 0.45f);
 
-        ImGui::BeginChild("##canvas", ImVec2(available.x - panelWidth - 8.0f, available.y),
+        // The app's canvas starts to the right of a 168 px nav rail and a page
+        // inset. WORLDVIEW_INSET reproduces that: the range arithmetic is only
+        // wrong by a few pixels when the view starts at x=0.
+        const float insetW = std::max(0.0f, static_cast<float>(std::atof(envOr("WORLDVIEW_INSET").c_str())));
+        if (insetW > 0.0f) {
+            ImGui::Dummy(ImVec2(insetW, 0.0f));
+            ImGui::SameLine();
+        }
+        ImGui::BeginChild("##canvas", ImVec2(available.x - panelWidth - insetW - 8.0f, available.y),
                           ImGuiChildFlags_Borders);
         if (worldStatus.isOk()) {
             canvas.draw(bot, state, renderAtlas, kAtlasBudget);

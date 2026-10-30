@@ -115,6 +115,9 @@ void WorldPage::draw(PanelContext& context) {
                 // handler below walks the bot there. Declared every frame because
                 // the bot detail page draws the same canvas read-only.
                 state_.allowClick = true;
+                // This page also owns the zoom: the wheel zooms the map, and the
+                // bot detail picture explicitly turns the same field off.
+                state_.allowZoom = true;
                 // Tiles stay readable, so a world bigger than the map scrolls
                 // under the wheel rather than shrinking past legibility.
                 state_.minTilePixels = kMinTilePixels;
@@ -227,12 +230,13 @@ void WorldPage::drawToolbar(PanelContext& context, sylphie::bot::Bot& bot) {
             }
             ImGui::SameLine();
             if (ImGui::Button("Fit")) {
-                // Recentre after scrolling. The scale is the fit scale already,
-                // so this is the one view state to return to.
+                // Fit is the one view state to return to: the neutral scale and
+                // a centred world, whatever the wheel did since.
                 state_.panX = 0.0f;
                 state_.panY = 0.0f;
+                state_.zoomFactor = 1.0f;
             }
-            setTooltip("Recentre the map");
+            setTooltip("Reset zoom and recentre the map");
         }
     }
     endToolbarRow();

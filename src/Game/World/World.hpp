@@ -185,7 +185,6 @@ struct Tile {
     [[nodiscard]] bool isFlippedX() const noexcept { return has(tileFlags::kFlippedX); }
     [[nodiscard]] bool isOn() const noexcept { return has(tileFlags::kIsOn); }
     [[nodiscard]] bool isOpenToPublic() const noexcept { return has(tileFlags::kIsOpenToPublic); }
-    [[nodiscard]] bool isBedrock() const noexcept { return foreground == 5; }
     [[nodiscard]] bool hasExtra() const noexcept { return extraKind != tileExtra::kNone; }
     [[nodiscard]] bool isSign() const noexcept { return extraKind == tileExtra::kSign; }
     [[nodiscard]] bool isLock() const noexcept { return extraKind == tileExtra::kLock; }
@@ -310,9 +309,32 @@ public:
     [[nodiscard]] bool isWalkable(int32_t x, int32_t y) const;
     /// Walks over one tile step, honouring one way platforms and ladders.
     [[nodiscard]] bool canTraverse(int32_t fromX, int32_t fromY, int32_t toX, int32_t toY) const;
+    /// True for the blocks the fist can never clear: the bedrock family, which
+    /// the item catalogue marks with `itemType::kBedrock`. A tile with no
+    /// database behind it is not called bedrock, because nothing measured says
+    /// it is.
+    [[nodiscard]] bool isBedrock(int32_t x, int32_t y) const;
+    /// True for a tile that blocks a walk and that a fist punch can clear out of
+    /// the way. False for an unbreakable block, for anything that is already
+    /// walkable, for a lock or a piece of a multi tile object (breaking those is
+    /// a decision the server refuses or the user should make), and for a world
+    /// with no item database, where dirt cannot be told from bedrock.
+    [[nodiscard]] bool isDiggable(int32_t x, int32_t y) const;
 
     /// Applies a tile update in place.
     void applyTileUpdate(int32_t x, int32_t y, const Tile& value);
+
+    /// A hit landed on a tile. The wire carries the damage dealt
+    /// (`kTileApplyDamage`'s `value`) and never the tile's health, so the
+    /// remaining health is tracked here against the item's own `blockHealth` --
+    /// the client's rule: damage accumulates until the item is spent and the
+    /// tile clears. Returns true when this hit cleared the tile.
+    bool applyTileDamage(int32_t x, int32_t y, int32_t damage);
+
+    /// Remaining health of whatever stands on the tile: from the damage seen so
+    /// far, or the item's `blockHealth`. 0 when that is unknown (no item
+    /// database, no block on the tile).
+    [[nodiscard]] int32_t tileHealth(int32_t x, int32_t y) const;
 
     /// Decodes a single tile record, as sent by a SendTileUpdateData payload.
     /// `reader` is positioned at the start of the record and is advanced past
@@ -361,6 +383,10 @@ public:
     uint16_t currentWeather_ = 0;
     uint32_t nextDroppedUid_ = 0;
     std::vector<Tile> tiles_;
+    /// Tile index -> remaining hit points, for tiles that have been hit. Only
+    /// populated while a block is being broken: a tile clears and the entry
+    /// goes with it.
+    std::unordered_map<int32_t, int32_t> damage_;
     std::vector<DroppedItem> dropped_;
     std::vector<Npc> npcs_;
 };

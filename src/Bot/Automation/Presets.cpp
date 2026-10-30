@@ -323,6 +323,135 @@ core::JsonValue AutoFarmTask::toJson() const {
 }
 
 // ---------------------------------------------------------------------------
+// AutoFishTask
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// gtools `auto_fish.py` sleeps 0.315..0.519 s after the bite before reeling and
+/// 0.261..0.400 s after the reel before throwing again. Both are floors here and
+/// the per-bot jitter on the Tile pacer is what spreads a fleet out; a second
+/// random source would be two clocks for one action.
+constexpr uint64_t kReelDelayMs = 320;
+constexpr uint64_t kRecastDelayMs = 280;
+/// No bite in this long means the cast missed (the water tile is no longer
+/// water, or the bobber was never placed), so throw again rather than wait.
+constexpr uint64_t kCastTimeoutMs = 30000;
+
+} // namespace
+
+core::Status AutoFishTask::start(Bot& bot) {
+    if (!settings_.configured()) {
+        return Error(ErrorCode::INVALID_ARGUMENT,
+                     "auto-fish needs a bait item and a water tile")
+            .with("bait", std::to_string(settings_.baitItem))
+            .with("tile", std::to_string(settings_.tileX) + "," + std::to_string(settings_.tileY));
+    }
+    if (!bot.hasWorld()) {
+        return Error(ErrorCode::BOT_NO_WORLD, "auto-fish needs the bot to be in a world");
+    }
+    // The bait is a real item and the bag is the only place a real item id comes
+    // from, so this is checked here rather than when the queue was built (the
+    // preset can be built before the bot has logged in).
+    if (!bot.inventory().has(settings_.baitItem)) {
+        return Error(ErrorCode::ITEM_NOT_FOUND, "the bot does not carry the fishing bait")
+            .with("item", std::to_string(settings_.baitItem));
+    }
+    phase_ = Phase::Cast;
+    nextActionAtMs_ = 0;
+    castAtMs_ = 0;
+    seenParticleAtMs_ = 0;
+    casts_ = 0;
+    reels_ = 0;
+    failed_ = 0;
+    return Status::ok();
+}
+
+bool AutoFishTask::isBite(const Bot::ParticleHit& hit, uint64_t castAtMs, int32_t tileX,
+                          int32_t tileY) {
+    return hit.x == tileX && hit.y == tileY && hit.atMs > castAtMs;
+}
+
+TaskState AutoFishTask::update(Bot& bot, uint64_t now) {
+    if (now < nextActionAtMs_) {
+        return TaskState::Waiting;
+    }
+
+    switch (phase_) {
+    case Phase::Cast:
+    case Phase::Reel: {
+        const bool reeling = phase_ == Phase::Reel;
+        bot.setActivity(reeling ? ActivityState::Idle : ActivityState::Placing);
+        // The cast and the reel are the same packet: the client sends one
+        // TileChangeRequest with the bait as `value` and the water tile as the
+        // target for each click (gtools `click_packet`, used by both
+        // `send_throw_packet` and `send_reel_packet`).
+        const core::Status status = bot.place(settings_.tileX, settings_.tileY, settings_.baitItem);
+        bot.setActivity(ActivityState::Idle);
+        if (pacedOut(status)) {
+            // Nothing was sent and the tile is still the target, so the next
+            // tick retries the same phase.
+            nextActionAtMs_ = now + 50;
+            return TaskState::Waiting;
+        }
+        if (!status.isOk()) {
+            ++failed_;
+            return TaskState::Failed;
+        }
+        if (reeling) {
+            ++reels_;
+            // The catch is in the bag; throw again.
+            phase_ = Phase::Cast;
+            nextActionAtMs_ = now + kRecastDelayMs;
+            return TaskState::Waiting;
+        }
+        ++casts_;
+        castAtMs_ = now;
+        // A particle that arrived before this cast belongs to the previous
+        // cycle; only a later one is this bobber's bite.
+        seenParticleAtMs_ = now;
+        phase_ = Phase::WaitForBite;
+        return TaskState::Waiting;
+    }
+    case Phase::WaitForBite: {
+        const Bot::ParticleHit hit = bot.lastParticle();
+        if (isBite(hit, seenParticleAtMs_, settings_.tileX, settings_.tileY)) {
+            seenParticleAtMs_ = hit.atMs;
+            phase_ = Phase::Reel;
+            nextActionAtMs_ = now + kReelDelayMs;
+            return TaskState::Waiting;
+        }
+        if (now - castAtMs_ >= kCastTimeoutMs) {
+            ++failed_;
+            phase_ = Phase::Cast;
+        }
+        return TaskState::Waiting;
+    }
+    }
+    return TaskState::Waiting;
+}
+
+void AutoFishTask::stop(Bot& bot) {
+    static_cast<void>(bot);
+    phase_ = Phase::Cast;
+}
+
+core::JsonValue AutoFishTask::toJson() const {
+    core::JsonValue root = core::JsonValue::object();
+    root.set("name", name());
+    root.set("bait", static_cast<int64_t>(settings_.baitItem));
+    root.set("tile_x", static_cast<int64_t>(settings_.tileX));
+    root.set("tile_y", static_cast<int64_t>(settings_.tileY));
+    root.set("phase", phase_ == Phase::WaitForBite ? "waiting"
+                        : phase_ == Phase::Reel        ? "reeling"
+                                                       : "casting");
+    root.set("casts", static_cast<int64_t>(casts_));
+    root.set("reels", static_cast<int64_t>(reels_));
+    root.set("failed", static_cast<int64_t>(failed_));
+    return root;
+}
+
+// ---------------------------------------------------------------------------
 // PresetLibrary
 // ---------------------------------------------------------------------------
 
@@ -379,6 +508,19 @@ Result<std::vector<TaskPtr>> buildAutoWarpLoop(const Bot& bot) {
     return std::vector<TaskPtr>{std::make_shared<WorldRotationTask>(worlds)};
 }
 
+Result<std::vector<TaskPtr>> buildAutoFish(const Bot& bot) {
+    // The user's own bait and water tile, refusing here as well as at start()
+    // so the button can say why before a queue slot is spent.
+    const BotConfig::AutoFishSettings& settings = bot.config().autoFish;
+    if (!settings.configured()) {
+        return Error(ErrorCode::INVALID_ARGUMENT,
+                     "auto-fish needs a bait item and a water tile in this bot's settings")
+            .with("bait", std::to_string(settings.baitItem))
+            .with("tile", std::to_string(settings.tileX) + "," + std::to_string(settings.tileY));
+    }
+    return std::vector<TaskPtr>{std::make_shared<AutoFishTask>(settings)};
+}
+
 } // namespace
 
 const std::vector<PresetLibrary::Preset>& PresetLibrary::all() {
@@ -388,6 +530,8 @@ const std::vector<PresetLibrary::Preset>& PresetLibrary::all() {
         {"auto-collect", "pick up dropped items in range", buildAutoCollect},
         {"auto-warp-loop", "cycle through the configured worlds and keep farming",
          buildAutoWarpLoop},
+        {"auto-fish", "throw bait at the configured water tile and reel when a fish bites",
+         buildAutoFish},
     };
     return presets;
 }

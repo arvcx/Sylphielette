@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "Bot/Automation/AutomationManager.hpp"
+#include "Bot/Bot.hpp"
 #include "Bot/Farming/FarmingEngine.hpp"
 #include "Core/Json.hpp"
 #include "Game/World/World.hpp"
@@ -149,6 +150,66 @@ private:
 /// The named presets (PRD2 F-33). One registry rather than three flags on
 /// three panels: a preset is a list of tasks, and the moment it stops being a
 /// list it stops being combinable.
+
+/// Auto-fishing: throw the bait at the configured water tile, then click it
+/// again when the bobber moves.
+///
+/// The bite is the whole problem, and it has no packet of its own: `GONE_FISHIN`
+/// (0x1F) is a chat line, not an implementation (gtools' own docs list it as
+/// `(todo)`), so the bot cannot read a flag. What the server does send when a
+/// fish takes the hook is a `SendParticleEffect` whose vector lands on the
+/// bobber's tile, which is exactly what gtools `extension/auto_fish.py` watches
+/// (vector_x/32, vector_y/32). Sylphie records that particle in
+/// `Bot::lastParticle()` for the same reason.
+///
+/// Both the cast and the reel are the *same* tile action -- the bait placed at
+/// the water tile -- because that is what the client sends for each click
+/// (gtools `click_packet`, used by both `send_throw_packet` and
+/// `send_reel_packet`), so `Bot::place` is the whole wire surface and the pacer
+/// paces it.
+///
+/// ponytail: one state machine, three states, no animation reading and no
+/// minigame. Verified only against gtools' capture-derived timings; a live
+/// fishing session is needed to prove the particle really is the bite.
+class AutoFishTask final : public AutomationTask {
+public:
+    explicit AutoFishTask(BotConfig::AutoFishSettings settings) : settings_(settings) {}
+
+    const char* name() const override { return "auto-fish"; }
+    core::Status start(Bot& bot) override;
+    TaskState update(Bot& bot, uint64_t nowMs) override;
+    void stop(Bot& bot) override;
+    bool restartable() const override { return false; }
+    core::JsonValue toJson() const override;
+
+    [[nodiscard]] const BotConfig::AutoFishSettings& settings() const noexcept {
+        return settings_;
+    }
+
+    /// Whether a particle is this cast's bite: it has to land on the bobber's
+    /// own tile and it has to have arrived after the cast went out. Public and
+    /// static for the same reason `Bot::tileInReach` is -- no suite here can
+    /// open a socket, so the decision is the only part that can be pinned.
+    static bool isBite(const Bot::ParticleHit& hit, uint64_t castAtMs, int32_t tileX,
+                       int32_t tileY);
+
+private:
+    enum class Phase { Cast, WaitForBite, Reel };
+
+    BotConfig::AutoFishSettings settings_;
+    Phase phase_ = Phase::Cast;
+    /// A particle that arrived at or before this was already acted on, or was
+    /// the previous cast's bite. Without it every tick after a bite reels again.
+    uint64_t seenParticleAtMs_ = 0;
+    /// When the current cast went out, so a bobber that never bites is thrown
+    /// again instead of waited on forever.
+    uint64_t castAtMs_ = 0;
+    uint64_t nextActionAtMs_ = 0;
+    uint32_t casts_ = 0;
+    uint32_t reels_ = 0;
+    uint32_t failed_ = 0;
+};
+
 class PresetLibrary {
 public:
     struct Preset {

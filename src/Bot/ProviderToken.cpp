@@ -101,6 +101,27 @@ bool looksLikeToken(std::string_view value) {
     return value.size() > 40 && !isHex32(value);
 }
 
+/// True for a platform id: digits and commas, e.g. "1" or "3,1,1". A seller's
+/// export sometimes carries a signed number in that slot instead (an account
+/// hash), and reading it as a platform put `platformID|-1961471292` on the
+/// socket -- a login the server refuses with nothing pointing at the field.
+bool looksLikePlatformId(std::string_view value) {
+    if (value.empty() || value.size() > 11) {
+        return false;
+    }
+    bool digit = false;
+    for (const char ch : value) {
+        if (ch >= '0' && ch <= '9') {
+            digit = true;
+            continue;
+        }
+        if (ch != ',') {
+            return false;
+        }
+    }
+    return digit;
+}
+
 bool safeText(const std::string& value, size_t maxLen) {
     if (value.size() > maxLen) {
         return false;
@@ -189,7 +210,8 @@ bool parseProviderToken(std::string_view text, BotCredentials& out) {
             provider.token = trim(parts[1]);
             provider.mac = trim(parts[2]);
             provider.rid = trim(parts[3]);
-            provider.platform = trim(parts[4]);
+            provider.platform = looksLikePlatformId(trim(parts[4])) ? trim(parts[4])
+                                                                    : std::string();
             if (parts.size() > 5) {
                 provider.vid = trim(parts[5]);
             }

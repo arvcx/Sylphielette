@@ -151,6 +151,21 @@ struct BotConfig {
         bool ignoreEssences = false;   ///< items 5024/5026/5028/5030
     };
     AutoFarmSettings autoFarm;
+
+    /// Auto-fishing. `baitItem` is a real item id from the bag and `tileX`/
+    /// `tileY` the water tile it is thrown at; -1 means "not chosen", which is
+    /// what keeps the task from guessing a tile. Whether it is *running* is
+    /// session state, the same rule as the farm and the chat spammer.
+    struct AutoFishSettings {
+        uint16_t baitItem = 0;
+        int32_t tileX = -1;
+        int32_t tileY = -1;
+
+        [[nodiscard]] bool configured() const noexcept {
+            return baitItem != 0 && tileX >= 0 && tileY >= 0;
+        }
+    };
+    AutoFishSettings autoFish;
     /// Place-and-break target cells in the 3x3 square around the bot, one bit per
     /// cell, bit index `row * 3 + col` (bit 4 = the centre = the bot's own tile).
     /// A mask rather than a single cell because a user wants to farm a *shape*,
@@ -189,10 +204,26 @@ struct DialogRequest {
         std::string id;    ///< `button|<id>|...`, usually "1"
         std::string label; ///< the button's own text, e.g. `acceptlock`
     };
+    /// An input the dialog is asking to be filled: `add_text_input|<callback>|
+    /// <placeholder>|<default>|<maxLength>|` and its password/multiline
+    /// variants, which share the same cell order.
+    struct Field {
+        std::string callback;    ///< the key a `dialog_return` answers with
+        std::string placeholder; ///< the label the client shows
+        std::string value;       ///< the default the dialog offers
+    };
 
     std::string name;  ///< `dialog_name|...`
-    std::string text;  ///< the `add_text`/`add_smalltext` lines, colour codes stripped
+    std::string text;  ///< the `add_text`/`add_smalltext`/`add_textbox` lines, colour codes stripped
     std::vector<Button> buttons;
+    std::vector<Field> inputs;
+    /// Checkbox callbacks whose box arrives already ticked. A dialog's checkbox
+    /// is `add_checkbox|<callback>|<text>|<checked>|<useLabel>|`.
+    std::vector<std::string> checked;
+    /// `embed_data|<key>|<value>|` pairs, in the order the server sent them.
+    std::vector<std::pair<std::string, std::string>> embedded;
+    /// The item `add_label_with_icon` is showing, 0 when the dialog has none.
+    uint16_t iconItemId = 0;
 };
 
 struct BotSnapshot {
@@ -312,6 +343,9 @@ public:
     /// because flipping a filter must not clear a login stop or re-run
     /// `applyConfiguration()` mid-session.
     void setAutoFarmSettings(const BotConfig::AutoFarmSettings& settings);
+    /// Auto-fishing's bait and water tile. The same narrow setter, for the same
+    /// reason: a bait change must not re-run `applyConfiguration()`.
+    void setAutoFishSettings(const BotConfig::AutoFishSettings& settings);
     /// Place-and-break cells in the 3x3 square around the bot, as a 9-bit mask
     /// (bit `row * 3 + col`). Reading masks off anything above the ninth bit.
     [[nodiscard]] uint16_t placeBreakMask() const noexcept;
@@ -408,6 +442,18 @@ public:
     /// State packet that carries PUNCH/PLACE. `fromX/Y` is the player's tile.
     core::Status sendTileAction(int32_t fromX, int32_t fromY, int32_t tileX, int32_t tileY,
                                 int32_t itemId, bool punch);
+    /// The account's build and punch reach in tiles, as SetCharacterState
+    /// reported it. Zero means the server has not said yet, and the reach check
+    /// falls back to the client default.
+    [[nodiscard]] int32_t buildRangeTiles() const noexcept { return buildRange_.load(); }
+    [[nodiscard]] int32_t punchRangeTiles() const noexcept { return punchRange_.load(); }
+    /// Whether a tile is inside the client's own reach, measured from the pixel
+    /// position so a player standing past the middle of its tile reaches one
+    /// further on that side. Public and static for the same reason
+    /// `WorldCanvas::scrolledOffset` is: no suite can open a socket, so the
+    /// arithmetic is the only part that can be pinned.
+    static bool tileInReach(float worldX, float worldY, int32_t fromX, int32_t fromY, int32_t tileX,
+                            int32_t tileY, int32_t reach);
     core::Status place(int32_t x, int32_t y, uint16_t itemId);
     core::Status drop(uint16_t itemId);
     /// Picks up one dropped item. `objectX/Y` is the item's own world pixel
@@ -446,9 +492,33 @@ public:
     /// carrying a newline would arrive as a second action line and hand a script
     /// arbitrary verbs, so it is refused rather than trimmed.
     core::Status dialogReturn(std::string_view name, std::string_view fields = {});
+    /// The `itemID|...|` + `count|...|` lines a drop/trash confirmation answers
+    /// with, exposed so the wire form is pinned by a test with no socket.
+    ///
+    /// Dropping is two steps, not one: `action|drop` only opens the server's
+    /// `drop_item` dialog, and nothing leaves the bag until it is answered
+    /// (Mori core.rs::drop_item arms a dialog callback for exactly this; gtools
+    /// auto_empty sends the same two frames). Sending only the first frame is
+    /// the whole reason `Bot::drop` looked like it worked and dropped nothing.
+    static std::string itemDialogFields(uint16_t itemId, uint32_t count);
     /// The last OnDialogRequest the server sent, copied under its own lock: the
     /// network thread writes it and the UI or a script reads it.
     [[nodiscard]] DialogRequest lastDialog() const;
+
+    /// The last `SendParticleEffect` the server sent, expressed in tiles.
+    ///
+    /// A fishing bite has no packet of its own -- `GONE_FISHIN` (0x1F) is a chat
+    /// line, not an implementation -- and the only thing the server animates when
+    /// a fish takes the hook is a particle at the bobber's own pixel position.
+    /// gtools reads it exactly this way (`extension/auto_fish.py`: vector_x/32,
+    /// vector_y/32), and it is the same `vector_x`/`vector_y` pair a `State`
+    /// packet carries, so this needs no new decode.
+    struct ParticleHit {
+        int32_t x = -1;   ///< tile, -1 when no particle has arrived
+        int32_t y = -1;
+        uint64_t atMs = 0; ///< monotonic arrival time, so a stale hit is tellable
+    };
+    [[nodiscard]] ParticleHit lastParticle() const;
 
     /// The GrowID the server reported for this session (`SetHasGrowID`). Empty
     /// until it does; an ltoken login knows the account name from nowhere else.
@@ -535,6 +605,12 @@ public:
 
     [[nodiscard]] BotSnapshot snapshot() const;
     [[nodiscard]] uint64_t uptimeMs() const;
+    /// How many login attempts this bot has made in the last hour. The server
+    /// counts logins per account and soft-blocks an account that retries too
+    /// often, so this is the budget a Start press is about to spend. Nothing
+    /// kept it before, which left a user retrying a refused login with no way to
+    /// see the drain.
+    [[nodiscard]] uint32_t loginsLastHour() const;
 
 private:
     core::Status resolveCredentials(BotCredentials& out) const;
@@ -543,6 +619,10 @@ private:
     /// and the UI reads it.
     void setLoginHold(std::string kind, std::string reason, uint64_t untilWallMs);
     void clearLoginHold();
+    /// Appends one timestamp per login attempt. Called from start(), i.e. from
+    /// whichever thread runs the login; loginsLastHour() prunes and reads it
+    /// from the UI thread.
+    void recordLoginAttempt();
     /// Recomputes the atomic the network thread reads from the gate struct.
     void applyPacketGates(const BotConfig::PacketLogSettings& settings);
     /// The one pacing gate every rate-limited verb calls before sending
@@ -560,6 +640,12 @@ private:
     core::Status pumpWalk();
     /// Parses an OnDialogRequest pipe map into `lastDialog_` and publishes it.
     void recordDialog(const protocol::PipeMap& payload);
+    /// Remembers which drop/trash dialog to answer, before the request goes out.
+    void armItemDialog(const char* name, uint16_t itemId);
+    /// Sends the answer `recordDialog` built for that request. Runs on the tick
+    /// thread, because answering from the reactor would put a paced send on a
+    /// thread that owns no pacer state.
+    void applyItemDialogAnswer();
     /// Applies a refusal `handleServerText` recorded, and honours a pending
     /// `action|request_token`. Runs on the tick thread because both end the
     /// session, and the reactor thread must not join itself.
@@ -632,7 +718,36 @@ private:
     /// mutex for the same reason the dialog does.
     mutable std::mutex identityMutex_;
     std::string growId_;
+    /// The drop/trash dialog this bot opened and has not answered yet, and the
+    /// answer recordDialog built for it. `armItemDialog` writes the first on the
+    /// caller thread; recordDialog (reactor) turns it into the second;
+    /// applyItemDialogAnswer (tick) sends it. Nothing here ever answers a dialog
+    /// the bot did not ask for.
+    struct ItemDialogRequest {
+        std::string name;  ///< `drop_item` or `trash_item`
+        uint16_t itemId = 0;
+        uint32_t count = 0;
+    };
+    std::mutex itemDialogMutex_;
+    ItemDialogRequest pendingItemDialog_;
+    std::string pendingItemDialogAnswer_;
+    /// The last particle effect, written by the reactor thread on
+    /// `SendParticleEffect` and read by the tick thread when a fishing task is
+    /// running, so it needs the same lock treatment the dialog has.
+    mutable std::mutex particleMutex_;
+    ParticleHit lastParticle_;
+    /// Build and punch reach in tiles, written by the SetCharacterState handler
+    /// on the network thread, read by the reach check on the tick thread. Zero
+    /// until the server reports one.
+    std::atomic<int32_t> buildRange_{0};
+    std::atomic<int32_t> punchRange_{0};
     std::atomic<uint64_t> startedAtMs_{0};
+    /// Wall-clock time of each login attempt still inside the one-hour window,
+    /// oldest first. Mutable because the accessor is what prunes it: a bot that
+    /// has not logged in for an hour must stop counting without needing another
+    /// attempt to trigger a prune.
+    mutable std::mutex loginTimesMutex_;
+    mutable std::deque<uint64_t> loginTimesMs_;
     /// Set once acceptLogon has answered the server during connect(), so the
     /// post-connect join in start() does not send a duplicate. A redirected
     /// session answers the logon on the second host inside connect(), and the
@@ -642,6 +757,14 @@ private:
     /// How many times the world join has been re-sent while waiting for the map
     /// data. Reset whenever the bot enters a world or starts a fresh session.
     uint32_t worldRetryCount_ = 0;
+    /// The world the user asked for, and the only world a session will join on
+    /// its own. Nothing else answers the world-select menu: a client that logs
+    /// in and immediately requests a world is behaving unlike a player, and an
+    /// account that has not finished the tutorial is kicked for it ("You must
+    /// complete the tutorial first!"). Set by warp(), cleared when the world
+    /// loads, when the join fails, and on a fresh start.
+    mutable std::mutex warpMutex_;
+    std::string pendingWarpWorld_;
     /// Login-attempt backoff. A failed login sets `startCooldownUntilMs_`; start()
     /// refuses inside the window. The window grows with `startFailures_` and is
     /// cleared by a successful login, so a soft-limit cannot be hammered away.
@@ -691,6 +814,17 @@ private:
     int32_t walkTargetX_ = 0;
     int32_t walkTargetY_ = 0;
     std::string walkWorld_;
+    /// The block the walk is digging at, and how many punches have gone at it.
+    /// A punch only reaches the wire, so the tile staying solid is the only
+    /// signal that it is not going to break (someone else's world, a permission
+    /// tile). Without the cap this would punch every 110 ms forever, which is
+    /// the packet pattern the pacer exists to avoid.
+    int32_t walkDigX_ = -1;
+    int32_t walkDigY_ = -1;
+    int32_t walkDigTries_ = 0;
+    /// The number of punches this block is allowed, captured from its health the
+    /// first time it is targeted. Recomputed health would shrink with every hit.
+    int32_t walkDigBudget_ = 0;
 
     BotConnection connection_;
     BotWorld world_;

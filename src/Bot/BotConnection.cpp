@@ -144,9 +144,68 @@ void BotConnection::console(const char* fmt, ...) {
 }
 
 core::Status BotConnection::connect(const BotCredentials& credentials) {
+    core::Status status = connectOnce(credentials);
+    if (status.isOk()) {
+        return status;
+    }
+    // A stop ended the attempt. Retrying would open a session the user just
+    // cancelled, and the version-adoption path would spend a second handshake
+    // to do it.
+    if (status.error().code() == ErrorCode::BOT_DISCONNECTED) {
+        return status;
+    }
+    // The server named a required client update ("Download Latest Version").
+    // The version is not a field on the game socket: it travels in server_data,
+    // the dashboard form and the klv, so the whole handshake has to be redone
+    // with the current build. That is what this second attempt is, and it
+    // happens once -- a retry that also fails falls through to the caller's
+    // cooldown instead of hammering the login endpoints.
+    if (!adoptTheVersionTheServerDemands()) {
+        return status;
+    }
+    return connectOnce(credentials);
+}
+
+bool BotConnection::adoptTheVersionTheServerDemands() {
+    if (refusalCooldown().kind != "update_required") {
+        return false;
+    }
+    GrowtopiaAuthenticator probe;
+    if (settings_.useSocks5) {
+        probe.setProxy(settings_.socks5);
+    }
+    core::Result<std::string> latest = probe.fetchLatestGameVersion();
+    if (latest.hasError()) {
+        log(core::LogLevel::Warn,
+            "bot %u: the server demands an update and the current build could not be read: %s",
+            botId_, latest.error().toString().c_str());
+        return false;
+    }
+    const std::string& current = game::growtopiaConstants().gameVersion;
+    if (latest.value() == current) {
+        // The store and the server disagree: nothing here can fix it, and
+        // retrying the same version would be a login storm for no reason.
+        log(core::LogLevel::Warn,
+            "bot %u: the server demands an update but the store still publishes %s",
+            botId_, current.c_str());
+        return false;
+    }
+    log(core::LogLevel::Warn, "bot %u: the server demands an update; switching client %s -> %s",
+        botId_, current.c_str(), latest.value().c_str());
+    // The version is one client identity, not one per bot, which is why this is
+    // the shared constant rather than a member: the login gate serialises these
+    // attempts, so no other bot is mid-handshake with the old value.
+    game::mutableIdentity().gameVersion = latest.value();
+    return true;
+}
+
+core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
     connecting_.store(true);
     connected_.store(false);
-    stopRequested_.store(false);
+    // `stopRequested_` is NOT cleared here. Bot::start() clears it once, before
+    // the login is queued: clearing it at the top of this function erased a Stop
+    // pressed while the attempt waited its turn at the shared gate (up to a 60 s
+    // soft block), so the bot went on to log in for a user who had stopped it.
     // A fresh attempt: any cooldown carried from the previous one is stale, and
     // a stale non-zero value would make the next failure wait for the wrong
     // reason.
@@ -159,7 +218,12 @@ core::Status BotConnection::connect(const BotCredentials& credentials) {
     //    24 hour hard lock on the account. The gate serialises the web logins and
     //    paces them; see Bot/LoginGate.hpp. One gate per process, because the
     //    thing the server counts is the account, not the bot.
-    const LoginGateDecision decision = sharedLoginGate().acquire();
+    const LoginGateDecision decision =
+        sharedLoginGate().acquire([this] { return stopRequested_.load(); });
+    if (decision == LoginGateDecision::Cancelled) {
+        connecting_.store(false);
+        return Error(ErrorCode::BOT_DISCONNECTED, "connection stopped while waiting to log in");
+    }
     if (decision == LoginGateDecision::RefuseExhausted ||
         decision == LoginGateDecision::RefuseSoftBlocked ||
         decision == LoginGateDecision::RefuseFatal) {
@@ -491,6 +555,9 @@ void BotConnection::applyRedirectIdentity(PendingRedirect& redirect) const {
     redirect.ltoken = session_.token;
     redirect.meta = meta_;
     redirect.country = "us";
+    redirect.platformIds =
+        sessionPlatformIds_.empty() ? game::growtopiaConstants().redirectPlatformIds : sessionPlatformIds_;
+    redirect.deviceVersion = sessionDeviceVersion_.empty() ? std::string("0") : sessionDeviceVersion_;
 
     // The checktoken step hands back `token|rid|mac|wk` as one string. The
     // redirect has to echo the same four values, so they are split back out
@@ -609,12 +676,38 @@ bool BotConnection::handleSendToServer(const protocol::VariantList& data) {
     return true;
 }
 
+std::string BotConnection::buildLoginGreeting(std::string_view protocol, std::string_view token,
+                                              std::string_view platformIds,
+                                              std::string_view gameVersion,
+                                              std::string_view deviceVersion, bool mobile) {
+    std::string greeting;
+    greeting.reserve(160);
+    appendField(greeting, "protocol", protocol);
+    appendField(greeting, "ltoken", token);
+    appendField(greeting, "platformID", platformIds);
+    if (mobile) {
+        // A mobile client additionally names the build it is on. The door
+        // answers a mobile `platformID` without it with two cosmetic
+        // CallFunctions and silence, never the logon. This is the field set
+        // lucifer-linux records as accepted by the real server
+        // (docs/growtopia-android.md:211-217).
+        appendField(greeting, "game_version", gameVersion);
+        appendField(greeting, "deviceVersion", deviceVersion);
+    }
+    // The retail 5.61 client carries `adc` on the desktop greeting too
+    // (captured live 2026-10-30: `protocol|227 / ltoken / platformID|0,1,1 /
+    // adc|1`), not only on a mobile one.
+    appendField(greeting, "adc", "1");
+    return greeting;
+}
+
 std::string BotConnection::buildRedirectPacket(const PendingRedirect& redirect) const {
     const auto& c = game::growtopiaConstants();
-    // The klv is recomputed over the same four inputs the dashboard call used,
-    // so it only matches if rid and hash are the same values.
-    const std::string klv = game::computeKlv(c.gameVersion, std::to_string(c.protocol),
-                                             redirect.rid, redirect.hash);
+    // The klv is the SHA-256 scheme over protocol/version/rid, so it only
+    // matches the first login if rid is the same value -- which
+    // applyRedirectIdentity guarantees.
+    const std::string klv =
+        game::computeKlv(c.gameVersion, std::to_string(c.protocol), redirect.rid);
 
     std::string data;
     data.reserve(1024);
@@ -622,10 +715,10 @@ std::string BotConnection::buildRedirectPacket(const PendingRedirect& redirect) 
     appendField(data, "tankIDPass", "");
     appendField(data, "requestedName", "");
     appendField(data, "f", 1);
-    // The redirect protocol is 211 where the web form uses 225. That difference
-    // is real and comes from the reference clients; it is one named field in
-    // GrowtopiaConstants rather than a literal in this function, which is how it
-    // ended up drifting from the login in the first place.
+    // The redirect protocol matches the first login: the captured 5.61 client
+    // sends 227 at both hops, and the 211 the pre-227 references used is gone.
+    // It stays a named field in GrowtopiaConstants so a future sniffed change
+    // is one constant, not a literal in this function.
     appendField(data, "protocol", static_cast<int32_t>(c.redirectProtocol));
     appendField(data, "game_version", c.gameVersion);
     appendField(data, "fz", c.redirectFz);
@@ -640,8 +733,8 @@ std::string BotConnection::buildRedirectPacket(const PendingRedirect& redirect) 
     appendField(data, "meta", redirect.meta);
     appendField(data, "fhash", c.fhash);
     appendField(data, "rid", redirect.rid);
-    appendField(data, "platformID", c.redirectPlatformIds);
-    appendField(data, "deviceVersion", 0);
+    appendField(data, "platformID", redirect.platformIds);
+    appendField(data, "deviceVersion", redirect.deviceVersion);
     appendField(data, "country", redirect.country);
     appendField(data, "hash", redirect.hash);
     appendField(data, "mac", redirect.mac);
@@ -751,8 +844,28 @@ core::Status BotConnection::performLogin(const BotCredentials& credentials) {
     // *new* host when that host greets. Verify against GTBot-JS
     // client.js::buildLoginPacket / buildRedirectPacket and AGENTS.md 5.5c.
     const auto& constants = game::growtopiaConstants();
-    std::string answer = "protocol|" + std::to_string(constants.protocol) +
-                         "\nltoken|" + session_.token + "\nplatformID|2\n";
+    // The identity this session presents for its whole life, not just for the
+    // first packet. A redirect answers a *different* host with the same account,
+    // so it has to name the same client: a provider/mobile token that arrives at
+    // the door as a desktop client gets `OnOverrideGDPRFromServer` and
+    // `OnSetRoleSkinsAndTitles` and then silence instead of the logon-accepted,
+    // which is what four consecutive provider logins did on 2026-10-25 while
+    // every ltoken login on the same client got in.
+    const std::string loginPlatform = credentials.platformId(constants.mobilePlatformIds, "2");
+    const BotCredentials::DoorIdentity door = credentials.doorIdentity(
+        constants.mobilePlatformIds, constants.mobileDeviceVersion, constants.redirectPlatformIds);
+    sessionPlatformIds_ = door.platformId;
+    sessionDeviceVersion_ = door.deviceVersion;
+    // `platformID` is not cosmetic: it is how the server decides which client is
+    // logging on. A token from a Google/provider sign-in is a *mobile* account,
+    // and presenting the desktop value against one draws `action|set_url`
+    // "Download Latest Version" + `action|logon_fail` instead of a logon (the
+    // 2026-10-24 run got a macOS `.dmg`, because `2` reads as a Mac client).
+    // `platformId` keeps the password path on the value it has always sent.
+    std::string answer =
+        buildLoginGreeting(std::to_string(constants.protocol), session_.token, loginPlatform,
+                           constants.gameVersion, door.deviceVersion,
+                           credentials.kind != BotCredentials::Kind::Credentials);
 
     // The client's own words for this step, printed once even though a redirect
     // makes the login text go out more than once: the account is still the same
@@ -764,9 +877,23 @@ core::Status BotConnection::performLogin(const BotCredentials& credentials) {
     constexpr int kMaxRedirectHops = 5;
     int hops = 0;
     bool accepted = false;
+    // A refusal arrives as two frames: `action|set_url` names the reason
+    // ("Download Latest Version") and the `action|logon_fail` after it is bare,
+    // so only the pair says why. The first is remembered for the second one's
+    // classification -- the same rule `Bot::handleServerText` applies to
+    // `action|log`.
+    std::string loginNotice;
+    // The last few CallFunctions the server sent, kept only for the timeout's own
+    // report. "the server never accepted the login [packets=6]" says how much
+    // arrived and nothing about what it was, which is unanswerable after the
+    // fact; this makes the next occurrence readable.
+    std::string recentFunctions;
 
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(settings_.connectTimeoutMs);
+    // One budget per hop, re-armed after every redirect: a redirect starts a new
+    // conversation on a new host, and charging that host for the seconds the
+    // previous one spent is how a login that was progressing timed out mid-chain.
+    const auto hopBudget = std::chrono::milliseconds(settings_.connectTimeoutMs);
+    auto deadline = std::chrono::steady_clock::now() + hopBudget;
     std::array<uint8_t, 16384> buffer{};
 
     while (!accepted) {
@@ -780,7 +907,8 @@ core::Status BotConnection::performLogin(const BotCredentials& credentials) {
                                               : "the server never accepted the login")
                     .with("hops", std::to_string(hops))
                     .with("packets", std::to_string(packetsReceived_.load()))
-                    .with("bytes", std::to_string(bytesReceived_.load()));
+                    .with("bytes", std::to_string(bytesReceived_.load()))
+                    .with("functions", recentFunctions.empty() ? "-" : recentFunctions);
             publishError(timedOut);
             return Status(timedOut);
         }
@@ -834,6 +962,12 @@ core::Status BotConnection::performLogin(const BotCredentials& credentials) {
                         continue;
                     }
                     const std::string name = call.value().at(0).asString();
+                    if (recentFunctions.size() < 240) {
+                        if (!recentFunctions.empty()) {
+                            recentFunctions.push_back(',');
+                        }
+                        recentFunctions += name;
+                    }
 
                     if (name == protocol::callFunction::kLogonAccepted) {
                         // This is the "login accepted" moment. Until enter_game is
@@ -865,6 +999,7 @@ core::Status BotConnection::performLogin(const BotCredentials& credentials) {
                             return moved;
                         }
                         gameDeframer_.clear();
+                        deadline = std::chrono::steady_clock::now() + hopBudget;
                         log(core::LogLevel::Info, "bot %u redirected to %s:%u (hop %d)", botId_,
                             pendingRedirect_->server.c_str(),
                             static_cast<unsigned>(pendingRedirect_->port), hops);
@@ -908,14 +1043,27 @@ core::Status BotConnection::performLogin(const BotCredentials& credentials) {
                     packet.netId() == protocol::netid::GameMessage) {
                     const std::string text = packet.asText();
                     log(core::LogLevel::Debug, "bot %u server said: %s", botId_, text.c_str());
+                    if (text.rfind("action|set_url", 0) == 0) {
+                        // A reason, not a refusal on its own: the `action|logon_fail`
+                        // that follows it carries no text at all.
+                        loginNotice = text;
+                        continue;
+                    }
                     if (isRefusalText(text)) {
+                        const game::LoginCooldown refusal =
+                            game::classifyGameServerRefusal(loginNotice + text);
                         {
                             const std::lock_guard lock(refusalMutex_);
-                            lastRefusal_ = game::classifyGameServerRefusal(text);
+                            lastRefusal_ = refusal;
                         }
+                        // The classified reason, not the bare verb: "the server
+                        // refused the login: action|logon_fail" says nothing, and
+                        // a permanent refusal must read as one so nobody retries
+                        // it every 15 s.
                         const Error refused =
                             Error(ErrorCode::BOT_LOGIN_FAILED,
-                                  "the server refused the login: " + text);
+                                  "the server refused the login: " +
+                                      (refusal.detail.empty() ? refusal.reason : refusal.detail));
                         publishError(refused);
                         return Status(refused);
                     }
@@ -934,7 +1082,14 @@ void BotConnection::start() {
     if (running_.exchange(true)) {
         return;
     }
-    stopRequested_.store(false);
+    // Not cleared here. Bot::start() clears it before the login, so a flag still
+    // set means a Stop landed after the logon was accepted; clearing it would
+    // leave a live socket with a reactor that returns on its first pump, which is
+    // a session nobody can see and nobody can stop.
+    if (stopRequested_.load()) {
+        running_.store(false);
+        return;
+    }
     /// A new session may fail again, and that failure needs its own reconnect.
     reconnectScheduled_.store(false);
     sessionLost_.store(false);

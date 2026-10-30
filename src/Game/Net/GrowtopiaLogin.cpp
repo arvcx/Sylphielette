@@ -20,22 +20,35 @@ using core::ErrorCode;
 
 namespace {
 
-/// The five keys the game binary embeds and which the KLV is built around.
-/// Transcribed from GrowNest's src/protocol/crypto.rs (MIT, Copyright (c) 2026
-/// GrowNest). They are the client's own constants, not Growtopia secrets.
-constexpr const char* kKlvKey1 = "832aac071ffbcfc15bfe1d0a7ad15221";
-constexpr const char* kKlvKey2 = "709296ddd04fc4074a7b443ecc0799aa";
-constexpr const char* kKlvKey3 = "623de1e8fff22a2b3e0d7e01593e7c22";
-constexpr const char* kKlvKey4 = "bb835e5a57e6c88e2449499ca487ced2";
-constexpr const char* kKlvKey5 = "ea76e4d6009282186063fe9465f2d9ab";
+/// The four salts the current client's 64-character SHA-256 KLV is built
+/// around (protocol 227). Captured live on 2026-10-30 against the retail
+/// client and cross-checked against luminous-license-server
+/// `src/growtopia/klv.ts` and Growtopia-Multibot `Utils/Klv.hpp`. They are the
+/// client's own constants, not Growtopia secrets.
+constexpr const char* kKlvSalt1 = "e9fc40ec08f9ea6393f59c65e37f750aacddf68490c4f92d0d2523a5bc02ea63";
+constexpr const char* kKlvSalt2 = "c85df9056ee603b849a93e1ebab5dd5f66e1fb8b2f4a8caef8d13b9f9e013fa4";
+constexpr const char* kKlvSalt3 = "3ca373dffbf463bb337e0fd768a2f395b8e417475438916506c721551f32038d";
+constexpr const char* kKlvSalt4 = "73eff5914c61a20a71ada81a6fc7780700fb1c0285659b4899bc172a24c14fc1";
 
-/// Uppercase MD5, which is what the KLV chain is built from. `crypto::md5Hex`
-/// is lowercase, and MD5 is case sensitive as an input to the next round, so
-/// the conversion is part of the algorithm rather than a formatting choice.
+/// Uppercase MD5, which the KLV chain uses for one fold. `crypto::md5Hex` is
+/// lowercase, and MD5 is case sensitive as an input to the next round, so the
+/// conversion is part of the algorithm rather than a formatting choice.
 std::string md5Upper(std::string_view data) {
     std::string hex = crypto::md5Hex(data);
     std::transform(hex.begin(), hex.end(), hex.begin(),
                    [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    return hex;
+}
+
+/// Lowercase SHA-256, which is the shape every fold of the KLV chain uses.
+/// `crypto::sha256Hex` is uppercase, and the hex text of one round is the input
+/// of the next, so feeding it uppercase digests diverges from the client at the
+/// second fold (verified: the captured vector only reproduces when the folds are
+/// lowercase).
+std::string sha256Lower(std::string_view data) {
+    std::string hex = crypto::sha256Hex(data);
+    std::transform(hex.begin(), hex.end(), hex.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return hex;
 }
 
@@ -177,27 +190,28 @@ int32_t growtopiaHash(std::string_view text) {
 }
 
 std::string computeKlv(const std::string& gameVersion, const std::string& protocol,
-                       const std::string& rid, int32_t hash) {
-    // The nesting is not symmetric and is the easiest thing to get wrong:
-    // version and rid are double-MD5'd, protocol is triple-MD5'd, and the
-    // hash string is double-MD5'd over its decimal form.
-    const std::string version = md5Upper(md5Upper(gameVersion));
-    const std::string proto = md5Upper(md5Upper(md5Upper(protocol)));
-    const std::string request = md5Upper(md5Upper(rid));
-    const std::string hashHex = md5Upper(md5Upper(std::to_string(hash)));
+                       const std::string& rid) {
+    // The scheme the retail client sends with protocol 227 (captured live
+    // 2026-10-30): four salts and only protocol/version/rid as inputs. Note
+    // the folds are not symmetric -- the protocol is sha256'd, md5Upper'd and
+    // sha256'd again; the rid goes sha256 -> md5Upper -> sha256; the version is
+    // sha256'd twice; the protocol's sha256 is reused inside the last piece.
+    // Every SHA-256 here is lowercase hex; only the MD5 fold is uppercase.
+    const std::string protoSha = sha256Lower(protocol);
+    const std::string fixed0 = sha256Lower(md5Upper(protoSha));
+    const std::string fixed1 = sha256Lower(sha256Lower(gameVersion));
+    const std::string fixed2 = sha256Lower(protoSha + kKlvSalt4);
 
     std::string combined;
-    combined.reserve(256);
-    combined += version;
-    combined += kKlvKey1;
-    combined += proto;
-    combined += kKlvKey2;
-    combined += kKlvKey3;
-    combined += request;
-    combined += kKlvKey4;
-    combined += hashHex;
-    combined += kKlvKey5;
-    return md5Upper(combined);
+    combined.reserve(320);
+    combined += fixed0;
+    combined += kKlvSalt1;
+    combined += fixed1;
+    combined += kKlvSalt2;
+    combined += sha256Lower(md5Upper(sha256Lower(rid)));
+    combined += kKlvSalt3;
+    combined += fixed2;
+    return sha256Lower(combined);
 }
 
 std::string generateRid() {
@@ -291,6 +305,36 @@ core::Result<ServerData> parseServerData(const std::string& body) {
                            "server_data did not report a server");
     }
     return data;
+}
+
+core::Result<std::string> parseLatestGameVersion(const std::string& body) {
+    // A store listing is JSON, but only one key matters and a JSON parser here
+    // would be a dependency bought for a substring. The quotes are part of the
+    // needle so a key that merely *ends* in `version` cannot match.
+    constexpr std::string_view kKey = "\"version\":\"";
+    const size_t at = body.find(kKey);
+    if (at == std::string::npos) {
+        return core::Error(core::ErrorCode::INVALID_ARGUMENT,
+                           "the store listing carries no version field");
+    }
+    const size_t begin = at + kKey.size();
+    const size_t end = body.find('"', begin);
+    if (end == std::string::npos || end == begin) {
+        return core::Error(core::ErrorCode::INVALID_ARGUMENT,
+                           "the store listing has an empty version field");
+    }
+    std::string version = body.substr(begin, end - begin);
+    // A version travels inside a `key|value` login line, so a value that could
+    // carry a newline or a bar would become a second field. It is a number with
+    // dots; anything else is refused rather than escaped.
+    const bool digitsAndDots = std::ranges::all_of(version, [](unsigned char c) {
+        return std::isdigit(c) != 0 || c == '.';
+    });
+    if (!digitsAndDots) {
+        return core::Error(core::ErrorCode::INVALID_ARGUMENT,
+                           "the store listing has a version that is not a number");
+    }
+    return version;
 }
 
 core::Result<std::string> extractCsrfToken(const std::string& html) {
@@ -480,7 +524,7 @@ std::string buildDashboardBody(std::string_view rid, int32_t hash, std::string_v
                                std::string_view wk) {
     const auto& c = growtopiaConstants();
     const std::string klv =
-        computeKlv(c.gameVersion, std::to_string(c.protocol), std::string(rid), hash);
+        computeKlv(c.gameVersion, std::to_string(c.protocol), std::string(rid));
 
     return buildPipeBody({
         {"tankIDName", ""},
@@ -575,13 +619,57 @@ LoginCooldown classifyGameServerRefusal(const std::string& message) {
             detail = std::move(clean);
         }
     }
-    const auto withDetail = [&detail](LoginCooldown cooldown) {
+    // Growtopia names the wait itself when it throttles: "Fail to login. Please
+    // try again in 30 seconds." Answering that with a fixed 15 s put the next
+    // Start inside the window, so it spent a real login on a refusal the server
+    // had already announced -- which extends the block instead of ending it
+    // (2026-10-25 live: 30 s demanded, 15 s used).
+    const auto namedWait = [&text]() -> uint32_t {
+        const size_t at = text.find(" in ");
+        if (at == std::string::npos) {
+            return 0;
+        }
+        size_t i = at + 4;
+        uint32_t value = 0;
+        size_t digits = 0;
+        while (i < text.size() && digits < 4 && text[i] >= '0' && text[i] <= '9') {
+            value = value * 10 + static_cast<uint32_t>(text[i] - '0');
+            ++i;
+            ++digits;
+        }
+        if (digits == 0) {
+            return 0;
+        }
+        while (i < text.size() && text[i] == ' ') {
+            ++i;
+        }
+        if (text.compare(i, 6, "second") == 0) {
+            return value;
+        }
+        if (text.compare(i, 6, "minute") == 0) {
+            return value * 60;
+        }
+        return 0;
+    };
+    const auto withDetail = [&detail, &namedWait](LoginCooldown cooldown) {
+        // A wait the server spelled out wins over the per-category default. A
+        // permanent refusal keeps `stop` and schedules no retry at all.
+        if (!cooldown.stop && cooldown.seconds != 0) {
+            const uint32_t named = namedWait();
+            if (named != 0) {
+                cooldown.seconds = named;
+            }
+        }
         cooldown.detail = detail;
         return cooldown;
     };
 
-    // A required update cannot be retried: the client is too old.
-    if (has("update required") || has("update_required") || has("please update")) {
+    // A required update cannot be retried: the client is too old. The game says
+    // it either in words (`UPDATE REQUIRED! ... GrowtopiaInstaller.exe`) or as
+    // `action|set_url` with the label below, which is the frame a bare
+    // `action|logon_fail` precedes on the live server.
+    if (has("update required") || has("update_required") || has("please update") ||
+        has("download latest version")) {
         return withDetail({"update_required", 0, true, "client update required", {}});
     }
     // Banned / suspended: permanent, no retry at all.

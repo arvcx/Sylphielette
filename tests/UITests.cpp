@@ -3,9 +3,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cctype>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <random>
 #include <string>
 
 #include <imgui.h>
@@ -22,6 +24,7 @@
 #include "Network/LicenseService.hpp"
 #include "Protocol/GameUpdatePacket.hpp"
 #include "UI/Components/WorldCanvas.hpp"
+#include "UI/Login/GrowIdGenerator.hpp"
 #include "UI/Login/LoginController.hpp"
 #include "UI/Login/LoginState.hpp"
 #include "UI/Login/LoginView.hpp"
@@ -464,8 +467,10 @@ LUM_TEST(ToggleSwitch, clickingAnywhereOnTheRowFlipsTheValue) {
 
 // A bot sitting in `error` with a hold on its login is the reason its page gets
 // opened, so the three panels that show a state share one vocabulary. The two
-// that matter: a raw token never reaches the screen, and a banned hold shows the
-// server's own sentence rather than the word "banned".
+// that matter: a raw token never reaches the screen, and a ban is one short red
+// word in the cell with the server's own sentence (and its duration, when it
+// names one) on the tooltip -- the broadcast is a whole line and was cut to
+// "** sylp..." in a table column.
 LUM_TEST(BotStatusText, aHoldTokenBecomesAReadableLabel) {
     sylphie::bot::BotSnapshot snapshot;
     LUM_CHECK_MSG(loginHoldLabel(snapshot).empty(), "a bot with no hold claimed one");
@@ -476,9 +481,13 @@ LUM_TEST(BotStatusText, aHoldTokenBecomesAReadableLabel) {
     snapshot.loginHoldKind = "wrong_credentials";
     LUM_CHECK_EQ(loginHoldLabel(snapshot), std::string("wrong password"));
 
+    // The reason is not lost: it is what the tooltip shows.
     snapshot.loginHoldKind = "banned";
     snapshot.loginHoldReason = "You are banned for 3 days";
-    LUM_CHECK_EQ(loginHoldLabel(snapshot), std::string("You are banned for 3 days"));
+    LUM_CHECK_EQ(loginHoldLabel(snapshot), std::string("Banned"));
+    LUM_CHECK_EQ(loginHoldKind(snapshot), StatusKind::Error);
+    snapshot.loginHoldKind = "rate_limited";
+    LUM_CHECK_EQ(loginHoldKind(snapshot), StatusKind::Warning);
 
     // An unrecognised token is still more useful than an empty chip.
     snapshot.loginHoldKind = "some_new_hold";
@@ -582,6 +591,100 @@ LUM_TEST(WorldCanvas, theScrollOffsetStopsAtTheWorldEdge) {
     LUM_CHECK_EQ(WorldCanvas::scrolledOffset(0.0f, -500.0f, 900.0f, 700.0f), -100.0f);
     // One axis only: a tall world does not move sideways.
     LUM_CHECK_EQ(WorldCanvas::scrolledOffset(0.0f, 30.0f, 700.0f, 900.0f), 0.0f);
+}
+
+LUM_TEST(WorldCanvas, theVisibleTilesAreMeasuredFromTheCanvasOrigin) {
+    // The canvas is a child window that does not begin at screen pixel 0. Reading
+    // the view from zero is what dropped the right and bottom of every world: at
+    // 200 px in, a 700 px view over 100 tiles of 7 px used to stop at tile 72 and
+    // leave 27 columns undrawn.
+    const auto full = WorldCanvas::visibleTiles(200.0f, 700.0f, 200.0f, 7.0f, 100);
+    LUM_CHECK_EQ(full.first, 0);
+    LUM_CHECK_EQ(full.second, 99);
+
+    // Scrolled right: the left tiles are gone and the world's last column is still
+    // the last tile drawn, never a tile that is not in the world.
+    const auto scrolled = WorldCanvas::visibleTiles(200.0f, 700.0f, -100.0f, 10.0f, 100);
+    LUM_CHECK_EQ(scrolled.first, 29);
+    LUM_CHECK_EQ(scrolled.second, 99);
+
+    // A view larger than the world clamps to the world's own edges.
+    const auto wider = WorldCanvas::visibleTiles(0.0f, 2000.0f, 0.0f, 4.0f, 100);
+    LUM_CHECK_EQ(wider.first, 0);
+    LUM_CHECK_EQ(wider.second, 99);
+
+    // No tile size is a refusal, not a crash.
+    const auto none = WorldCanvas::visibleTiles(0.0f, 100.0f, 0.0f, 0.0f, 100);
+    LUM_CHECK_EQ(none.first, 0);
+    LUM_CHECK_EQ(none.second, -1);
+}
+
+LUM_TEST(WorldCanvas, zoomingKeepsThePointUnderTheCursorStill) {
+    // The wheel zooms around the cursor, not the centre: the tile the user points
+    // at must not slide away, or zooming in reads as a pan. The arithmetic is
+    // `pan' = ratio * pan + (1 - ratio) * anchor`, so a point that sat
+    // `anchor - pan` from the centre lands back on the same screen pixel.
+    const ImVec2 pan(30.0f, -20.0f);
+    const ImVec2 anchor(100.0f, -50.0f);
+    const float ratio = 1.5f;
+    const ImVec2 moved = WorldCanvas::zoomedOffset(pan, anchor, ratio, ImVec2(1600.0f, 1400.0f),
+                                                  ImVec2(700.0f, 600.0f));
+    LUM_CHECK_EQ(moved.x + ratio * (anchor.x - pan.x), anchor.x);
+    LUM_CHECK_EQ(moved.y + ratio * (anchor.y - pan.y), anchor.y);
+
+    // At ratio 1 nothing is scaled, so the pan is exactly what it was.
+    const ImVec2 same = WorldCanvas::zoomedOffset(pan, anchor, 1.0f, ImVec2(900.0f, 700.0f),
+                                                 ImVec2(700.0f, 600.0f));
+    LUM_CHECK_EQ(same.x, pan.x);
+    LUM_CHECK_EQ(same.y, pan.y);
+
+    // A zoom that would leave the world stops at the edge, both ways: the anchor
+    // loses to the clamp because past the edge the view shows nothing.
+    const ImVec2 low = WorldCanvas::zoomedOffset(ImVec2(0.0f, 0.0f), ImVec2(600.0f, 500.0f), 2.0f,
+                                                 ImVec2(1400.0f, 1200.0f), ImVec2(700.0f, 600.0f));
+    LUM_CHECK_EQ(low.x, -350.0f);
+    LUM_CHECK_EQ(low.y, -300.0f);
+    const ImVec2 high = WorldCanvas::zoomedOffset(ImVec2(0.0f, 0.0f), ImVec2(-600.0f, -500.0f),
+                                                  2.0f, ImVec2(1400.0f, 1200.0f),
+                                                  ImVec2(700.0f, 600.0f));
+    LUM_CHECK_EQ(high.x, 350.0f);
+    LUM_CHECK_EQ(high.y, 300.0f);
+
+    // Zoomed out until the world is smaller than the view there is no range at
+    // all, so it sits centred whatever the cursor did.
+    const ImVec2 tiny = WorldCanvas::zoomedOffset(ImVec2(120.0f, 80.0f), ImVec2(100.0f, 60.0f),
+                                                  0.5f, ImVec2(500.0f, 400.0f),
+                                                  ImVec2(700.0f, 600.0f));
+    LUM_CHECK_EQ(tiny.x, 0.0f);
+    LUM_CHECK_EQ(tiny.y, 0.0f);
+
+    // A broken ratio cannot move the view. `!(ratio > 0)` also catches NaN.
+    const ImVec2 bad = WorldCanvas::zoomedOffset(pan, anchor, 0.0f, ImVec2(1600.0f, 1400.0f),
+                                                 ImVec2(700.0f, 600.0f));
+    LUM_CHECK_EQ(bad.x, pan.x);
+    LUM_CHECK_EQ(bad.y, pan.y);
+}
+
+LUM_TEST(WorldCanvas, zoomChangesHowMuchOfTheWorldIsVisible) {
+    // Zooming in is a bigger tile, and the visible rectangle follows from it: at
+    // a fixed 700 px viewport, 200 tiles of 4 px need scrolling while 8 px draws
+    // fewer than half as many columns. Zooming out clamps at the world's last
+    // tile instead of reporting a column that does not exist.
+    const auto normal = WorldCanvas::visibleTiles(0.0f, 700.0f, 0.0f, 4.0f, 200);
+    const auto zoomedIn = WorldCanvas::visibleTiles(0.0f, 700.0f, 0.0f, 8.0f, 200);
+    const auto zoomedOut = WorldCanvas::visibleTiles(0.0f, 700.0f, 0.0f, 2.0f, 200);
+    LUM_CHECK_EQ(normal.second - normal.first + 1, int32_t{176});
+    LUM_CHECK_EQ(zoomedIn.second - zoomedIn.first + 1, int32_t{89});
+    LUM_CHECK_EQ(zoomedOut.second - zoomedOut.first + 1, int32_t{200});
+
+    // The bounds keep a zoomed tile drawable and useful: the floor factor still
+    // leaves at least a pixel, and the floor is not above the fit scale or a
+    // world that fits could not be zoomed out from.
+    LUM_CHECK(kMinZoom > 0.0f);
+    LUM_CHECK(kMinZoom < 1.0f);
+    LUM_CHECK(kMaxZoom > 1.0f);
+    LUM_CHECK(kMinZoomTilePixels >= 1.0f);
+    LUM_CHECK(kMinZoomTilePixels <= kMinTilePixels);
 }
 
 LUM_TEST(GrowtopiaText, aClippedMessageStaysOneRowAndReportsTheCut) {
@@ -737,6 +840,43 @@ LUM_TEST(Icons, everyGlyphIsOneCodepointAndIsLoaded) {
                   "an icon entry failed to decode");
     LUM_CHECK_MSG(codepoints > 30, "the icon table lost most of its entries");
     LUM_CHECK_MSG(missing == 0, "an icon constant has no glyph range, so it draws nothing");
+}
+
+LUM_TEST(GrowId, aGeneratedNameLooksLikeAPlayersName) {
+    // The name is typed into Growtopia's "choose your name" form and then becomes
+    // the bot's own name, so it has to be something a player would pick: letters
+    // and digits, a capital first letter, short enough for the bot table, and no
+    // word this repository uses for an unnamed token bot. A fixed engine makes the
+    // draw reproducible; the point of the test is the shape and the spread, not
+    // one specific string.
+    std::mt19937 rng(0x5EED1234u);
+    std::vector<std::string> names;
+    names.reserve(500);
+    for (int i = 0; i < 500; ++i) {
+        const std::string name = generateGrowId(rng);
+        LUM_CHECK_MSG(name.size() >= 6 && name.size() <= 16, name.c_str());
+        LUM_CHECK_MSG(std::isupper(static_cast<unsigned char>(name.front())) != 0, name.c_str());
+        LUM_CHECK_MSG(std::isdigit(static_cast<unsigned char>(name.back())) != 0, name.c_str());
+        for (const char c : name) {
+            LUM_CHECK_MSG(std::isalnum(static_cast<unsigned char>(c)) != 0, name.c_str());
+        }
+        std::string lower;
+        lower.reserve(name.size());
+        for (const char c : name) {
+            lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+        LUM_CHECK_MSG(lower.find("bot") == std::string::npos, name.c_str());
+        LUM_CHECK_MSG(lower.find("token") == std::string::npos, name.c_str());
+        LUM_CHECK_MSG(lower.find("sylphie") == std::string::npos, name.c_str());
+        names.push_back(name);
+    }
+
+    // One name per sign-in, drawn fresh: 500 draws over roughly 128k combinations
+    // collide only a handful of times. A generator stuck on one list entry would
+    // still pass every check above and fail here.
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    LUM_CHECK_MSG(names.size() >= 490, "the generator is not drawing from the whole list");
 }
 
 LUM_TEST_MAIN()

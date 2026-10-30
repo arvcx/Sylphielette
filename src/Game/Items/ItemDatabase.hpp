@@ -90,6 +90,12 @@ inline constexpr uint8_t kWrench = 0x01;
 inline constexpr uint8_t kDoor = 0x02;
 inline constexpr uint8_t kLock = 0x03;
 inline constexpr uint8_t kConsumable = 0x08;
+/// The unbreakable blocks. Verified against the real v27 items.dat: all 133
+/// items with this action type are the bedrock family (Bedrock 8, Data Bedrock
+/// 3760, Starship Hull 6546+, the seasonal Bedrock Candy/Melon and their data
+/// twins), and no other item in the catalogue carries it. `blockHealth` cannot
+/// answer this -- Bedrock's is 24, Dirt's is 18 and Rock's is 60.
+inline constexpr uint8_t kBedrock = 0x0F;
 inline constexpr uint8_t kForegroundBlock = 0x11;
 inline constexpr uint8_t kBackgroundBlock = 0x12;
 inline constexpr uint8_t kSeed = 0x13;

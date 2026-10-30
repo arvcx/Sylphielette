@@ -161,11 +161,28 @@ else
         tostring(bot.x), tostring(bot.y), tostring(bot.ping),
         tostring(bot.gem_count), tostring(bot.level)))
 
-    -- Settable fields: this writes to the bot object only, no packet is sent.
+    -- Settable fields: auto_collect and collect_range are the bot's real farm
+    -- config (persisted in bots.json like every setting); everything else goes
+    -- to the bot object's side table. No packet is sent.
     bot.auto_collect = false
     bot.collect_range = 2
     log("  set auto_collect/collect_range -> " ..
         tostring(bot.auto_collect) .. "/" .. tostring(bot.collect_range))
+
+    section("per-bot settings (persisted)")
+    local okWalk = bot:walkms(500)
+    log("  walkms(500)      " .. tostring(okWalk) .. " pacing.walk_ms=" ..
+        tostring(bot:pacing().walk_ms))
+    local okTile = bot:tilems(150)
+    log("  tilems(150)      " .. tostring(okTile) .. " pacing.tile_ms=" ..
+        tostring(bot:pacing().tile_ms))
+    local okDrop = bot:dropms(300)
+    log("  dropms(300)      " .. tostring(okDrop) .. " (drop/wear clock)")
+    local okJitter = bot:jitterms(250)
+    log("  jitterms(250)    " .. tostring(okJitter) .. " pacing.jitter_ms=" ..
+        tostring(bot:pacing().jitter_ms))
+    local refused, why = bot:walkms(4000)
+    log("  walkms(4000)     " .. tostring(refused) .. " " .. tostring(why))
 
     section("bot:isInWorld / position queries")
     log("  isInWorld()      " .. tostring(bot:isInWorld()))
@@ -361,6 +378,8 @@ if bot ~= nil and bot:isInWorld() then
     -- try("getLog",       function() bot:getLog() end)
     -- try("getConsole",   function() bot:getConsole() end)
     -- try("runScript",    function() bot:runScript("return 1") end)
+    -- try("autofarm", function() bot:autofarm(true) end)   -- queues the composite task
+    -- try("autofarm", function() bot:autofarm(false) end)  -- cancels it
 end
 
 -------------------------------------------------------------------------------

@@ -168,7 +168,11 @@ void SwitchPanel::draw(PanelContext& context) {
         const char* saveLabel = icon::label(icon::Save, "Save bots");
 
         if (ImGui::Button(connectLabel, ImVec2(buttonWidth(connectLabel), 0.0f))) {
-            static_cast<void>(startAllBotsAsync(app));
+            // The fleet start can be refused before it spends a login (no proxy
+            // for more than one bot), and a refusal that only reached the log
+            // would read as a dead button here.
+            const core::Status status = startAllBotsAsync(app);
+            status_ = status.isOk() ? "connecting every bot" : status.error().toString();
         }
         ImGui::SameLine();
         if (ImGui::Button(disconnectLabel, ImVec2(buttonWidth(disconnectLabel), 0.0f))) {

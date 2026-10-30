@@ -129,10 +129,12 @@ void makeConfig(core::Config& config) { config.resetToDefaults(); }
 /// zero is the only honest way to assert an IP was not leaked.
 class Socks5Server {
 public:
-    void start(bool requireAuth = false, const std::string& user = {}, const std::string& pass = {}) {
+    void start(bool requireAuth = false, const std::string& user = {}, const std::string& pass = {},
+               int replyDelayMs = 0) {
         requireAuth_ = requireAuth;
         user_ = user;
         pass_ = pass;
+        replyDelayMs_ = replyDelayMs;
         socket_ = std::make_unique<TcpSocket>();
         const Status status = socket_->listen("127.0.0.1", 0, 16);
         if (!status.isOk()) {
@@ -224,6 +226,12 @@ private:
         {
             const std::lock_guard lock(mutex_);
             offeredMethods_ = methods;
+        }
+        // A slow exit, for the case that used to be unreadable: the client polls
+        // its reads in 200 ms slices, and taking the first silent slice as a
+        // closed connection made every proxy slower than that fail the handshake.
+        if (replyDelayMs_ > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(replyDelayMs_));
         }
         if (requireAuth_) {
             const std::array<uint8_t, 2> choice{0x05, 0x02};
@@ -357,6 +365,7 @@ private:
     std::atomic<int> connections_{0};
     uint16_t port_ = 0;
     bool requireAuth_ = false;
+    int replyDelayMs_ = 0;
     std::string user_;
     std::string pass_;
     std::vector<uint8_t> offeredMethods_;
@@ -1475,6 +1484,34 @@ LUM_TEST(HttpClient, routesThroughSocks5AndReachesTheOrigin) {
     LUM_CHECK_MSG(!response.hasError(), response.hasError() ? response.error().toString() : "");
     LUM_CHECK_EQ(response.value().body, std::string("through-the-tunnel"));
     LUM_CHECK(proxy.connections() >= 1);
+    LUM_CHECK_EQ(origin.requests(), 1);
+}
+
+LUM_TEST(HttpClient, toleratesAProxySlowerThanTheReadSlice) {
+    // 600 ms is three read slices. The handshake polls in 200 ms slices so its
+    // loop can re-check the deadline, and treating the first silent slice as a
+    // closed connection made every exit slower than 200 ms unusable -- which is
+    // every residential proxy, and it presented as "the proxy closed the
+    // connection mid-handshake" on a proxy a plain SOCKS5 client used fine.
+    CountingOrigin origin;
+    origin.start("slow-exit");
+    Socks5Server proxy;
+    proxy.start(false, {}, {}, 600);
+    LUM_CHECK(proxy.running());
+
+    HttpClient client;
+    Socks5Options options;
+    options.host = "127.0.0.1";
+    options.port = proxy.port();
+    options.timeoutMs = 8000;
+    client.setProxy(options);
+
+    HttpRequest request;
+    request.url = "http://127.0.0.1:" + std::to_string(origin.port()) + "/slow";
+    request.timeoutMs = 8000;
+    const Result<HttpResponse> response = client.perform(request);
+    LUM_CHECK_MSG(!response.hasError(), response.hasError() ? response.error().toString() : "");
+    LUM_CHECK_EQ(response.value().body, std::string("slow-exit"));
     LUM_CHECK_EQ(origin.requests(), 1);
 }
 

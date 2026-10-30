@@ -460,7 +460,49 @@ core::Status BotManager::stopAll() {
     return Status::ok();
 }
 
+core::Status BotManager::preflightStartAll(bool includePaused) const {
+    // A bot with no proxy leaves from this machine's address, and every account
+    // that logs in from one IP in the same minute is the pattern the ban report
+    // describes: on 2026-10-22 eight accounts were auto-banned from one address
+    // with `proxy.pool.routing` "none", each within 0.4-2 s of spawning. One
+    // message here costs nothing; starting them costs the accounts.
+    //
+    // The test is `hasProxy()` and not the routing mode, because the mode is a
+    // setting and the socket is the fact: an existing bot keeps whatever proxy it
+    // was created with, and nothing hands it a pool entry at start time.
+    //
+    // `includePaused` is the caller's own set. `startAll` skips a paused bot and
+    // passes false; the UI's Start all starts every bot and passes true, because
+    // a paused bot it starts anyway is a login the count must include.
+    //
+    // A bot already online, or one already in a world, is not about to spend a
+    // login and never counts.
+    size_t direct = 0;
+    for (Bot* bot : all()) {
+        if ((!includePaused && bot->config().startPaused) || bot->connection().connected() ||
+            bot->state() == BotState::InWorld) {
+            continue;
+        }
+        if (!bot->config().hasProxy()) {
+            ++direct;
+        }
+    }
+    if (direct > 1) {
+        return Error(ErrorCode::INVALID_ARGUMENT,
+                     "refusing to start " + std::to_string(direct) +
+                         " bots with no proxy: they would log in from this machine's IP at once. "
+                         "Give each bot a proxy, or start one at a time")
+            .with("bots", std::to_string(direct));
+    }
+    return Status::ok();
+}
+
 core::Status BotManager::startAll() {
+    const core::Status preflight = preflightStartAll(false);
+    if (!preflight.isOk()) {
+        LUM_WARN(kSubsystem, "%s", std::string(preflight.error().message()).c_str());
+        return preflight;
+    }
     core::Status result = Status::ok();
     for (Bot* bot : all()) {
         // `start_paused` means "do not auto-start on launch". Starting it here
@@ -579,6 +621,7 @@ ManagerStats BotManager::stats() const {
             ++out.runningTasks;
         }
         out.bytesSentTotal += bot->connection().stats().bytesSent;
+        out.loginsLastHour += bot->loginsLastHour();
     }
     out.ticks = ticks_.load();
     return out;
@@ -639,6 +682,16 @@ core::Status BotManager::save() const {
             farm.set("ignore_gems", config.autoFarm.ignoreGems);
             farm.set("ignore_essences", config.autoFarm.ignoreEssences);
             entry.set("auto_farm", std::move(farm));
+        }
+        // Auto-fishing: the bait to throw and the water tile to throw it at.
+        // Whether the task is *running* is session state, the same rule as the
+        // farm and the chat spammer.
+        {
+            core::JsonValue fish = core::JsonValue::object();
+            fish.set("bait_item", static_cast<int64_t>(config.autoFish.baitItem));
+            fish.set("tile_x", static_cast<int64_t>(config.autoFish.tileX));
+            fish.set("tile_y", static_cast<int64_t>(config.autoFish.tileY));
+            entry.set("auto_fish", std::move(fish));
         }
         // A 9-bit mask replaced the single-cell `place_break_x`/`place_break_y`
         // pair (and before that the one-number `place_break_up_tiles`). Both old
@@ -760,6 +813,16 @@ core::Status BotManager::load() {
             config.autoFarm.autoCollect = farm.getBool("auto_collect", false);
             config.autoFarm.ignoreGems = farm.getBool("ignore_gems", false);
             config.autoFarm.ignoreEssences = farm.getBool("ignore_essences", false);
+        }
+        // Auto-fishing. A missing object leaves the task unconfigured (-1 tile,
+        // no bait), which is what makes the preset say what it needs instead of
+        // fishing at a tile nobody chose.
+        if (const core::JsonValue& fish = entry["auto_fish"]; fish.isObject()) {
+            const int64_t bait = fish.getInt("bait_item", 0);
+            config.autoFish.baitItem =
+                (bait > 0 && bait <= 0xFFFF) ? static_cast<uint16_t>(bait) : 0;
+            config.autoFish.tileX = static_cast<int32_t>(fish.getInt("tile_x", -1));
+            config.autoFish.tileY = static_cast<int32_t>(fish.getInt("tile_y", -1));
         }
         // The auto-warp-loop world list. Missing means empty, which is not an
         // error: the preset then says how many worlds it needs instead of the bot

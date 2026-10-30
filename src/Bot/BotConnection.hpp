@@ -151,6 +151,11 @@ public:
 
     /// Performs login + game connect. Blocks until the session is established
     /// or the attempt fails; called from the bot's network thread.
+    ///
+    /// When the game server refuses with a required client update, the current
+    /// build is read from the store and the login is retried once with it: the
+    /// version is baked into the web handshake (server_data, dashboard, klv), so
+    /// there is nothing else to change and no partial fix.
     Status connect(const BotCredentials& credentials);
 
     /// Closes both sockets and stops the reactor thread.
@@ -195,6 +200,13 @@ public:
     void start();
     void stop();
 
+    /// Clears a stop request. Owned by the bot's own `start()`, because a flag
+    /// cleared where a connection is opened erases a Stop pressed while the
+    /// login was still queued at the shared gate, and the login then proceeds
+    /// for a user who already said no.
+    void clearStopRequest() { stopRequested_.store(false); }
+    [[nodiscard]] bool stopRequested() const noexcept { return stopRequested_.load(); }
+
     /// Drives one iteration of the network loop. Used by the reactor thread and
     /// directly in tests.
     void pumpOnce();
@@ -234,12 +246,28 @@ public:
         int32_t hash2 = 0;
         std::string country;
         std::string meta;
+        /// The client identity this session presents on the door server. It has
+        /// to be the one hop 0 already presented, or the door answers nothing:
+        /// see `buildRedirectPacket`.
+        std::string platformIds;
+        std::string deviceVersion;
     };
 
-    /// Builds the answer to a redirect. This is not the login text: the
-    /// protocol number drops to 211 and roughly thirty fields are added, all of
-    /// them echoing values the web handshake already established.
+    /// Builds the answer to a redirect. This is not the login text: roughly
+    /// thirty fields are added, all of them echoing values the web handshake
+    /// already established. The protocol is the same one the first login used
+    /// (227 on the captured 5.61 client).
     [[nodiscard]] std::string buildRedirectPacket(const PendingRedirect& redirect) const;
+
+    /// Builds the answer to the first ServerHello. Both clients carry `adc`; a
+    /// mobile one also names `game_version` and `deviceVersion`, which a
+    /// desktop session does not. Static so the wire form is pinned by a test
+    /// with no socket.
+    [[nodiscard]] static std::string buildLoginGreeting(std::string_view protocol,
+                                                        std::string_view token,
+                                                        std::string_view platformIds,
+                                                        std::string_view gameVersion,
+                                                        std::string_view deviceVersion, bool mobile);
 
     /// Splits `token|rid|mac|wk` and stores the pieces on `redirect`, plus the
     /// per session identity from the authenticator.
@@ -274,6 +302,15 @@ public:
     core::Status followRedirect(const protocol::VariantList& data);
 
 private:
+    /// One whole attempt: web handshake, ENet connect, login. `connect` wraps
+    /// this so a required client update can be adopted and retried once.
+    core::Status connectOnce(const BotCredentials& credentials);
+
+    /// Reads the build the stores publish and adopts it when the game server has
+    /// just demanded an update. True only when the version actually changed, so
+    /// a store answer the server still refuses cannot start a retry loop.
+    bool adoptTheVersionTheServerDemands();
+
     core::Status performLogin(const BotCredentials& credentials);
     void onGameReadable();
     void scheduleReconnect();
@@ -355,6 +392,14 @@ private:
     std::string lastRedirectUuid_;
     /// server_data's meta, needed to build a redirect answer.
     std::string meta_;
+    /// The `platformID` and `deviceVersion` this session presents. Set once by
+    /// performLogin and echoed by every redirect hop, because the door server
+    /// refuses a session whose second packet names a different client than the
+    /// first one did (a mobile account that arrives as a desktop client gets
+    /// `OnOverrideGDPRFromServer` and `OnSetRoleSkinsAndTitles` and then silence
+    /// instead of the logon-accepted).
+    std::string sessionPlatformIds_;
+    std::string sessionDeviceVersion_;
 
     mutable std::mutex mutex_;
     std::atomic<uint64_t> packetsSent_{0};
