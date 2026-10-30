@@ -115,6 +115,10 @@ void WorldPage::draw(PanelContext& context) {
                 // handler below walks the bot there. Declared every frame because
                 // the bot detail page draws the same canvas read-only.
                 state_.allowClick = true;
+                // Holding the left button and moving pans the map instead of
+                // walking: a drag that ends elsewhere must never also send the
+                // bot there. The canvas splits the two by distance.
+                state_.allowPan = true;
                 // This page also owns the zoom: the wheel zooms the map, and the
                 // bot detail picture explicitly turns the same field off.
                 state_.allowZoom = true;

@@ -1423,6 +1423,22 @@ bool UIManager::renderFrame() {
             }
             page_ = Page::Console;
         }
+        if (context_.openBotLogsFor != 0) {
+            // The Bots table's Log action: the bot's own Logs tab, not the
+            // fleet-wide Console. Selection and section are set here because a
+            // panel may not move the page it does not own; the sub-tab is handed
+            // to the detail panel so its next frame opens where the row said.
+            const uint32_t botId = context_.openBotLogsFor;
+            const int logTab = context_.openBotLogsTab;
+            context_.openBotLogsFor = 0;
+            context_.openBotLogsTab = 1;
+            context_.selectedBotId = botId;
+            context_.botsSection = 1;
+            page_ = Page::Bots;
+            if (botDetail_ != nullptr) {
+                botDetail_->focusLogs(logTab);
+            }
+        }
         if (context_.requestAssetReload) {
             // The panel only edits the setting. Re-probing the install and
             // repointing the GL cache both belong here, because the cache is

@@ -20,6 +20,7 @@
 #    include <psapi.h>
 #endif
 
+#include "Bot/BotConnection.hpp"
 #include "Bot/BotManager.hpp"
 #include "Bot/BotState.hpp"
 #include "Bot/ProxyHealth.hpp"
@@ -219,6 +220,10 @@ Status Application::startup(const StartupOptions& options) {
     // log directory, so it can only be installed once the root is known.
     setupLogging();
     core::CrashHandler::install(context_.storage.logsDir());
+    // A crashed app must not leave every bot looking online until the server's
+    // own timeout: the hook sends an ENet DISCONNECT on each live session from
+    // the crash handler, before the report is written.
+    core::CrashHandler::setEmergencyShutdown([] { bot::BotConnection::disconnectAllNow(); });
     LUM_INFO(kSubsystem, "Sylphie %s starting (root %s)", SYLPHIE_VERSION_STRING,
              context_.storage.root().c_str());
     // Which config file is live is a real question once a `config.json` beside

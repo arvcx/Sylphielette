@@ -13,6 +13,8 @@
 #include <string>
 
 #include "Bot/Bot.hpp"
+#include "Bot/BotProxyStatus.hpp"
+#include "UI/UIIcons.hpp"
 #include "UI/UIWidgets.hpp"
 
 namespace sylphie::ui {
@@ -47,6 +49,40 @@ namespace sylphie::ui {
 /// where every other hold is yellow.
 [[nodiscard]] inline StatusKind loginHoldKind(const bot::BotSnapshot& snapshot) {
     return snapshot.loginHoldKind == "banned" ? StatusKind::Error : StatusKind::Warning;
+}
+
+/// Status kind for the proxy-link indicator. Proxied reads as good, Direct is
+/// neutral (it is a valid choice), Proxy down is an error, and not-connected is
+/// idle. Colour is never the only signal -- the cell also carries an icon and a
+/// word.
+[[nodiscard]] inline StatusKind proxyKind(bot::ProxyLinkState state) {
+    using bot::ProxyLinkState;
+    switch (state) {
+    case ProxyLinkState::Proxied:
+        return StatusKind::Running;
+    case ProxyLinkState::Direct:
+        return StatusKind::Neutral;
+    case ProxyLinkState::ProxyDown:
+        return StatusKind::Error;
+    case ProxyLinkState::NotConnected:
+        return StatusKind::Idle;
+    }
+    return StatusKind::Neutral;
+}
+
+[[nodiscard]] inline const char* proxyGlyph(bot::ProxyLinkState state) {
+    using bot::ProxyLinkState;
+    switch (state) {
+    case ProxyLinkState::Proxied:
+        return icon::Shield;
+    case ProxyLinkState::Direct:
+        return icon::User;
+    case ProxyLinkState::ProxyDown:
+        return icon::Warning;
+    case ProxyLinkState::NotConnected:
+        return icon::Info;
+    }
+    return icon::Info;
 }
 
 /// A short label for a login hold, or empty when the bot is not held.

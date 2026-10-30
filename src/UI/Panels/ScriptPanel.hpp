@@ -1,7 +1,11 @@
 #pragma once
 
-// Script panel: the Executor page. Script picker in the sub-toolbar, editor in
-// the middle, lifecycle actions in the bottom action bar.
+// Script panel: the Executor page.
+//
+// Layout: a toolbar row naming the open script and its state, the file-level
+// verbs and the bot binding; a split of the file list (search, list, New
+// script) and the editor; and a bottom action bar with the lifecycle verbs and
+// the hot-reload switch.
 
 #include "UI/Components/ScriptEditor.hpp"
 #include "UI/PanelContext.hpp"
@@ -15,9 +19,10 @@ public:
 private:
     void drawActions(PanelContext& context);
     void drawList(PanelContext& context);
-    /// The hot-reload toggle (PRD2 F-44).
-    void drawHotReload(PanelContext& context);
     void drawEditor(PanelContext& context);
+    /// The bot binding combo. Drawn in the toolbar row, always visible: it used
+    /// to sit under the editor, which the editor's own height pushed off the
+    /// page.
     void drawBotBinding(PanelContext& context);
     void createScript(PanelContext& context);
 
@@ -33,6 +38,9 @@ private:
     std::string pendingSwitch_;
     bool confirmSwitch_ = false;
     std::string newScriptName_;
+    /// The list's own search box. Session state: a filter that survives a
+    /// restart would hide a script the user forgot they filtered out.
+    std::string scriptFilter_;
     std::string status_;
 
     /// Pending confirmation for the destructive action bar button.
@@ -40,7 +48,7 @@ private:
 
     /// Whether the script list column is shown. Toggled from the toolbar so the
     /// editor can take the whole width when the user is actually writing code
-    /// rather than switching files; the list otherwise costs a fixed 250px that
+    /// rather than switching files; the list otherwise costs a fixed 270px that
     /// made the editor feel cramped.
     bool showList_ = true;
 };

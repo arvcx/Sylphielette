@@ -183,6 +183,11 @@ struct BotConfig {
     /// not one tile, and nine cells fit in one 16-bit number. Zero means nothing
     /// selected.
     uint16_t placeBreakMask = 0;
+    /// The block the place-and-break task places, by item id. 0 means "not
+    /// chosen", which is what keeps the task from guessing; the id must name a
+    /// foreground block the bot carries, and the Automation tab picks it from
+    /// the bag so a block the bot cannot place is not offered.
+    uint16_t placeBreakItem = 0;
     /// The nine bits of the 3x3 grid. Not a tile count: the grid is always 3x3.
     static constexpr uint16_t kPlaceBreakMaskBits = 0x1FF;
 
@@ -357,10 +362,20 @@ public:
     /// Auto-fishing's bait and water tile. The same narrow setter, for the same
     /// reason: a bait change must not re-run `applyConfiguration()`.
     void setAutoFishSettings(const BotConfig::AutoFishSettings& settings);
+    /// Whether this bot's connection retries after a socket loss. Narrow on
+    /// purpose: the connection holds its own copy of the flag, so writing the
+    /// config alone would not reach a live session and calling
+    /// `applyConfiguration()` would also re-read the proxy and the pacer for a
+    /// one-boolean change.
+    void setAutoReconnect(bool enabled);
     /// Place-and-break cells in the 3x3 square around the bot, as a 9-bit mask
     /// (bit `row * 3 + col`). Reading masks off anything above the ninth bit.
     [[nodiscard]] uint16_t placeBreakMask() const noexcept;
     void setPlaceBreakMask(uint16_t mask);
+    /// The block the place-and-break task places. Persisted beside the mask so
+    /// the next Start places the same block; 0 means not chosen.
+    [[nodiscard]] uint16_t placeBreakItem() const noexcept;
+    void setPlaceBreakItem(uint16_t itemId);
     /// The chat spammer's durable values. Running it is not stored here: the task
     /// is queued by the Automation tab and cancelled with it. The interval is
     /// clamped to 500..60000 ms because a zero would fire on every tick.
@@ -685,6 +700,11 @@ private:
     /// A single inventory change (ModifyItemInventory). Distinct from the full
     /// state because it is a normal packet field layout, not a blob.
     void applyModifyItemInventory(const protocol::GameUpdatePacket& update);
+    /// Adds `amount` of an item to the bag model, stacking onto an existing slot
+    /// and clamping at the game's 200-per-item limit. Shared by the pickup path
+    /// (ItemChangeObject) and ModifyItemInventory, because both learn about an
+    /// add and neither may invent a slot.
+    void addInventoryItem(uint16_t itemId, uint32_t amount);
     void applyConfiguration();
     void publishState(BotState from, BotState to);
 

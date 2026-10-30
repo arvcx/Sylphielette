@@ -1,9 +1,14 @@
 #include "Scripting/Bindings/BotAPI.hpp"
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include "Bot/Bot.hpp"
+#include "Bot/BotActions.hpp"
 #include "Bot/BotManager.hpp"
 #include "Bot/Automation/AutomationManager.hpp"
 #include "Bot/Automation/Presets.hpp"
@@ -32,6 +37,121 @@ namespace {
 
 constexpr const char* kMetatable = kBotMetatableName;
 constexpr const char* kTypeName = "bot";
+
+/// The SylphieJS/Lucifer status vocabulary for `bot.status`.
+///
+/// docs/scripting.md has always shown `bot.status ~= "online"`, and both
+/// reference clients compare against these six words; returning the BotState
+/// display name ("in world", "connected") made every such comparison true and
+/// sent a script's reconnect loop spinning forever. The exact state stays
+/// available as `bot:state()`.
+const char* botStatusName(bot::BotState state) noexcept {
+    switch (state) {
+    case bot::BotState::Created:
+    case bot::BotState::Disconnected:
+    case bot::BotState::Disconnecting:
+        return "offline";
+    case bot::BotState::Connecting:
+    case bot::BotState::Authenticating:
+    case bot::BotState::JoiningServer:
+    case bot::BotState::Reconnecting:
+        return "connecting";
+    case bot::BotState::Connected:
+    case bot::BotState::EnteringWorld:
+    case bot::BotState::InWorld:
+        return "online";
+    case bot::BotState::Banned:
+        return "suspended";
+    case bot::BotState::Error:
+        return "error";
+    }
+    return "unknown";
+}
+
+/// A `bot:findPath` walk in progress.
+///
+/// The call starts a destination walk and yields the script every 100 ms until
+/// the bot arrives, fails, or the deadline passes — Lucifer's `findPath` returns
+/// after the bot has moved, and a script that hits a tile right after the call
+/// depends on that. The entries live in a fixed pool because a script cancelled
+/// mid-walk must not leak: its entry is reclaimed by the deadline on the next
+/// call, and the script thread is the only user.
+struct FindPathWait {
+    bool used = false;
+    uint32_t botId = 0;
+    int32_t x = 0;
+    int32_t y = 0;
+    uint64_t deadlineMs = 0;
+};
+
+std::array<FindPathWait, 8> g_findPathWaits;
+constexpr uint64_t kFindPathPollMs = 100;
+
+uint64_t steadyNowMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+FindPathWait* acquireFindPathWait() {
+    const uint64_t now = steadyNowMs();
+    for (FindPathWait& wait : g_findPathWaits) {
+        if (wait.used && wait.deadlineMs < now) {
+            wait.used = false;
+        }
+    }
+    for (FindPathWait& wait : g_findPathWaits) {
+        if (!wait.used) {
+            wait.used = true;
+            return &wait;
+        }
+    }
+    return nullptr;
+}
+
+void releaseFindPathWait(FindPathWait* wait) {
+    if (wait != nullptr) {
+        wait->used = false;
+    }
+}
+
+int findPathContinuation(lua_State* lua, int /*status*/, lua_KContext ctx) {
+    const size_t index = static_cast<size_t>(ctx);
+    if (index >= g_findPathWaits.size() || !g_findPathWaits[index].used) {
+        lua_pushboolean(lua, 0);
+        lua_pushstring(lua, "the walk was released");
+        return 2;
+    }
+    FindPathWait& wait = g_findPathWaits[index];
+    ScriptContext* context = fetchContext(lua);
+    bot::Bot* bot = (context != nullptr && context->bots != nullptr)
+                        ? context->bots->find(wait.botId)
+                        : nullptr;
+    const game::Player* player = bot != nullptr ? bot->localPlayer() : nullptr;
+    const bool arrived = player != nullptr && player->x == wait.x && player->y == wait.y;
+    if (arrived) {
+        releaseFindPathWait(&wait);
+        lua_pushboolean(lua, 1);
+        return 1;
+    }
+    if (bot == nullptr || !bot->walking() || steadyNowMs() > wait.deadlineMs) {
+        if (bot != nullptr && bot->walking()) {
+            // The script is giving up on this walk; leaving the destination
+            // behind would make the next command fight it for every step.
+            bot->stopWalk();
+        }
+        releaseFindPathWait(&wait);
+        lua_pushboolean(lua, 0);
+        lua_pushstring(lua, "the walk did not reach the tile");
+        return 2;
+    }
+    // Still walking: yield again, using the same protocol as sleep() — the
+    // runtime reads the yielded integer as the resume delay.
+    lua_pushinteger(lua, static_cast<lua_Integer>(kFindPathPollMs));
+    return lua_yieldk(lua, 1, static_cast<lua_KContext>(index), findPathContinuation);
+}
+
 
 /// Resolves the bot behind a script facing object: the bound bot for the
 /// singleton form, or the bot referenced by the userdata.
@@ -480,9 +600,9 @@ int botSetDirection(lua_State* lua) {
     return pushStatus(lua, bot->setDirection(lua_toboolean(lua, 2) != 0));
 }
 
-/// bot:findPath(x, y) / bot:getPath(x, y) — the tile path to (x, y) as an array
-/// of {x, y} tables, or nil when no route exists. Read-only: it does not move
-/// the bot (Mori getPath).
+/// bot:getPath(x, y) — the tile path to (x, y) as an array of {x, y} tables, or
+/// nil when no route exists. Read-only: it does not move the bot (Mori getPath).
+/// The walking form is `bot:findPath(x, y)`.
 int botGetPath(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
     if (bot == nullptr || !bot->hasWorld()) {
@@ -517,9 +637,68 @@ int botGetPath(lua_State* lua) {
     return 1;
 }
 
+/// bot:findPath(x, y) — walk to an absolute tile and return once the bot is
+/// there (or the walk fails). Lucifer's name for the movement primitive; it
+/// used to be an alias of getPath, which only computed the route, so a script
+/// that hits a tile right after the call acted from the old position and
+/// nothing happened. `getPath` is still the read-only inspection form.
+///
+/// The call yields the script every `kFindPathPollMs` while the walk runs, so
+/// the frame thread keeps running; the destination is the shared click-to-walk
+/// one, advanced one step per bot tick.
+int botFindPath(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    }
+    if (!bot->hasWorld()) {
+        return pushError(lua, ErrorCode::BOT_NO_WORLD, "bot has no world loaded");
+    }
+    const int32_t x = static_cast<int32_t>(luaL_checkinteger(lua, 2));
+    const int32_t y = static_cast<int32_t>(luaL_checkinteger(lua, 3));
+    const game::Player* player = bot->localPlayer();
+    if (player == nullptr) {
+        return pushError(lua, ErrorCode::PLAYER_NOT_FOUND, "the bot has no local player yet");
+    }
+    if (player->x == x && player->y == y) {
+        lua_pushboolean(lua, 1);
+        return 1;
+    }
+
+    FindPathWait* wait = acquireFindPathWait();
+    if (wait == nullptr) {
+        lua_pushboolean(lua, 0);
+        lua_pushstring(lua, "too many scripts are waiting on a walk");
+        return 2;
+    }
+    const uint64_t startedAtMs = steadyNowMs();
+    const core::Status started = bot->walkPath(x, y);
+    if (!started.isOk() && !bot::pacedOut(started)) {
+        releaseFindPathWait(wait);
+        return pushError(lua, started.error().code(), started.error().toString().c_str());
+    }
+    // A paced refusal means "queued": the destination is retained and the next
+    // tick steps. The deadline is the route's own length at this bot's walk
+    // pace, so a long cross-world route is not cut off while a stuck one gives
+    // up instead of idling the script forever.
+    const bot::ActionPacer::Settings pacing = bot->pacer().settings();
+    const int32_t distance = std::abs(x - player->x) + std::abs(y - player->y);
+    const uint64_t perStep =
+        static_cast<uint64_t>(pacing.walkMs) + static_cast<uint64_t>(pacing.jitterMs) + 100;
+    wait->botId = bot->id();
+    wait->x = x;
+    wait->y = y;
+    wait->deadlineMs =
+        startedAtMs + std::max<uint64_t>(10000, perStep * static_cast<uint64_t>(distance) + 5000);
+    const auto index = static_cast<size_t>(wait - g_findPathWaits.data());
+    lua_pushinteger(lua, static_cast<lua_Integer>(kFindPathPollMs));
+    return lua_yieldk(lua, 1, static_cast<lua_KContext>(index), findPathContinuation);
+}
+
 /// bot:findWorldPath(x, y) — Lucifer's world-level path. The engine has one
-/// pathfinder, so this is the same as findPath with the bot actually walking;
-/// it moves the bot (unlike findPath/getPath, which are read only).
+/// pathfinder and this form walks the whole route synchronously with a single
+/// pacing attempt per step; prefer `bot:findPath`, which keeps its destination
+/// and reports only once the bot is there.
 int botFindWorldPath(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
     if (bot == nullptr) {
@@ -1040,7 +1219,9 @@ int botIndex(lua_State* lua) {
     } else if (key == "growid" || key == "username") {
         lua_pushstring(lua, bot->config().username.c_str());
     } else if (key == "status") {
-        lua_pushstring(lua, toString(bot->state()));
+        lua_pushstring(lua, botStatusName(bot->state()));
+    } else if (key == "auto_reconnect") {
+        lua_pushboolean(lua, bot->config().autoReconnect ? 1 : 0);
     } else if (key == "world") {
         lua_pushstring(lua, bot->hasWorld() ? bot->world().name().c_str() : "");
     } else if (key == "netid") {
@@ -1092,7 +1273,7 @@ int botNewIndex(lua_State* lua) {
     // Stack: self, key, value.
     const std::string key = lua_type(lua, 2) == LUA_TSTRING ? std::string(lua_tostring(lua, 2))
                                                            : std::string();
-    if (key == "auto_collect" || key == "collect_range") {
+    if (key == "auto_collect" || key == "collect_range" || key == "auto_reconnect") {
         bot::Bot* bot = resolveBot(lua, 1);
         if (bot == nullptr) {
             return luaL_error(lua, "no bot is bound to this script");
@@ -1104,6 +1285,11 @@ int botNewIndex(lua_State* lua) {
             BotConfig::AutoFarmSettings settings = bot->config().autoFarm;
             settings.autoCollect = lua_toboolean(lua, 3) == 1;
             bot->setAutoFarmSettings(settings);
+        } else if (key == "auto_reconnect") {
+            if (!lua_isboolean(lua, 3)) {
+                return luaL_error(lua, "bot.auto_reconnect takes a boolean");
+            }
+            bot->setAutoReconnect(lua_toboolean(lua, 3) == 1);
         } else {
             const lua_Integer tiles = luaL_checkinteger(lua, 3);
             if (tiles < 1 || tiles > 5) {
@@ -1166,7 +1352,7 @@ const luaL_Reg kBotMethods[] = {
     {"face", botSetDirection},
     {"isInTile", botIsInTile},
     {"getPath", botGetPath},
-    {"findPath", botGetPath},
+    {"findPath", botFindPath},
     {"findWorldPath", botFindWorldPath},
     {"getWorld", botGetWorld},
     {"getInventory", botGetInventory},

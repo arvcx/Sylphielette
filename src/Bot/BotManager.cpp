@@ -702,6 +702,10 @@ core::Status BotManager::save() const {
         // keys are still read on load so a bots.json written before this change
         // keeps its bot instead of resetting the selection.
         entry.set("place_break_mask", static_cast<int64_t>(config.placeBreakMask));
+        // The block the place-and-break task puts on those cells, by item id.
+        // Beside the mask because the two are one setting: a shape and what to
+        // farm on it.
+        entry.set("place_break_item", static_cast<int64_t>(config.placeBreakItem));
         // The auto-warp-loop world list. An array because the order is the
         // rotation order and the names are the user's own.
         {
@@ -865,6 +869,10 @@ core::Status BotManager::load() {
             const int32_t oldReach = std::clamp(static_cast<int32_t>(entry.getInt("place_break_up_tiles", 1)), 0, 2);
             config.placeBreakMask = static_cast<uint16_t>(1u << ((2 - oldReach) * 3 + 1));
         }
+        // The block id. Zero when the file predates it or the user has not
+        // chosen one, and the task refuses that rather than guessing an id.
+        config.placeBreakItem = static_cast<uint16_t>(
+            std::clamp<int64_t>(entry.getInt("place_break_item", 0), 0, 0xFFFF));
 
         // The proxy password lives in SecureStorage under its own key, so it is
         // never in bots.json. A missing entry is not an error: a bot with a proxy

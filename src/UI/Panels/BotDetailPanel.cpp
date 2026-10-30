@@ -160,6 +160,11 @@ int drawTabRow(const char* id, const char* const* glyphs, const char* const* lab
 
 } // namespace
 
+void BotDetailPanel::focusLogs(int logTab) {
+    tab_ = 6;
+    logTab_ = std::clamp(logTab, 0, 3);
+}
+
 void BotDetailPanel::draw(PanelContext& context) {
     core::AppContext& app = *context.app;
     sylphie::bot::Bot* bot = app.bots != nullptr ? app.bots->find(context.selectedBotId) : nullptr;
@@ -209,6 +214,16 @@ void BotDetailPanel::draw(PanelContext& context) {
             } else {
                 ImGui::TextDisabled("%s  (%d, %d)", headerSnap.worldName.c_str(), headerSnap.x,
                                     headerSnap.y);
+            }
+
+            // Hovering the band answers "how long has it been online": the chip
+            // says what it is doing, not since when, and the duration is the
+            // next question a watcher asks.
+            if (sylphie::bot::isOnline(headerSnap.state) && ImGui::IsWindowHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::TextUnformatted(
+                    ("online for " + formatClock(headerSnap.uptimeMs)).c_str());
+                ImGui::EndTooltip();
             }
         }
         // Unconditional: BeginChild always pushes a window and returns false
@@ -284,6 +299,9 @@ void BotDetailPanel::drawWorld(sylphie::bot::Bot& bot, PanelContext& context) {
     // declared every frame rather than inherited, so the two pages cannot leave
     // each other's intent behind.
     context.worldCanvas.allowClick = false;
+    // No drag-pan either: this picture is a fit, and the pan it would produce is
+    // reset below anyway. The World page owns both gestures.
+    context.worldCanvas.allowPan = false;
     // This picture is a fit, not a viewer: the wheel must not zoom it, and the
     // shared canvas state is reset so a zoom from the main World page cannot
     // leak in. Same rule as allowClick -- each page declares its own intent.
@@ -672,15 +690,94 @@ void BotDetailPanel::drawSession(sylphie::bot::Bot& bot, PanelContext& context) 
     const sylphie::bot::BotSnapshot snapshot = bot.snapshot();
     const sylphie::bot::ConnectionStats stats = bot.connection().stats();
 
-    // The proxy editor, and first in the column on purpose. It is the only
-    // control this tab has — everything below it is a readout — and the column
-    // is taller than the window at the documented 720x480 minimum, so a control
-    // at the bottom is a control the user has to go hunting for.
+    // Two cards per row when the panel is wide enough, the same rule the
+    // Overview and PnB tabs follow. Session state and traffic are read together,
+    // and so are the proxy form and the path it produces; one column of five
+    // cards was a page to scroll rather than a page to scan.
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float available = ImGui::GetContentRegionAvail().x;
+    constexpr float kMinCardWidth = 280.0f;
+    const bool twoColumns = available >= kMinCardWidth * 2.0f + spacing;
+    const float cardWidth = twoColumns ? (available - spacing) * 0.5f : 0.0f;
+    const auto nextColumn = [&] {
+        if (twoColumns) {
+            ImGui::SameLine();
+        }
+    };
+
+    // -- Session -------------------------------------------------------------
     //
-    // Separated from the Connection path readout below rather than folded into
-    // it, because "where does this bot leave from" and "where should it" are
-    // different questions and only the second one has a form.
-    if (beginCard("session_proxy_edit", "Proxy")) {
+    // What is wrong leads. A bot that will not come up is the reason this page
+    // is open, and the reason used to sit at the bottom of a column behind a
+    // row of zeroes and a bare "error" token.
+    if (beginCard("session_state", icon::label(icon::Info, "Session"), cardWidth)) {
+        // State and activity as chips, not rows: they are the two words a
+        // reader scans for, and `state: created` buries them in a table.
+        badge(sylphie::bot::toString(snapshot.state), botStateKind(snapshot.state));
+        ImGui::SameLine();
+        mutedText(sylphie::bot::toString(snapshot.activity));
+        const std::string hold = loginHoldLabel(snapshot);
+        if (!hold.empty()) {
+            badge(hold, loginHoldKind(snapshot));
+            if (!snapshot.loginHoldReason.empty() && snapshot.loginHoldReason != hold) {
+                ImGui::SameLine();
+                textEllipsizedCurrent(snapshot.loginHoldReason);
+            }
+        }
+        if (!snapshot.lastError.empty()) {
+            coloredText(snapshot.lastError, StatusKind::Error, true);
+        }
+
+        ImGui::Separator();
+        // Rows that exist only when there is an answer. "0x0", ", " and ":0" are
+        // the absence of one, and a page that prints them is a page a user has to
+        // learn to read past.
+        if (snapshot.worldName.empty()) {
+            propertyRow("world", "not in a world");
+        } else {
+            propertyRow("world", snapshot.worldName + " (" +
+                                     std::to_string(snapshot.worldWidth) + "x" +
+                                     std::to_string(snapshot.worldHeight) + ")");
+            propertyRow("position", std::to_string(snapshot.x) + ", " + std::to_string(snapshot.y));
+            propertyRow("players here", std::to_string(snapshot.playersInWorld));
+        }
+        propertyRow("uptime", formatDuration(snapshot.uptimeMs));
+        propertyRow("server", stats.serverHost.empty()
+                                  ? "not connected"
+                                  : stats.serverHost + ':' + std::to_string(stats.serverPort));
+        // The sign-in the bot would use. A token is what the Google pane or
+        // `addBot` leaves behind; without one the bot does the GrowID password
+        // handshake. Read from the config because that is where the fact lives:
+        // the snapshot carries the session, not the credential.
+        propertyRow("sign-in",
+                    bot.config().ltokenKey.empty() ? "GrowID and password" : "saved token");
+        propertyRow("script", snapshot.scriptName.empty() ? "none" : snapshot.scriptName);
+    }
+    endCard();
+    nextColumn();
+
+    // -- Traffic -------------------------------------------------------------
+    if (beginCard("session_traffic", icon::label(icon::Chart, "Traffic"), cardWidth)) {
+        propertyRow("ping", snapshot.pingMs == 0 ? "not measured"
+                                                 : std::to_string(snapshot.pingMs) + " ms");
+        // Direction on one line per unit: two rows each ("sent" / "received")
+        // made four rows of numbers where two read as a pair.
+        propertyRow("packets", formatCount(snapshot.packetsSent) + " sent · " +
+                                   formatCount(snapshot.packetsReceived) + " received");
+        propertyRow("bytes", formatBytes(stats.bytesSent) + " sent · " +
+                                 formatBytes(stats.bytesReceived) + " received");
+        // No "actions" row: it counted the queue that no longer exists, so it
+        // would read "0 ok, 0 failed" for a bot that has been farming for hours.
+        propertyRow("reconnects", std::to_string(stats.reconnects));
+    }
+    endCard();
+
+    // -- Proxy form ----------------------------------------------------------
+    //
+    // The only control on this tab -- everything else is a readout -- and it
+    // keeps its own card: "where does this bot leave from" and "where should it"
+    // are different questions and only the second one has a form.
+    if (beginCard("session_proxy_edit", icon::label(icon::Shield, "Proxy"), cardWidth)) {
         if (context.app == nullptr || context.app->bots == nullptr) {
             mutedText("the bot manager is not running");
         } else {
@@ -706,25 +803,33 @@ void BotDetailPanel::drawSession(sylphie::bot::Bot& bot, PanelContext& context) 
 
             ImGui::Checkbox("Use a SOCKS5 proxy", &proxyUse_);
             if (proxyUse_) {
-                textField("bd_proxy_host", proxyHost_, "SOCKS5 host");
-                textField("bd_proxy_port", proxyPort_, "Port");
-                textField("bd_proxy_user", proxyUser_, "User (optional)");
-                passwordField("bd_proxy_pass", proxyPass_, "Password (optional)");
+                // Host and port share a row -- the port needs four digits,
+                // nothing more -- and the two credentials share the next.
+                const float portWidth = 84.0f;
+                const float hostWidth = std::max(
+                    120.0f, ImGui::GetContentRegionAvail().x - portWidth - spacing);
+                textField("bd_proxy_host", proxyHost_, "SOCKS5 host", 0, hostWidth);
+                ImGui::SameLine();
+                textField("bd_proxy_port", proxyPort_, "Port", 0, portWidth);
+                const float halfWidth =
+                    std::max(120.0f, (ImGui::GetContentRegionAvail().x - spacing) * 0.5f);
+                textField("bd_proxy_user", proxyUser_, "User (optional)", 0, halfWidth);
+                ImGui::SameLine();
+                passwordField("bd_proxy_pass", proxyPass_, "Password (optional)", halfWidth);
             } else {
                 // Stated rather than left blank, because "no proxy" is a real
                 // setting here and not the absence of one.
-                mutedText("the web login and the game traffic both leave from this machine");
+                mutedText("the web login and the game traffic both leave from this machine", true);
             }
 
             const bool online = sylphie::bot::isOnline(snapshot.state);
-            if (ImGui::Button(online ? "Apply and reconnect" : "Apply")) {
+            ImGui::Separator();
+            if (actionButton(online ? icon::Refresh : icon::Save,
+                             online ? "Apply and reconnect" : "Apply", true,
+                             online ? "Save and re-connect. The address is fixed when the socket "
+                                      "opens, so a live bot must reconnect for this to take effect."
+                                    : "Save. Takes effect the next time this bot starts.")) {
                 applyProxyEdit(bot, context);
-            }
-            ImGui::SameLine();
-            if (online) {
-                mutedText("a live bot is re-connected: the address is fixed when its socket opens");
-            } else {
-                mutedText("takes effect the next time this bot starts");
             }
             // What the *live session* is doing, read from the connection rather
             // than the form above: the fields seed the next connect, this line
@@ -733,118 +838,72 @@ void BotDetailPanel::drawSession(sylphie::bot::Bot& bot, PanelContext& context) 
             // ... via the local relay").
             if (online) {
                 if (snapshot.socks5) {
-                    coloredText(snapshot.activeProxy.empty()
-                                    ? std::string("live session: proxied")
-                                    : "live session: proxied via " + snapshot.activeProxy,
-                                StatusKind::Success);
+                    badge(snapshot.activeProxy.empty()
+                              ? std::string("live: proxied")
+                              : "live: proxied via " + snapshot.activeProxy,
+                          StatusKind::Running);
                 } else {
-                    coloredText("live session: direct from this machine", StatusKind::Neutral);
+                    badge("live: direct", StatusKind::Neutral);
                 }
             } else {
-                mutedText("not connected: the line above is what the next start will use");
+                mutedText("not connected: the settings are what the next start will use", true);
             }
             if (!proxyStatus_.empty()) {
-                coloredText(proxyStatus_, proxyStatusKind_);
+                coloredText(proxyStatus_, proxyStatusKind_, true);
             }
         }
     }
     endCard();
+    nextColumn();
 
-    // Two cards instead of eleven rows in one flat column. Session state and
-    // traffic counters are what a user reads separately, and a wall of rows is
-    // what makes a tab unscannable.
-    if (beginCard("session_state", "Session")) {
-        // What is wrong leads. A bot that will not come up is the reason this
-        // page is open, and the reason sat at the bottom of a column behind a
-        // row of zeroes and a bare "error" token.
-        const std::string hold = loginHoldLabel(snapshot);
-        if (!hold.empty()) {
-            badge(hold, loginHoldKind(snapshot));
-            if (!snapshot.loginHoldReason.empty() && snapshot.loginHoldReason != hold) {
-                ImGui::SameLine();
-                textEllipsizedCurrent(snapshot.loginHoldReason);
-            }
-        }
-        // Printed, not "not reported": a bare 0 for a counter the session never
-        // answered reads as a measurement.
-        const std::string lastError = snapshot.lastError;
-        if (!lastError.empty()) {
-            coloredText(lastError, StatusKind::Error);
-        }
-
-        propertyRow("state", sylphie::bot::toString(snapshot.state));
-        propertyRow("activity", sylphie::bot::toString(snapshot.activity));
-        // Rows that exist only when there is an answer. "0x0", ", " and ":0" are
-        // the absence of one, and a page that prints them is a page a user has to
-        // learn to read past.
-        if (snapshot.worldName.empty()) {
-            propertyRow("world", "not in a world");
-        } else {
-            propertyRow("world", snapshot.worldName + " (" +
-                                     std::to_string(snapshot.worldWidth) + "x" +
-                                     std::to_string(snapshot.worldHeight) + ")");
-            propertyRow("position", std::to_string(snapshot.x) + ", " + std::to_string(snapshot.y));
-            propertyRow("players here", std::to_string(snapshot.playersInWorld));
-        }
-        propertyRow("uptime", formatDuration(snapshot.uptimeMs));
-        propertyRow("server", stats.serverHost.empty()
-                                  ? "not connected"
-                                  : stats.serverHost + ':' + std::to_string(stats.serverPort));
-        propertyRow("script", snapshot.scriptName.empty() ? "none" : snapshot.scriptName);
-        // The sign-in the bot would use. A token is what the Google pane or
-        // `addBot` leaves behind; without one the bot does the GrowID password
-        // handshake. Read from the config because that is where the fact lives:
-        // the snapshot carries the session, not the credential.
-        propertyRow("sign-in",
-                    bot.config().ltokenKey.empty() ? "GrowID and password" : "saved token");
-    }
-    endCard();
-
-    if (beginCard("session_traffic", "Traffic")) {
-        propertyRow("ping", snapshot.pingMs == 0 ? "not measured"
-                                                 : std::to_string(snapshot.pingMs) + " ms");
-        propertyRow("packets sent", std::to_string(snapshot.packetsSent));
-        propertyRow("packets received", std::to_string(snapshot.packetsReceived));
-        propertyRow("bytes sent", formatBytes(stats.bytesSent));
-        propertyRow("bytes received", formatBytes(stats.bytesReceived));
-        // No "actions" row: it counted the queue that no longer exists, so it
-        // would read "0 ok, 0 failed" for a bot that has been farming for hours.
-        propertyRow("reconnects", std::to_string(stats.reconnects));
-    }
-    endCard();
-
+    // -- Connection path -----------------------------------------------------
+    //
     // Where this bot's traffic actually leaves from, resolved once from the live
     // session and the proxy pool rather than read back out of the config: the two
     // are separate facts, and a bot whose proxy is dead is a fault to show, never
     // a bot that is quietly "direct".
-    if (beginCard("session_proxy", "Connection path")) {
+    if (beginCard("session_proxy", icon::label(icon::Proxy, "Connection path"), cardWidth)) {
         if (context.app == nullptr || context.app->bots == nullptr) {
             mutedText("the bot manager is not running");
         } else {
             const sylphie::bot::BotProxyStatus link =
                 sylphie::bot::resolveProxyStatus(snapshot, context.app->bots->proxyPool());
             using sylphie::bot::ProxyLinkState;
-            std::string path;
+            std::string label;
+            StatusKind kind = StatusKind::Neutral;
             switch (link.state) {
             case ProxyLinkState::Proxied:
-                path = "proxied via " + link.host;
+                label = "proxied";
+                kind = StatusKind::Running;
                 break;
             case ProxyLinkState::Direct:
-                path = "direct, no proxy";
+                label = "direct";
+                kind = StatusKind::Neutral;
                 break;
             case ProxyLinkState::ProxyDown:
-                path = "proxy down (" + link.host + ")";
+                label = "proxy down";
+                kind = StatusKind::Error;
                 break;
             case ProxyLinkState::NotConnected:
-                path = link.host.empty() ? "not connected, direct when it starts"
-                                         : "not connected, would use " + link.host;
+                label = "not connected";
+                kind = StatusKind::Idle;
                 break;
             }
-            propertyRow("path", path);
-            if (link.state == ProxyLinkState::ProxyDown && !link.detail.empty()) {
-                coloredText(link.detail, StatusKind::Error);
+            badge(label, kind);
+            if (!link.host.empty()) {
+                ImGui::SameLine();
+                textEllipsizedCurrent(link.host);
             }
             propertyRow("address", snapshot.proxy.empty() ? "none configured" : snapshot.proxy);
+            if (link.state == ProxyLinkState::ProxyDown && !link.detail.empty()) {
+                coloredText(link.detail, StatusKind::Error, true);
+            }
+            if (link.state == ProxyLinkState::NotConnected) {
+                mutedText(link.host.empty()
+                              ? "the next start leaves from this machine; no proxy is configured"
+                              : "the next start would leave through " + link.host,
+                          true);
+            }
         }
     }
     endCard();
@@ -894,7 +953,26 @@ void BotDetailPanel::drawInventory(sylphie::bot::Bot& bot) {
     ImGui::Separator();
 
     if (items.empty()) {
-        emptyState("the bag is empty", "nothing has arrived from the server yet");
+        // "The bag is empty" was a lie in the case a user actually hits: the
+        // server sends the inventory only after a world join, so a session that
+        // never got in shows no items while the bag is perfectly fine. Say which
+        // step is missing, and carry the last error when there is one — a live
+        // 2026-10-31 session timed out at "world data" and the tab looked like a
+        // broken parser.
+        const sylphie::bot::BotSnapshot snapshot = bot.snapshot();
+        if (!sylphie::bot::isOnline(snapshot.state)) {
+            emptyState("the bot is not connected",
+                       "the bag arrives after the server accepts the login; start the bot first");
+        } else if (!bot.hasWorld()) {
+            emptyState("no inventory yet",
+                       "the server sends the bag with a world join, and this session has not "
+                       "joined one");
+        } else {
+            emptyState("the bag is empty", "the server reported no items");
+        }
+        if (!snapshot.lastError.empty()) {
+            coloredText(snapshot.lastError, StatusKind::Warning, true);
+        }
         return;
     }
 
@@ -922,6 +1000,7 @@ void BotDetailPanel::drawInventory(sylphie::bot::Bot& bot) {
                 if (ImGui::Selectable(shown.c_str(), entry.id == selectedItemId_,
                                       ImGuiSelectableFlags_None, ImVec2(nameWidth, 0.0f))) {
                     selectedItemId_ = entry.id;
+                    inventoryStatus_.clear();
                 }
                 if (ImGui::IsItemHovered() && !full.empty()) {
                     setTooltip(full);
@@ -949,11 +1028,57 @@ void BotDetailPanel::drawInventory(sylphie::bot::Bot& bot) {
     propertyRow("item", (name.empty() ? "unknown item #" + std::to_string(selected->id) : name) +
                             " (#" + std::to_string(selected->id) + ')');
     propertyRow("count", std::to_string(selected->count));
-    if (ImGui::Button("Drop")) {
-        const core::Status status = bot.drop(selected->id);
-        if (!status.isOk()) {
-            coloredText(status.error().toString(), StatusKind::Warning);
+
+    // Wear / Drop / Trash. All three go through the bot's own verbs, so each is
+    // paced on the inventory clock and reports the wire's answer rather than a
+    // local guess. Wear is offered only for clothing; the server owns the slot
+    // and the item's own clothing type only decides which local equipment slot
+    // mirrors it.
+    const sylphie::game::ItemDefinition* definition =
+        bot.items() != nullptr ? bot.items()->find(selected->id) : nullptr;
+    const bool wearable = definition != nullptr &&
+                          (definition->actionType == sylphie::game::itemType::kClothing ||
+                           definition->category == sylphie::game::ItemCategory::Clothing);
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float actionWidth = std::max(
+        70.0f, (ImGui::GetContentRegionAvail().x - spacing * 2.0f) / 3.0f);
+    if (beginToolbarRow("inventory_actions")) {
+        ImGui::BeginDisabled(!wearable);
+        if (actionButton(icon::User, "Wear", wearable,
+                         wearable ? "Equip this item"
+                                  : "This item has no wearable slot",
+                         0, actionWidth)) {
+            const size_t slot = definition != nullptr
+                                    ? std::min<size_t>(definition->clothingType,
+                                                       sylphie::game::kEquipmentSlots - 1)
+                                    : 0;
+            const core::Status status = bot.wear(selected->id, slot);
+            inventoryStatus_ = status.isOk() ? "wearing " + name : status.error().toString();
+            inventoryStatusKind_ = status.isOk() ? StatusKind::Success : StatusKind::Warning;
         }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (actionButton(icon::SignOut, "Drop", true,
+                         "Drop the whole stack on the ground; the server opens the amount "
+                         "dialog and the bot answers it",
+                         0, actionWidth)) {
+            const core::Status status = bot.drop(selected->id);
+            inventoryStatus_ = status.isOk() ? "dropping " + name : status.error().toString();
+            inventoryStatusKind_ = status.isOk() ? StatusKind::Success : StatusKind::Warning;
+        }
+        ImGui::SameLine();
+        if (actionButton(icon::Delete, "Trash", true,
+                         "Destroy the whole stack; the server opens the trash dialog and the "
+                         "bot answers it",
+                         0, actionWidth)) {
+            const core::Status status = bot.trash(selected->id);
+            inventoryStatus_ = status.isOk() ? "trashing " + name : status.error().toString();
+            inventoryStatusKind_ = status.isOk() ? StatusKind::Success : StatusKind::Warning;
+        }
+    }
+    endToolbarRow();
+    if (!inventoryStatus_.empty()) {
+        coloredText(inventoryStatus_, inventoryStatusKind_);
     }
 }
 
@@ -1044,11 +1169,23 @@ void BotDetailPanel::drawAutomation(sylphie::bot::Bot& bot, PanelContext& contex
 }
 
 void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
-    // The place-and-break positions lead: before the farm switches, before the
-    // history, because picking the tiles is what a user opens this tab to do.
-    // They used to be drawn after the sub-tab switch, which put them under three
-    // cards of everything else.
-    drawReachGrids(bot);
+    // Two cards per row when the panel is wide enough, one when it is not: the
+    // same rule the Overview grid follows. The positions and the settings are
+    // what a user opens this tab to touch, so they lead and sit side by side
+    // instead of four screens apart.
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float available = ImGui::GetContentRegionAvail().x;
+    constexpr float kMinCardWidth = 280.0f;
+    const bool twoColumns = available >= kMinCardWidth * 2.0f + spacing;
+    const float cardWidth = twoColumns ? (available - spacing) * 0.5f : 0.0f;
+    const auto nextColumn = [&] {
+        if (twoColumns) {
+            ImGui::SameLine();
+        }
+    };
+
+    drawReachGrids(bot, context, cardWidth);
+    nextColumn();
 
     // -- PnB Settings --------------------------------------------------------
     //
@@ -1062,7 +1199,7 @@ void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
     const bool running = bot.automation() != nullptr &&
                          bot.automation()->hasTaskNamed("auto-farm");
     const sylphie::bot::BotConfig farmConfig = bot.config();
-    if (beginCard("autofarm_settings", "PnB Settings")) {
+    if (beginCard("autofarm_settings", icon::label(icon::Wrench, "PnB Settings"), cardWidth)) {
         bool settingsChanged = false;
         sylphie::bot::BotConfig::AutoFarmSettings settings = farmConfig.autoFarm;
 
@@ -1167,44 +1304,152 @@ void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
             coloredText(autoFarmStatus_, autoFarmStatusKind_);
         }
         mutedText(running ? "The filters and the radius apply to what is running."
-                          : "Turn Enabled on to run the farm; nothing is queued until then.");
+                          : "Turn Enabled on to run the farm; nothing is queued until then.",
+                  true);
         // The rule that reads as a bug when it is not stated: a full bag stops
         // collection, but a gem or an essence does not take a slot, so those two
         // keep coming in until they are ignored above.
         mutedText("A full bag stops collection; gems and essences are still picked up unless "
-                  "ignored above.");
+                  "ignored above.",
+                  true);
     }
     endCard();
 
-    // Cancel sits below the Settings card for the case where the queue holds
-    // something else as well; it is the blunt instrument the old Farm button's
-    // row had.
-    if (beginToolbarRow("farming_actions")) {
-        if (ImGui::Button("Cancel all", ImVec2(90.0f, 0.0f))) {
-            static_cast<void>(bot.automation()->cancelAll());
-        }
-        setTooltip("Stop every queued and running automation task on this bot.");
-    }
-    endToolbarRow();
+    // Pacing (PRD2 F-34). A user whose bot moves too fast needs to be able to
+    // slow it down, and the effective numbers include the jitter they cannot see
+    // otherwise. Full width: a labelled slider needs a real track, and half a
+    // card leaves it a stub.
+    if (beginCard("pacing", icon::label(icon::Clock, "Action pacing"))) {
+        mutedText("A per-verb cooldown the pacer waits out before every packet.");
+        // int copies, not int& onto the uint32_t fields: an int& bound to a
+        // uint32_t through a cast is a strict-aliasing violation, and ImGui
+        // writes a signed int into it.
+        const sylphie::bot::ActionPacer::Settings current = bot.pacer().settings();
+        int walkMs = static_cast<int>(current.walkMs);
+        int tileMs = static_cast<int>(current.tileMs);
+        int chatMs = static_cast<int>(current.chatMs);
+        int inventoryMs = static_cast<int>(current.inventoryMs);
+        int warpMs = static_cast<int>(current.warpMs);
+        int jitterMs = static_cast<int>(current.jitterMs);
+        bool changed = false;
+        bool committed = false;
+        // One label column for the whole card, so every track starts at the same
+        // x regardless of which label is longest.
+        const float labelWidth = ImGui::CalcTextSize("Drop / wear").x;
 
+        changed |= delaySlider("walk_ms", "Walk", walkMs, 0, 3000, labelWidth);
+        committed |= ImGui::IsItemDeactivatedAfterEdit();
+        setTooltip("Wait between walk steps.");
+        changed |= delaySlider("tile_ms", "Tile", tileMs, 0, 2000, labelWidth);
+        committed |= ImGui::IsItemDeactivatedAfterEdit();
+        setTooltip("Wait between tile verbs: punch, place, collect, a fishing cast or reel.");
+        changed |= delaySlider("chat_ms", "Chat", chatMs, 0, 5000, labelWidth);
+        committed |= ImGui::IsItemDeactivatedAfterEdit();
+        setTooltip("Wait between chat lines.");
+        changed |= delaySlider("inventory_ms", "Drop / wear", inventoryMs, 0, 2000, labelWidth);
+        committed |= ImGui::IsItemDeactivatedAfterEdit();
+        setTooltip("Wait between bag verbs: drop, trash and wear.");
+        // A wider range than the others because the default is three seconds
+        // and the useful upper end is a deliberate "rarely" rather than a
+        // cosmetic number. Dropping to walk's 3s ceiling would make the default
+        // unreachable.
+        changed |= delaySlider("warp_ms", "Warp", warpMs, 0, 30000, labelWidth);
+        committed |= ImGui::IsItemDeactivatedAfterEdit();
+        setTooltip("Wait between world loads. The slowest clock on purpose: a burst of "
+                   "join_request is a burst of world loads on the server.");
+
+        ImGui::Separator();
+
+        // Dynamic delay is exactly the jitter: "off" is a flat delay, "on" is a
+        // random extra in [0, jitter]. A switch rather than a second concept, and
+        // not a new feature -- the pacer has done this since F-34. The slider is
+        // disabled while the switch is off, because a jitter value nothing reads
+        // is the dummy control this card's neighbour exists to avoid.
+        bool dynamicDelay = current.jitterMs > 0;
+        if (ImGui::Checkbox("Dynamic delay (jitter)", &dynamicDelay)) {
+            if (dynamicDelay && jitterMs == 0) {
+                jitterMs = 250;
+            }
+            if (!dynamicDelay) {
+                jitterMs = 0;
+            }
+            changed = true;
+            // A switch is a complete edit, unlike a slider drag: persist at once.
+            committed = true;
+        }
+        setTooltip("Add a random extra delay to every action. This is what stops twenty "
+                   "bots from acting in lockstep, which is a traffic pattern the server can "
+                   "attribute.");
+        ImGui::BeginDisabled(!dynamicDelay);
+        changed |= delaySlider("jitter_ms", "Jitter", jitterMs, 0, 2000, labelWidth);
+        committed |= ImGui::IsItemDeactivatedAfterEdit();
+        setTooltip("Every delay gets a random extra between 0 and this value.");
+        ImGui::EndDisabled();
+
+        if (changed) {
+            sylphie::bot::ActionPacer::Settings pacing = current;
+            pacing.walkMs = static_cast<uint32_t>(walkMs);
+            pacing.tileMs = static_cast<uint32_t>(tileMs);
+            pacing.chatMs = static_cast<uint32_t>(chatMs);
+            pacing.inventoryMs = static_cast<uint32_t>(inventoryMs);
+            pacing.warpMs = static_cast<uint32_t>(warpMs);
+            pacing.jitterMs = static_cast<uint32_t>(jitterMs);
+            // One door: this also updates config_.pacing, which is what a save()
+            // serializes. Editing the pacer alone left the durable copy at the
+            // startup numbers, so walk ms reverted on the next launch.
+            bot.setPacing(pacing);
+        }
+        if (committed && context.app != nullptr && context.app->bots != nullptr) {
+            // A drag changes the value on every frame; save only when an edit
+            // actually ended, or dragging one slider rewrites bots.json
+            // dozens of times.
+            static_cast<void>(context.app->bots->save());
+        }
+
+        ImGui::Separator();
+        // One line, not three property rows: these three are the pacer's health
+        // and are read together, and a row each turns a summary into a table.
+        mutedText("allowed " + std::to_string(bot.pacer().allowed()) + " · refused " +
+                  std::to_string(bot.pacer().refused()) + " · last delay " +
+                  formatDelay(static_cast<uint64_t>(bot.pacer().lastDelayMs())));
+        if (bot.pacer().refused() > 0) {
+            mutedText("Refused actions are waiting, not failing.");
+        }
+    }
+    endCard();
+
+    // -- Automation status, and the fleet modules ---------------------------
     const sylphie::bot::AutomationStats stats = bot.automation()->stats();
-    if (beginCard("automation_stats", "Automation")) {
+    const bool haveFleet = bot.fleet() != nullptr;
+    const float statsWidth = (twoColumns && haveFleet) ? cardWidth : 0.0f;
+    if (beginCard("automation_stats", icon::label(icon::Chart, "Automation"), statsWidth)) {
         propertyRow("queued", std::to_string(stats.queued));
         propertyRow("completed", std::to_string(stats.completed));
         propertyRow("failed", std::to_string(stats.failed));
         propertyRow("cancelled", std::to_string(stats.cancelled));
         propertyRow("current", bot.automation()->currentTaskName());
         propertyRow("state", sylphie::bot::toString(bot.automation()->currentTaskState()));
+        ImGui::Separator();
+        // The blunt instrument, and the only control that stops something this
+        // card did not start (a preset, a script). It lives here so the card
+        // answers "what is running, and how do I stop it" as one thing.
+        if (actionButton(icon::Stop, "Cancel all", true,
+                         "Stop every queued and running automation task on this bot.")) {
+            static_cast<void>(bot.automation()->cancelAll());
+        }
     }
     endCard();
 
     // Fleet-aware native automation (the shared-registry modules). Toggling one
     // here sets it for this bot only, through the fleet's AutomationConfig, and
     // the bot picks it up on its next tick with no rebuild.
-    if (bot.fleet() != nullptr) {
-        if (beginCard("fleet_automation", "Fleet automation")) {
+    if (haveFleet) {
+        nextColumn();
+        if (beginCard("fleet_automation", icon::label(icon::UserGroup, "Fleet automation"),
+                      twoColumns ? cardWidth : 0.0f)) {
             mutedText("Runs natively against the shared fleet registry, so bots "
-                      "coordinate instead of colliding.");
+                      "coordinate instead of colliding.",
+                      true);
             sylphie::bot::AutomationConfig config = bot.fleet()->config();
             const std::vector<std::string> modules = bot.fleetModuleNames();
             if (modules.empty()) {
@@ -1239,86 +1484,6 @@ void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
         endCard();
     }
 
-    // Pacing (PRD2 F-34). Shown because a user whose bot moves too fast needs
-    // to be able to slow it down, and the effective numbers include the jitter
-    // they cannot see otherwise.
-    if (beginCard("pacing", "Action pacing")) {
-        // int copies, not int& onto the uint32_t fields: an int& bound to a
-        // uint32_t through a cast is a strict-aliasing violation, and ImGui
-        // writes a signed int into it.
-        const sylphie::bot::ActionPacer::Settings current = bot.pacer().settings();
-        int walkMs = static_cast<int>(current.walkMs);
-        int tileMs = static_cast<int>(current.tileMs);
-        int chatMs = static_cast<int>(current.chatMs);
-        int inventoryMs = static_cast<int>(current.inventoryMs);
-        int warpMs = static_cast<int>(current.warpMs);
-        int jitterMs = static_cast<int>(current.jitterMs);
-        bool changed = false;
-        bool committed = false;
-
-        // Dynamic delay is exactly the jitter: "off" is a flat delay, "on" is a
-        // random extra in [0, jitter]. A switch rather than a second concept, and
-        // not a new feature -- the pacer has done this since F-34.
-        bool dynamicDelay = bot.pacer().settings().jitterMs > 0;
-        if (ImGui::Checkbox("Dynamic delay (jitter)", &dynamicDelay)) {
-            if (dynamicDelay && jitterMs == 0) {
-                jitterMs = 250;
-            }
-            if (!dynamicDelay) {
-                jitterMs = 0;
-            }
-            changed = true;
-            // A switch is a complete edit, unlike a slider drag: persist at once.
-            committed = true;
-        }
-        setTooltip("Add a random extra delay to every action. This is what stops twenty "
-                   "bots from acting in lockstep, which is a traffic pattern the server can "
-                   "attribute.");
-
-        changed |= ImGui::SliderInt("##walk_ms", &walkMs, 0, 3000, "walk %d ms");
-        committed |= ImGui::IsItemDeactivatedAfterEdit();
-        changed |= ImGui::SliderInt("##tile_ms", &tileMs, 0, 2000, "tile %d ms");
-        committed |= ImGui::IsItemDeactivatedAfterEdit();
-        changed |= ImGui::SliderInt("##chat_ms", &chatMs, 0, 5000, "chat %d ms");
-        committed |= ImGui::IsItemDeactivatedAfterEdit();
-        changed |= ImGui::SliderInt("##inventory_ms", &inventoryMs, 0, 2000, "drop / wear %d ms");
-        committed |= ImGui::IsItemDeactivatedAfterEdit();
-        // A wider range than the others because the default is three seconds
-        // and the useful upper end is a deliberate "rarely" rather than a
-        // cosmetic number. Dropping to walk's 3s ceiling would make the default
-        // unreachable.
-        changed |= ImGui::SliderInt("##warp_ms", &warpMs, 0, 30000, "warp %d ms");
-        committed |= ImGui::IsItemDeactivatedAfterEdit();
-        changed |= ImGui::SliderInt("##jitter_ms", &jitterMs, 0, 2000, "jitter 0-%d ms");
-        committed |= ImGui::IsItemDeactivatedAfterEdit();
-        if (changed) {
-            sylphie::bot::ActionPacer::Settings pacing = current;
-            pacing.walkMs = static_cast<uint32_t>(walkMs);
-            pacing.tileMs = static_cast<uint32_t>(tileMs);
-            pacing.chatMs = static_cast<uint32_t>(chatMs);
-            pacing.inventoryMs = static_cast<uint32_t>(inventoryMs);
-            pacing.warpMs = static_cast<uint32_t>(warpMs);
-            pacing.jitterMs = static_cast<uint32_t>(jitterMs);
-            // One door: this also updates config_.pacing, which is what a save()
-            // serializes. Editing the pacer alone left the durable copy at the
-            // startup numbers, so walk ms reverted on the next launch.
-            bot.setPacing(pacing);
-        }
-        if (committed && context.app != nullptr && context.app->bots != nullptr) {
-            // A drag changes the value on every frame; save only when an edit
-            // actually ended, or dragging one slider rewrites bots.json
-            // dozens of times.
-            static_cast<void>(context.app->bots->save());
-        }
-        propertyRow("allowed", std::to_string(bot.pacer().allowed()));
-        propertyRow("refused", std::to_string(bot.pacer().refused()));
-        propertyRow("last delay", std::to_string(bot.pacer().lastDelayMs()) + " ms");
-        if (bot.pacer().refused() > 0) {
-            mutedText("Refused actions are waiting, not failing.");
-        }
-    }
-    endCard();
-
 }
 
 void BotDetailPanel::drawChatSpam(sylphie::bot::Bot& bot, PanelContext& context) {
@@ -1327,7 +1492,7 @@ void BotDetailPanel::drawChatSpam(sylphie::bot::Bot& bot, PanelContext& context)
     // as `bots.auto_start`. Its own sub-tab since 2026-10-30: it used to be the
     // last card of the PnB tab, under the farm switches and the pacing sliders,
     // with nothing to do with either.
-    if (beginCard("chat_spam", "Chat spammer")) {
+    if (beginCard("chat_spam", icon::label(icon::Console, "Chat spammer"))) {
         mutedText("Repeats these lines in chat, one per row. The per-bot chat "
                   "pacing still applies, so the interval is a floor.");
         // Seeded once per bot: rewriting the field every frame would fight the
@@ -1349,10 +1514,46 @@ void BotDetailPanel::drawChatSpam(sylphie::bot::Bot& bot, PanelContext& context)
 
         bool changed = false;
         bool committed = false;
-        changed |= ImGui::SliderInt("##spam_interval", &chatSpamIntervalMs_, 500, 60000, "every %d ms");
+        changed |= delaySlider("spam_interval", "Repeat every", chatSpamIntervalMs_, 500, 60000);
         committed |= ImGui::IsItemDeactivatedAfterEdit();
-        changed |= textArea("##spam_messages", chatSpamMessages_, ImVec2(0.0f, 72.0f));
+        setTooltip("The floor between two lines. The bot's own chat pacing still applies on "
+                   "top, so the real interval is the longer of the two.");
+        changed |= textArea("##spam_messages", chatSpamMessages_,
+                            ImVec2(ImGui::GetContentRegionAvail().x, 72.0f));
         committed |= ImGui::IsItemDeactivatedAfterEdit();
+
+        // Chat is game text, so a backtick plus one of the game's palette
+        // characters is a colour (`` `1 `` red, `` `2 `` green, ...) and a
+        // doubled backtick is a literal one. The field above necessarily holds
+        // the markup; this box paints it through the same renderer the Logs view
+        // uses, so a colour is visible before a bot says it in-world.
+        const std::vector<std::string> previewLines = splitChatLines(chatSpamMessages_);
+        const Palette previewPalette = palette();
+        ImGui::PushStyleColor(ImGuiCol_ChildBg,
+                              ImVec4(previewPalette.surfaceOverlay[0],
+                                     previewPalette.surfaceOverlay[1],
+                                     previewPalette.surfaceOverlay[2], 1.0f));
+        const float previewRows = std::clamp(static_cast<float>(previewLines.size()), 1.0f, 6.0f);
+        const bool previewOpen = ImGui::BeginChild(
+            "##spam_preview",
+            ImVec2(0.0f, previewRows * ImGui::GetTextLineHeightWithSpacing() +
+                             ImGui::GetStyle().WindowPadding.y * 2.0f),
+            ImGuiChildFlags_Borders);
+        if (previewOpen) {
+            if (previewLines.empty()) {
+                mutedText("nothing to preview yet");
+            } else {
+                for (const std::string& line : previewLines) {
+                    growtopiaText(line, ImGui::GetColorU32(ImGuiCol_Text));
+                }
+            }
+        }
+        // Always call EndChild: BeginChild pushes a window whatever it returns.
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        mutedText("The preview is what the game paints: `1 red, `2 green, and so on; "
+                  "type two backticks for a literal one.",
+                  true);
         if (changed) {
             sylphie::bot::BotConfig::ChatSpamSettings settings = bot.config().chatSpam;
             settings.intervalMs = static_cast<uint32_t>(std::max(chatSpamIntervalMs_, 500));
@@ -1371,7 +1572,7 @@ void BotDetailPanel::drawChatSpam(sylphie::bot::Bot& bot, PanelContext& context)
         const bool active = haveTask && bot.automation()->currentTaskName() == chatSpamTask_->name();
         if (beginToolbarRow("spam_actions")) {
             ImGui::BeginDisabled(haveTask);
-            if (ImGui::Button("Start", ImVec2(70.0f, 0.0f))) {
+            if (actionButton(icon::Run, "Start", !haveTask, "Queue the spammer.")) {
                 const std::vector<std::string> lines = splitChatLines(chatSpamMessages_);
                 if (lines.empty()) {
                     chatSpamStatus_ = "type at least one line first";
@@ -1400,7 +1601,8 @@ void BotDetailPanel::drawChatSpam(sylphie::bot::Bot& bot, PanelContext& context)
             ImGui::EndDisabled();
             ImGui::SameLine();
             ImGui::BeginDisabled(!haveTask);
-            if (ImGui::Button("Stop", ImVec2(70.0f, 0.0f))) {
+            if (actionButton(icon::Stop, "Stop", haveTask,
+                             "Stop the spammer only; a farm running beside it keeps running.")) {
                 // Cancel this task only. `cancelAll()` would also stop whatever
                 // the user is farming beside it.
                 chatSpamTask_->requestStop();
@@ -1435,88 +1637,96 @@ void BotDetailPanel::drawAutoPlant(sylphie::bot::Bot& bot) {
     // seed in the ground and the engine refuses anything else, so a picker that
     // offered blocks would be a button that cannot work -- and the tab used to
     // hardcode item 16 (Grass, a foreground block) with no picker at all.
-    sectionHeader("Seed", "auto plant only plants seeds");
-    const sylphie::game::ItemDatabase* catalogue = bot.items();
-    if (catalogue == nullptr) {
-        emptyState("item catalogue unavailable", "seeds cannot be told apart without items.dat");
-        return;
-    }
-    std::vector<sylphie::game::Inventory::Entry> seeds;
-    for (const sylphie::game::Inventory::Entry& entry : bot.inventory().entries()) {
-        const sylphie::game::ItemDefinition* definition = catalogue->find(entry.id);
-        if (definition != nullptr && definition->isSeedItem()) {
-            seeds.push_back(entry);
-        }
-    }
-    if (seeds.empty()) {
-        emptyState("no seeds in the bag",
-                   "auto plant has nothing to put in the ground; buy or harvest some");
-        return;
-    }
-
-    DataTable table("##plant_seeds",
-                    {{"Seed", 0.0f, true, true, false, false},
-                     {"Count", 70.0f, false, true, false, true}},
-                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-                        ImGuiTableFlags_SizingFixedFit);
-    if (table.begin()) {
-        for (const sylphie::game::Inventory::Entry& entry : seeds) {
-            ImGui::PushID(static_cast<int>(entry.id));
-            if (table.nextRow()) {
-                const float nameWidth = table.nextColumn(0);
-                const std::string name = catalogue->nameOf(entry.id);
-                const std::string shown =
-                    ellipsize(name.empty() ? ("unknown seed #" + std::to_string(entry.id)) : name,
-                              nameWidth);
-                if (ImGui::Selectable(shown.c_str(), entry.id == plantSeedId_,
-                                      ImGuiSelectableFlags_None, ImVec2(nameWidth, 0.0f))) {
-                    plantSeedId_ = entry.id;
+    //
+    // The whole thing is one card, not a section header followed by a loose
+    // table: the other three sub-tabs are cards, and a control that floats on
+    // the page background reads as belonging to the one above it.
+    if (beginCard("autoplant", icon::label(icon::Layers, "Auto plant"))) {
+        mutedText("Puts the chosen seed in the ground and stops when the seeds run out.");
+        const sylphie::game::ItemDatabase* catalogue = bot.items();
+        std::vector<sylphie::game::Inventory::Entry> seeds;
+        if (catalogue != nullptr) {
+            for (const sylphie::game::Inventory::Entry& entry : bot.inventory().entries()) {
+                const sylphie::game::ItemDefinition* definition = catalogue->find(entry.id);
+                if (definition != nullptr && definition->isSeedItem()) {
+                    seeds.push_back(entry);
                 }
-                if (ImGui::IsItemHovered() && !name.empty()) {
-                    setTooltip(name);
-                }
-                table.numberCell(1, std::to_string(entry.count));
             }
-            ImGui::PopID();
         }
-    }
-    table.end();
 
-    // The bag is live and the selection is an id: a seed that was dropped or
-    // planted away since it was clicked is no longer plantable, so say so rather
-    // than queue a task that ends on its first tick.
-    const auto chosen = std::find_if(
-        seeds.begin(), seeds.end(),
-        [&](const sylphie::game::Inventory::Entry& e) { return e.id == plantSeedId_; });
-    if (chosen == seeds.end()) {
-        mutedText("select a seed above; nothing is planted until you do");
-        return;
-    }
+        if (catalogue == nullptr) {
+            emptyState("item catalogue unavailable",
+                       "seeds cannot be told apart without items.dat");
+        } else if (seeds.empty()) {
+            emptyState("no seeds in the bag",
+                       "auto plant has nothing to put in the ground; buy or harvest some");
+        } else {
+            DataTable table("##plant_seeds",
+                            {{"Seed", 0.0f, true, true, false, false},
+                             {"Count", 70.0f, false, true, false, true}},
+                            ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                ImGuiTableFlags_SizingFixedFit);
+            if (table.begin()) {
+                for (const sylphie::game::Inventory::Entry& entry : seeds) {
+                    ImGui::PushID(static_cast<int>(entry.id));
+                    if (table.nextRow()) {
+                        const float nameWidth = table.nextColumn(0);
+                        const std::string name = catalogue->nameOf(entry.id);
+                        const std::string shown = ellipsize(
+                            name.empty() ? ("unknown seed #" + std::to_string(entry.id)) : name,
+                            nameWidth);
+                        if (ImGui::Selectable(shown.c_str(), entry.id == plantSeedId_,
+                                              ImGuiSelectableFlags_None, ImVec2(nameWidth, 0.0f))) {
+                            plantSeedId_ = entry.id;
+                        }
+                        if (ImGui::IsItemHovered() && !name.empty()) {
+                            setTooltip(name);
+                        }
+                        table.numberCell(1, std::to_string(entry.count));
+                    }
+                    ImGui::PopID();
+                }
+            }
+            table.end();
 
-    if (beginToolbarRow("plant_actions")) {
-        if (ImGui::Button("Plant", ImVec2(80.0f, 0.0f))) {
-            const core::Status status = bot.automation()->enqueue(
-                std::make_shared<sylphie::bot::ReplantTask>(chosen->id, 1, 110));
-            if (status.isOk()) {
-                plantStatus_ = "planting " + catalogue->nameOf(chosen->id);
-                plantStatusKind_ = StatusKind::Success;
+            // The bag is live and the selection is an id: a seed that was dropped
+            // or planted away since it was clicked is no longer plantable, so say
+            // so rather than queue a task that ends on its first tick.
+            const auto chosen = std::find_if(
+                seeds.begin(), seeds.end(),
+                [&](const sylphie::game::Inventory::Entry& e) { return e.id == plantSeedId_; });
+            if (chosen == seeds.end()) {
+                mutedText("select a seed above; nothing is planted until you do");
             } else {
-                plantStatus_ = status.error().toString();
-                plantStatusKind_ = StatusKind::Warning;
+                if (beginToolbarRow("plant_actions")) {
+                    if (actionButton(
+                            icon::Run, "Plant", true,
+                            "Harvest what is ready and put this seed back on every empty tile")) {
+                        const core::Status status = bot.automation()->enqueue(
+                            std::make_shared<sylphie::bot::ReplantTask>(chosen->id, 1, 110));
+                        if (status.isOk()) {
+                            plantStatus_ = "planting " + catalogue->nameOf(chosen->id);
+                            plantStatusKind_ = StatusKind::Success;
+                        } else {
+                            plantStatus_ = status.error().toString();
+                            plantStatusKind_ = StatusKind::Warning;
+                        }
+                    }
+                }
+                endToolbarRow();
+                if (!plantStatus_.empty()) {
+                    coloredText(plantStatus_, plantStatusKind_);
+                }
+                // A 3x3 square around the bot: the task's loop is `-radius..+radius`,
+                // so radius 1 is nine tiles and radius 6 was a 13x13 sweep. The
+                // task clamps this too; the caption says what actually runs.
+                mutedText("Plants " + catalogue->nameOf(chosen->id) +
+                          " on every empty tile with a farmable background in the 3x3 square "
+                          "around the bot.");
             }
         }
-        setTooltip("Harvest what is ready and put this seed back on every empty tile");
     }
-    endToolbarRow();
-    if (!plantStatus_.empty()) {
-        coloredText(plantStatus_, plantStatusKind_);
-    }
-    // A 3x3 square around the bot: the task's loop is `-radius..+radius`, so
-    // radius 1 is nine tiles and radius 6 was a 13x13 sweep. The task clamps this
-    // too; the caption says what actually runs.
-    mutedText("Plants " + catalogue->nameOf(chosen->id) +
-              " on every empty tile with a farmable background in the 3x3 square around the "
-              "bot, and stops when the seeds run out.");
+    endCard();
 }
 
 void BotDetailPanel::drawAutoFishing(sylphie::bot::Bot& bot, PanelContext& context) {
@@ -1530,7 +1740,7 @@ void BotDetailPanel::drawAutoFishing(sylphie::bot::Bot& bot, PanelContext& conte
     sylphie::bot::BotConfig::AutoFishSettings settings = bot.config().autoFish;
     bool changed = false;
 
-    if (beginCard("autofish", "Auto fishing")) {
+    if (beginCard("autofish", icon::label(icon::CircleDot, "Auto fishing"))) {
         mutedText("Throw bait at a water tile; when a fish takes it, click the same tile again.");
 
         const std::vector<sylphie::game::Inventory::Entry> bait = bot.inventory().entries();
@@ -1570,7 +1780,17 @@ void BotDetailPanel::drawAutoFishing(sylphie::bot::Bot& bot, PanelContext& conte
 
         int tileX = static_cast<int>(settings.tileX);
         int tileY = static_cast<int>(settings.tileY);
-        ImGui::SetNextItemWidth(90.0f);
+        // Same label-column shape as the pacing sliders, so the two cards read
+        // as one panel rather than two people's work.
+        const Palette paletteNow = palette();
+        const ImVec4 dim(paletteNow.textDim[0], paletteNow.textDim[1], paletteNow.textDim[2],
+                         1.0f);
+        ImGui::AlignTextToFramePadding();
+        ImGui::PushStyleColor(ImGuiCol_Text, dim);
+        ImGui::TextUnformatted("Water tile");
+        ImGui::PopStyleColor();
+        ImGui::SameLine(ImGui::CalcTextSize("Water tile").x + ImGui::GetStyle().ItemSpacing.x);
+        ImGui::SetNextItemWidth(96.0f);
         if (ImGui::InputInt("##fish_x", &tileX)) {
             settings.tileX = tileX < 0 ? -1 : tileX;
             changed = true;
@@ -1578,13 +1798,13 @@ void BotDetailPanel::drawAutoFishing(sylphie::bot::Bot& bot, PanelContext& conte
         ImGui::SameLine();
         ImGui::TextUnformatted("X");
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(90.0f);
+        ImGui::SetNextItemWidth(96.0f);
         if (ImGui::InputInt("##fish_y", &tileY)) {
             settings.tileY = tileY < 0 ? -1 : tileY;
             changed = true;
         }
         ImGui::SameLine();
-        ImGui::TextUnformatted("Y  water tile");
+        ImGui::TextUnformatted("Y");
         if (ImGui::IsItemHovered()) {
             setTooltip("The tile to throw at. -1 means not chosen, and nothing runs until both are.");
         }
@@ -1599,44 +1819,51 @@ void BotDetailPanel::drawAutoFishing(sylphie::bot::Bot& bot, PanelContext& conte
         const bool running =
             bot.automation() != nullptr && bot.automation()->hasTaskNamed("auto-fish");
         ImGui::BeginDisabled(!settings.configured());
-        if (ImGui::Button(running ? "Stop" : "Start", ImVec2(90.0f, 0.0f))) {
-            if (running) {
-                const core::Status stopped = bot.automation()->cancelTaskNamed("auto-fish");
-                fishStatus_ = stopped.isOk() ? "stopped" : stopped.error().toString();
-                fishStatusKind_ = stopped.isOk() ? StatusKind::Idle : StatusKind::Error;
-            } else {
-                const auto built = sylphie::bot::PresetLibrary::build("auto-fish", bot);
-                if (built.hasError()) {
-                    fishStatus_ = built.error().toString();
-                    fishStatusKind_ = StatusKind::Warning;
+        if (beginToolbarRow("fish_actions")) {
+            if (actionButton(running ? icon::Stop : icon::Run, running ? "Stop" : "Start", true,
+                             running ? "Stop the fishing task."
+                                     : "Cast at the chosen water tile until stopped.")) {
+                if (running) {
+                    const core::Status stopped = bot.automation()->cancelTaskNamed("auto-fish");
+                    fishStatus_ = stopped.isOk() ? "stopped" : stopped.error().toString();
+                    fishStatusKind_ = stopped.isOk() ? StatusKind::Idle : StatusKind::Error;
                 } else {
-                    core::Status queued = core::Status::ok();
-                    for (const sylphie::bot::TaskPtr& task : built.value()) {
-                        queued = bot.automation()->enqueue(task);
-                        if (!queued.isOk()) {
-                            break;
+                    const auto built = sylphie::bot::PresetLibrary::build("auto-fish", bot);
+                    if (built.hasError()) {
+                        fishStatus_ = built.error().toString();
+                        fishStatusKind_ = StatusKind::Warning;
+                    } else {
+                        core::Status queued = core::Status::ok();
+                        for (const sylphie::bot::TaskPtr& task : built.value()) {
+                            queued = bot.automation()->enqueue(task);
+                            if (!queued.isOk()) {
+                                break;
+                            }
                         }
+                        fishStatus_ = queued.isOk() ? "fishing" : queued.error().toString();
+                        fishStatusKind_ = queued.isOk() ? StatusKind::Success : StatusKind::Warning;
                     }
-                    fishStatus_ = queued.isOk() ? "fishing" : queued.error().toString();
-                    fishStatusKind_ = queued.isOk() ? StatusKind::Success : StatusKind::Warning;
                 }
             }
+            if (!settings.configured()) {
+                ImGui::SameLine();
+                mutedText("pick a bait and a water tile first");
+            }
         }
+        endToolbarRow();
         ImGui::EndDisabled();
-        if (!settings.configured()) {
-            ImGui::SameLine();
-            mutedText("pick a bait and a water tile first");
-        }
         if (!fishStatus_.empty()) {
             coloredText(fishStatus_, fishStatusKind_);
         }
         mutedText("The cast and the reel are the same click, so both ride the tile pacer. A new "
-                  "bait or tile applies the next time you press Start.");
+                  "bait or tile applies the next time you press Start.",
+                  true);
     }
     endCard();
 }
 
-void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot) {
+void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot, PanelContext& context,
+                                    float cardWidth) {
     // One 3x3 grid: the nine tiles around the bot, any subset selected.
     //
     // This replaces the old pair of widgets -- a 9x9 grid that picked an
@@ -1668,8 +1895,11 @@ void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot) {
         }
     }
 
-    if (beginCard("reach", "Place and break position")) {
-        mutedText("Toggle the tiles this bot places and breaks, in the 3x3 square around it.");
+    if (beginCard("reach", icon::label(icon::World, "Place and break"), cardWidth)) {
+        mutedText("Toggle the tiles in the 3x3 square around the bot, then start the loop: "
+                  "the bot places the chosen block on every selected empty tile and punches "
+                  "it until it breaks.",
+                  true);
         int clicked = -1;
         if (reachGrid("place_break_pos", cells, kGrid, clicked, kCell)) {
             bot.togglePlaceBreakCell(clicked % kGrid, clicked / kGrid);
@@ -1681,6 +1911,119 @@ void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot) {
         }
         mutedText(count == 0 ? "No tiles selected."
                              : std::to_string(count) + (count == 1 ? " tile selected." : " tiles selected."));
+
+        ImGui::Separator();
+
+        // The block comes from the bag, because placing needs the item and a
+        // typed id could name something the bot does not carry. The id is shown
+        // beside the name: it is what bots.json stores and what a script needs.
+        const game::ItemDatabase* catalogue = bot.items();
+        std::vector<sylphie::game::Inventory::Entry> blocks;
+        if (catalogue != nullptr) {
+            for (const sylphie::game::Inventory::Entry& entry : bot.inventory().entries()) {
+                const sylphie::game::ItemDefinition* definition = catalogue->find(entry.id);
+                if (definition != nullptr &&
+                    definition->actionType == sylphie::game::itemType::kForegroundBlock) {
+                    blocks.push_back(entry);
+                }
+            }
+        }
+        const uint16_t chosenItem = bot.placeBreakItem();
+        if (blocks.empty()) {
+            mutedText("no blocks in the bag; the loop needs a block to place", true);
+        } else {
+            DataTable table("##pnb_blocks",
+                            {{"Block", 0.0f, true, true, false, false},
+                             {"Count", 54.0f, false, true, false, true}},
+                            ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollY);
+            if (table.begin(ImVec2(0.0f, 120.0f))) {
+                for (const sylphie::game::Inventory::Entry& entry : blocks) {
+                    ImGui::PushID(static_cast<int>(entry.id));
+                    if (table.nextRow()) {
+                        const float nameWidth = table.nextColumn(0);
+                        const std::string name = catalogue->nameOf(entry.id);
+                        const std::string label =
+                            (name.empty() ? ("item #" + std::to_string(entry.id))
+                                          : (name + " #" + std::to_string(entry.id)));
+                        const std::string shownLabel = ellipsize(label, nameWidth);
+                        if (ImGui::Selectable(shownLabel.c_str(), entry.id == chosenItem,
+                                              ImGuiSelectableFlags_None, ImVec2(nameWidth, 0.0f))) {
+                            bot.setPlaceBreakItem(entry.id);
+                            if (context.app != nullptr && context.app->bots != nullptr) {
+                                static_cast<void>(context.app->bots->save());
+                            }
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            setTooltip(label);
+                        }
+                        table.numberCell(1, std::to_string(entry.count));
+                    }
+                    ImGui::PopID();
+                }
+            }
+            table.end();
+        }
+
+        // Start/Stop. The task itself re-validates everything (a mask, a known
+        // block, a world); this only decides what the card can offer. The bag
+        // check belongs here too: the chosen id can outlive the blocks (they
+        // were placed, dropped or traded), and a Start that cannot place
+        // anything should say so instead of queueing a task that completes.
+        const bool running = bot.automation() != nullptr &&
+                             bot.automation()->hasTaskNamed("place-break");
+        const bool haveChosen = std::any_of(
+            blocks.begin(), blocks.end(),
+            [&](const sylphie::game::Inventory::Entry& entry) { return entry.id == chosenItem; });
+        const bool configured = chosenItem != 0 && count > 0 && haveChosen;
+        if (beginToolbarRow("pnb_actions")) {
+            ImGui::BeginDisabled(!running && !configured);
+            if (actionButton(running ? icon::Stop : icon::Run, running ? "Stop" : "Start", true,
+                             running ? "Stop the place-and-break loop."
+                                     : "Queue the place-and-break loop.")) {
+                if (running) {
+                    const core::Status stopped = bot.automation()->cancelTaskNamed("place-break");
+                    pnbStatus_ = stopped.isOk() ? "stopped" : stopped.error().toString();
+                    pnbStatusKind_ = stopped.isOk() ? StatusKind::Idle : StatusKind::Error;
+                } else if (!bot.hasWorld()) {
+                    pnbStatus_ = "the bot needs to be in a world";
+                    pnbStatusKind_ = StatusKind::Warning;
+                } else {
+                    const auto built = sylphie::bot::PresetLibrary::build("place-break", bot);
+                    if (built.hasError()) {
+                        pnbStatus_ = built.error().toString();
+                        pnbStatusKind_ = StatusKind::Warning;
+                    } else {
+                        const core::Status queued =
+                            bot.automation()->enqueue(built.value().front());
+                        pnbStatus_ = queued.isOk() ? "running" : queued.error().toString();
+                        pnbStatusKind_ =
+                            queued.isOk() ? StatusKind::Success : StatusKind::Error;
+                    }
+                }
+            }
+            ImGui::EndDisabled();
+            if (!running && !configured && !blocks.empty()) {
+                ImGui::SameLine();
+                if (count == 0) {
+                    mutedText("pick at least one tile");
+                } else if (chosenItem == 0) {
+                    mutedText("pick a block first");
+                } else {
+                    mutedText("the bot has none of that block in the bag");
+                }
+            }
+        }
+        endToolbarRow();
+        if (!pnbStatus_.empty()) {
+            coloredText(pnbStatus_, pnbStatusKind_);
+        }
+        // Stated because it reads as a bug otherwise: the centre cell is the
+        // tile the bot stands on, the server refuses a block there, and the
+        // task gives up on a cell after three unconfirmed placements.
+        mutedText("The centre cell is the bot's own tile; a placement there is refused, so "
+                  "the loop leaves it alone after a few tries.",
+                  true);
     }
     endCard();
 }

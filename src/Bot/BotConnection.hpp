@@ -200,6 +200,13 @@ public:
     void start();
     void stop();
 
+    /// Tells every live session's game server that it is closing, so the server
+    /// drops the bots now instead of holding them "online" until its own
+    /// timeout. Called from the crash handler (registered by Application); best
+    /// effort, never blocks on a registry lock the dying thread may hold.
+    static void disconnectAllNow();
+
+
     /// Clears a stop request. Owned by the bot's own `start()`, because a flag
     /// cleared where a connection is opened erases a Stop pressed while the
     /// login was still queued at the shared gate, and the login then proceeds
@@ -325,6 +332,11 @@ public:
     core::Status followRedirect(const protocol::VariantList& data);
 
 private:
+    /// The per-connection half of disconnectAllNow: send the ENet DISCONNECT
+    /// and flush it. Takes no locks and joins nothing, because it runs from a
+    /// thread that may be crashing.
+    void disconnectNow();
+
     /// One whole attempt: web handshake, ENet connect, login. `connect` wraps
     /// this so a required client update can be adopted and retried once.
     core::Status connectOnce(const BotCredentials& credentials);
@@ -365,7 +377,6 @@ private:
     PacketSink packetSink_;
     /// Steady clock the capture lease expires at. 0 means disarmed.
     std::atomic<int64_t> captureUntilMs_{0};
-    uint64_t pumpCount_ = 0;
     CallFunctionHandler callFunctionHandler_;
     GameUpdateHandler gameUpdateHandler_;
     ServerTextHandler serverTextHandler_;

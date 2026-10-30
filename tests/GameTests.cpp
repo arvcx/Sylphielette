@@ -11,6 +11,7 @@
 #include "Scripting/LuaEvents.hpp"
 #include "Scripting/LuaManager.hpp"
 #include "Bot/Automation/Presets.hpp"
+#include "Bot/Automation/PlaceBreakTask.hpp"
 #include "Bot/Automation/TutorialTask.hpp"
 #include "Bot/Farming/FarmingEngine.hpp"
 #include "Bot/Farming/NoTileFarming.hpp"
@@ -2795,6 +2796,64 @@ struct CollectingBot {
     }
 };
 
+LUM_TEST(Bot, aPickupReachesTheInventoryAndLeavesTheGround) {
+    // Seen live 2026-10-31: seeds were dropped for the bot, it collected them
+    // in-world, and the Inventory tab stayed empty. ItemChangeObject's TAKE
+    // form has net_id = the collector and value = the dropped object's uid
+    // (gtools proxy/state.py); the old code read net_id as the uid and value as
+    // the item id, so the drop stayed in the world list and nothing reached the
+    // bag.
+    CollectingBot fixture;
+    fixture.bot.world().world().addDroppedItem(
+        game::DroppedItem{77, 51, 3, 0, 160.0f, 160.0f}); // Rock Seed x3
+
+    protocol::GameUpdatePacket take;
+    take.setPacketType(protocol::packetType::kItemChangeObject);
+    take.setInnerNetId(fixture.bot.localPlayerNetId());
+    take.setValue(77);
+    fixture.bot.dispatchPacket(take);
+
+    LUM_CHECK_EQ(fixture.bot.inventory().countOf(51), uint32_t{3});
+    LUM_CHECK(fixture.bot.world().world().droppedItems().empty());
+
+    // Somebody else's pickup removes the drop but must not add to our bag.
+    fixture.bot.world().world().addDroppedItem(
+        game::DroppedItem{78, 51, 1, 0, 160.0f, 160.0f});
+    protocol::GameUpdatePacket other;
+    other.setPacketType(protocol::packetType::kItemChangeObject);
+    other.setInnerNetId(9999);
+    other.setValue(78);
+    fixture.bot.dispatchPacket(other);
+    LUM_CHECK(fixture.bot.world().world().droppedItems().empty());
+    LUM_CHECK_EQ(fixture.bot.inventory().countOf(51), uint32_t{3});
+}
+
+LUM_TEST(Bot, modifyItemInventoryUsesAnimationTypeForTheAddedAmount) {
+    // jump_count is the amount *removed*; on an add jump_count is 0 and the
+    // amount travels in animation_type (gtools state.py). The old path added a
+    // flat one, so an add of a stack of five counted as one.
+    CollectingBot fixture;
+    protocol::GameUpdatePacket add;
+    add.setPacketType(protocol::packetType::kModifyItemInventory);
+    add.setValue(2); // Dirt
+    add.setJumpCount(0);
+    add.setAnimationType(5);
+    fixture.bot.dispatchPacket(add);
+    LUM_CHECK_EQ(fixture.bot.inventory().countOf(2), uint32_t{5});
+
+    protocol::GameUpdatePacket remove;
+    remove.setPacketType(protocol::packetType::kModifyItemInventory);
+    remove.setValue(2);
+    remove.setJumpCount(2);
+    fixture.bot.dispatchPacket(remove);
+    LUM_CHECK_EQ(fixture.bot.inventory().countOf(2), uint32_t{3});
+
+    // Removing more than the stack holds empties it instead of going negative.
+    remove.setJumpCount(9);
+    fixture.bot.dispatchPacket(remove);
+    LUM_CHECK_EQ(fixture.bot.inventory().countOf(2), uint32_t{0});
+}
+
 LUM_TEST(Bot, dropsAPositionThatLandsOutsideTheWorld) {
     // Seen live on 2026-10-22: a 100x60 world reported `bot 128, 128`, drew no
     // character and refused every click with "path start is outside the world".
@@ -3685,17 +3744,18 @@ LUM_TEST(PresetLibrary, exposesTheThreePresetsPlusNoTileFarm) {
     LUM_CHECK(bot::PresetLibrary::find("auto-collect") != nullptr);
     LUM_CHECK(bot::PresetLibrary::find("auto-warp-loop") != nullptr);
     LUM_CHECK(bot::PresetLibrary::find("no-tile-farm") != nullptr);
+    LUM_CHECK(bot::PresetLibrary::find("place-break") != nullptr);
     LUM_CHECK(bot::PresetLibrary::find("does-not-exist") == nullptr);
 }
 
 LUM_TEST(PresetLibrary, buildsAQueuePerPreset) {
     OfflineBot fixture;
     for (const std::string& name : bot::PresetLibrary::names()) {
-        // auto-fish is the one preset whose arguments are the user's (a bait id
-        // and a water tile), so a bot that has never been configured refuses it
-        // by design; `Bot.readsTheParticleThatSaysAFishBit` pins that refusal and
-        // the configured build.
-        if (name == "auto-fish") {
+        // Two presets take arguments the user supplies and refuse a bot that has
+        // never been configured: auto-fish needs a bait id and a water tile,
+        // place-break needs a block id and at least one selected tile. Their own
+        // cases pin both the refusal and the configured build.
+        if (name == "auto-fish" || name == "place-break") {
             continue;
         }
         const auto built = bot::PresetLibrary::build(name, fixture.bot);
@@ -3751,6 +3811,153 @@ LUM_TEST(PresetLibrary, autoFarmCollectsAfterItFarms) {
     // would never get its turn. The composite drives the collector itself.
     LUM_CHECK_EQ(built.value().size(), size_t{1});
     LUM_CHECK_EQ(std::string(built.value()[0]->name()), std::string("auto-farm"));
+}
+
+LUM_TEST(PresetLibrary, placeBreakNeedsABlockAndATile) {
+    // The same refusal-in-build shape auto-fish uses: the card can say what is
+    // missing before a queue slot is spent, and start() checks it again for a
+    // caller that did not come through here.
+    CollectingBot fixture;
+    const auto unconfigured = bot::PresetLibrary::build("place-break", fixture.bot);
+    LUM_CHECK(unconfigured.hasError());
+    LUM_CHECK_EQ(unconfigured.error().contextValue("item"), std::string("0"));
+
+    fixture.bot.setPlaceBreakItem(2); // Dirt, a foreground block in both catalogues
+    const auto noTiles = bot::PresetLibrary::build("place-break", fixture.bot);
+    LUM_CHECK(noTiles.hasError());
+    LUM_CHECK_EQ(noTiles.error().contextValue("mask"), std::string("0"));
+
+    fixture.bot.setPlaceBreakMask(0b111); // the three tiles above the bot
+    const auto built = bot::PresetLibrary::build("place-break", fixture.bot);
+    LUM_CHECK(!built.hasError());
+    LUM_CHECK_EQ(built.value().size(), size_t{1});
+    LUM_CHECK_EQ(std::string(built.value()[0]->name()), std::string("place-break"));
+}
+
+// Place and break: the 3x3 grid, the block, and the rules that keep the loop
+// from touching anything that is not its own.
+// ---------------------------------------------------------------------------
+
+LUM_TEST(PlaceBreak, theTopRowIsTheThreeTilesAboveTheBot) {
+    // Bit order is `row * 3 + col` from the top-left, so the three cells above
+    // the bot are mask 0b111 and every one of them sits at dy = -1. This is the
+    // mapping the Automation tab's grid writes and the task reads; if it ever
+    // drifts, the bot farms a different row than the one lit on screen.
+    const std::vector<bot::PlaceBreakTask::CellOffset> above =
+        bot::PlaceBreakTask::cellsForMask(0b000000111);
+    LUM_CHECK_EQ(above.size(), size_t{3});
+    LUM_CHECK_EQ(above[0].dx, int32_t{-1});
+    LUM_CHECK_EQ(above[0].dy, int32_t{-1});
+    LUM_CHECK_EQ(above[1].dx, int32_t{0});
+    LUM_CHECK_EQ(above[1].dy, int32_t{-1});
+    LUM_CHECK_EQ(above[2].dx, int32_t{1});
+    LUM_CHECK_EQ(above[2].dy, int32_t{-1});
+
+    // The centre bit is the bot's own tile, and a full mask is nine cells in
+    // row-major order from (-1,-1) to (1,1).
+    const std::vector<bot::PlaceBreakTask::CellOffset> centre =
+        bot::PlaceBreakTask::cellsForMask(1u << 4);
+    LUM_CHECK_EQ(centre.size(), size_t{1});
+    LUM_CHECK_EQ(centre[0].dx, int32_t{0});
+    LUM_CHECK_EQ(centre[0].dy, int32_t{0});
+    const std::vector<bot::PlaceBreakTask::CellOffset> all =
+        bot::PlaceBreakTask::cellsForMask(0x1FF);
+    LUM_CHECK_EQ(all.size(), size_t{9});
+    LUM_CHECK_EQ(all.front().dx, int32_t{-1});
+    LUM_CHECK_EQ(all.front().dy, int32_t{-1});
+    LUM_CHECK_EQ(all.back().dx, int32_t{1});
+    LUM_CHECK_EQ(all.back().dy, int32_t{1});
+    LUM_CHECK(bot::PlaceBreakTask::cellsForMask(0).empty());
+    // Bits above the ninth are not cells, whatever a hand-edited file says.
+    LUM_CHECK_EQ(bot::PlaceBreakTask::cellsForMask(0xFFFF).size(), size_t{9});
+}
+
+LUM_TEST(PlaceBreak, onlyEmptyCellsArePlacedAndOnlyOurBlockIsPunched) {
+    using Action = bot::PlaceBreakTask::CellAction;
+    constexpr uint16_t kDirt = 2;   // foreground block in both catalogues
+    constexpr uint16_t kStone = 12; // a block the bot did not put there
+    // Empty tile and a block in the bag: place.
+    LUM_CHECK(bot::PlaceBreakTask::actionFor(0, kDirt, true, 0) == Action::Place);
+    // Empty tile, empty bag: nothing to place.
+    LUM_CHECK(bot::PlaceBreakTask::actionFor(0, kDirt, false, 5) == Action::Skip);
+    // Our block with budget left: punch it back out.
+    LUM_CHECK(bot::PlaceBreakTask::actionFor(kDirt, kDirt, true, 3) == Action::Punch);
+    // Our block with the budget spent: leave it rather than hammer a tile the
+    // server is not breaking.
+    LUM_CHECK(bot::PlaceBreakTask::actionFor(kDirt, kDirt, true, 0) == Action::Skip);
+    // Someone else's block is never touched.
+    LUM_CHECK(bot::PlaceBreakTask::actionFor(kStone, kDirt, true, 5) == Action::Skip);
+    // No item chosen places nothing, even on an empty tile with a full bag.
+    LUM_CHECK(bot::PlaceBreakTask::actionFor(0, 0, true, 5) == Action::Skip);
+}
+
+LUM_TEST(PlaceBreak, startRefusesWhatItCannotActOn) {
+    OfflineBot offline;
+    // No block id, no cells: each is reported on its own rather than as a
+    // generic refusal.
+    LUM_CHECK_EQ(static_cast<int>(bot::PlaceBreakTask(0, 0b111).start(offline.bot).error().code()),
+                 static_cast<int>(ErrorCode::INVALID_ARGUMENT));
+    LUM_CHECK_EQ(static_cast<int>(bot::PlaceBreakTask(2, 0).start(offline.bot).error().code()),
+                 static_cast<int>(ErrorCode::INVALID_ARGUMENT));
+    // An id the catalogue does not know, and an id that is not a block (Dirt
+    // Seed is item 3 in both catalogues).
+    LUM_CHECK_EQ(
+        static_cast<int>(bot::PlaceBreakTask(65000, 0b111).start(offline.bot).error().code()),
+        static_cast<int>(ErrorCode::INVALID_ARGUMENT));
+    LUM_CHECK_EQ(static_cast<int>(bot::PlaceBreakTask(3, 0b111).start(offline.bot).error().code()),
+                 static_cast<int>(ErrorCode::INVALID_ARGUMENT));
+
+    // A real block gets past the argument checks and stops at the world.
+    LUM_CHECK_EQ(static_cast<int>(bot::PlaceBreakTask(2, 0b111).start(offline.bot).error().code()),
+                 static_cast<int>(ErrorCode::BOT_NO_WORLD));
+
+    CollectingBot fixture;
+    bot::PlaceBreakTask task(2, 0b111);
+    LUM_CHECK(task.start(fixture.bot).isOk());
+    LUM_CHECK_EQ(task.cellCount(), size_t{3});
+}
+
+LUM_TEST(PlaceBreak, theLoopAimsAtTheSelectedRowInOrder) {
+    // The bot stands at (5,5). With the top row selected, the three cells above
+    // it are (4,4), (5,4) and (6,4), and the loop takes them in that order, one
+    // paced action per call. There is no socket here, so the send goes nowhere:
+    // what this pins is the decision the loop makes -- which tile, and place
+    // versus punch.
+    CollectingBot placing;
+    placing.bot.inventory().applyUpdate(0, 2, 50); // a stack of Dirt
+    bot::PlaceBreakTask placeTask(2, 0b111);
+    LUM_CHECK(placeTask.start(placing.bot).isOk());
+
+    const int32_t expectedX[] = {4, 5, 6};
+    uint64_t now = 1000;
+    for (const int32_t x : expectedX) {
+        static_cast<void>(placeTask.update(placing.bot, now));
+        LUM_CHECK(placeTask.lastAction() == bot::PlaceBreakTask::CellAction::Place);
+        LUM_CHECK_EQ(placeTask.lastTileX(), x);
+        LUM_CHECK_EQ(placeTask.lastTileY(), int32_t{4});
+        now += 200;
+    }
+    LUM_CHECK_EQ(placeTask.attempts(), uint32_t{3});
+
+    // The same row, this time already holding our block: every visit is a
+    // punch, never a place, because a tile with something on it is not free.
+    CollectingBot punching;
+    punching.bot.inventory().applyUpdate(0, 2, 50);
+    for (int32_t x = 4; x <= 6; ++x) {
+        game::Tile tile;
+        tile.foreground = 2;
+        punching.bot.world().world().applyTileUpdate(x, 4, tile);
+    }
+    bot::PlaceBreakTask punchTask(2, 0b111);
+    LUM_CHECK(punchTask.start(punching.bot).isOk());
+    now = 1000;
+    for (const int32_t x : expectedX) {
+        static_cast<void>(punchTask.update(punching.bot, now));
+        LUM_CHECK(punchTask.lastAction() == bot::PlaceBreakTask::CellAction::Punch);
+        LUM_CHECK_EQ(punchTask.lastTileX(), x);
+        LUM_CHECK_EQ(punchTask.lastTileY(), int32_t{4});
+        now += 200;
+    }
 }
 
 LUM_TEST(AutoCollect, aDiagonalTileIsInChebyshevRange) {

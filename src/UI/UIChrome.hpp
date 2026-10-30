@@ -137,8 +137,13 @@ void endActionBarRow();
 /// different button count needs. Pass `buttonCount` to get equal columns
 /// instead; the row is split into that many parts, so a caller that wants the
 /// old fixed grid just passes the number of buttons it has.
+///
+/// `width` wins over both when a caller lays out its own row: `buttonCount`
+/// divides the width that is *left* at each call, which shrinks after every
+/// SameLine(), so a row that needs every button the same size computes it once
+/// and passes it here.
 bool actionButton(const char* glyph, const char* label, bool enabled = true,
-                  const char* tooltip = nullptr, int buttonCount = 0);
+                  const char* tooltip = nullptr, int buttonCount = 0, float width = 0.0f);
 
 /// Opens the content region of the current page. Pair with endPanelPage().
 ///

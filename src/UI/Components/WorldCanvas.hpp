@@ -35,6 +35,11 @@ inline constexpr float kMaxZoom = 8.0f;
 inline constexpr float kMinZoomTilePixels = 1.0f;
 /// One wheel notch multiplies the scale by this.
 inline constexpr float kZoomStep = 1.2f;
+/// Movement, in pixels, after which a left press becomes a drag-pan instead of a
+/// click. Below it the press is still the click-to-walk the World page has
+/// always had; above it the release publishes no click, so panning the map can
+/// never also send the bot somewhere.
+inline constexpr float kDragThresholdPixels = 4.0f;
 /// Smallest a character is drawn, in screen pixels, centred on its own tile. A
 /// 100x60 world fitted into a panel is 4-8 px per tile, which is smaller than a
 /// name and all but invisible for a body; the floor keeps a player findable
@@ -97,6 +102,17 @@ struct WorldCanvasState {
     /// The bot-detail page draws the same widget as a read-only picture, and a
     /// view that cannot play the game must not be able to move the bot.
     bool allowClick = true;
+    /// Drag-to-pan. The World page owns it: a left press that moves past
+    /// `kDragThresholdPixels` pans the map and publishes no click, while a press
+    /// that stays still is still the click-to-walk. Off by default, so the bot
+    /// detail picture (which pins `allowClick` off every frame) cannot be panned
+    /// into a state its own fit has to undo.
+    bool allowPan = false;
+    /// Pixels the current left press has travelled, and whether it became a
+    /// drag. Session state the canvas keeps across frames; the page never reads
+    /// them.
+    float dragDistance = 0.0f;
+    bool dragging = false;
 };
 
 class WorldCanvas {

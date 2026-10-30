@@ -1,0 +1,106 @@
+#pragma once
+
+// Place and break (PnB).
+//
+// The classic power-farming loop: put one block on each selected tile of the
+// 3x3 square around the bot, then punch it back out, forever. The tiles are
+// `BotConfig::placeBreakMask` (bit `row * 3 + col`, so the three cells *above*
+// the bot are mask 0b111) and the block is `BotConfig::placeBreakItem` -- both
+// the user's own settings from the Automation tab -- and every action goes
+// through `Bot::place` / `Bot::punch`, so the Tile pacer, the reach check and
+// the two-packet tile action are the same ones every other verb uses.
+//
+// The rules that keep it safe to leave running are all in `actionFor`: nothing
+// is placed without the block in the bag, nothing is punched unless it is *our*
+// block, and a cell is abandoned once it has spent its punch budget.
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "Bot/Automation/AutomationManager.hpp"
+#include "Core/Json.hpp"
+
+namespace sylphie::bot {
+
+class PlaceBreakTask final : public AutomationTask {
+public:
+    struct CellOffset {
+        int32_t dx = 0;
+        int32_t dy = 0;
+    };
+
+    /// What one selected cell asks for.
+    enum class CellAction : uint8_t {
+        Skip,
+        Place,
+        Punch,
+    };
+
+    /// `actionDelayMs` is an extra floor between actions; the pacer owns the
+    /// real interval, exactly like the chat spammer's.
+    PlaceBreakTask(uint16_t blockItem, uint16_t mask, uint32_t actionDelayMs = 110);
+
+    const char* name() const override { return "place-break"; }
+    core::Status start(Bot& bot) override;
+    TaskState update(Bot& bot, uint64_t nowMs) override;
+    bool restartable() const override { return false; }
+    core::JsonValue toJson() const override;
+
+    /// The selected cells as offsets from the bot's tile, in row-major order.
+    /// Bit `row * 3 + col`: the three cells above the bot are mask 0b111 and
+    /// land at dy = -1, dx = -1/0/+1. Public and static so the geometry is
+    /// pinned without a world, the same reason `AutoFishTask::isBite` is.
+    [[nodiscard]] static std::vector<CellOffset> cellsForMask(uint16_t mask);
+
+    /// The decision for one cell, given what the tile holds, whether the bag
+    /// still carries the block and how much punch budget is left.
+    [[nodiscard]] static CellAction actionFor(uint16_t foreground, uint16_t blockItem,
+                                              bool haveBlock, int32_t punchesLeft);
+
+    [[nodiscard]] uint16_t blockItem() const noexcept { return blockItem_; }
+    [[nodiscard]] uint16_t mask() const noexcept { return mask_; }
+    [[nodiscard]] size_t cellCount() const noexcept { return cells_.size(); }
+    [[nodiscard]] uint32_t placed() const noexcept { return placed_; }
+    [[nodiscard]] uint32_t punched() const noexcept { return punched_; }
+    /// Actions the loop decided to take, counted before the send. A build with
+    /// no socket cannot place anything, so this and the two fields below are
+    /// what a test (or a wire view) can read: which tile the loop aimed at.
+    [[nodiscard]] uint32_t attempts() const noexcept { return attempts_; }
+    [[nodiscard]] CellAction lastAction() const noexcept { return lastAction_; }
+    [[nodiscard]] int32_t lastTileX() const noexcept { return lastTileX_; }
+    [[nodiscard]] int32_t lastTileY() const noexcept { return lastTileY_; }
+
+private:
+    struct Cell {
+        int32_t dx = 0;
+        int32_t dy = 0;
+        /// What was on the tile when the bookkeeping below was last reset.
+        uint16_t seenForeground = 0;
+        /// Punches left before the cell is treated as unbreakable. -1 means the
+        /// budget has not been captured yet; it is reset whenever the tile's
+        /// foreground changes, because it describes *that* block.
+        int32_t punchesLeft = -1;
+        /// Placements that were sent and never echoed back by the server.
+        int32_t placeFailures = 0;
+        /// A placement was sent; do not send another until the server shows the
+        /// block on the tile or this deadline passes.
+        uint64_t pendingUntilMs = 0;
+    };
+
+    uint16_t blockItem_;
+    uint16_t mask_;
+    uint32_t actionDelayMs_;
+    std::vector<Cell> cells_;
+    size_t index_ = 0;
+    uint32_t placed_ = 0;
+    uint32_t punched_ = 0;
+    uint32_t cycles_ = 0;
+    uint32_t attempts_ = 0;
+    CellAction lastAction_ = CellAction::Skip;
+    int32_t lastTileX_ = 0;
+    int32_t lastTileY_ = 0;
+    uint64_t nextActionAtMs_ = 0;
+};
+
+} // namespace sylphie::bot

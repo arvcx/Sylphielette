@@ -33,6 +33,16 @@
 #include <unistd.h>
 #else
 #include <process.h>
+// The crash child test creates a process with CreateProcessA and reads its exit
+// code; those declarations live here. NOMINMAX keeps windows.h's min/max macros
+// out of std::min/std::max in this file.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #define getpid _getpid
 #endif
 
@@ -733,6 +743,17 @@ LUM_TEST(CrashHandler, writesReportWithStackTraceAndMinidump) {
     // The child branch: install, then crash on purpose.
     if (std::getenv("SYLPHIE_CRASH_CHILD") != nullptr) {
         CrashHandler::install(directory.string());
+        // The emergency hook is what tells the game servers the sessions are
+        // closing; the marker file is how the parent can prove it ran from the
+        // crash path at all.
+        CrashHandler::setEmergencyShutdown([&directory] {
+            const std::string marker = (directory / "emergency-ran.txt").string();
+            FILE* file = std::fopen(marker.c_str(), "wb");
+            if (file != nullptr) {
+                std::fputs("ran", file);
+                std::fclose(file);
+            }
+        });
         std::fflush(nullptr);
         volatile int* nothing = nullptr;
         *nothing = 1;
@@ -807,16 +828,20 @@ LUM_TEST(CrashHandler, writesReportWithStackTraceAndMinidump) {
     
     // Verify at least one stack frame was captured.
     LUM_CHECK(reportBody.find("#0") != std::string::npos);
+
+    // The emergency hook ran before the report: a crashed app must not leave its
+    // bots looking online until the server's own timeout.
+    LUM_CHECK(std::filesystem::exists(directory / "emergency-ran.txt"));
     
     // Verify register state was captured (x64 or x86).
     LUM_CHECK(reportBody.find("rip=") != std::string::npos ||
               reportBody.find("eip=") != std::string::npos);
     
-    // The path is composed in install() and dropped in uninstall(), so it is
-    // only meaningful while a handler is actually armed.
+    // The report path is composed by the handler as it writes, not by
+    // install(), so this process - which did not crash - has none recorded even
+    // though the child's files are on disk above. The assertions here are the
+    // lifetime rule: uninstall() leaves nothing behind.
     CrashHandler::install(directory.string());
-    LUM_CHECK(!CrashHandler::lastReportPath().empty());
-    LUM_CHECK(!CrashHandler::lastMinidumpPath().empty());
     CrashHandler::uninstall();
     LUM_CHECK(CrashHandler::lastReportPath().empty());
     LUM_CHECK(CrashHandler::lastMinidumpPath().empty());

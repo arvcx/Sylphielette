@@ -227,6 +227,19 @@ void Bot::setAutoFishSettings(const BotConfig::AutoFishSettings& settings) {
     config_.autoFish = settings;
 }
 
+void Bot::setAutoReconnect(bool enabled) {
+    {
+        const std::lock_guard lock(mutex_);
+        config_.autoReconnect = enabled;
+    }
+    // The connection keeps its own copy because `applyConfiguration()` builds it
+    // by value; updating just this field keeps a live session's behaviour in step
+    // without re-reading the proxy or the pacer.
+    ConnectionSettings settings = connection_.settings();
+    settings.autoReconnect = enabled;
+    connection_.applySettings(settings);
+}
+
 uint16_t Bot::placeBreakMask() const noexcept {
     return static_cast<uint16_t>(config_.placeBreakMask & BotConfig::kPlaceBreakMaskBits);
 }
@@ -234,6 +247,15 @@ uint16_t Bot::placeBreakMask() const noexcept {
 void Bot::setPlaceBreakMask(uint16_t mask) {
     const std::lock_guard lock(mutex_);
     config_.placeBreakMask = static_cast<uint16_t>(mask & BotConfig::kPlaceBreakMaskBits);
+}
+
+uint16_t Bot::placeBreakItem() const noexcept {
+    return config_.placeBreakItem;
+}
+
+void Bot::setPlaceBreakItem(uint16_t itemId) {
+    const std::lock_guard lock(mutex_);
+    config_.placeBreakItem = itemId;
 }
 
 void Bot::setChatSpam(const BotConfig::ChatSpamSettings& settings) {
@@ -914,12 +936,22 @@ core::Status Bot::moveTo(int32_t x, int32_t y) {
     }
 
     setActivity(ActivityState::Moving);
+    // The retail client's walk target is `tile * 32 + 2` in y, not the bare
+    // tile edge: every standing/walking State packet in the 2026-10-18 capture
+    // has that offset (f8=(2592.00,738.00) for tile 81,23), and both reference
+    // clients walk with `vector_y + 2.0` (Mori core.rs::walk, GTBot-JS
+    // client.js::walk). Sylphie sent the edge, and a move the server will not
+    // accept looks exactly like a bot that never walks.
+    const float dropY = static_cast<float>(y) * 32.0f + 2.0f;
     const protocol::GameUpdatePacket update = protocol::GameUpdatePacket::playerUpdate(
-        localPlayerNetId(), static_cast<float>(x) * 32.0f, static_cast<float>(y) * 32.0f, dx + dy);
+        localPlayerNetId(), static_cast<float>(x) * 32.0f, dropY, dx + dy);
     core::Status status = connection_.sendUpdate(update);
     if (status.isOk()) {
-        static_cast<void>(players_.updatePosition(localPlayerNetId(), x, y,
-                                                  directionToward(player->x, x), 0,
+        // The model keeps the same pixel the server was just told, so the next
+        // tile action and the next State packet carry the canonical position
+        // instead of the 2 px high one.
+        static_cast<void>(players_.updatePosition(localPlayerNetId(), static_cast<float>(x) * 32.0f,
+                                                  dropY, directionToward(player->x, x), 0,
                                                   game::PlayerState::Walking));
     }
     return status;
@@ -2043,35 +2075,27 @@ void Bot::applyInventoryState(std::span<const uint8_t> data) {
 
 void Bot::applyModifyItemInventory(const protocol::GameUpdatePacket& update) {
     // ModifyItemInventory is a plain GameUpdatePacket, not the SendInventoryState
-    // blob: `value` is the item id and `jumpCount` is the amount, with
-    // `jumpCount != 0` meaning the item was removed. Feeding it to
-    // applyInventoryState (as this used to) read a 7 byte blob header out of
-    // fields that are not one, so every pickup and drop scrambled the inventory.
-    // Reference: Mori src/bot/core.rs `on_modify_item_inventory`.
+    // blob: `value` is the item id, `jump_count` is the amount *removed* and
+    // `animation_type` is the amount *added* (gtools proxy/state.py:
+    // `to_add = -jump_count if jump_count != 0 else animation_type`). Mori adds
+    // `jump_count` on the add branch, which is zero by construction -- that is a
+    // bug in that reference, not the shape of the packet. The old code added a
+    // hard-coded one, so a pickup of a stack of five counted as one.
     const uint16_t itemId = static_cast<uint16_t>(update.value() & 0xFFFF);
-    const uint8_t amount = update.jumpCount();
     if (itemId == 0) {
         return;
     }
 
-    size_t slot = inventory_.firstSlotOf(itemId);
-    if (amount != 0) {
-        // A removal. `amount` is how many left.
+    const uint8_t removed = update.jumpCount();
+    if (removed != 0) {
         const size_t found = inventory_.firstSlotOf(itemId);
         if (found != game::kEmptySlot) {
             const uint32_t have = inventory_.countAt(found);
-            const uint32_t left = have > amount ? have - static_cast<uint32_t>(amount) : 0;
+            const uint32_t left = have > removed ? have - static_cast<uint32_t>(removed) : 0;
             inventory_.applyUpdate(found, itemId, left);
         }
     } else {
-        // An addition. Append to the item's existing stack, or take a free slot.
-        if (slot == game::kEmptySlot) {
-            slot = inventory_.usedSlots();
-        }
-        if (slot < game::kTotalSlots) {
-            const uint32_t have = inventory_.countAt(slot);
-            inventory_.applyUpdate(slot, itemId, have + 1);
-        }
+        addInventoryItem(itemId, update.animationType());
     }
 
     if (bus_ != nullptr) {
@@ -2853,30 +2877,74 @@ void Bot::applyTileUpdatesMultiple(const protocol::GameUpdatePacket& update) {
 }
 
 void Bot::applyItemChangeObject(const protocol::GameUpdatePacket& update) {
+    // net_id -1 is a new drop (and `value` is the item id), -3 changes a
+    // stack's count (the uid is target_net_id), and anything else is *a
+    // collection*: net_id is the collector and `value` is the dropped object's
+    // uid (gtools proxy/state.py, ITEM_CHANGE_OBJECT). The old code read
+    // net_id as the uid and value as the item id on a take, so a pickup removed
+    // the wrong object from our world view and never reached the bag -- which is
+    // how a bot that had visibly collected seeds still showed an empty
+    // inventory.
+    const int32_t netId = update.innerNetId();
+
     if (!hasWorld()) {
         return;
     }
-    // net_id 0xFFFFFFFF is a new drop, 0xFFFFFFFD updates a stack count, and
-    // anything smaller is the uid of the drop that was collected.
-    const int32_t netId = update.innerNetId();
-    game::DroppedItem item;
-    item.itemId = static_cast<uint16_t>(update.value());
-    item.x = std::ceil(update.vectorX());
-    item.y = std::ceil(update.vectorY());
-    item.count = static_cast<uint8_t>(update.floatVariable());
-    item.flags = update.objectType();
 
     if (netId == -1) {
+        game::DroppedItem item;
+        item.itemId = static_cast<uint16_t>(update.value());
+        item.x = std::ceil(update.vectorX());
+        item.y = std::ceil(update.vectorY());
+        item.count = static_cast<uint8_t>(update.floatVariable());
+        item.flags = update.objectType();
         world_.world().addDroppedItem(item);
-    } else if (netId == -3) {
-        for (const game::DroppedItem& existing : world_.world().droppedItems()) {
-            if (existing.itemId == item.itemId && existing.x == item.x && existing.y == item.y) {
-                world_.world().setDroppedItemCount(existing.uid, item.count);
-                break;
-            }
+        return;
+    }
+    if (netId == -3) {
+        world_.world().setDroppedItemCount(
+            static_cast<uint32_t>(update.targetNetId()),
+            static_cast<uint8_t>(update.floatVariable()));
+        return;
+    }
+
+    // A pickup. The drop's item id and count only exist in our own list, so it
+    // has to be read before it is removed.
+    const uint32_t collectedUid = static_cast<uint32_t>(update.value());
+    for (const game::DroppedItem& drop : world_.world().droppedItems()) {
+        if (drop.uid != collectedUid) {
+            continue;
         }
-    } else if (netId > 0) {
-        world_.world().removeDroppedItem(static_cast<uint32_t>(netId));
+        if (netId == localPlayerNetId()) {
+            addInventoryItem(drop.itemId, drop.count == 0 ? 1 : drop.count);
+        }
+        world_.world().removeDroppedItem(drop.uid);
+        break;
+    }
+}
+
+void Bot::addInventoryItem(uint16_t itemId, uint32_t amount) {
+    if (itemId == 0 || amount == 0) {
+        return;
+    }
+    // Stack onto the item's existing slot, or take the next free one. The 200
+    // cap is the game's own per-item stack limit (gtools Item.add clamps to it).
+    size_t slot = inventory_.firstSlotOf(itemId);
+    if (slot == game::kEmptySlot) {
+        slot = inventory_.usedSlots();
+        if (slot >= game::kTotalSlots) {
+            return;
+        }
+    }
+    const uint32_t have = inventory_.countAt(slot);
+    const uint32_t next = std::min<uint32_t>(have + amount, 200);
+    inventory_.applyUpdate(slot, itemId, next);
+
+    if (bus_ != nullptr) {
+        core::BotEvent event(core::EventType::InventoryChanged, id_, name_);
+        event.detail = std::to_string(inventory_.usedSlots()) + '/' +
+                       std::to_string(game::kTotalSlots);
+        bus_->publish(std::make_shared<core::BotEvent>(std::move(event)));
     }
 }
 

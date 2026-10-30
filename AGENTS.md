@@ -13,10 +13,50 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-10-30i (a browser token is the
+**Newest work is the block "Finished as of 2026-10-31g (a Lucifer-style farm
+script now runs: status vocabulary, walking findPath, auto_reconnect, Webhook —
+read before touching `botStatusName`, `botFindPath`, or LuciferCompat's
+Webhook)" below.**
+
+**The block below is "Finished as of 2026-10-31f (the Database page caches
+its catalogue walks, and the World map pans on a drag — read before touching
+`ItemPanel`'s caches or `WorldCanvasState::allowPan`)" below.**
+
+**The block below is "Finished as of 2026-10-31e (a pickup now reaches the
+bag, the walk packet carries the retail y, and a closing app tells the servers —
+read before touching `applyItemChangeObject`, `moveTo`'s y, `EnetSocket::close`,
+or the crash hook)" below.**
+
+**The block below is "Finished as of 2026-10-31d (uptime on hover, the Log
+row action lands on the bot's own World log, the pump debug lines are gone, a
+Database click copies the item id, and the Executor is reworked)" below.**
+
+**The block below is "Finished as of 2026-10-31c (the Session tab is a
+2x2 card grid — read before touching `BotDetailPanel::drawSession`)".**
+It records the rework from five stacked full-width cards to Session | Traffic
+and Proxy | Connection path, the state/work chips, and the one-line
+sent · received format.
+
+**The block below is "Finished as of 2026-10-31b (place and break is a
+real task now — read before touching `PlaceBreakTask`, `placeBreakItem`, or the
+Place-and-break card)".** It records that the 3x3 grid used to be a
+stored setting nothing consumed, the task that now places and breaks the chosen
+block id on the selected cells, the confirmation window that keeps it from
+placing twice before the server echoes a tile, and the punch budget that stops
+it hammering a tile the server will not break.
+
+**The block below is "Finished as of 2026-10-31 (the Automation tab is a
+card grid, and a delay slider reads seconds once it is a second — read before
+touching `delaySlider`, `formatDelay`, `mutedText`'s wrap flag, or
+`BotDetailPanel::drawPnB`)".** It records the one-second unit switch on
+every millisecond slider (and why the value is painted instead of handed to
+`SliderInt`'s format string), the two-column PnB row, the card-wrapped
+AutoPlant/AutoFishing/Chat tabs, and two capture-harness facts that cost time.
+
+**The block below is "Finished as of 2026-10-30i (a browser token is the
 desktop client, and claiming Android got a fresh account AUTO-BANNED — read
 before touching `greetingPlatformId`, `doorIdentity`, or the greeting's
-`mobile` flag)** below.** It records a live ban one second after spawn of a
+`mobile` flag)".** It records a live ban one second after spawn of a
 fresh Google account, why the AutoTutorial never ran (the ban is not gameplay),
 the two identity defects that made a PC Google session claim the Android
 client, and the one-line-family fix. The 2026-10-27b rule "every non-password
@@ -277,6 +317,479 @@ Verified: Release refuses to launch from a non-elevated shell
 (`The requested operation requires elevation`), the Release manifest contains
 `requireAdministrator` while the Debug one does not, every old flag exits 2, and a
 Debug run honours `SYLPHIE_HOME`, loads the saved bot and does not connect.
+
+====================================================================
+=Finished as of 2026-10-31g (a Lucifer-style farm script now runs: status
+vocabulary, walking findPath, auto_reconnect, Webhook — read before touching
+`botStatusName`, `botFindPath`, or LuciferCompat's Webhook)
+
+The owner pasted a Lucifer "dragon farm" script and asked whether it runs. The
+audit found four API mismatches; three were real defects against the project's
+own documentation and are fixed, and the fourth is new surface.
+
+**`bot.status` returns the documented six words, not the BotState display
+name.** `docs/scripting.md` has always shown `while bot.status ~=
+BotStatus.online`, and `BotStatus` is a name→string table with `online` =
+"online"; the property returned `toString(BotState)` ("created", "connected",
+"in world"), so that comparison was true forever and a script's reconnect loop
+spun on `bot:connect()` and never proceeded. `botStatusName` maps
+Created/Disconnected/Disconnecting→`offline`,
+Connecting/Authenticating/JoiningServer/Reconnecting→`connecting`,
+Connected/EnteringWorld/InWorld→`online`, Banned→`suspended`, Error→`error`.
+The exact state stays available as `bot:state()`.
+
+**`bot:findPath` now walks; `bot:getPath` stays read-only.** They were the same
+function, and docs called findPath an alias of getPath — so `bot:findPath(x,y)`
+returned a path table, never moved the bot, and a script that hit a tile right
+after the call acted from the old position. findPath now starts the shared
+click-to-walk destination and **yields the script** (100 ms probes, C-function
+continuation via `lua_yieldk`, the same resume protocol `sleep` uses) until the
+bot arrives, the walk ends, or a distance-derived deadline passes (10 s .. ~5
+min by the bot's walk pace). On a timeout it calls `stopWalk` so the next
+command is not fighting a stale destination. The wait records live in a fixed
+8-slot pool, not heap: a script cancelled mid-walk cannot leak — its slot is
+reclaimed by the deadline. Returns `true` on arrival, `false, message` otherwise.
+`bot:getPath` keeps returning the route, which is what `#bot:getPath(...) > 0`
+in the same script uses.
+
+**`bot.auto_reconnect = true` is no longer swallowed.** `botNewIndex` handled
+only `auto_collect`/`collect_range` and silently stored everything else in the
+side table. It now writes `BotConfig::autoReconnect` **and** pushes the flag
+into the live `ConnectionSettings` (`Bot::setAutoReconnect`), because the
+connection holds its own copy built by `applyConfiguration`; it saves bots.json
+like the other property writes and reads back through `bot.auto_reconnect`.
+
+**`Webhook.new(url)` exists (LuciferCompat).** A table with `username`,
+`avatar_url`, `content` fields and `send()`, which posts
+`{content, username?, avatar_url?}` as JSON through the engine's async HTTP
+client (`HttpClient::postJson` on the task pool, the same path `http.post`
+takes), so neither the script nor the frame thread blocks. Only the three
+fields Discord's webhook API takes are sent; embeds/files/threads are ignored
+rather than half-implemented. JSON escaping covers quotes, backslashes, control
+characters and `\n\r\t`. Installed only when the global is still nil, the same
+rule as every other compat alias.
+
+Docs updated in both `docs/scripting.md` and `scripting.md`: the property list
+gained `auto_reconnect`, the status vocabulary and findPath/getPath split are
+documented, and the alias list no longer claims `findPath` = `getPath`.
+**The script's other deviations are its own:** `getTile():canHarvest()` means
+"a seed is planted" (the engine has no ripeness flag), a held-button pan is a
+World-page gesture rather than an API, and the script's `warpp()` condition
+(`if bot:isInWorld(world) then bot:warp(...)`) looks inverted — not touched.
+
+Verified 2026-10-31g: Debug and Release solutions build with no new warning (the
+usual set). **SmokeTests 44/44**, with
+`BotApi.statusSpeaksTheDocumentedVocabularyAndReconnectIsReal`: a fresh bot
+answers `status == "offline"` while `BotStatus.online == "online"`,
+`bot:state() == "created"`, `auto_reconnect` reads true, a write to false lands
+in `BotConfig::autoReconnect`, and `Webhook` is a table with a `new` function.
+GameTests 203/203, UITests 25/25; a Debug smoke run through
+`tools/shutdown-repro.ps1` exited 0 with 0 `imgui-error`, 0 WARN, 0 ERROR and 0
+FATAL. **SmokeTests is 45/45** with the demo below:
+`examples/lua/new-api-demo.lua` (copied to `scripts/`) is a safe tour of the new
+surface — status/BotStatus, walking findPath next to read-only getPath,
+auto_reconnect, Webhook — and `Examples.newApiDemoLoadsAndStopsWithoutABot` loads
+it with no bound bot (its first guard returns), while
+`Examples.everyShippedScriptParses` compiles it with the rest.
+
+**The Inventory tab explains an empty bag by session state.** A live session on
+2026-10-31 reached `logon accepted` on door `213.179.209.177:17124`, sent
+`join_request` four times, got no world data and timed out after 30 s; the tab
+then said "the bag is empty", which reads as a broken parser. The server sends
+the bag after a world join, so the empty state now distinguishes: not connected →
+*start the bot first*; connected but no world → *the bag arrives with a world
+join, and this session has not joined one*; in a world with no items → *the
+server reported no items*. The snapshot's `lastError` (e.g. "timed out waiting
+for world data") is drawn under it in warning colour. Nothing about the parser
+changed — that session had no `inventory:` debug line at all, which is the tell
+that no inventory packet arrived.
+
+**Not verified: the owner's full farm script against a live world** — the four
+API blockers it hit are fixed and pinned by the case above, but the script's
+world-coordinate loops need a bot in a world, i.e. a live login, and every
+account here is banned. The script's own logic (`warpp`'s inverted `isInWorld`
+condition, `canHarvest` meaning "planted" rather than "ripe") is untouched.
+
+====================================================================
+=Finished as of 2026-10-31f (the Database page caches its catalogue walks, and
+the World map pans on a drag — read before touching `ItemPanel`'s caches or
+`WorldCanvasState::allowPan`)
+
+**The Database tab cost ~12 ms a frame, almost all of it in `categories()`.**
+Measured with a temporary probe on the real catalogue (16,434 records): page,
+source line, assets and the search field together took 0.18 ms; `categories()`
+took ~11 ms; the whole panel 12–14 ms at a 15 ms frame gap. `categories()`
+walks every record and is pure in the catalogue, so the panel now caches it
+(`refreshCategories`, invalidated by `size()` + `source()`), and caches the
+filtered id list too (`refreshMatches`, invalidated by query / category / flag
+and a generation bumped whenever the catalogue is rebuilt). The sort still runs
+per frame but on at most fifteen ids. Re-measured: **0.5–0.8 ms** per draw, with
+the same page content. The search itself is unchanged (`ItemDatabase::search`
+still lowercases a name per record it scans) — it now runs on a keystroke
+instead of sixty times a second.
+
+**The World map pans with a held left button; a click still walks.** The canvas
+has one hidden button over the map and both gestures start with the same press,
+so `WorldCanvasState::allowPan` (World page only; the bot-detail picture pins it
+off beside `allowClick`) records how far the press travelled. Under
+`kDragThresholdPixels` (4 px) the release publishes a click exactly as before;
+past it the press becomes a pan and the release publishes nothing, so panning
+can never also send the bot to wherever the drag ended. The pan itself uses
+`scrolledOffset`, the same clamp the wheel uses, and the pointer turns into
+`ResizeAll` while dragging. The readout now reads `click to walk   drag to pan`.
+A caller with `allowPan` off keeps the old click-on-press behaviour byte for
+byte.
+
+Verified 2026-10-31f: Debug and Release solutions build with no new warning (the
+usual set). A capture on the Database page with the probe in place shows the
+12–14 ms → 0.5–0.8 ms drop; the probe and the temporary page hook were removed
+before the final build. GameTests 203/203, UITests 25/25, SmokeTests 43/43; a
+Debug smoke run through `tools/shutdown-repro.ps1` exited 0 with 0
+`imgui-error`, 0 WARN, 0 ERROR and 0 FATAL. **Not verified: the drag/click split
+in a real window** — the World map needs a bot in a world, i.e. a live login,
+and every account here is banned; the threshold and the clamp use the already
+pinned `scrolledOffset`, and the gesture needs one live click-and-drag to
+confirm end to end.
+
+====================================================================
+=Finished as of 2026-10-31e (a pickup now reaches the bag, the walk packet
+carries the retail y, and a closing app tells the servers — read before touching
+`applyItemChangeObject`, `moveTo`'s y, `EnetSocket::close`, or the crash hook)
+
+**A pickup reached the world list and not the bag.** The user dropped seeds for
+a live bot (bot 1, `AnandaKhan`), it visibly collected them, and the Inventory
+tab stayed empty. `ItemChangeObject` (0x0E) has three forms and the take form
+was read inverted: **net_id is the collector and `value` is the dropped
+object's uid** (gtools `proxy/state.py`, `if pkt.tank.net_id == self.me.net_id`
+then the item is added). The old code removed the drop by `uid = net_id` (a
+player id, so nothing matched) and never touched the inventory at all. It also
+treated a stack-count change (net_id -3) as an item/position match where gtools
+uses `target_net_id`. Now: -1 spawns as before, -3 updates by `target_net_id`,
+and every other net_id looks the drop up by `value`, removes it, and — only when
+the collector is this bot — adds `drop.count` through the new
+`Bot::addInventoryItem` (stacks onto the item's slot, clamps at the game's 200).
+
+**`ModifyItemInventory`'s add amount was a hard-coded one.** `jump_count` is the
+amount *removed*; on an add `jump_count` is 0 and the amount travels in
+`animation_type` (gtools: `to_add = -jump_count if jump_count != 0 else
+animation_type`). Mori's `on_modify_item_inventory` adds `jump_count` on the add
+branch, which is zero by construction — a bug in that reference, not the packet.
+The add path now uses `animation_type`; a removal over the stack empties it
+rather than going negative.
+
+**The walk packet was 2 px off the retail client.** Every standing/walking
+State packet in the 2026-10-18 capture has `vector_y = tile * 32 + 2`
+(f8=(2592.00,738.00) for tile 81,23), and both reference clients walk with
+`vector_y + 2.0` (Mori `core.rs::walk`, GTBot-JS `client.js::walk`). `moveTo`
+sent the bare tile edge, and a move the server will not accept is
+indistinguishable from a bot that stands still — the reported "movement does
+not work, only pathfinding". The packet and the optimistic local position now
+carry `+2`, so a following tile action reports the same pixel the server was
+told. `GameUpdatePacket::playerUpdate` itself stays pixel-pure: `setDirection`
+passes the player's stored position, which is already canonical, and adding
+the offset in the builder would double it. **Not verified live** — see below.
+
+**A closing app now tells the game servers.** `EnetSocket::close` used
+`enet_peer_reset`, which drops the host without a DISCONNECT, so a Stop or an
+app close left the bot looking online on the server until its own timeout. It
+now sends `enet_peer_disconnect_now` + `enet_host_flush` first. For a *crash*,
+`CrashHandler::setEmergencyShutdown` runs a hook at the top of both crash paths
+(SEH filter and `std::terminate`) before the report is written; Application
+installs `BotConnection::disconnectAllNow`, which walks a small registry of
+connections whose reactor is running (registered in `start`, removed in `stop`)
+and calls `disconnectNow` on each. The registry is taken with `try_lock` and the
+hook catches everything: hanging the report to buy a disconnect would be the
+wrong trade, and a second fault would cost both.
+
+**The Inventory tab has Wear / Drop / Trash.** Wear is offered only for
+clothing (`actionType == kClothing` or the Clothing category); the item's own
+`clothingType` clamps into the seven local equipment slots, while the server
+owns the real slot. Drop and Trash are the existing two-step verbs (dialog
+opened by the request, answered by the bot), and every outcome is the wire's
+own answer. The Lua surface already had `bot:trash(itemId)` (with
+`bot:fastTrash(itemId, count)` accepting and ignoring the count) and
+`bot:wear(itemId[, slot])`, so it was left alone, as asked.
+
+**CoreTests had never compiled.** The Windows crash test added on 2026-10-30c
+used `CreateProcessA`/`CloseHandle`/`SetEnvironmentVariableA` without including
+`<windows.h>`, and its tail asserted that `install()` composes the report path —
+which is true of the POSIX handler only; the Windows path is composed as the
+report is written. Both are fixed, and the child now also installs an emergency
+hook that writes a marker file, which the parent asserts exists: that is the
+only way to prove the hook runs from the crash path.
+
+Verified 2026-10-31e: Debug and Release solutions build with no new warning (the
+usual `C4100`/`C4244`/`C4005`/`LNK4006`/enet set). **GameTests 203/203**, with
+`Bot.aPickupReachesTheInventoryAndLeavesTheGround` (a drop uid 77 collected by
+the local net id lands in the bag with its count and leaves the world; another
+player's pickup removes the drop and adds nothing) and
+`Bot.modifyItemInventoryUsesAnimationTypeForTheAddedAmount` (add 5, remove 2 →
+3, removing past the stack empties it). **CoreTests 41/41** through a throwaway
+clone of `vs\ProtocolTests.vcxproj` (deleted afterwards), including
+`CrashHandler.writesReportWithStackTraceAndMinidump` with the emergency-marker
+assertion. UITests 25/25, ProtocolTests 29/29, SmokeTests 43/43; a Debug smoke
+run through `tools/shutdown-repro.ps1` exited 0 with 0 `imgui-error`, 0 WARN,
+0 ERROR and 0 FATAL. **Not verified: the walk fix and the crash disconnect
+against a real server** — the first needs one live Start then a few tiles of
+walking to see the bot move; the second needs a deliberate crash while a bot is
+online. The live log that produced the report (`sylphie.log`, bot 1 in
+`GM1ALIAKB`) shows 60-byte State packets being sent continuously for minutes,
+which is what a rejected walk looks like from this side.
+
+====================================================================
+=Finished as of 2026-10-31d (uptime on hover, the Log row action lands on the
+bot's own World log, the pump debug lines are gone, a Database click copies the
+item id, and the Executor is reworked)
+
+**Hovering a bot tells you how long it has been online.** The Bots table's name
+cell tooltip is now always present — `<name> · online for 1h 2m 3s` while the
+bot is online, just the name otherwise — and the bot-detail header band shows
+`online for 1h 2m 3s` while the cursor is over it. The format is
+`UIWidgets::formatClock` (always `Xh Ym Zs`), not `formatDuration`: a hover that
+answers "how long" should not answer "3.2m". The online check is
+`sylphie::bot::isOnline(snapshot.state)`; `uptimeMs` is the session clock.
+
+**The "Log" row action opens Bot detail → Logs → World.** It used to set
+`openConsoleForBot`, i.e. jump to the global Console filtered to the bot; the
+fleet-wide Console is still reachable from FleetPanel's action. The new pair is
+`PanelContext::openBotLogsFor` / `openBotLogsTab`, consumed by
+`UIManager::renderFrame` after `drawPage`: it selects the bot, sets
+`botsSection = 1`, keeps the page on Bots and calls
+`BotDetailPanel::focusLogs(tab)`, which sets `tab_ = 6` and the sub-tab
+(0 All, 1 World, 2 System, 3 Packets). A panel may not move the page or the
+section itself, which is why the request travels through the context.
+
+**The `pump #N state=N` debug line is gone.** `BotConnection::pumpOnce` logged
+every 200th pump at Debug; it was the temporary instrumentation from the
+world-entry investigation and is deleted with its `pumpCount_` member. Nothing
+else used it.
+
+**A Database click copies the item id.** Clicking an item name selects it *and*
+puts the id on the clipboard (`ImGui::SetClipboardText`), with a toast —
+`notify("Dirt (id 2) copied", Success)` — and a tooltip that says what the click
+does (`Dirt · click to copy id 2`). The id is what a script, a preset or
+bots.json needs; retyping it from the id column is where a wrong id comes from.
+Verified live: the clipboard held `2` and the toast read `Dirt (id 2) copied`.
+
+**The Executor is reworked, and its action bar was broken.** The six action
+buttons were never `SameLine()`d, so only Run was drawn — the fixed-height bar
+clipped the rest. The page now is:
+
+- toolbar: the open script's name, its state badge (`running` / `error` /
+  `stopped` / `loaded`) and `*unsaved`, then Files, Scan, and the bot-binding
+  combo. The binding used to sit under the editor, where the editor's height
+  pushed it off the page;
+- one always-present info line under the toolbar: the last action's result, or
+  a summary (`7 script(s), 1 running, N hot reload(s)`). It used to appear only
+  with the list shown and only after something happened, moving the layout;
+- the list column: its own search box, the Name/State table, and the New-script
+  field + Create at the foot of the list (creation does not belong between Run
+  and Delete);
+- the action bar: five equal buttons (Run/Stop, Save, Delete, Error, Console)
+  and a Hot reload checkbox. `actionButton` gained an explicit `width` parameter
+  for this: its `buttonCount` divides the width *left* at each call, which
+  shrinks after every `SameLine()`, and no count can account for a checkbox at
+  the end of the row. The reload counter moved into the info line; it was a
+  property row inside the clipped bar.
+- The editor's redundant name/`*unsaved` line above the buffer is gone — the
+  toolbar carries both — and an error line still sits above the code.
+
+Verified 2026-10-31d: Debug and Release solutions build with no new warning (the
+usual `C4100`/`C4244`/`C4005`/`LNK4006`/enet set). Captures at the 720x480
+minimum (client 1120x720 at 150%): the Executor shows the toolbar, summary,
+search + list + Create, and all six bottom controls; the Database click put `2`
+on the clipboard and drew the toast; the Bots Log row action landed on Bot
+detail with the Logs tab and the **World** sub-tab selected. GameTests 201/201,
+UITests 25/25, ProtocolTests 29/29, SmokeTests 43/43; a Debug smoke run through
+`tools/shutdown-repro.ps1` exited 0 with 0 `imgui-error`, 0 WARN, 0 ERROR and 0
+FATAL. **Not verified: the online-duration tooltip with a bot that is actually
+online** — every account on this machine is banned, so only the offline branch
+(plain name) was drawn.
+
+====================================================================
+=Finished as of 2026-10-31c (the Session tab is a 2x2 card grid — read before
+touching `BotDetailPanel::drawSession`)
+
+**Five full-width cards in one column became a 2x2 grid.** The tab was Proxy,
+Session, Traffic, Connection path stacked, roughly a thousand pixels tall at the
+documented 720x480 minimum — a page to scroll rather than a page to scan. It is
+now Session | Traffic on the first row and Proxy | Connection path on the
+second, using the same two-column rule as Overview and PnB (`>= 2*280 +
+spacing`, single column below that, in that reading order).
+
+**What each card shows, and the shape decisions:**
+
+- **Session** leads with the state and activity as chips (`badge` on
+  `botStateKind`), not `state: created` rows — they are the two words a reader
+  scans for. A login hold (with its reason) and the last error sit directly
+  under them, before any row; then world / position / players (only when in a
+  world), uptime, server, sign-in, script.
+- **Traffic** is four rows: ping; packets as `N sent · N received`; bytes the
+  same way; reconnects. The old layout used two rows per unit and made four rows
+  of numbers where two read as a pair.
+- **Proxy** keeps its form: the checkbox, host + port on one row (the port 84px
+  so it takes four digits), user + password on the next, then `Apply` as an
+  `actionButton` (`icon::Save`, or `icon::Refresh` while online because the
+  address is fixed when the socket opens). The live-session answer is a badge —
+  `live: proxied via host:port` or `live: direct` — read from the snapshot, not
+  from the form above.
+- **Connection path** shows the resolved link as a badge (`proxied` /
+  `direct` / `proxy down` / `not connected`) plus the host, the configured
+  address row, the error detail when the proxy is down, and one sentence for a
+  disconnected bot. It still resolves through `resolveProxyStatus`, never from
+  the config: a dead proxy is a fault to show, not a bot that is quietly
+  "direct".
+
+Verified 2026-10-31c: Debug and Release solutions build with no new warning (the
+usual `C4100`/`C4244`/`C4005`/`LNK4006`/enet set). A capture at the 720x480
+minimum (client 1120x720 at 150%) with one saved bot shows the four cards in
+two rows with the whole tab inside the window, the `created`/`idle` chips, the
+`not connected` path badge and the proxy form on two rows. UITests 25/25; a
+Debug smoke run through `tools/shutdown-repro.ps1` exited 0 with 0
+`imgui-error`, 0 WARN, 0 ERROR and 0 FATAL. **Not verified: an online bot's
+cards** — the live badges (`live: proxied via …`, `proxy down` with its detail)
+need a real session, and every account on this machine is banned.
+
+====================================================================
+=Finished as of 2026-10-31b (place and break is a real task now — read before
+touching `PlaceBreakTask`, `placeBreakItem`, or the Place-and-break card)
+
+**The 3x3 grid was a stored setting nothing consumed.** `BotConfig::
+placeBreakMask` had existed since the grid landed, and the old note in this file
+said so plainly ("The grid is still a stored setting only: no task consumes
+`placeBreakMask`"). It has a consumer now: `Bot/Automation/PlaceBreakTask`.
+
+**What runs.** `PlaceBreakTask(blockItem, mask)` puts the chosen block on every
+selected empty tile of the 3x3 square and punches it back out, one paced action
+per tick, forever. The mask is the same `row * 3 + col` bits the grid writes,
+so **the three tiles above the bot are mask 0b111** (`cellsForMask` maps bit 0
+to (-1,-1), bit 1 to (0,-1), bit 2 to (1,-1)). Every action goes through
+`Bot::place` / `Bot::punch`, so the Tile pacer, the reach check and the two
+packet tile action are the shared ones. All nine cells are Chebyshev-adjacent
+to the bot, so neither verb ever walks: the bot stays on its tile, which is what
+keeps the grid's offsets meaningful between ticks.
+
+**The block id is the user's, from the bag.** `BotConfig::placeBreakItem`
+(`place_break_item` in bots.json) stores it; the card lists the foreground
+blocks the bot is carrying ("Dirt #2") and clicking one writes the config and
+saves. A typed id would let a user choose something the bot cannot place, so
+the picker is the only door. The preset `place-break` refuses before a queue
+slot is spent when the id or the mask is missing (the same shape auto-fish
+uses), and `start()` checks both again plus that the id is a foreground block
+in the catalogue.
+
+**Three rules keep it safe to leave running, all in `actionFor`/`update`:**
+
+- Empty tile + block in the bag → place. Empty tile + empty bag → nothing
+  (it waits for a punch to return one).
+- A tile holding *our* block → punch. A tile holding anything else (another
+  block, a lock, a door) is never touched.
+- A punch budget of `max(4, tileHealth)` is captured per cell on the first
+  punch and reset whenever the tile's foreground changes. A block the server
+  will not break is skipped after the budget instead of being hammered once per
+  pass forever.
+- A placement is not repeated until the server echoes the tile back or **1.5 s**
+  passes; without that window the loop would place twice on one tile before the
+  type 3 echo arrived. Three unconfirmed placements retire the cell until its
+  tile changes, which is what the bot's own (centre) tile and a protected tile
+  end up doing — the card says so under the grid.
+- The task completes when every selected cell holds something that is not ours,
+  or when the bag has no block and none of ours is breakable.
+
+**Measured, and not measured.** The card shows the top row lit after seeding
+`place_break_mask = 7`, "3 tiles selected", and a dimmed Start with "the bot has
+none of that block in the bag" on a logged-out profile. The window is the
+720x480 minimum (client 1120x720 at 150%). **Not verified: an actual place and
+break against the server** — that needs a live account and every one here is
+banned, so the loop's decision is the ceiling the tests can prove.
+
+Verified 2026-10-31b: Debug and Release solutions build with no new warning (the
+`C4100` in `AutomationManager.hpp:43`, the `C4244` at `Bot.cpp:3111`
+(world-retry, line-shifted), the `C4005` `APIENTRY`, `LNK4006` and the enet
+`C4701/C4703` are older). **GameTests 201/201**, including four new cases:
+`PlaceBreak.theTopRowIsTheThreeTilesAboveTheBot` (mask 0b111 → three cells at
+dy = -1; centre bit → (0,0); a full mask → nine cells in row-major order; bits
+above the ninth ignored), `PlaceBreak.
+onlyEmptyCellsArePlacedAndOnlyOurBlockIsPunched` (place/punch/skip for every
+foreground case), `PlaceBreak.startRefusesWhatItCannotActOn` (no id, no mask,
+unknown id, a non-block seed, and a real block stopping at the missing world),
+and `PlaceBreak.theLoopAimsAtTheSelectedRowInOrder` (with no socket the loop's
+decision is what is observable: (4,4), (5,4), (6,4) placed in order when empty,
+and punched in the same order when those tiles already hold Dirt — `attempts()`
+and `lastAction()`, added for exactly this). `PresetLibrary.
+placeBreakNeedsABlockAndATile` pins the preset's refusal and its configured
+build. **UITests 25/25, ProtocolTests 29/29, SmokeTests 43/43**; a Debug smoke
+run through `tools/shutdown-repro.ps1` exited 0 with 0 `imgui-error`, 0 WARN,
+0 ERROR and 0 FATAL.
+
+====================================================================
+=Finished as of 2026-10-31 (the Automation tab is a card grid, and a delay
+slider reads seconds once it is a second — read before touching `delaySlider`,
+`formatDelay`, `mutedText`'s wrap flag, or `BotDetailPanel::drawPnB`)
+
+**A delay slider switches unit at one second.** `UIWidgets::delaySlider` draws
+the label in a shared left column and the track filling the rest, then paints
+the value itself: "750 ms" below 1000, "1 s"/"1.5 s"/"30 s" from 1000 up. The
+value is painted rather than handed to `SliderInt`'s format argument because
+that argument is printf-shaped and names one unit, and the whole point is that
+the unit changes mid-drag. `formatDelay` is the rule (`ms % 1000 == 0` ->
+`"%llu s"`, else `"%.1f s"`) and is deliberately not `formatDuration`, which
+would turn 60000 ms into "1m 0s" — that shape is for elapsed time, not for a
+control's own value. Every millisecond slider uses it: the six on Action pacing
+and the chat spammer's interval. The pacing card also puts `last delay` through
+`formatDelay` and shows allowed / refused / last delay as one muted line
+instead of three property rows.
+
+**The Automation tab is a card grid.** PnB is `Place and break` + `PnB Settings`
+side by side (two columns at `>= 2*280 + spacing`, the same rule the Overview
+grid uses), then Action pacing full width, then `Automation` and `Fleet
+automation` side by side. `Cancel all` moved inside the Automation card, which
+is now the one place that answers "what is running, and how do I stop it".
+AutoPlant is one card (it was a bare section header over a floating table), and
+AutoFishing and Chat got the same title icons and `actionButton` Start/Stop. The
+card titles use `icon::label`, so a capture of one tab is comparable to another.
+Long sentences inside half-width cards pass `mutedText(..., true)`; an unwrapped
+line is clipped at the card's border mid-word.
+
+**The chat spammer renders a preview in the game's own colours.** Under the
+message field the card paints every line through `growtopiaText` — the same
+renderer the Logs views use — so `` `1 `` red, `` `2 `` green and a doubled
+backtick are visible before a bot says them in-world; the field itself
+necessarily holds the markup. The box is a bordered child on `surfaceOverlay`,
+at most six rows tall and scrolling beyond that, with "nothing to preview yet"
+when the field is empty. The message field now fills the card: an
+`InputTextMultiline` given width 0 keeps ImGui's ~200 px default, which left the
+input narrower than its own preview.
+
+**Two harness facts from capturing this, both of which cost time.** A *posted*
+click on a Bots table row can be swallowed while a hover tooltip is about to
+open — clicks on the nav rail were reliable in the same run, so reaching the
+detail page by posted input is flaky, not impossible; verify layout through a
+temporary Debug-only env hook (added, used, removed) or a real click. And
+`CopyFromScreen` grabs whatever is on the desktop at the client's pixels, so a
+capture script must pin the window with `SetWindowPos(HWND_TOPMOST)` or it
+saves another application's window — which happened once here.
+
+Also repaired on the way: `BotsPanel.cpp` carried a duplicated, corrupted tail
+after its closing namespace (a bad edit from the previous session's toolbar
+rework — the file did not compile), and the rework's now-unused `narrowToolbar`
+local.
+
+Verified 2026-10-31: Debug and Release solutions build with no new warning (the
+`C4100` in `AutomationManager.hpp:43`, the two `C4244` in `xutility` from
+`decodeScriptResult`, the `C4005` `APIENTRY`, the `LNK4006` duplicates and the
+enet `C4701/C4703` are older). **UITests 25/25** with the new
+`DelayReadout.switchesToSecondsAtOneThousandMilliseconds` (0/750/999 ms,
+1000 -> "1 s", 1500 -> "1.5 s", 30000 -> "30 s", 60000 -> "60 s", 20345 ->
+"20.3 s"). A Debug smoke run through `tools/shutdown-repro.ps1` against a
+throwaway `SYLPHIE_HOME` exited 0 with 0 `imgui-error`, 0 WARN, 0 ERROR and 0
+FATAL. Screenshots of all four sub-tabs at the 720x480 minimum (client
+1120x720 at 150%) show the two-column PnB row, the wrapped card sentences,
+"3 s" on Warp, the dimmed Jitter slider, and "60 s" on the chat interval. The
+chat preview was captured with seeded lines — `` `2Hello `0world ``,
+`` `1red `3yellow `9blue `` and a doubled backtick — and paints green "Hello"
+with a white "world", red/yellow/blue words, and the backticks literally. The
+engine suites were not re-run: no engine source changed.
 
 ====================================================================
 =Finished as of 2026-10-30i (a browser token is the desktop client, and

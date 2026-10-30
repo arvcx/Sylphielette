@@ -404,21 +404,58 @@ void WorldCanvas::draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTex
     state.clickedX = -1;
     state.clickedY = -1;
     ImGui::InvisibleButton("##canvas", size,
-                           state.allowClick ? ImGuiButtonFlags_MouseButtonLeft
-                                            : ImGuiButtonFlags_None);
+                           (state.allowClick || state.allowPan)
+                               ? ImGuiButtonFlags_MouseButtonLeft
+                               : ImGuiButtonFlags_None);
     const bool hovered = ImGui::IsItemHovered();
 
     if (hovered) {
         state.hoverX = static_cast<int32_t>(std::floor((ImGui::GetMousePos().x - originX) / tile));
         state.hoverY = static_cast<int32_t>(std::floor((ImGui::GetMousePos().y - originY) / tile));
-        // A click is published against the hovered tile in the same frame, so
-        // the two can never disagree about which tile was hit. Out-of-bounds
-        // clicks are dropped: there is no tile there to walk to.
-        if (state.allowClick && ImGui::IsItemClicked(ImGuiMouseButton_Left) &&
-            world.inBounds(state.hoverX, state.hoverY)) {
-            state.clickedX = state.hoverX;
-            state.clickedY = state.hoverY;
+    }
+
+    // Drag pans the map; a press that never moves is still the walk. Both begin
+    // with the same left button, so the press is held as a candidate: movement
+    // past the threshold turns it into a pan, and the release publishes no click.
+    // Without that split a drag would pan the map and also send the bot to
+    // wherever the drag happened to end.
+    if (state.allowPan) {
+        const ImGuiIO& io = ImGui::GetIO();
+        if (ImGui::IsItemActivated()) {
+            state.dragging = false;
+            state.dragDistance = 0.0f;
         }
+        if (ImGui::IsItemActive()) {
+            state.dragDistance += std::fabs(io.MouseDelta.x) + std::fabs(io.MouseDelta.y);
+            if (state.dragDistance > kDragThresholdPixels) {
+                state.dragging = true;
+            }
+            if (state.dragging) {
+                // Dragging moves the content with the cursor, clamped by the
+                // same helper the wheel uses, so a pan cannot leave the world.
+                state.panX = scrolledOffset(state.panX, io.MouseDelta.x, drawnW, size.x);
+                state.panY = scrolledOffset(state.panY, io.MouseDelta.y, drawnH, size.y);
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+            }
+        }
+        if (ImGui::IsItemDeactivated()) {
+            if (!state.dragging && state.allowClick && hovered &&
+                world.inBounds(state.hoverX, state.hoverY)) {
+                // A click is published against the tile under the pointer at
+                // release; the two can never disagree about which tile it was.
+                state.clickedX = state.hoverX;
+                state.clickedY = state.hoverY;
+            }
+            state.dragging = false;
+            state.dragDistance = 0.0f;
+        }
+    } else if (hovered && state.allowClick &&
+               ImGui::IsItemClicked(ImGuiMouseButton_Left) &&
+               world.inBounds(state.hoverX, state.hoverY)) {
+        // The read-only picture and any caller without drag-panning keep the
+        // click-on-press behaviour it always had.
+        state.clickedX = state.hoverX;
+        state.clickedY = state.hoverY;
     }
 
     // Coordinates readout, bottom left of the map.
@@ -428,11 +465,12 @@ void WorldCanvas::draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTex
         std::snprintf(zoom, sizeof(zoom), "   zoom %d%%",
                       static_cast<int>(std::lround(state.zoomFactor * 100.0f)));
     }
-    char readout[112];
-    std::snprintf(readout, sizeof(readout), "x %d  y %d   tile %dpx   world %dx%d%s%s%s",
+    char readout[144];
+    std::snprintf(readout, sizeof(readout), "x %d  y %d   tile %dpx   world %dx%d%s%s%s%s",
                   state.hoverX, state.hoverY, static_cast<int>(tile), world.width(),
                   world.height(), scrolls ? "   wheel scrolls" : "", zoom,
-                  state.allowClick ? "   click to walk" : "");
+                  state.allowClick ? "   click to walk" : "",
+                  state.allowPan ? "   drag to pan" : "");
     drawList->AddText(ImVec2(origin.x + 8.0f, origin.y + size.y - 22.0f), toU32(p.textMuted, 1.0f),
                       readout);
 

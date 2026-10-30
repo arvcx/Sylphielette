@@ -467,6 +467,28 @@ LUM_TEST(Examples, allApiRunsWithoutABot) {
     LUM_CHECK(loaded.isOk());
 }
 
+LUM_TEST(Examples, newApiDemoLoadsAndStopsWithoutABot) {
+    // The demo waits for a bot, so with no bound bot its first guard returns
+    // before anything else runs. Loading it proves the chunk parses and that
+    // every global it names at the top level exists; the API calls inside the
+    // bot branch are covered by BotApi.statusSpeaksTheDocumentedVocabulary…
+    const std::filesystem::path path =
+        std::filesystem::path(SYLPHIE_SOURCE_DIR) / "examples" / "lua" / "new-api-demo.lua";
+    LUM_CHECK(std::filesystem::is_regular_file(path));
+    std::ifstream file(path);
+    const std::string source((std::istreambuf_iterator<char>(file)),
+                             std::istreambuf_iterator<char>());
+    LUM_CHECK(!source.empty());
+
+    LuaScript script("new-api-demo", source, ScriptRuntimeConfig{});
+    ScriptContext context;
+    const core::Status loaded = script.load(context);
+    if (!loaded.isOk()) {
+        LUM_CHECK_MSG(false, loaded.error().toString().c_str());
+    }
+    LUM_CHECK(loaded.isOk());
+}
+
 LUM_TEST(LuaManager, afterTimerFiresThroughTick) {
     // after() is exercised through the production path: a manager tick runs the
     // due timers (LuaRuntime::runDueTimers) and resumes the chunk.
@@ -1718,6 +1740,70 @@ LUM_TEST(BotApi, autofarmTogglesFilterAndRange) {
     LUM_CHECK_EQ(entry.getInt("collect_range_tiles", -1), int64_t{2});
 
     core::Storage::setDefaultRoot(std::string());
+}
+
+LUM_TEST(BotApi, statusSpeaksTheDocumentedVocabularyAndReconnectIsReal) {
+    // The Lucifer-style farm script waits with `while bot.status ~=
+    // BotStatus.online`. `bot.status` returned the BotState display name
+    // ("created", "in world"), so that comparison was true forever and the
+    // script never left its reconnect loop. It now answers the six documented
+    // words while `bot:state()` keeps the exact engine state. auto_reconnect was
+    // swallowed by __newindex; it now reaches the config.
+    TempDir dir("botapi-status");
+    core::Storage::setDefaultRoot(dir.path());
+
+    sylphie::game::ItemDatabase items;
+    items.loadBuiltIn();
+    sylphie::bot::BotManager manager(nullptr, nullptr, &items);
+    const auto created = manager.create([] {
+        sylphie::bot::BotConfig config;
+        config.name = "status";
+        config.username = "status";
+        return config;
+    }());
+    LUM_CHECK_MSG(!created.hasError(), created.error().toString().c_str());
+
+    ScriptRun run("botapi-status", R"(
+        local b = getBots()[1]
+        statusNow = b.status
+        onlineWord = BotStatus.online
+        offlineWord = BotStatus.offline
+        exactState = b:state()
+        reconnectBefore = b.auto_reconnect
+        b.auto_reconnect = false
+        reconnectAfter = b.auto_reconnect
+        webhookKind = type(Webhook)
+        webhookNewKind = Webhook and type(Webhook.new) or "nil"
+    )", &items, &manager);
+    LUM_CHECK(run.loaded);
+
+    lua_State* lua = run.runtime()->state();
+    const auto stringGlobal = [lua](const char* name) -> std::string {
+        lua_getglobal(lua, name);
+        std::string value = lua_tostring(lua, -1) ? lua_tostring(lua, -1) : "<nil>";
+        lua_pop(lua, 1);
+        return value;
+    };
+    const auto boolGlobal = [lua](const char* name) -> bool {
+        lua_getglobal(lua, name);
+        const bool value = lua_toboolean(lua, -1) != 0;
+        lua_pop(lua, 1);
+        return value;
+    };
+
+    LUM_CHECK_EQ(stringGlobal("statusNow"), std::string("offline"));
+    LUM_CHECK_EQ(stringGlobal("onlineWord"), std::string("online"));
+    LUM_CHECK_EQ(stringGlobal("offlineWord"), std::string("offline"));
+    // The exact state is still available under its old name.
+    LUM_CHECK_EQ(stringGlobal("exactState"), std::string("created"));
+    LUM_CHECK_EQ(stringGlobal("webhookKind"), std::string("table"));
+    LUM_CHECK_EQ(stringGlobal("webhookNewKind"), std::string("function"));
+
+    LUM_CHECK(boolGlobal("reconnectBefore"));
+    LUM_CHECK(!boolGlobal("reconnectAfter"));
+    sylphie::bot::Bot* bot = manager.find(created.value());
+    LUM_CHECK(bot != nullptr);
+    LUM_CHECK(!bot->config().autoReconnect);
 }
 
 LUM_TEST_MAIN()

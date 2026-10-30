@@ -233,8 +233,14 @@ di-resolve sebagai method dulu, lalu sebagai field hidup. Script juga boleh
 menaruh field sendiri di objek bot (disimpan di side table, tidak error).
 
 **Property:** `name`, `growid`/`username`, `status`, `world`, `netid`/`netId`,
-`x`, `y`, `ping`, `gem_count`, `auto_collect`, `collect_range`, dan `level`
-(selalu `nil` — tidak dilacak).
+`x`, `y`, `ping`, `gem_count`, `auto_collect`, `collect_range`,
+`auto_reconnect`, dan `level` (selalu `nil` — tidak dilacak).
+
+`bot.status` memakai kosakata SylphieJS/Lucifer: `offline`, `connecting`,
+`online`, `error`, `suspended`, jadi `bot.status == BotStatus.online` berfungsi.
+Nama state persis dari engine tetap ada lewat `bot:state()` (`connected`,
+`in world`, …). `bot.auto_reconnect = true|false` menulis flag bot dan salinan
+koneksi yang sedang hidup, lalu disimpan di `bots.json`.
 
 **Method:** `connect`, `disconnect`, `move`, `moveTile`, `moveTo`,
 `moveLeft`/`moveRight`/`moveUp`/`moveDown`, `isInWorld`, `walkTo`, `punch`,
@@ -266,7 +272,8 @@ Signature yang paling sering dipakai:
 | `bot:move(x, y)` | Bergerak menuju tile absolut |
 | `bot:moveTo(dx, dy)` | Melangkah sebesar offset dari posisi sekarang |
 | `bot:moveLeft(n)` … `moveDown(n)` | Langkah 1 tile (atau `n`) ke arah itu |
-| `bot:getPath(x, y)` / `bot:findPath(x, y)` | Array langkah, atau `nil` |
+| `bot:getPath(x, y)` | Array langkah (`{x, y}`), atau `nil` — hanya menghitung |
+| `bot:findPath(x, y)` | **Jalan** ke tile itu; `true` setelah sampai, `false, pesan` kalau gagal. Script di-yield selama berjalan |
 | `bot:isInWorld([nama])` | Boolean |
 | `bot:isInTile(x, y)` | Boolean |
 | `bot:collectObject(uid)` | Butuh world + uid valid, kalau tidak `ITEM_NOT_FOUND` |
@@ -274,8 +281,11 @@ Signature yang paling sering dipakai:
 | `bot:sendRaw(packetTable)` | Kirim GameUpdatePacket dari tabel Lua |
 
 **Nama Lucifer/SylphieJS adalah alias, bukan implementasi kedua:** `hit` = `punch`,
-`use` = `wear`, `active` = `activate`, `face` = `setDirection`, `findPath` =
-`getPath`, `collect` = `collectObject`.
+`use` = `wear`, `active` = `activate`, `face` = `setDirection`, `collect` =
+`collectObject`, dan `Webhook.new(url)` untuk pengirim Discord webhook (field
+`username`, `avatar_url`, `content` dikirim sebagai JSON oleh `send()` lewat
+HTTP async). `findPath` **bukan** alias `getPath`: yang pertama berjalan, yang
+kedua hanya mengembalikan rute.
 
 ### 5.3 World
 

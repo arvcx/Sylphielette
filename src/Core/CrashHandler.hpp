@@ -24,6 +24,7 @@
 // state. After an access violation the process has no guarantees left, and
 // pretending otherwise is how a small bug becomes a corrupted install.
 
+#include <functional>
 #include <string>
 
 namespace sylphie::core {
@@ -36,6 +37,13 @@ public:
     /// \param reportDirectory directory the crash report and minidump are
     ///        written to. Must already exist, and must be writable by the user.
     static void install(std::string reportDirectory);
+
+    /// A last-resort hook run at the start of the crash path, before the report
+    /// is written. Its one job is telling the game servers the sessions are
+    /// closing, so bots do not stay "online" until the server's own timeout
+    /// expires. It must not throw, block or allocate; a throw from it is
+    /// swallowed because a second fault would cost the report too.
+    static void setEmergencyShutdown(std::function<void()> hook);
 
     /// Restores the default dispositions. Used by tests, and by the report
     /// writer so it does not re-enter itself.

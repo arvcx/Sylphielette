@@ -5,7 +5,9 @@
 #include <array>
 #include <cstdarg>
 #include <exception>
+#include <mutex>
 #include <string_view>
+#include <vector>
 
 #include "Bot/Bot.hpp"
 #include "Bot/BotEvents.hpp"
@@ -25,6 +27,27 @@ namespace {
 
 constexpr const char* kSubsystem = "bot.connection";
 constexpr size_t kMaxPendingWrite = 8u * 1024u * 1024u;
+
+/// Every connection whose reactor is running, for the crash path only. A plain
+/// vector behind its own mutex: the connect/stop paths touch it once per
+/// session, and the crash handler takes it with try_lock.
+std::mutex g_liveMutex;
+std::vector<BotConnection*> g_liveConnections;
+
+void registerLive(BotConnection* connection) {
+    const std::lock_guard lock(g_liveMutex);
+    if (std::find(g_liveConnections.begin(), g_liveConnections.end(), connection) ==
+        g_liveConnections.end()) {
+        g_liveConnections.push_back(connection);
+    }
+}
+
+void unregisterLive(BotConnection* connection) {
+    const std::lock_guard lock(g_liveMutex);
+    g_liveConnections.erase(
+        std::remove(g_liveConnections.begin(), g_liveConnections.end(), connection),
+        g_liveConnections.end());
+}
 
 } // namespace
 
@@ -1168,6 +1191,7 @@ void BotConnection::start() {
         reactor_.addTimer(5, 5, [this] { pumpOnce(); });
         reactor_.run();
     });
+    registerLive(this);
 }
 
 void BotConnection::stop() {
@@ -1187,6 +1211,7 @@ void BotConnection::stop() {
         // that is mid-receive is a use-after-free, and the worker cleans it up
         // as it returns. The relay is safe to stop, it is only used before the
         // game socket.
+        unregisterLive(this);
         return;
     }
     reactor_.stop();
@@ -1196,10 +1221,34 @@ void BotConnection::stop() {
     reactor_.cancelAll();
     gameSocket_.detach();
     gameSocket_.close();
+    unregisterLive(this);
     // Stopped after the game socket, not before: the relay's control connection
     // is what keeps the association alive, and tearing it down first would drop
     // in-flight packets the socket is still draining.
     relay_.stop();
+}
+
+void BotConnection::disconnectNow() {
+    // No reactor lock and no join: this runs from a thread that may already be
+    // crashing. The socket's own comment covers the race with service().
+    stopRequested_.store(true);
+    connected_.store(false);
+    gameSocket_.disconnectNow();
+}
+
+void BotConnection::disconnectAllNow() {
+    // try_lock, not lock: if the dying thread is inside this registry (a
+    // connection being torn down), waiting would hang the crash report, and the
+    // report is worth more than the disconnect it would buy.
+    std::unique_lock<std::mutex> lock(g_liveMutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return;
+    }
+    for (BotConnection* connection : g_liveConnections) {
+        if (connection != nullptr) {
+            connection->disconnectNow();
+        }
+    }
 }
 
 void BotConnection::disconnect(DisconnectReason reason, std::string detail) {
@@ -1219,14 +1268,6 @@ void BotConnection::disconnect(DisconnectReason reason, std::string detail) {
 }
 
 void BotConnection::pumpOnce() {
-    // Debug: log every ~1000 pumps (≈5s at 5ms) to verify the reactor is alive
-    // and what the socket state is.
-    ++pumpCount_;
-    if (pumpCount_ % 200 == 1) {
-        log(core::LogLevel::Debug, "bot %u pump #%llu state=%d", botId_,
-            static_cast<unsigned long long>(pumpCount_),
-            static_cast<int>(gameSocket_.state()));
-    }
     if (stopRequested_.load()) {
         return;
     }

@@ -38,9 +38,10 @@ namespace {
 enum BotColumn {
     kColId = 0,
     kColName,
-    kColStatus,
-    kColWorld,
     kColPing,
+    kColStatus,
+    kColProxy,
+    kColWorld,
     kColScript,
     kColTask,
     kColActions,
@@ -63,9 +64,9 @@ constexpr float kColumnOverhead = 11.0f;
 /// this column is the widest fixed one.
 constexpr float kActionsWidth = 186.0f;
 
-constexpr float kBotTableFullCost = (36.0f + 170.0f + 92.0f + 70.0f + 48.0f + 60.0f + 72.0f +
-                                     kActionsWidth) +
-                                    8.0f * kColumnOverhead;
+constexpr float kBotTableFullCost = (36.0f + 170.0f + 48.0f + 92.0f + 84.0f + 70.0f + 60.0f +
+                                     72.0f + kActionsWidth) +
+                                    9.0f * kColumnOverhead;
 
 /// Orders the rows for the column the shared table header is sorted by
 /// (PRD G-5). The component owns *which* column; this owns what comparing two
@@ -75,7 +76,8 @@ constexpr float kBotTableFullCost = (36.0f + 170.0f + 92.0f + 70.0f + 48.0f + 60
 /// An unsorted column (`-1`) leaves the order alone. That matters: the snapshot
 /// order is id order, which is what a user expects to see by default, and
 /// re-sorting it by name just because a column is clickable would be noise.
-void sortBots(std::vector<sylphie::bot::BotSnapshot>& rows, int column, bool ascending) {
+void sortBots(std::vector<sylphie::bot::BotSnapshot>& rows, int column, bool ascending,
+              const sylphie::bot::ProxyPool& pool) {
     if (column < 0 || column == kColActions) {
         return;
     }
@@ -105,6 +107,11 @@ void sortBots(std::vector<sylphie::bot::BotSnapshot>& rows, int column, bool asc
             return ascending ? a.pingMs < b.pingMs : a.pingMs > b.pingMs;
         case kColScript:
             return byText(a.scriptName, b.scriptName);
+        case kColProxy:
+            return byText(sylphie::bot::toString(
+                              sylphie::bot::resolveProxyStatus(a, pool).state),
+                          sylphie::bot::toString(
+                              sylphie::bot::resolveProxyStatus(b, pool).state));
         case kColTask:
             return byText(a.taskName, b.taskName);
         default:
@@ -135,7 +142,6 @@ void BotsPanel::draw(PanelContext& context) {
     // to be a fixed-height child with every control on one line, so at the
     // documented minimum size the last button and the whole search field were
     // clipped away -- `Save` read "Sav" and the filter could not be reached.
-    const bool narrowToolbar = ImGui::GetContentRegionAvail().x < 640.0f;
     const sylphie::bot::ManagerStats toolbarStats = app.bots->stats();
     // Start all is refused before it spends a login when every bot would leave
     // through this machine's own address. The same call decides whether the
@@ -154,51 +160,36 @@ void BotsPanel::draw(PanelContext& context) {
                        "press is about to spend.");
         }
     };
-    if (narrowToolbar) {
-        // Row 1: the counts, then the filter, which needs the width to be usable.
-        drawFleetCounts();
-        searchInput("bots_filter", filter_, "Filter");
-        // Row 2: the verbs, each sized to its label.
-        const float third = std::max((ImGui::GetContentRegionAvail().x -
-                                      ImGui::GetStyle().ItemSpacing.x * 2.0f) / 3.0f, 1.0f);
-        ImGui::BeginDisabled(!fleetStart.isOk());
-        if (ImGui::Button("Start all", ImVec2(third * 1.2f, 0.0f))) {
-            static_cast<void>(startAllBotsAsync(app));
+
+    // The verbs are a two-by-two grid, not one long row: at the documented
+    // minimum window a single row of four either clipped its labels or forced
+    // the filter off the line, and a wrapped row of equal columns keeps every
+    // label readable at both sizes. `2` is the column count actionButton() needs
+    // to split the row evenly.
+    drawFleetCounts();
+    searchInput("bots_filter", filter_, "Filter bots by name or world");
+    const std::string startAllHint = fleetStart.isOk()
+                                         ? "Start every bot in the fleet"
+                                         : std::string(fleetStart.error().message());
+    ImGui::BeginDisabled(!fleetStart.isOk());
+    if (actionButton(icon::Run, "Start all", fleetStart.isOk(), startAllHint.c_str(), 2)) {
+        static_cast<void>(startAllBotsAsync(app));
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (actionButton(icon::Stop, "Stop all", true, "Disconnect every bot", 2)) {
+        static_cast<void>(app.bots->stopAll());
+    }
+    if (actionButton(icon::Save, "Save", true, "Write bots.json", 2)) {
+        const core::Status status = app.bots->save();
+        if (!status.isOk()) {
+            context.runCommand("status");
         }
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (ImGui::Button("Stop all", ImVec2(third * 1.1f, 0.0f))) {
-            static_cast<void>(app.bots->stopAll());
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Save", ImVec2(third * 0.7f, 0.0f))) {
-            const core::Status status = app.bots->save();
-            if (!status.isOk()) {
-                context.runCommand("status");
-            }
-        }
-    } else if (beginToolbarRow("bots_toolbar")) {
-        drawFleetCounts();
-        ImGui::SameLine();
-        ImGui::BeginDisabled(!fleetStart.isOk());
-        if (ImGui::Button("Start all", ImVec2(96.0f, 0.0f))) {
-            static_cast<void>(startAllBotsAsync(app));
-        }
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (ImGui::Button("Stop all", ImVec2(92.0f, 0.0f))) {
-            static_cast<void>(app.bots->stopAll());
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Save", ImVec2(80.0f, 0.0f))) {
-            const core::Status status = app.bots->save();
-            if (!status.isOk()) {
-                context.runCommand("status");
-            }
-        }
-        ImGui::SameLine();
-        searchInput("bots_filter", filter_, "Filter bots by name or world");
-        endToolbarRow();
+    }
+    ImGui::SameLine();
+    if (actionButton(icon::ViewError, "Clear filter", !filter_.empty(),
+                     "Clear the search box", 2)) {
+        filter_.clear();
     }
     if (!fleetStart.isOk()) {
         // A disabled button with no reason reads as a broken app, so the refusal
@@ -206,6 +197,7 @@ void BotsPanel::draw(PanelContext& context) {
         // next, and a tooltip on a cut-off line is not where a user looks.
         coloredText(std::string(fleetStart.error().message()), StatusKind::Warning, true);
     }
+
 
     sectionHeader("Your bots", "select a bot to view details, or use its row actions");
 
@@ -328,9 +320,10 @@ void BotsPanel::drawTable(PanelContext& context) {
     DataTable table("##botlist",
                     {{"Id", 36.0f, false, true, true, false},
                      {"Name", 170.0f, false, true, false, false},
-                     {"Status", 92.0f, false, true, false, false},
-                     {"World", 70.0f, false, true, false, false},
                      {"Ping", 48.0f, false, true, true, false},
+                     {"Status", 92.0f, false, true, false, false},
+                     {"Proxy", 84.0f, false, true, false, false},
+                     {"World", 70.0f, false, true, false, false},
                      {"Script", 60.0f, false, true, false, false},
                      {"Task", 72.0f, false, true, false, false},
                      {"", kActionsWidth, true, false, false, true}},
@@ -347,7 +340,7 @@ void BotsPanel::drawTable(PanelContext& context) {
             return haystack.find(filter_) == std::string::npos;
         });
     }
-    sortBots(rows, table.sortedColumn(), table.ascending());
+    sortBots(rows, table.sortedColumn(), table.ascending(), app.bots->proxyPool());
 
     // With nothing to list the columns say nothing, and a table with ScrollY
     // takes every pixel of height it is handed: an empty state drawn *after*
@@ -368,6 +361,10 @@ void BotsPanel::drawTable(PanelContext& context) {
 
     const bool tableVisible = table.begin(ImVec2(0.0f, ImGui::GetContentRegionAvail().y));
     if (tableVisible) {
+        // Resolved once per frame for the whole list, not per cell: the pool
+        // lookup behind resolveProxyStatus walks assignments and health state,
+        // and the sort above already asked the same question once per comparison.
+        const sylphie::bot::ProxyPool& pool = app.bots->proxyPool();
         for (const sylphie::bot::BotSnapshot& snapshot : rows) {
             ImGui::PushID(static_cast<int>(snapshot.id));
             if (table.nextRow()) {
@@ -385,8 +382,21 @@ void BotsPanel::drawTable(PanelContext& context) {
                                       ImVec2(nameWidth, 0.0f))) {
                     context.selectedBotId = snapshot.id;
                 }
-                if (shownName != snapshot.name && ImGui::IsItemHovered()) {
-                    setTooltip(snapshot.name);
+                // Hovering a bot answers "how long has it been up": the state
+                // cell says "in world", not since when, and the duration is the
+                // one fact a fleet watcher asks for next.
+                if (ImGui::IsItemHovered()) {
+                    const std::string uptime =
+                        sylphie::bot::isOnline(snapshot.state)
+                            ? "online for " + formatClock(snapshot.uptimeMs)
+                            : std::string();
+                    setTooltip(uptime.empty() ? snapshot.name : snapshot.name + " · " + uptime);
+                }
+
+                if (snapshot.pingMs == 0) {
+                    table.emptyCell(kColPing);
+                } else {
+                    table.numberCell(kColPing, std::to_string(snapshot.pingMs) + " ms");
                 }
 
                 static_cast<void>(table.nextColumn(kColStatus));
@@ -405,16 +415,31 @@ void BotsPanel::drawTable(PanelContext& context) {
                     setTooltip(snapshot.loginHoldReason.empty() ? hold : snapshot.loginHoldReason);
                 }
 
+                // Proxy: the resolved link state, the same one the Switch page
+                // shows. An icon plus a word, because colour alone is not a
+                // signal a colour-blind user can read.
+                const float proxyWidth = table.nextColumn(kColProxy);
+                const sylphie::bot::BotProxyStatus proxy =
+                    sylphie::bot::resolveProxyStatus(snapshot, pool);
+                const StatusKind proxyState = proxyKind(proxy.state);
+                const char* proxyIcon = proxyGlyph(proxy.state);
+                const float proxyIconWidth = ImGui::CalcTextSize(proxyIcon).x + 4.0f;
+                const std::string proxyLabel = sylphie::bot::toString(proxy.state);
+                ImGui::PushStyleColor(ImGuiCol_Text, statusColor(proxyState));
+                ImGui::TextUnformatted(proxyIcon);
+                ImGui::PopStyleColor();
+                ImGui::SameLine(0.0f, 4.0f);
+                textEllipsized(proxyLabel, std::max(0.0f, proxyWidth - proxyIconWidth),
+                               proxyState);
+                if (!proxy.host.empty() && ImGui::IsItemHovered()) {
+                    setTooltip(proxy.detail.empty() ? proxy.host
+                                                    : proxy.host + " — " + proxy.detail);
+                }
+
                 if (snapshot.worldName.empty()) {
                     table.emptyCell(kColWorld);
                 } else {
                     table.textCell(kColWorld, snapshot.worldName);
-                }
-
-                if (snapshot.pingMs == 0) {
-                    table.emptyCell(kColPing);
-                } else {
-                    table.textCell(kColPing, std::to_string(snapshot.pingMs) + " ms");
                 }
 
                 if (snapshot.scriptName.empty()) {
@@ -450,14 +475,14 @@ void BotsPanel::drawTable(PanelContext& context) {
                     static_cast<void>(app.bots->stop(snapshot.id));
                 }
                 ImGui::SameLine();
-                // PRD C-4: Open console jumps to the Console page already
-                // filtered to this bot. It sets a request rather than navigating,
-                // because a panel cannot move the nav itself.
+                // The bot's own Logs tab, World view: the login/console stream
+                // this row action is about. The global Console keeps its own
+                // filter for reading a whole fleet in one place.
                 if (ImGui::SmallButton("Log")) {
-                    context.openConsoleForBot = snapshot.id;
-                    context.consoleBotName = snapshot.name;
+                    context.openBotLogsFor = snapshot.id;
+                    context.openBotLogsTab = 1;
                 }
-                setTooltip("Open the Console filtered to this bot");
+                setTooltip("Open this bot's Logs, world view");
                 ImGui::SameLine();
                 // Remove deletes the bot *and* the credential SecureStorage holds
                 // under its key, which is not something a single stray click

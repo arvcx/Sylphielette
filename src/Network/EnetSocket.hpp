@@ -66,6 +66,14 @@ public:
     /// Pumps the ENet host. Called by the reactor timer, or manually in tests.
     void service();
 
+    /// Last-resort disconnect: tells the peer (ENet DISCONNECT command) and
+    /// flushes it onto the wire, then forgets the peer. This exists for the
+    /// crash path: with nothing sent, the server keeps the session until its own
+    /// timeout expires. Best effort and deliberately not thread safe with
+    /// service() -- losing that race in a dying process is better than leaving
+    /// every bot visibly online for a minute after the app is gone.
+    void disconnectNow();
+
     /// Bandwidth parameters used when the connection is created.
     void setBandwidth(uint32_t incomingKbps, uint32_t outgoingKbps);
 

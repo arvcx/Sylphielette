@@ -98,6 +98,27 @@ std::string formatDuration(uint64_t milliseconds) {
     return buffer;
 }
 
+std::string formatDelay(uint64_t milliseconds) {
+    if (milliseconds < 1000) {
+        return std::to_string(milliseconds) + " ms";
+    }
+    char buffer[32];
+    if (milliseconds % 1000 == 0) {
+        std::snprintf(buffer, sizeof(buffer), "%llu s",
+                      static_cast<unsigned long long>(milliseconds / 1000));
+    } else {
+        std::snprintf(buffer, sizeof(buffer), "%.1f s",
+                      static_cast<double>(milliseconds) / 1000.0);
+    }
+    return buffer;
+}
+
+std::string formatClock(uint64_t milliseconds) {
+    const uint64_t totalSeconds = milliseconds / 1000;
+    return std::to_string(totalSeconds / 3600) + "h " + std::to_string((totalSeconds % 3600) / 60) +
+           "m " + std::to_string(totalSeconds % 60) + "s";
+}
+
 std::string formatCount(uint64_t value) {
     if (value < 1000) {
         return std::to_string(value);
@@ -416,9 +437,18 @@ ImVec4 statusColor(StatusKind kind) {
     return ImVec4(color[0], color[1], color[2], 1.0f);
 }
 
-void mutedText(const std::string& text) {
+void mutedText(const std::string& text, bool wrap) {
     const Palette p = palette();
+    if (wrap) {
+        // Wrapping against the current window's content edge, which inside a
+        // card is the card's own width: a half-width card clips an unwrapped
+        // sentence at its border, mid-word.
+        ImGui::PushTextWrapPos(0.0f);
+    }
     ImGui::TextColored(ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f), "%s", text.c_str());
+    if (wrap) {
+        ImGui::PopTextWrapPos();
+    }
 }
 
 
@@ -648,6 +678,50 @@ bool toggleSwitch(const std::string& id, const std::string& label, bool& value) 
                           trackRadius - 3.0f, ImGui::ColorConvertFloat4ToU32(knob), 16);
 
     ImGui::PopID();
+    return changed;
+}
+
+bool delaySlider(const std::string& id, const std::string& label, int& value, int minMs, int maxMs,
+                 float labelWidth) {
+    const Palette p = palette();
+    const ImGuiStyle& style = ImGui::GetStyle();
+    // The label column is the widest label of the group, so a stack of sliders
+    // shares one track start. It never takes more than 60% of the row: a card
+    // narrower than its own labels must still hand the track a usable width.
+    // The extra 4 px is for glyph advance rounding at fractional DPI, which
+    // otherwise lets the frame's left edge sit on the label's last stroke.
+    const float measured = ImGui::CalcTextSize(label.c_str()).x;
+    const float column = std::min(std::max(labelWidth, measured) + style.ItemSpacing.x + 4.0f,
+                                  ImGui::GetContentRegionAvail().x * 0.6f);
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushStyleColor(ImGuiCol_Text,
+                          ImVec4(p.textDim[0], p.textDim[1], p.textDim[2], 1.0f));
+    ImGui::TextUnformatted(label.c_str());
+    ImGui::PopStyleColor();
+    ImGui::SameLine(column);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    const std::string hidden = "##" + id;
+    const bool changed = ImGui::SliderInt(hidden.c_str(), &value, minMs, maxMs, "");
+
+    // The readout is painted here rather than handed to SliderInt as its format
+    // string: that string is printf-shaped and names one unit, and the point of
+    // this widget is that the unit changes with the value mid-drag. ImGui
+    // centres its own value text over the frame rect, so centring here
+    // reproduces the standard look (imgui_widgets.cpp, SliderScalar).
+    const ImVec2 frameMin = ImGui::GetItemRectMin();
+    const ImVec2 frameMax = ImGui::GetItemRectMax();
+    const std::string text = formatDelay(value > 0 ? static_cast<uint64_t>(value) : 0);
+    const ImVec2 size = ImGui::CalcTextSize(text.c_str());
+    const ImVec2 pos((frameMin.x + frameMax.x - size.x) * 0.5f,
+                     (frameMin.y + frameMax.y - size.y) * 0.5f);
+    const ImVec4 clip(frameMin.x + 2.0f, frameMin.y,
+                      std::max(frameMin.x + 2.0f, frameMax.x - 2.0f), frameMax.y);
+    // GetColorU32() folds in the style alpha, so BeginDisabled() dims the
+    // readout exactly as it dims a stock slider's.
+    ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(), pos,
+                                        ImGui::GetColorU32(ImGuiCol_Text), text.c_str(), nullptr,
+                                        0.0f, &clip);
     return changed;
 }
 

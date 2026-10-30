@@ -13,6 +13,11 @@ class BotDetailPanel {
 public:
     void draw(PanelContext& context);
 
+    /// Opens the Logs tab at `logTab` (0 All, 1 World, 2 System, 3 Packets).
+    /// Called by the UI manager for the Bots table's Log action: the page and
+    /// the selected bot are the manager's to set, the sub-tab is this panel's.
+    void focusLogs(int logTab);
+
 private:
     /// The default tab: the bot's facts and the controls that act on it —
     /// connect, leave, warp, the movement pad, and the two real preferences. It
@@ -34,8 +39,10 @@ private:
     void drawAutoFishing(sylphie::bot::Bot& bot, PanelContext& context);
     /// The chat spammer, its own sub-tab since 2026-10-30.
     void drawChatSpam(sylphie::bot::Bot& bot, PanelContext& context);
-    /// The reach grid, always visible in the automation tab.
-    void drawReachGrids(sylphie::bot::Bot& bot);
+    /// The reach grid card: the 3x3 positions, the block to place, and the
+    /// Start/Stop for the place-and-break task. `cardWidth` is 0 for a
+    /// full-width card, or half a two-column row in the PnB tab.
+    void drawReachGrids(sylphie::bot::Bot& bot, PanelContext& context, float cardWidth = 0.0f);
     /// The per-bot proxy editor on the Session tab. Applies through
     /// `BotManager::setProxy`, so the panel and any other caller cannot disagree
     /// about what a legal proxy is.
@@ -130,6 +137,16 @@ private:
     /// state here.
     std::string fishStatus_;
     StatusKind fishStatusKind_ = StatusKind::Neutral;
+
+    /// The outcome of the last Wear / Drop / Trash on the Inventory tab. Session
+    /// state: the wire answer is what it reports, not a value the panel keeps.
+    std::string inventoryStatus_;
+    StatusKind inventoryStatusKind_ = StatusKind::Neutral;
+
+    /// The Place-and-break card on the PnB tab. The mask and the block id are
+    /// the bot's own config; only the last Start/Stop outcome is session state.
+    std::string pnbStatus_;
+    StatusKind pnbStatusKind_ = StatusKind::Neutral;
 };
 
 } // namespace sylphie::ui

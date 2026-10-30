@@ -49,6 +49,13 @@ struct PanelContext {
     /// The bot's name, captured at click time because the bot may be gone by the
     /// time the Console draws, and a filter with no label reads as "all bots".
     std::string consoleBotName;
+    /// Set when a panel wants a bot's *own* Logs tab opened — the Bots table's
+    /// row action. 0 means "no request". Cleared by UIManager, which selects
+    /// the bot, moves to the Bot detail section and tells the panel which
+    /// sub-tab to show; a panel cannot do any of that itself.
+    uint32_t openBotLogsFor = 0;
+    /// The sub-tab to show: 0 All, 1 World, 2 System, 3 Packets.
+    int openBotLogsTab = 1;
     /// Set when a panel changed assets.game_asset_root and wants the probe and
     /// the sprite cache rebuilt. UIManager owns the GL texture cache, so the
     /// panel cannot do this itself; asking is the same bargain as requestPage.

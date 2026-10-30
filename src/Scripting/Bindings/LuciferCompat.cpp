@@ -1,10 +1,13 @@
 #include "Scripting/Bindings/LuciferCompat.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 
 #include "Bot/Bot.hpp"
 #include "Bot/BotManager.hpp"
+#include "Core/Logger.hpp"
 #include "Scripting/ScriptContext.hpp"
 
 extern "C" {
@@ -199,10 +202,127 @@ int luaRemoveBot(lua_State* lua) {
     return 1;
 }
 
+/// Escapes text for a JSON string literal. Discord rejects a body that is not
+/// valid JSON, and a chat line or a bot name can contain quotes, backslashes and
+/// newlines.
+std::string jsonEscape(std::string_view text) {
+    std::string out;
+    out.reserve(text.size() + 8);
+    for (const char c : text) {
+        switch (c) {
+        case '"':
+            out += "\\\"";
+            break;
+        case '\\':
+            out += "\\\\";
+            break;
+        case '\n':
+            out += "\\n";
+            break;
+        case '\r':
+            out += "\\r";
+            break;
+        case '\t':
+            out += "\\t";
+            break;
+        default:
+            if (static_cast<unsigned char>(c) < 0x20) {
+                char escaped[8];
+                std::snprintf(escaped, sizeof(escaped), "\\u%04X",
+                              static_cast<unsigned char>(c));
+                out += escaped;
+            } else {
+                out += c;
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+/// Webhook.new(url) — Lucifer's Discord webhook helper, as far as the engine can
+/// honour it.
+///
+/// `username`, `avatar_url` and `content` are plain fields; `send()` posts them
+/// as JSON through the engine's own async HTTP client (the same path `http.post`
+/// uses), so neither the script nor the frame thread is blocked by the request.
+/// Only the three fields Discord's webhook API actually takes are sent; the rest
+/// of Lucifer's object (embeds, files, threads, ...) has no engine equivalent
+/// and is ignored rather than half-implemented.
+int luaWebhookSend(lua_State* lua) {
+    luaL_checktype(lua, 1, LUA_TTABLE);
+    ScriptContext* context = contextOf(lua);
+    if (context == nullptr || context->http == nullptr || context->tasks == nullptr) {
+        lua_pushboolean(lua, 0);
+        lua_pushstring(lua, "http is disabled in this build");
+        return 2;
+    }
+
+    const auto field = [&](const char* name) -> std::string {
+        lua_getfield(lua, 1, name);
+        const char* value = lua_tostring(lua, -1);
+        std::string text = value != nullptr ? value : std::string();
+        lua_pop(lua, 1);
+        return text;
+    };
+    const std::string url = field("url");
+    if (url.empty()) {
+        lua_pushboolean(lua, 0);
+        lua_pushstring(lua, "the webhook has no url");
+        return 2;
+    }
+    const std::string content = field("content");
+    const std::string username = field("username");
+    const std::string avatar = field("avatar_url");
+
+    std::string body = "{\"content\":\"" + jsonEscape(content) + "\"";
+    if (!username.empty()) {
+        body += ",\"username\":\"" + jsonEscape(username) + "\"";
+    }
+    if (!avatar.empty()) {
+        body += ",\"avatar_url\":\"" + jsonEscape(avatar) + "\"";
+    }
+    body += "}";
+
+    net::HttpClient* client = context->http;
+    core::TaskManager* tasks = context->tasks;
+    const core::Status submitted = tasks->submit(
+        [client, url, body] {
+            const core::Result<net::HttpResponse> response = client->postJson(url, body, 15000);
+            if (response.hasError()) {
+                LUM_DEBUG("scripting.webhook", "webhook POST failed: %s",
+                          response.error().toString().c_str());
+            }
+        },
+        core::TaskPriority::Low);
+    if (!submitted.isOk()) {
+        lua_pushboolean(lua, 0);
+        lua_pushstring(lua, submitted.error().toString().c_str());
+        return 2;
+    }
+    lua_pushboolean(lua, 1);
+    return 1;
+}
+
+int luaWebhookNew(lua_State* lua) {
+    const char* url = luaL_checkstring(lua, 1);
+    lua_newtable(lua);
+    lua_pushstring(lua, url);
+    lua_setfield(lua, -2, "url");
+    lua_pushstring(lua, "");
+    lua_setfield(lua, -2, "username");
+    lua_pushstring(lua, "");
+    lua_setfield(lua, -2, "avatar_url");
+    lua_pushstring(lua, "");
+    lua_setfield(lua, -2, "content");
+    lua_pushcfunction(lua, luaWebhookSend);
+    lua_setfield(lua, -2, "send");
+    return 1;
+}
+
 } // namespace
 
-void installLuciferCompat(lua_State* lua) {
-    // Keep the engine's own addBot reachable before installing the adapter that
+void installLuciferCompat(lua_State* lua) {    // Keep the engine's own addBot reachable before installing the adapter that
     // wraps it, because the adapter forwards non-table arguments to it.
     lua_getglobal(lua, "addBot");
     lua_setglobal(lua, "__sylphie_addBot");
@@ -211,6 +331,18 @@ void installLuciferCompat(lua_State* lua) {
     installIfAbsent(lua, "write", luaWriteFile);
     installIfAbsent(lua, "getUsername", luaGetUsername);
     installIfAbsent(lua, "removeBot", luaRemoveBot);
+
+    // Webhook is a table rather than a function, so it gets its own presence
+    // check; a real binding would still win.
+    lua_getglobal(lua, "Webhook");
+    const bool webhookPresent = !lua_isnil(lua, -1);
+    lua_pop(lua, 1);
+    if (!webhookPresent) {
+        lua_newtable(lua);
+        lua_pushcfunction(lua, luaWebhookNew);
+        lua_setfield(lua, -2, "new");
+        lua_setglobal(lua, "Webhook");
+    }
 
     // addBot always gets replaced: the engine's version cannot take Lucifer's
     // table form, and this one forwards everything else to it unchanged.

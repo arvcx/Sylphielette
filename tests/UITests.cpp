@@ -465,6 +465,22 @@ LUM_TEST(ToggleSwitch, clickingAnywhereOnTheRowFlipsTheValue) {
     LUM_CHECK_MSG(!value, "a second click did not flip it back");
 }
 
+// The Automation tab's delay sliders switch unit at one second: below it the
+// number the user set in milliseconds is what they see, and at or above it the
+// same value reads in seconds ("3 s", not "3000 ms"). A control's own readout
+// stays in one unit at a time, which is why this is not formatDuration(): that
+// would turn 60000 ms into "1m 0s", a shape no slider should show.
+LUM_TEST(DelayReadout, switchesToSecondsAtOneThousandMilliseconds) {
+    LUM_CHECK_EQ(formatDelay(0), std::string("0 ms"));
+    LUM_CHECK_EQ(formatDelay(750), std::string("750 ms"));
+    LUM_CHECK_EQ(formatDelay(999), std::string("999 ms"));
+    LUM_CHECK_EQ(formatDelay(1000), std::string("1 s"));
+    LUM_CHECK_EQ(formatDelay(1500), std::string("1.5 s"));
+    LUM_CHECK_EQ(formatDelay(30000), std::string("30 s"));
+    LUM_CHECK_EQ(formatDelay(60000), std::string("60 s"));
+    LUM_CHECK_EQ(formatDelay(20345), std::string("20.3 s"));
+}
+
 // A bot sitting in `error` with a hold on its login is the reason its page gets
 // opened, so the three panels that show a state share one vocabulary. The two
 // that matter: a raw token never reaches the screen, and a ban is one short red

@@ -146,11 +146,26 @@ Status EnetSocket::connect(const Endpoint& endpoint, const SocketOptions& option
     return Status::ok();
 }
 
+void EnetSocket::disconnectNow() {
+    if (impl_->host == nullptr || impl_->peer == nullptr) {
+        return;
+    }
+    // `enet_peer_disconnect_now` queues a DISCONNECT and resets the peer without
+    // waiting for an acknowledgement; the flush is what actually puts it on the
+    // wire, because nothing services this host on the crash path.
+    enet_peer_disconnect_now(impl_->peer, 0);
+    enet_host_flush(impl_->host);
+    impl_->peer = nullptr;
+    state_ = SocketState::Closed;
+}
+
 void EnetSocket::close() {
     detach();
     if (impl_->peer != nullptr) {
-        enet_peer_reset(impl_->peer);
-        impl_->peer = nullptr;
+        // Tell the server before the host goes away. enet_peer_reset (what this
+        // used to do) closes without a DISCONNECT, so a Stop in the app left the
+        // bot looking online on the server until its own timeout expired.
+        disconnectNow();
     }
     if (impl_->host != nullptr) {
         enet_host_destroy(impl_->host);

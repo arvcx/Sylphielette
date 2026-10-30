@@ -32,6 +32,20 @@ std::string g_directory;
 std::string g_reportPath;
 std::string g_minidumpPath;
 HANDLE g_symProcess = nullptr;
+std::function<void()> g_emergencyShutdown;
+
+/// Runs the process-level hook (the bot disconnect) from the crash path. The
+/// hook is set once at startup; a throw from it is swallowed, because a second
+/// fault inside a crash handler would cost the report as well.
+void runEmergencyShutdown() {
+    if (!g_emergencyShutdown) {
+        return;
+    }
+    try {
+        g_emergencyShutdown();
+    } catch (...) {
+    }
+}
 
 const char* exceptionCodeName(DWORD code) {
     switch (code) {
@@ -295,6 +309,10 @@ LONG WINAPI handleUnhandledException(EXCEPTION_POINTERS* info) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
+    // Before anything slow: tell the game servers this process is going away so
+    // the sessions are dropped now, not when the server's own timeout expires.
+    runEmergencyShutdown();
+
     const EXCEPTION_RECORD* record = info != nullptr ? info->ExceptionRecord : nullptr;
     const CONTEXT* ctx = info != nullptr ? info->ContextRecord : nullptr;
 
@@ -376,6 +394,7 @@ LONG WINAPI handleUnhandledException(EXCEPTION_POINTERS* info) {
 void handleTerminate() {
     // An escaping exception means a bug: report it in full, because the process
     // is about to die and this is the last chance to say why.
+    runEmergencyShutdown();
     std::string what = "unknown";
     try {
         std::rethrow_exception(std::current_exception());
@@ -406,6 +425,10 @@ void CrashHandler::install(std::string reportDirectory) {
     ::SetUnhandledExceptionFilter(&handleUnhandledException);
 }
 
+void CrashHandler::setEmergencyShutdown(std::function<void()> hook) {
+    g_emergencyShutdown = std::move(hook);
+}
+
 void CrashHandler::uninstall() {
     std::set_terminate(nullptr);
     ::SetUnhandledExceptionFilter(nullptr);
@@ -414,6 +437,7 @@ void CrashHandler::uninstall() {
     g_reportPath.clear();
     g_minidumpPath.clear();
     g_directory.clear();
+    g_emergencyShutdown = nullptr;
 }
 
 std::string CrashHandler::lastReportPath() {

@@ -53,6 +53,9 @@ public:
     Status connect(const Endpoint& endpoint, const SocketOptions& options = {});
     void close();
 
+    /// Crash-path only: see EnetSocket::disconnectNow. No events are emitted.
+    void disconnectNow() { socket_.disconnectNow(); }
+
     // Send - delegates and emits PacketSent if successful.
     Result<size_t> send(std::span<const uint8_t> data);
     core::Status sendPacket(const protocol::GamePacket& packet);

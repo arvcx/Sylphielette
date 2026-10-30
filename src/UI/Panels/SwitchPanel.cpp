@@ -15,7 +15,6 @@
 #include "Bot/BotProxyStatus.hpp"
 #include "Core/Application.hpp"
 #include "UI/UIIcons.hpp"
-
 namespace sylphie::ui {
 
 namespace {
@@ -38,40 +37,6 @@ enum SwitchColumn {
 bool online(sylphie::bot::BotState state) {
     using sylphie::bot::BotState;
     return state == BotState::Connected || state == BotState::InWorld;
-}
-
-/// Status kind for the proxy-link indicator. Proxied reads as good, Direct is
-/// neutral (it is a valid choice), Proxy down is an error, and not-connected is
-/// idle. Colour is never the only signal -- the cell also carries an icon and a
-/// word.
-StatusKind proxyKind(sylphie::bot::ProxyLinkState state) {
-    using sylphie::bot::ProxyLinkState;
-    switch (state) {
-    case ProxyLinkState::Proxied:
-        return StatusKind::Running;
-    case ProxyLinkState::Direct:
-        return StatusKind::Neutral;
-    case ProxyLinkState::ProxyDown:
-        return StatusKind::Error;
-    case ProxyLinkState::NotConnected:
-        return StatusKind::Idle;
-    }
-    return StatusKind::Neutral;
-}
-
-const char* proxyGlyph(sylphie::bot::ProxyLinkState state) {
-    using sylphie::bot::ProxyLinkState;
-    switch (state) {
-    case ProxyLinkState::Proxied:
-        return icon::Shield;
-    case ProxyLinkState::Direct:
-        return icon::User;
-    case ProxyLinkState::ProxyDown:
-        return icon::Warning;
-    case ProxyLinkState::NotConnected:
-        return icon::Info;
-    }
-    return icon::Info;
 }
 
 /// One row of the resolved table, so the sort and the drawing agree on what a

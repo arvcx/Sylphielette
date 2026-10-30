@@ -783,13 +783,15 @@ void endActionBarRow() {
 }
 
 bool actionButton(const char* glyph, const char* label, bool enabled, const char* tooltip,
-                  int buttonCount) {
-    // Content width by default. A caller that wants equal columns passes the
-    // button count of its row, which is what the old hard coded seventh of the
-    // row was really trying to say; deriving it there broke any other count.
-    const float width = buttonCount > 0
-                            ? ImGui::GetContentRegionAvail().x / static_cast<float>(buttonCount)
-                            : 0.0f;
+                  int buttonCount, float width) {
+    // Content width by default. A caller that wants equal columns either passes
+    // the button count of its row, which is what the old hard coded seventh of
+    // the row was really trying to say, or computes the width itself when the
+    // row has items that are not buttons -- `buttonCount` divides what is left
+    // at each call, so it cannot account for a checkbox at the end of the row.
+    if (width <= 0.0f && buttonCount > 0) {
+        width = ImGui::GetContentRegionAvail().x / static_cast<float>(buttonCount);
+    }
     const bool pressed = motionButton(label, glyph, label, enabled, ImVec2(width, 0.0f));
     hintTooltip(tooltip);
     return pressed;

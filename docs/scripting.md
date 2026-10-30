@@ -206,8 +206,22 @@ name resolves as a method first, then as a live field. A script may set its own
 fields on the bot object; they are stored in a side table and do not error.
 
 **Properties:** `name`, `growid`/`username`, `status`, `world`, `netid`/`netId`,
-`x`, `y`, `ping`, `gem_count`, `auto_collect`, `collect_range`, `auto_farm`, and
-`level` (always `nil` — not tracked).
+`x`, `y`, `ping`, `gem_count`, `auto_collect`, `collect_range`, `auto_farm`,
+`auto_reconnect`, and `level` (always `nil` — not tracked).
+
+`bot.status` answers the SylphieJS/Lucifer vocabulary — `offline`, `connecting`,
+`online`, `error`, `suspended` — so `bot.status == BotStatus.online` is the test
+those scripts write. `bot:state()` keeps the engine's exact state name
+(`connected`, `in world`, `entering world`, …) for anything that needs it.
+
+`bot:findPath(x, y)` walks the bot to that tile and returns `true` only once it
+has arrived (or already stood there), `false, message` otherwise. The call
+yields the script while the walk runs, so the window keeps drawing. It is
+Lucifer's movement primitive; `bot:getPath(x, y)` is the read-only form and
+returns the route as an array of `{x, y}` steps, or `nil`.
+
+`bot.auto_reconnect = true|false` writes the bot's own reconnect flag and the
+live connection's copy, and persists in `bots.json` like the other settings.
 
 **Per-bot settings from Lua.** `bot:walkms(500)` (also `tilems`, `chatms`,
 `dropms` — the drop/wear clock, `warpms`, `jitterms`) is the same per-bot pacing
@@ -364,8 +378,13 @@ The Lucifer/SylphieJS spellings are aliases, not a second implementation:
 `addEvent`/`removeEvent`/`removeEvents`/`listenEvents`/`unlistenEvents` for the
 listener registry (`listenEvents(secs)` is a no-op that returns ms, because
 listeners already dispatch every frame), `hit` for `punch`, `use` for `wear`,
-`active` for `activate`, `face` for `setDirection`, `findPath` for `getPath`,
-`collect` for `collectObject`, and `Event`, `BotStatus`, `Platform`, `Proxy`.
+`active` for `activate`, `face` for `setDirection`, `collect` for
+`collectObject`, `Webhook.new(url)` for a Discord webhook sender (the object's
+`username`, `avatar_url` and `content` are posted as JSON through the async HTTP
+client by `send()`), and `Event`, `BotStatus`, `Platform`, `Proxy`.
+
+`findPath` is **not** an alias of `getPath`: the former walks and reports
+arrival, the latter only returns the route.
 
 Those aliases are installed by `Scripting/Bindings/LuciferCompat.cpp`, which
 runs **after** every native binding and installs a name only when the Lua global

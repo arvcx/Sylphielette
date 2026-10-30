@@ -98,8 +98,10 @@ void textEllipsizedCurrent(std::string_view text, StatusKind kind = StatusKind::
 /// The colour coloredText() would use, for callers that draw their own text.
 ImVec4 statusColor(StatusKind kind);
 
-/// Muted helper text.
-void mutedText(const std::string& text);
+/// Muted helper text. `wrap` wraps against the current window's content edge,
+/// which is what a sentence inside a half-width card needs: an unwrapped line
+/// is clipped at the card's border mid-word.
+void mutedText(const std::string& text, bool wrap = false);
 
 /// Monospace block (packet hex, script output).
 
@@ -136,6 +138,21 @@ void endCard();
 ///
 /// The state it edits is the caller's; this only draws it and reports the flip.
 bool toggleSwitch(const std::string& id, const std::string& label, bool& value);
+
+/// Slider for a millisecond delay. The readout is "N ms" below one second and
+/// switches to seconds ("1.5 s", "3 s") from 1000 ms up — four-digit
+/// millisecond numbers are hard to compare at a glance, and the number a user
+/// reasons about is the seconds it really means.
+///
+/// The label is drawn in a left column so several sliders line up; `labelWidth`
+/// is the widest label of the group (0 measures this one). The readout is
+/// painted over the track the way ImGui paints its own format string, because
+/// a format string cannot change its own unit mid-drag.
+///
+/// Returns true while the value is changing, exactly like ImGui::SliderInt, so
+/// `IsItemDeactivatedAfterEdit()` after the call says when an edit ended.
+bool delaySlider(const std::string& id, const std::string& label, int& value, int minMs, int maxMs,
+                 float labelWidth = 0.0f);
 
 /// One square of a reachGrid().
 struct GridCell {
@@ -178,6 +195,17 @@ void emptyState(const std::string& title, const std::string& hint = {},
 std::string formatBytes(uint64_t bytes);
 std::string formatDuration(uint64_t milliseconds);
 std::string formatCount(uint64_t value);
+
+/// Formats a millisecond value for a control's own readout: "750 ms", "1 s",
+/// "1.5 s". Unlike formatDuration() it never switches to "1m 0s": a slider's
+/// value stays in one unit until the value itself changes unit.
+std::string formatDelay(uint64_t milliseconds);
+
+/// Always all three fields: "0h 3m 12s". For a hover readout that answers
+/// "how long has this been online", where a summarised unit ("3.2m") is not
+/// what was asked for. formatDuration() stays the choice for a column that has
+/// to stay narrow.
+std::string formatClock(uint64_t milliseconds);
 
 /// Opens the OS folder picker and returns the chosen directory, or an empty
 /// string if the user cancelled. This exists because the app is elevated (PRD

@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "Bot/Bot.hpp"
+#include "Bot/Automation/PlaceBreakTask.hpp"
 #include "Bot/Farming/FarmingEngine.hpp"
 #include "Bot/Farming/NoTileFarming.hpp"
 #include "Core/Logger.hpp"
@@ -521,6 +522,24 @@ Result<std::vector<TaskPtr>> buildAutoFish(const Bot& bot) {
     return std::vector<TaskPtr>{std::make_shared<AutoFishTask>(settings)};
 }
 
+Result<std::vector<TaskPtr>> buildPlaceBreak(const Bot& bot) {
+    // The user's own mask and block, refusing here as well as at start() so the
+    // card can say what is missing before a queue slot is spent.
+    const BotConfig& config = bot.config();
+    if (config.placeBreakItem == 0) {
+        return Error(ErrorCode::INVALID_ARGUMENT,
+                     "place and break needs a block chosen from the bag")
+            .with("item", "0");
+    }
+    if ((config.placeBreakMask & BotConfig::kPlaceBreakMaskBits) == 0) {
+        return Error(ErrorCode::INVALID_ARGUMENT,
+                     "place and break needs at least one selected tile")
+            .with("mask", "0");
+    }
+    return std::vector<TaskPtr>{
+        std::make_shared<PlaceBreakTask>(config.placeBreakItem, config.placeBreakMask)};
+}
+
 } // namespace
 
 const std::vector<PresetLibrary::Preset>& PresetLibrary::all() {
@@ -532,6 +551,8 @@ const std::vector<PresetLibrary::Preset>& PresetLibrary::all() {
          buildAutoWarpLoop},
         {"auto-fish", "throw bait at the configured water tile and reel when a fish bites",
          buildAutoFish},
+        {"place-break", "place the chosen block on the selected tiles and break it again",
+         buildPlaceBreak},
     };
     return presets;
 }

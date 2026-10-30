@@ -1,5 +1,7 @@
 #include "UI/Panels/ItemPanel.hpp"
 #include "UI/UIChrome.hpp"
+#include "UI/UIIcons.hpp"
+#include "UI/UINotify.hpp"
 #include "UI/UIWidgets.hpp"
 
 #include <algorithm>
@@ -67,11 +69,16 @@ void ItemPanel::draw(PanelContext& context) {
     // value 1 and so on — but categories() returns them in encounter order, so
     // the label "Seed" could sit at index 2 while the filter ran on enum value 1
     // (Block). That is what made filtering look like it returned the wrong items.
-    const std::vector<sylphie::game::ItemCategory> categoryEnums = app.items.categories();
+    //
+    // The list is cached: `categories()` walks all 16,000+ records, which costs
+    // about 11 ms per call in a Debug build, and it cannot change while the
+    // catalogue behind it stays the same. Opening this page used to pay that on
+    // every frame, which is why it felt heavy.
+    refreshCategories(app.items);
     std::vector<std::string> categories;
-    categories.reserve(categoryEnums.size() + 1);
+    categories.reserve(categories_.size() + 1);
     categories.emplace_back("All");
-    for (const sylphie::game::ItemCategory category : categoryEnums) {
+    for (const sylphie::game::ItemCategory category : categories_) {
         categories.push_back(sylphie::game::toString(category));
     }
     std::string categoryText = categories[static_cast<size_t>(
@@ -117,35 +124,12 @@ void ItemPanel::draw(PanelContext& context) {
         // Filter and sort *before* begin(). The header click that changed the
         // order happened on the previous frame, so reading sortedColumn() now is
         // what makes this frame's rows come out in the order the user asked for.
-        std::vector<uint32_t> matches;
-        // A fixed window of 15 rows, scrolled or not: the list is a picker, not a
-        // browser, and one screenful is what fits without a scrollbar. A query
-        // still only searches within this window rather than dumping the whole
-        // database -- the detail pane on the right is where an item is read.
-        constexpr size_t kItemListLimit = 15;
-        const size_t limit = kItemListLimit;
-        if (category_ == 0) {
-            matches = app.items.search(query_, sylphie::game::ItemCategory::Unknown, limit);
-        } else {
-            // Index into the same enum list the label came from, so the filter
-            // and the visible label can never disagree.
-            const auto category = categoryEnums[static_cast<size_t>(category_ - 1)];
-            matches = app.items.search(query_, category, limit);
-        }
-        if (flag_ > 0) {
-            static const uint16_t kFlagValues[] = {sylphie::game::itemFlags::kReturnable,
-                                                    sylphie::game::itemFlags::kPublic,
-                                                    sylphie::game::itemFlags::kHoliday,
-                                                    sylphie::game::itemFlags::kUntradeable};
-            std::vector<uint32_t> filtered;
-            for (const uint32_t id : matches) {
-                const sylphie::game::ItemDefinition* definition = app.items.find(id);
-                if (definition != nullptr && definition->hasFlag(kFlagValues[flag_ - 1])) {
-                    filtered.push_back(id);
-                }
-            }
-            matches = std::move(filtered);
-        }
+        //
+        // The filter output is cached against (query, category, flag): a query
+        // search lowercases a name for every record it scans, and redoing that
+        // on every frame made typing the expensive part of this page.
+        refreshMatches(app.items, categories_);
+        std::vector<uint32_t> matches = matches_;
 
         // D-11: sorting by clicking the header, columns fixed. Sorted here on
         // the id sequence rather than inside search(), because the search order
@@ -189,9 +173,15 @@ void ItemPanel::draw(PanelContext& context) {
                                           ImGuiSelectableFlags_None,
                                           ImVec2(nameWidth, 0.0f))) {
                         selectedItem_ = static_cast<int>(id);
+                        // A click copies the id: it is the value a script, a
+                        // bots.json or a preset needs, and retyping it from the
+                        // id column is where a wrong id comes from.
+                        const std::string idText = std::to_string(id);
+                        ImGui::SetClipboardText(idText.c_str());
+                        notify(full + " (id " + idText + ") copied", StatusKind::Success);
                     }
-                    if (shown != full && ImGui::IsItemHovered()) {
-                        setTooltip(full);
+                    if (ImGui::IsItemHovered()) {
+                        setTooltip(full + " · click to copy id " + std::to_string(id));
                     }
                 }
                 ImGui::PopID();
@@ -239,6 +229,57 @@ void ItemPanel::draw(PanelContext& context) {
     }
 
     endPanelPage();
+}
+
+void ItemPanel::refreshCategories(const sylphie::game::ItemDatabase& items) {
+    if (categoriesForSize_ == items.size() && categoriesForSource_ == items.source()) {
+        return;
+    }
+    categories_ = items.categories();
+    categoriesForSize_ = items.size();
+    categoriesForSource_ = items.source();
+    // A different catalogue can also change every id the filters return.
+    ++catalogueGeneration_;
+}
+
+void ItemPanel::refreshMatches(const sylphie::game::ItemDatabase& items,
+                               const std::vector<sylphie::game::ItemCategory>& categories) {
+    if (matchesForGeneration_ == catalogueGeneration_ && matchesForQuery_ == query_ &&
+        matchesForCategory_ == category_ && matchesForFlag_ == flag_) {
+        return;
+    }
+    matchesForGeneration_ = catalogueGeneration_;
+    matchesForQuery_ = query_;
+    matchesForCategory_ = category_;
+    matchesForFlag_ = flag_;
+
+    // A fixed window of 15 rows, scrolled or not: the list is a picker, not a
+    // browser, and one screenful is what fits without a scrollbar. A query
+    // still only searches within this window rather than dumping the whole
+    // database -- the detail pane on the right is where an item is read.
+    constexpr size_t kItemListLimit = 15;
+    const size_t limit = kItemListLimit;
+    const sylphie::game::ItemCategory category =
+        (category_ > 0 && category_ <= static_cast<int>(categories.size()))
+            ? categories[static_cast<size_t>(category_ - 1)]
+            : sylphie::game::ItemCategory::Unknown;
+    std::vector<uint32_t> found = items.search(query_, category, limit);
+    if (flag_ > 0 && flag_ <= 4) {
+        static const uint16_t kFlagValues[] = {sylphie::game::itemFlags::kReturnable,
+                                                sylphie::game::itemFlags::kPublic,
+                                                sylphie::game::itemFlags::kHoliday,
+                                                sylphie::game::itemFlags::kUntradeable};
+        std::vector<uint32_t> filtered;
+        filtered.reserve(found.size());
+        for (const uint32_t id : found) {
+            const sylphie::game::ItemDefinition* definition = items.find(id);
+            if (definition != nullptr && definition->hasFlag(kFlagValues[flag_ - 1])) {
+                filtered.push_back(id);
+            }
+        }
+        found = std::move(filtered);
+    }
+    matches_ = std::move(found);
 }
 
 } // namespace sylphie::ui
