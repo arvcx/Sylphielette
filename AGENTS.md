@@ -13,7 +13,11 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-10-31g (a Lucifer-style farm
+**Newest work is the block "Finished as of 2026-10-31h (GrowScan: a page that
+counts every block, drop and gem in the loaded world — read before touching
+`WorldScan`, `GrowScanPanel`, or the nine-page nav)" below.**
+
+**The block below is "Finished as of 2026-10-31g (a Lucifer-style farm
 script now runs: status vocabulary, walking findPath, auto_reconnect, Webhook —
 read before touching `botStatusName`, `botFindPath`, or LuciferCompat's
 Webhook)" below.**
@@ -317,6 +321,71 @@ Verified: Release refuses to launch from a non-elevated shell
 (`The requested operation requires elevation`), the Release manifest contains
 `requireAdministrator` while the Debug one does not, every old flag exits 2, and a
 Debug run honours `SYLPHIE_HOME`, loads the saved bot and does not connect.
+
+====================================================================
+=Finished as of 2026-10-31h (GrowScan: a page that counts every block, drop and
+gem in the loaded world — read before touching `WorldScan`, `GrowScanPanel`, or
+the nine-page nav)
+
+**A ninth page, and it reads only what the bot already holds.** `GrowScan`
+follows `context.selectedBotId` like the World page and answers "what is in
+this world": every foreground and background item with a count and share, every
+floating stack with its nearest position and Chebyshev distance, gems called
+out, locks and seeds, players/NPCs, and the account balance when the server has
+reported it. It sends nothing — SendMapData plus the tile-change echoes and
+`ItemChangeObject` already maintain the model.
+
+**The scan is engine code with no ImGui,** so it is pin-testable:
+`src/Game/World/WorldScan.{hpp,cpp}` → `scanWorld(world, items, botX, botY,
+playersPresent)`. Rules that matter:
+
+- **One `world.readGuard()` for the whole tile pass** (`tile()` does not lock).
+  The guard is released before `droppedItems()`/`npcs()`, which take their own
+  shared locks — no nesting.
+- **Counts are per (id, layer)**, because the same id can legitimately sit on
+  both a foreground and a background; a per-id map would merge two placements.
+  Rows are sorted count-desc then id, so tests pin order.
+- **Names are resolved once per distinct id after the guard**, copying
+  `name`/`actionType`/`category` out of `ItemDatabase::find()` immediately — its
+  pointers point into a mutex-guarded map.
+- **Gems are identified by id alone** (`kGemItemId = 112`, the id AutoCollect
+  already treats specially), so the call-out works even when the catalogue does
+  not know the id.
+- Drop distance is Chebyshev in tiles — the same metric the collector and the
+  range ring use. `playersPresent` is passed in because players are not part of
+  `World`.
+
+**The panel** (`src/UI/Panels/GrowScanPanel.{hpp,cpp}`) caches the last scan and
+rescans only when the bot/world key changed, Refresh was pressed, or the 1 s
+auto-refresh is due. Filters: the toolbar's name search (both tabs), a layer
+combo (Blocks), and an "Only gems" switch (Floating). Blocks is a 2-column split
+(DataTable + detail pane); Floating groups stacks by item id with the nearest
+stack's tile and distance — `scanWorld` returns stacks nearest-first, so the
+first stack of an id is its nearest. The filtered block view is rebuilt only
+when the scan generation, query, layer or sort changed. Balance rows appear only
+when `hasBalance()`, never as placeholder zeros.
+
+**Registration** (the documented seven spots plus the nav): `Page::GrowScan`
+before `Count`, `{Page::GrowScan, "GrowScan", icon::ViewError, "Ctrl+9"}` in
+`kPages` (`icon::ViewError` is the magnifying glass and already inside
+`kRanges`), the `GrowScanPanel` forward declaration and member in
+`UIManager.hpp`, the include/construction/`drawPage` case, and
+**`kShortcutPages = 9`**. The startup log uses `pageCount()`, so it reads
+`9 pages` with no extra edit.
+
+Verified 2026-10-31h: Debug and Release solutions build with no new warning (the
+usual set). **GameTests 204/204**, including
+`WorldScan.countsBlocksDropsGemsAndLocks` (a 3x2 world with Dirt ×2, a Gravel
+background, one lock, one seed and two drops: tiles/non-empty/distinct counts,
+lock and seed counts, per-layer rows and order, gem id/distance/count with an
+empty name on the stub catalogue, drop order nearest-first, and a null catalogue
+keeping the counts with empty names). UITests 25/25, ProtocolTests 29/29,
+SmokeTests 45/45; a Debug smoke run through `tools/shutdown-repro.ps1` exited 0
+with `UI initialised (9 pages, …)`, 0 `imgui-error`, 0 WARN, 0 ERROR and 0
+FATAL. A capture with a temporary page hook showed the GrowScan nav row and its
+"no bot selected" empty state at the 720x480 minimum. **Not verified: the page
+with a live world** (tables populated, auto-refresh, distances) — no account
+here can log in, so the unit case and the empty-state draw are the ceiling.
 
 ====================================================================
 =Finished as of 2026-10-31g (a Lucifer-style farm script now runs: status

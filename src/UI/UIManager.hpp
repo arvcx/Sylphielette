@@ -58,6 +58,7 @@ class ItemPanel;
 class ScriptPanel;
 class SwitchPanel;
 class ConsolePanel;
+class GrowScanPanel;
 class LicenseDialog;
 
 class UIManager {
@@ -255,6 +256,8 @@ private:
     std::unique_ptr<ScriptPanel> scripts_;
     std::unique_ptr<SwitchPanel> switcher_;
     std::unique_ptr<ConsolePanel> console_;
+    /// GrowScan: what is in the selected bot's loaded world.
+    std::unique_ptr<GrowScanPanel> growscan_;
     /// The license popup the footer's summary line opens. A dialog and not a
     /// page, because PRD v0.1 §5 removes Settings from the nav and §12 puts
     /// license information in the footer.

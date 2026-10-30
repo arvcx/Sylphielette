@@ -25,6 +25,7 @@
 #include "Game/Render/SpriteAtlas.hpp"
 #include "Game/Text/ColorCodes.hpp"
 #include "Game/World/World.hpp"
+#include "Game/World/WorldScan.hpp"
 #include "Protocol/PacketTypes.hpp"
 #include "Protocol/Serialization.hpp"
 #include "Protocol/Variant.hpp"
@@ -1313,6 +1314,77 @@ protocol::GameUpdatePacket callFunctionText(const char* name, std::string text) 
 }
 
 } // namespace
+
+LUM_TEST(WorldScan, countsBlocksDropsGemsAndLocks) {
+    // GrowScan's engine half: one pass over a world built in the real wire
+    // format. The assertions are the contract the page draws from — per-layer
+    // counts, the same id on both layers staying separate rows, locks and seeds,
+    // the drop list nearest-first, and the gem call-out by id alone (112 is not
+    // in the built-in catalogue).
+    ItemDatabase items;
+    items.loadBuiltIn();
+
+    WorldBuilder builder;
+    builder.begin("SCAN", 3, 2, 3 * 2);
+    WorldBuilder::tile(builder.writer, 2, 0, 0, 0);   // (0,0) Dirt
+    WorldBuilder::tile(builder.writer, 2, 0, 0, 0);   // (1,0) Dirt
+    WorldBuilder::tile(builder.writer, 0, 32, 0, 0);  // (2,0) Gravel background
+    WorldBuilder::tile(builder.writer, 56, 0, 0, 0, tileExtra::kLock); // (0,1) lock
+    WorldBuilder::tile(builder.writer, 3, 0, 0, 0, tileExtra::kSeed);  // (1,1) seed
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);   // (2,1) empty
+
+    World world;
+    LUM_CHECK(world.parse(builder.finish()).isOk());
+    world.addDroppedItem(DroppedItem{7, 112, 3, 0, 32.0f, 32.0f}); // gem at (1,1)
+    world.addDroppedItem(DroppedItem{9, 2, 5, 0, 64.0f, 32.0f});   // dirt at (2,1)
+
+    const WorldScanResult scan = scanWorld(world, &items, 0, 0, 2);
+
+    LUM_CHECK_EQ(scan.summary.tilesScanned, uint32_t{6});
+    LUM_CHECK_EQ(scan.summary.nonEmptyForeground, uint32_t{4});
+    LUM_CHECK_EQ(scan.summary.nonEmptyBackground, uint32_t{1});
+    LUM_CHECK_EQ(scan.summary.distinctForegroundIds, uint32_t{3});
+    LUM_CHECK_EQ(scan.summary.distinctBackgroundIds, uint32_t{1});
+    LUM_CHECK_EQ(scan.summary.locks, uint32_t{1});
+    LUM_CHECK_EQ(scan.summary.seeds, uint32_t{1});
+    LUM_CHECK_EQ(scan.summary.droppedStacks, uint32_t{2});
+    LUM_CHECK_EQ(scan.summary.droppedAmount, uint64_t{8});
+    LUM_CHECK_EQ(scan.summary.gemStacks, uint32_t{1});
+    LUM_CHECK_EQ(scan.summary.gemsOnFloor, uint64_t{3});
+    LUM_CHECK_EQ(scan.summary.playersPresent, uint32_t{2});
+    LUM_CHECK_EQ(scan.summary.npcsPresent, uint32_t{0});
+
+    // Count descending, then id: Dirt x2 leads, the two single tiles follow.
+    LUM_CHECK_EQ(scan.foreground.size(), size_t{3});
+    LUM_CHECK_EQ(scan.foreground[0].id, uint16_t{2});
+    LUM_CHECK_EQ(scan.foreground[0].count, uint32_t{2});
+    LUM_CHECK_EQ(scan.foreground[0].name, std::string("Dirt"));
+    LUM_CHECK(!scan.foreground[0].background);
+    LUM_CHECK_EQ(scan.foreground[1].id, uint16_t{3});  // Dirt Seed
+    LUM_CHECK_EQ(scan.foreground[2].id, uint16_t{56}); // Builders Lock
+    LUM_CHECK_EQ(scan.background.size(), size_t{1});
+    LUM_CHECK_EQ(scan.background[0].id, uint16_t{32}); // Gravel
+    LUM_CHECK_EQ(scan.background[0].name, std::string("Gravel"));
+    LUM_CHECK(scan.background[0].background);
+
+    // Nearest first: the gem at (1,1) is Chebyshev 1 from the bot at (0,0); the
+    // dirt at (2,1) is 2. Gems are called out by id, not by a catalogue entry.
+    LUM_CHECK_EQ(scan.drops.size(), size_t{2});
+    LUM_CHECK_EQ(scan.drops[0].id, uint16_t{112});
+    LUM_CHECK_EQ(scan.drops[0].distanceTiles, int32_t{1});
+    LUM_CHECK_EQ(scan.drops[0].count, uint8_t{3});
+    LUM_CHECK(scan.drops[0].isGem);
+    LUM_CHECK(scan.drops[0].name.empty());
+    LUM_CHECK_EQ(scan.drops[1].id, uint16_t{2});
+    LUM_CHECK_EQ(scan.drops[1].distanceTiles, int32_t{2});
+    LUM_CHECK(!scan.drops[1].isGem);
+
+    // A null catalogue keeps the counts and leaves the names empty.
+    const WorldScanResult plain = scanWorld(world, nullptr, 0, 0, 0);
+    LUM_CHECK_EQ(plain.summary.nonEmptyForeground, uint32_t{4});
+    LUM_CHECK(plain.foreground[0].name.empty());
+    LUM_CHECK_EQ(plain.summary.playersPresent, uint32_t{0});
+}
 
 LUM_TEST(Bot, decodesTheSendInventoryStateBlob) {
     const bot::BotConfig config{.name = "tester",

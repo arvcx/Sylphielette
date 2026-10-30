@@ -17,7 +17,7 @@
 
 namespace sylphie::ui {
 
-/// The eight top level pages, in navigation order. The value is the index into
+/// The nine top level pages, in navigation order. The value is the index into
 /// kPages in UIChrome.cpp, so the two have to stay in the same order.
 ///
 /// There is deliberately no Settings page (PRD v0.1 §5 and §12): every setting
@@ -32,6 +32,7 @@ enum class Page : uint8_t {
     Proxy,
     Switch,
     Database,
+    GrowScan,
     Count,
 };
 

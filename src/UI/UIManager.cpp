@@ -55,6 +55,7 @@
 #include "UI/Panels/ProxyPanel.hpp"
 #include "UI/Panels/ScriptPanel.hpp"
 #include "UI/Panels/SwitchPanel.hpp"
+#include "UI/Panels/GrowScanPanel.hpp"
 #include "UI/Panels/WorldPage.hpp"
 #include "UI/LicenseDialog.hpp"
 #include "UI/Login/WebView2Runtime.hpp"
@@ -84,7 +85,7 @@ ImVec4 rgba(const float* color, float alpha = 1.0f) {
 /// Pages reachable from Ctrl+digit, in navigation order. There are eight and the
 /// number row has eight digits, so every page is a shortcut and the mapping is
 /// just the navigation order (PRD v0.1 §5).
-constexpr int kShortcutPages = 8;
+constexpr int kShortcutPages = 9;
 
 /// The window opens at this size in logical points, and is centred in the
 /// monitor's work area.
@@ -315,6 +316,7 @@ Status UIManager::initialize(core::Application& application) {
     scripts_ = std::make_unique<ScriptPanel>();
     switcher_ = std::make_unique<SwitchPanel>();
     console_ = std::make_unique<ConsolePanel>();
+    growscan_ = std::make_unique<GrowScanPanel>();
     licenseDialog_ = std::make_unique<LicenseDialog>();
     // The sprite cache uploads through the same device the renderer draws with,
     // and it is emptied before that device is released.
@@ -1581,6 +1583,11 @@ void UIManager::drawPage(Page page) {
     case Page::Database:
         if (items_ != nullptr) {
             items_->draw(context_);
+        }
+        break;
+    case Page::GrowScan:
+        if (growscan_ != nullptr) {
+            growscan_->draw(context_);
         }
         break;
     case Page::Count:

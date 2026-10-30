@@ -1,0 +1,67 @@
+#pragma once
+
+// GrowScan: a scan of the selected bot's loaded world.
+//
+// Blocks per layer with counts, every floating stack with its nearest position
+// and distance, gems called out, and the world/account summary. The scan itself
+// lives in Game/World/WorldScan (no ImGui) so it can be tested.
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "Game/World/WorldScan.hpp"
+#include "UI/PanelContext.hpp"
+
+namespace sylphie::bot {
+class Bot;
+}
+
+namespace sylphie::ui {
+
+class GrowScanPanel {
+public:
+    void draw(PanelContext& context);
+
+private:
+    /// Rescans when the bot/world changed, Refresh was pressed, or the
+    /// auto-refresh interval elapsed.
+    void refreshIfDue(sylphie::bot::Bot& bot);
+    void drawToolbar(sylphie::bot::Bot& bot);
+    void drawSummary(sylphie::bot::Bot& bot);
+    void drawBlocks(sylphie::bot::Bot& bot);
+    void drawFloating(sylphie::bot::Bot& bot);
+
+    [[nodiscard]] const sylphie::game::ScanBlock* selectedBlock() const;
+    void rebuildView(int sortColumn, bool ascending);
+
+    sylphie::game::WorldScanResult scan_;
+    bool hasScan_ = false;
+    uint32_t scannedBotId_ = 0;
+    std::string scannedWorld_;
+    int32_t scannedW_ = 0;
+    int32_t scannedH_ = 0;
+    double lastScanAt_ = 0.0;
+    double intervalSec_ = 1.0;
+    bool autoRefresh_ = true;
+    bool forceScan_ = false;
+
+    int subTab_ = 0;  ///< 0 Blocks, 1 Floating
+    int layer_ = 0;   ///< 0 both, 1 foreground, 2 background
+    std::string query_;
+    bool onlyGems_ = false;
+    uint16_t selectedId_ = 0;
+    bool selectedBackground_ = false;
+
+    /// Filtered block rows and the inputs the list was built from: a scan or a
+    /// filter/sort change rebuilds it, a plain frame reuses it.
+    std::vector<const sylphie::game::ScanBlock*> view_;
+    size_t scanGeneration_ = 0;
+    size_t viewForGeneration_ = static_cast<size_t>(-1);
+    std::string viewQuery_;
+    int viewLayer_ = -1;
+    int viewSort_ = -2;
+    bool viewAscending_ = true;
+};
+
+} // namespace sylphie::ui

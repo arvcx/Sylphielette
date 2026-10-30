@@ -27,6 +27,7 @@ const PageDescriptor kPages[] = {
     {Page::Proxy, "Proxy", icon::Proxy, "Ctrl+6"},
     {Page::Switch, "Switch", icon::Switch, "Ctrl+7"},
     {Page::Database, "Database", icon::Database, "Ctrl+8"},
+    {Page::GrowScan, "GrowScan", icon::ViewError, "Ctrl+9"},
 };
 
 constexpr int kPageCount = static_cast<int>(sizeof(kPages) / sizeof(kPages[0]));
