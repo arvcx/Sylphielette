@@ -171,25 +171,47 @@ void BotsPanel::draw(PanelContext& context) {
     const std::string startAllHint = fleetStart.isOk()
                                          ? "Start every bot in the fleet"
                                          : std::string(fleetStart.error().message());
+    // Add bot is the page's primary action, so it leads the actions and opens
+    // a modal instead of living at the foot of a sidebar the user has to find.
+    if (actionButton(icon::Bots, "Add bot", true, "Create a new bot", 2, 0.0f,
+                     ButtonVariant::Primary)) {
+        ImGui::OpenPopup("Add bot##add_bot_modal");
+    }
+    ImGui::SameLine();
     ImGui::BeginDisabled(!fleetStart.isOk());
     if (actionButton(icon::Run, "Start all", fleetStart.isOk(), startAllHint.c_str(), 2)) {
         static_cast<void>(startAllBotsAsync(app));
     }
     ImGui::EndDisabled();
-    ImGui::SameLine();
     if (actionButton(icon::Stop, "Stop all", true, "Disconnect every bot", 2)) {
         static_cast<void>(app.bots->stopAll());
     }
+    ImGui::SameLine();
     if (actionButton(icon::Save, "Save", true, "Write bots.json", 2)) {
         const core::Status status = app.bots->save();
         if (!status.isOk()) {
             context.runCommand("status");
         }
     }
-    ImGui::SameLine();
-    if (actionButton(icon::ViewError, "Clear filter", !filter_.empty(),
-                     "Clear the search box", 2)) {
-        filter_.clear();
+
+    // The create form is the same function the sidebar used to host; here it
+    // gets a modal with a scrollable body so every field and the Create button
+    // stay reachable at 720x480.
+    ImGui::SetNextWindowSizeConstraints(ImVec2(400.0f, 0.0f),
+                                        ImVec2(560.0f, ImGui::GetIO().DisplaySize.y * 0.9f));
+    if (ImGui::BeginPopupModal("Add bot##add_bot_modal", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize)) {
+        const float formHeight =
+            std::max(240.0f, std::min(420.0f, ImGui::GetIO().DisplaySize.y * 0.62f));
+        if (ImGui::BeginChild("##add_bot_form", ImVec2(0.0f, formHeight))) {
+            drawCreateForm(context);
+        }
+        ImGui::EndChild();
+        ImGui::Dummy(ImVec2(0.0f, 2.0f));
+        if (ImGui::Button("Close", ImVec2(-1.0f, 0.0f))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
     }
     if (!fleetStart.isOk()) {
         // A disabled button with no reason reads as a broken app, so the refusal
@@ -269,7 +291,6 @@ void BotsPanel::draw(PanelContext& context) {
 
             ImGui::TableNextColumn();
             if (ImGui::BeginChild("##botside", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None)) {
-                drawCreateForm(context);
                 drawSelectedBot(context);
             }
             ImGui::EndChild();
@@ -291,7 +312,6 @@ void BotsPanel::draw(PanelContext& context) {
         }
         ImGui::EndChild();
         if (ImGui::BeginChild("##botside", ImVec2(0.0f, sideHeight), ImGuiChildFlags_None)) {
-            drawCreateForm(context);
             drawSelectedBot(context);
         }
         ImGui::EndChild();
@@ -525,7 +545,12 @@ void BotsPanel::drawSelectedBot(PanelContext& context) {
     core::AppContext& app = *context.app;
     sylphie::bot::Bot* bot = app.bots->find(context.selectedBotId);
     if (bot == nullptr) {
-        mutedText("select a bot");
+        // The page's own empty state already says what to do; a stray "select a
+        // bot" floating in the sidebar was noise, and with no bots at all there
+        // is nothing to select.
+        if (app.bots->count() > 0) {
+            mutedText("select a bot to see its summary");
+        }
         return;
     }
     const sylphie::bot::BotSnapshot snapshot = bot->snapshot();
@@ -569,8 +594,8 @@ void BotsPanel::drawSelectedBot(PanelContext& context) {
 
 void BotsPanel::drawCreateForm(PanelContext& context) {
     core::AppContext& app = *context.app;
-    ImGui::Separator();
-    sectionHeader("Add bot");
+    // The modal's title is the "Add bot" the form used to draw for itself; a
+    // second heading directly under it would be the same words twice.
 
     // Three ways to sign in, picked from a dropdown. A radio row was too wide
     // for the sidebar and its labels clipped; a combo shows the current choice

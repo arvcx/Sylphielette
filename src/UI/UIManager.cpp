@@ -112,7 +112,11 @@ constexpr int kGateWindowWidth = 460;
 constexpr int kGateWindowHeight = 360;
 /// The navigation rail falls back to icons on its own below this width, so a
 /// narrow window keeps its page area rather than losing it to the rail.
-constexpr float kCompactNavigationWidth = 620.0f;
+// Below either bound the rail collapses to icons instead of shrinking its rows
+// to an unusable 20px. 900x600 is the point where nine labelled rows, the brand
+// block and the footer stop fitting comfortably.
+constexpr float kCompactNavigationWidth = 900.0f;
+constexpr float kCompactNavigationHeight = 600.0f;
 
 /// How long an unfocused window waits for input between frames. Ten frames a
 /// second is enough to keep the UI truthful while nobody is looking at it, and it
@@ -136,6 +140,83 @@ constexpr double kIdleFrameSeconds = 0.1;
 /// link. A bot that has not exchanged a ping yet reports 0, which is
 /// indistinguishable from a genuine 0, so a bot only counts once it is online
 /// and has reported a non-zero sample.
+/// Header context: the selected bot, in one pill. Empty when nothing is
+/// selected, which is also the state a fresh install is in.
+HeaderBot headerBotFor(const PanelContext& context) {
+    HeaderBot info;
+    if (context.app == nullptr || context.app->bots == nullptr ||
+        context.selectedBotId == 0) {
+        return info;
+    }
+    const bot::Bot* selected = context.app->bots->find(context.selectedBotId);
+    if (selected == nullptr) {
+        return info;
+    }
+    const bot::BotSnapshot snapshot = selected->snapshot();
+    info.valid = true;
+    info.name = selected->name();
+    info.state = bot::toString(snapshot.state);
+    info.world = snapshot.worldName;
+    info.online = bot::isOnline(snapshot.state);
+    info.pingMs = snapshot.pingMs;
+    return info;
+}
+
+StatusKind statusKindFor(const bot::BotState state) {
+    if (state == bot::BotState::InWorld || state == bot::BotState::Connected) {
+        return StatusKind::Success;
+    }
+    if (state == bot::BotState::Error || state == bot::BotState::Banned) {
+        return StatusKind::Error;
+    }
+    if (bot::isOnline(state)) {
+        return StatusKind::Running;
+    }
+    return StatusKind::Idle;
+}
+
+WorkspaceStatus workspaceStatusFor(const PanelContext& context,
+                                   const NavFooter& footer) {
+    WorkspaceStatus status;
+    if (context.app != nullptr && context.app->bots != nullptr) {
+        const bot::BotManager& bots = *context.app->bots;
+        size_t online = 0;
+        size_t inWorld = 0;
+        uint64_t logins = 0;
+        for (const bot::Bot* each : bots.all()) {
+            const bot::BotSnapshot snapshot = each->snapshot();
+            if (bot::isOnline(snapshot.state)) {
+                ++online;
+            }
+            if (snapshot.state == bot::BotState::InWorld) {
+                ++inWorld;
+            }
+            logins += each->loginsLastHour();
+        }
+        status.fleet = std::to_string(bots.count()) + " bot(s), " + std::to_string(online) +
+                       " online, " + std::to_string(inWorld) + " in world, " +
+                       std::to_string(logins) + " logins/h";
+        if (const bot::Bot* selected = bots.find(context.selectedBotId); selected != nullptr) {
+            const bot::BotSnapshot snapshot = selected->snapshot();
+            status.botKind = statusKindFor(snapshot.state);
+            status.botName = selected->name();
+            status.botState = bot::toString(snapshot.state);
+            status.world = snapshot.worldName;
+        }
+    }
+    if (context.app != nullptr) {
+        const std::string routing = context.app->config.getString("proxy.pool.routing", "none");
+        if (!routing.empty() && routing != "none") {
+            status.proxy = "proxy " + routing;
+        }
+    }
+    if (!footer.licenseText.empty()) {
+        status.license = footer.licenseText;
+    }
+    status.version = footer.version;
+    return status;
+}
+
 PingReadout pingReadout(const PanelContext& context) {
     PingReadout readout;
     if (context.app == nullptr || context.app->bots == nullptr) {
@@ -811,7 +892,7 @@ void UIManager::refreshTheme() {
         theme.itemSpacing *= uiScale;
         theme.framePadding *= uiScale;
         theme.scrollbarSize *= uiScale;
-        theme.rounding = static_cast<float>(config->getDouble("appearance.rounding", 5.0));
+        theme.rounding = static_cast<float>(config->getDouble("appearance.rounding", 8.0));
         theme.compactRows = config->getBool("appearance.compact_rows", false);
         colorFromHex(config->getString("appearance.accent", "#D4D4DA"), theme.accent);
     }
@@ -1255,13 +1336,16 @@ bool UIManager::processInput() {
 }
 
 bool UIManager::navigationIsCompact() const {
-    // An explicit Ctrl+B wins, except that a window too narrow for the labels
-    // falls back to the icons regardless: the rail is chrome, and chrome should
-    // be the thing that gives way.
+    // An explicit Ctrl+B wins, except that a window too narrow (or too short)
+    // for the labels falls back to the icons regardless: the rail is chrome, and
+    // chrome should be the thing that gives way.
+    const ImVec2 size = ImGui::GetIO().DisplaySize;
+    const bool tooSmall =
+        size.x < kCompactNavigationWidth || size.y < kCompactNavigationHeight;
     if (navigationCompact_ >= 0) {
-        return navigationCompact_ == 1 || ImGui::GetIO().DisplaySize.x < kCompactNavigationWidth;
+        return navigationCompact_ == 1 || tooSmall;
     }
-    return ImGui::GetIO().DisplaySize.x < kCompactNavigationWidth;
+    return tooSmall;
 }
 
 bool UIManager::renderFrame() {
@@ -1365,12 +1449,21 @@ bool UIManager::renderFrame() {
     // not shown. Repeating the product name, the bot count and the proxy state on
     // every page is noise: the count lives on the Bots page and the proxy state
     // on the Proxy page, where they can actually be acted on.
-    drawHeader(page_, std::string(), pingReadout(context_));
+    bool botPillClicked = false;
+    drawHeader(page_, std::string(), pingReadout(context_), headerBotFor(context_),
+               &botPillClicked);
+    if (botPillClicked) {
+        // The header pill is the context switcher: it takes the user to the
+        // fleet table, which is where a different bot is selected.
+        page_ = Page::Bots;
+        context_.botsSection = 0;
+    }
     // The rail is a sibling of the page area, not a row above it: eight equal
     // width tabs across the top spent a full row of every page on navigation and
     // took width away from the tables underneath. A rail costs the same height
     // once and nothing per page.
-    const NavResult nav = drawNavigation(page_, navigationIsCompact(), buildNavFooter());
+    const NavFooter footer = buildNavFooter();
+    const NavResult nav = drawNavigation(page_, navigationIsCompact(), footer);
     page_ = nav.page;
     if (nav.openCommunity) {
         openExternalUrl(core::discord::kInviteUrl);
@@ -1397,6 +1490,7 @@ bool UIManager::renderFrame() {
         loginState_.error.reset();
         page_ = Page::Bots;
     }
+    setWorkspaceStatus(workspaceStatusFor(context_, footer));
     if (beginContentRegion(page_)) {
         drawPage(page_);
         // A panel asked for the World page this frame; the switch happens after

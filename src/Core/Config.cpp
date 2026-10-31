@@ -28,7 +28,7 @@ JsonValue makeAppearance() {
     appearance.set("font_scale", 1.0);
     // The theme's own metrics are the baseline; these are multipliers on top of
     // them, so 1.0 means "exactly as designed" rather than "ImGui defaults".
-    appearance.set("rounding", 4.0);
+    appearance.set("rounding", 8.0);
     // Compact on by default. A table-driven tool shows far more per screen
     // this way, and the theme's own metrics already guarantee legibility.
     appearance.set("compact_rows", true);

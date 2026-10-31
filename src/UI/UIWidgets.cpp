@@ -187,30 +187,93 @@ void statusDotSmall(StatusKind kind, const std::string& tooltip) {
 
 
 void sectionHeader(const std::string& title, const std::string& hint) {
-    const Palette p = palette();
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.text[0], p.text[1], p.text[2], 1.0f));
-    ImGui::TextUnformatted(title.c_str());
-    ImGui::PopStyleColor();
-    if (!hint.empty()) {
-        ImGui::SameLine();
-        mutedText(hint);
-    }
-    ImGui::Separator();
+    sectionLabel(title, hint, SectionLevel::Card);
 }
 
+void sectionLabel(const std::string& title, const std::string& hint, SectionLevel level) {
+    const Palette p = palette();
+    const TextStyle style = level == SectionLevel::Page
+                                ? TextStyle::H1
+                                : (level == SectionLevel::Card ? TextStyle::H2
+                                                               : TextStyle::Caption);
+    {
+        TextStyleScope scope(style);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.text[0], p.text[1], p.text[2], 1.0f));
+        ImGui::TextUnformatted(title.c_str());
+        ImGui::PopStyleColor();
+    }
+    if (!hint.empty()) {
+        ImGui::SameLine();
+        TextStyleScope caption(TextStyle::Caption);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f));
+        ImGui::TextUnformatted(hint.c_str());
+        ImGui::PopStyleColor();
+    }
+    if (level == SectionLevel::Page) {
+        ImGui::Separator();
+    }
+}
 
 void propertyRow(const std::string& key, const std::string& value) {
+    propertyRow(key, value, StatusKind::Neutral);
+}
+
+void propertyRow(const std::string& key, const std::string& value, StatusKind kind) {
     const float width = ImGui::GetContentRegionAvail().x;
+    const ImVec4 valueColour = statusColor(kind);
     const Palette p = palette();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f));
     ImGui::TextUnformatted(key.c_str());
+    ImGui::PopStyleColor();
     const float textWidth = ImGui::CalcTextSize(value.c_str()).x;
-    if (textWidth < width - 160.0f) {
+    const float labelWidth = std::clamp(ImGui::CalcTextSize(key.c_str()).x + 24.0f, 96.0f, 160.0f);
+    if (textWidth < width - labelWidth) {
         ImGui::SameLine(width - textWidth);
-        ImGui::TextColored(ImVec4(p.text[0], p.text[1], p.text[2], 1.0f), "%s", value.c_str());
     } else {
-        ImGui::SameLine(140.0f);
-        ImGui::TextColored(ImVec4(p.text[0], p.text[1], p.text[2], 1.0f), "%s", value.c_str());
+        ImGui::SameLine(labelWidth);
     }
+    ImGui::TextColored(valueColour, "%s", value.c_str());
+}
+
+bool confirmAction(const char* id, bool& open, const std::string& title,
+                   const std::string& body, const std::string& confirmLabel) {
+    const std::string popupId = std::string(id) + "##confirm_action";
+    if (open) {
+        ImGui::OpenPopup(popupId.c_str());
+        open = false;
+    }
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(
+        ImVec2(viewport->GetCenter().x, viewport->GetCenter().y), ImGuiCond_Appearing,
+        ImVec2(0.5f, 0.5f));
+    bool confirmed = false;
+    if (ImGui::BeginPopupModal(popupId.c_str(), nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoSavedSettings)) {
+        sectionLabel(title, {}, SectionLevel::Card);
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 26.0f);
+        ImGui::TextUnformatted(body.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::Dummy(ImVec2(0.0f, 4.0f));
+        const Palette p = palette();
+        if (ImGui::Button("Cancel", ImVec2(110.0f, 0.0f))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(p.error[0], p.error[1], p.error[2], 0.22f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                              ImVec4(p.error[0], p.error[1], p.error[2], 0.34f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive,
+                              ImVec4(p.error[0], p.error[1], p.error[2], 0.42f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.error[0], p.error[1], p.error[2], 1.0f));
+        if (ImGui::Button(confirmLabel.c_str(), ImVec2(140.0f, 0.0f))) {
+            confirmed = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::PopStyleColor(4);
+        ImGui::EndPopup();
+    }
+    return confirmed;
 }
 
 void badge(const std::string& text, StatusKind kind) {

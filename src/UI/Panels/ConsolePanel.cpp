@@ -21,6 +21,7 @@
 #include "Core/Logger.hpp"
 #include "Game/Text/ColorCodes.hpp"
 #include "UI/UIFonts.hpp"
+#include "UI/UINotify.hpp"
 #include "UI/UITheme.hpp"
 
 namespace sylphie::ui {
@@ -132,6 +133,29 @@ void ConsolePanel::draw(PanelContext& context) {
         snapshot = paused_ ? frozen_ : buffer_;
     }
 
+    // One predicate for every consumer — the view, Copy and Export all agree on
+    // what "the lines you can see" means. It is defined before the toolbar
+    // because the More menu's export runs from that row.
+    const auto passesRecord = [this](const core::LogRecord& record) {
+        if (botFilter_ != 0 && record.botId != botFilter_) {
+            return false;
+        }
+        if (severity_ > 0 && static_cast<int>(record.level) != severity_ - 1) {
+            return false;
+        }
+        if (!source_.empty() && record.subsystem != source_) {
+            return false;
+        }
+        // Matched against the text as drawn, not the raw record: the codes are
+        // not on screen, so a phrase the user can read must find its line even
+        // when a code sits inside it.
+        if (!filter_.empty() &&
+            game::colorStripped(record.message).find(filter_) == std::string::npos) {
+            return false;
+        }
+        return true;
+    };
+
     if (beginToolbarRow("console_toolbar")) {
         // Bot filter first (PRD C-2): it changes what everything else filters,
         // so it belongs at the front where its effect is visible.
@@ -196,29 +220,46 @@ void ConsolePanel::draw(PanelContext& context) {
             }
             atBottom_ = true;
         }
+        // Copy, Export and the two view switches live in one More menu. At the
+        // 720x480 minimum the actions row ran past the page edge, and the last
+        // controls were not reachable at all; a menu cannot clip.
         ImGui::SameLine();
-        if (ImGui::Button("Copy", ImVec2(84.0f, 0.0f))) {
-            copyVisible();
+        if (ImGui::Button("More", ImVec2(78.0f, 0.0f))) {
+            ImGui::OpenPopup("##console_more");
         }
-        setTooltip("Copy the filtered lines to the clipboard");
-        ImGui::SameLine();
-        if (ImGui::Button("Export", ImVec2(92.0f, 0.0f))) {
-            std::ofstream stream(app.storage.path("logs/console-export.txt"));
-            for (const core::LogRecord& record : snapshot) {
-                // The bot tag goes into the export too: a file of interleaved
-                // bot output is unreadable without it.
-                stream << timestampText(record) << ' ';
-                if (record.botId != 0) {
-                    stream << "[#" << record.botId << ' ' << record.botName << "] ";
-                }
-                stream << core::toString(record.level) << ' ' << record.subsystem << ' '
-                       << game::colorStripped(record.message) << '\n';
+        if (ImGui::BeginPopup("##console_more")) {
+            if (ImGui::MenuItem("Copy filtered lines")) {
+                copyVisible();
+                notify("copied the visible lines", StatusKind::Success);
             }
+            if (ImGui::MenuItem("Export to file")) {
+                const std::string path = app.storage.path("logs/console-export.txt");
+                std::ofstream stream(path);
+                size_t written = 0;
+                if (stream) {
+                    for (const core::LogRecord& record : snapshot) {
+                        if (!passesRecord(record)) {
+                            continue;
+                        }
+                        stream << timestampText(record) << ' ';
+                        if (record.botId != 0) {
+                            stream << "[#" << record.botId << ' ' << record.botName << "] ";
+                        }
+                        stream << core::toString(record.level) << ' ' << record.subsystem << ' '
+                               << game::colorStripped(record.message) << '\n';
+                        ++written;
+                    }
+                }
+                notify(stream ? "exported " + std::to_string(written) + " line(s) to " +
+                                    path
+                              : "could not write " + path,
+                       stream ? StatusKind::Success : StatusKind::Error);
+            }
+            ImGui::Separator();
+            ImGui::MenuItem("Auto scroll", nullptr, &autoScroll_);
+            ImGui::MenuItem("Timestamps", nullptr, &timestamps_);
+            ImGui::EndPopup();
         }
-        ImGui::SameLine();
-        ImGui::Checkbox("Auto scroll", &autoScroll_);
-        ImGui::SameLine();
-        ImGui::Checkbox("Timestamps", &timestamps_);
     }
     endToolbarRow();
 
@@ -256,35 +297,12 @@ void ConsolePanel::draw(PanelContext& context) {
     }
     endToolbarRow();
 
-    // One predicate for every consumer — the view, Copy and Export all agree on
-    // what "the lines you can see" means. Without this the export silently
-    // includes lines the view is hiding, which is the kind of difference that
-    // makes a log untrustworthy.
-    const auto passes = [this](const core::LogRecord& record) {
-        if (botFilter_ != 0 && record.botId != botFilter_) {
-            return false;
-        }
-        if (severity_ > 0 && static_cast<int>(record.level) != severity_ - 1) {
-            return false;
-        }
-        if (!source_.empty() && record.subsystem != source_) {
-            return false;
-        }
-        // Matched against the text as drawn, not the raw record: the codes are
-        // not on screen, so a phrase the user can read must find its line even
-        // when a code sits inside it.
-        if (!filter_.empty() && game::colorStripped(record.message).find(filter_) == std::string::npos) {
-            return false;
-        }
-        return true;
-    };
-
     // Indices rather than copies: the ring holds up to 200000 records and copying
     // the whole thing every frame is the allocation C-10 forbids. This is the one
     // heap use per frame and it is a single vector of ints.
     visible_.clear();
     for (size_t i = 0; i < snapshot.size(); ++i) {
-        if (passes(snapshot[i])) {
+        if (passesRecord(snapshot[i])) {
             visible_.push_back(i);
         }
     }
@@ -320,7 +338,10 @@ void ConsolePanel::draw(PanelContext& context) {
     const Palette p = palette();
     ImGui::PushStyleColor(ImGuiCol_ChildBg,
                           ImVec4(p.editorBg[0], p.editorBg[1], p.editorBg[2], 1.0f));
-    if (ImGui::BeginChild("##consolelog", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders)) {
+    const bool consoleLogOpen =
+        total > 0 && ImGui::BeginChild("##consolelog", ImVec2(0.0f, 0.0f),
+                                       ImGuiChildFlags_Borders);
+    if (consoleLogOpen) {
         pushMono();
         const ImVec4 levelColor(p.editorGutter[0], p.editorGutter[1], p.editorGutter[2], 1.0f);
 
@@ -448,8 +469,19 @@ void ConsolePanel::draw(PanelContext& context) {
             ImGui::SetScrollHereY(1.0f);
         }
     }
-    ImGui::EndChild();
+    if (consoleLogOpen) {
+        ImGui::EndChild();
+    }
     ImGui::PopStyleColor();
+    if (total == 0) {
+        // A filter that matches nothing used to leave an unexplained black box
+        // under a "0 record(s)" line; say which state this is.
+        const bool unfiltered =
+            filter_.empty() && source_.empty() && severity_ == 0 && botFilter_ == 0;
+        emptyState("no matching lines",
+                   unfiltered ? "nothing has been logged yet"
+                              : "no record matches the current filters");
+    }
 
     endPanelPage();
 }

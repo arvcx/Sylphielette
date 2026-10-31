@@ -157,7 +157,11 @@ void ScriptPanel::draw(PanelContext& context) {
             if (context.selectedScript.empty()) {
                 mutedText("no scripts");
             } else {
-                ImGui::TextUnformatted(context.selectedScript.c_str());
+                // The name is user data and can be long; an unellipsised string
+                // pushed Files, Scan and the bot binding off the row.
+                const float nameWidth =
+                    std::max(90.0f, ImGui::GetContentRegionAvail().x - 430.0f);
+                textEllipsized(context.selectedScript, nameWidth);
                 if (current != nullptr) {
                     ImGui::SameLine();
                     badge(scriptStateLabel(current->info().state),
@@ -286,12 +290,16 @@ void ScriptPanel::drawActions(PanelContext& context) {
         // width *left* at each call, which shrinks after every SameLine(), and
         // the row also ends in a checkbox no button count can account for; so
         // the width is computed once, with the checkbox's own width set aside.
-        constexpr int kButtonCount = 5;
+        // Console is duplicated as a top-level page, so on a narrow window it is
+        // the one button that can give way; four buttons plus the checkbox fit
+        // 720x480, five do not.
+        const bool includeConsole = ImGui::GetContentRegionAvail().x >= 640.0f;
+        const int kButtonCount = includeConsole ? 5 : 4;
         const float hotReloadWidth =
             ImGui::GetFrameHeight() + style.ItemSpacing.x + ImGui::CalcTextSize("Hot reload").x;
         const float buttonWidth =
-            std::max(78.0f, (ImGui::GetContentRegionAvail().x - hotReloadWidth -
-                             style.ItemSpacing.x * kButtonCount) /
+            std::max(70.0f, (ImGui::GetContentRegionAvail().x - hotReloadWidth -
+                             style.ItemSpacing.x * static_cast<float>(kButtonCount)) /
                                 static_cast<float>(kButtonCount));
 
         // E-13: Run on an unsaved buffer would run the file, not what is on
@@ -319,9 +327,11 @@ void ScriptPanel::drawActions(PanelContext& context) {
         ImGui::SameLine();
         viewError = actionButton(icon::ViewError, "Error", script != nullptr,
                                  "Last error reported by the script", 0, buttonWidth);
-        ImGui::SameLine();
-        showConsole = actionButton(icon::Console, "Console", true,
-                                   "Open the Console page", 0, buttonWidth);
+        if (includeConsole) {
+            ImGui::SameLine();
+            showConsole = actionButton(icon::Console, "Console", true,
+                                       "Open the Console page", 0, buttonWidth);
+        }
 
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
@@ -528,12 +538,10 @@ void ScriptPanel::drawEditor(PanelContext& context) {
         }
     }
     if (confirmSwitch_) {
-        // Drawn over the editor rather than as a modal: a modal for this would
-        // block the whole page, and the choice is about one buffer.
-        ImGui::BeginDisabled();
-        editor_.draw(info.name, ScriptEditor::Callbacks{}, isRunning(context));
-        ImGui::EndDisabled();
-        ImGui::Separator();
+        // The decision comes FIRST. It used to be drawn under a full-height
+        // editor, so the Discard/Save buttons were below the page and the only
+        // visible thing was a disabled buffer. The editor stays below (disabled)
+        // as context, but the choice is reachable without scrolling anything.
         coloredText("unsaved changes in " + loadedScript_, StatusKind::Warning);
         ImGui::SameLine();
         if (ImGui::SmallButton("Discard")) {
@@ -556,6 +564,10 @@ void ScriptPanel::drawEditor(PanelContext& context) {
             pendingSwitch_.clear();
             confirmSwitch_ = false;
         }
+        ImGui::Separator();
+        ImGui::BeginDisabled();
+        editor_.draw(info.name, ScriptEditor::Callbacks{}, isRunning(context));
+        ImGui::EndDisabled();
         return;
     }
 

@@ -102,7 +102,10 @@ void drawNotifications() {
     const float width = toastWidth();
     const float margin = style.WindowPadding.x * 1.5f;
     const float right = viewport->Pos.x + viewport->Size.x - margin;
-    const float bottom = viewport->Pos.y + viewport->Size.y - margin;
+    // Above the workspace status bar: a toast that covers the selected bot's
+    // state is hiding the context of the action it is confirming.
+    const float bottom =
+        viewport->Pos.y + viewport->Size.y - margin - statusBarHeight();
     const float slide = width * 0.16f;
 
     g_stackHeight = 0.0f;

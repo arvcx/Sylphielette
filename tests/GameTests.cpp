@@ -101,6 +101,33 @@ LUM_TEST(World, parsesHeaderAndTiles) {
     LUM_CHECK_EQ(world.tileAt(1, 1).foreground, uint16_t{6});
 }
 
+LUM_TEST(World, revisionAdvancesOnEveryMutation) {
+    // GrowScan decides "nothing changed" from this counter. It must move on a
+    // parse and on every tile/entity mutation; a counter that lags would freeze
+    // the page, and one that moves without a change would rescan every frame.
+    WorldBuilder builder;
+    builder.begin("revision", 2, 1, 2);
+    WorldBuilder::tile(builder.writer, 1, 0, 0, 0);
+    WorldBuilder::tile(builder.writer, 2, 0, 0, 0);
+    World world;
+    const uint64_t empty = world.revision();
+    LUM_CHECK(world.parse(builder.finish()).isOk());
+    const uint64_t parsed = world.revision();
+    LUM_CHECK(parsed > empty);
+
+    game::Tile tile;
+    tile.foreground = 2;
+    world.applyTileUpdate(0, 0, tile);
+    const uint64_t tiled = world.revision();
+    LUM_CHECK(tiled > parsed);
+
+    game::DroppedItem drop;
+    drop.itemId = 2;
+    drop.count = 3;
+    world.addDroppedItem(drop);
+    LUM_CHECK(world.revision() > tiled);
+}
+
 LUM_TEST(World, resetKeepsObjectUsableAndClearsState) {
     WorldBuilder builder;
     builder.begin("before-reset", 2, 1, 2);

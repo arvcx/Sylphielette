@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "UI/UIIcons.hpp"
+#include "UI/UITheme.hpp"
 
 #include "Core/License.hpp"
 #include "Core/Storage.hpp"
@@ -749,6 +750,23 @@ LUM_TEST(GrowtopiaText, aClippedMessageStaysOneRowAndReportsTheCut) {
 // a wrong encoding draws a box, and a missing range draws nothing at all, with
 // no compile error and no log line. This is the check that would have caught
 // `CircleDot` being written as a four-byte sequence for a three-byte codepoint.
+LUM_TEST(Theme, theTypeScaleIsOrderedAndTheRadiusIsEight) {
+    // The whole hierarchy rests on these five sizes being distinct and ordered;
+    // they were all 13.5 before the 2026-10-31n pass. The radius is the one
+    // token every badge, control and card derives from.
+    using sylphie::ui::TextStyle;
+    const float caption = sylphie::ui::textSize(TextStyle::Caption);
+    const float body = sylphie::ui::textSize(TextStyle::Body);
+    const float h2 = sylphie::ui::textSize(TextStyle::H2);
+    const float h1 = sylphie::ui::textSize(TextStyle::H1);
+    const float display = sylphie::ui::textSize(TextStyle::Display);
+    LUM_CHECK(caption < body);
+    LUM_CHECK(body < h2);
+    LUM_CHECK(h2 < h1);
+    LUM_CHECK(h1 < display);
+    LUM_CHECK(sylphie::ui::activeTheme().rounding == 8.0f);
+}
+
 LUM_TEST(Icons, everyGlyphIsOneCodepointAndIsLoaded) {
     struct Entry {
         const char* glyph;

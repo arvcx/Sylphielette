@@ -1,5 +1,6 @@
 #include "UI/UITheme.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,6 +32,49 @@ float baseFontSize() {
     const float scale = g_theme.fontScale > 0.0f ? g_theme.fontScale : 1.0f;
     return fontMetrics().ui * scale;
 }
+
+namespace {
+float effectiveScale() {
+    const float dpi = g_theme.dpiScale > 0.0f ? g_theme.dpiScale : 1.0f;
+    return dpi;
+}
+} // namespace
+
+float textSize(TextStyle style) {
+    float factor = 1.0f;
+    switch (style) {
+    case TextStyle::Caption: factor = 0.85f; break;
+    case TextStyle::Body: factor = 1.0f; break;
+    // Card and section titles are one step over body, bold. At 1.18 a section
+    // heading read nearly as large as the page title above it; at 1.00 it lost
+    // its size distinction entirely (the bold face was doing all the work).
+    case TextStyle::H2: factor = 1.06f; break;
+    case TextStyle::H1: factor = 1.40f; break;
+    case TextStyle::Display: factor = 1.63f; break;
+    }
+    return baseFontSize() * effectiveScale() * factor;
+}
+
+TextStyleScope::TextStyleScope(TextStyle style) {
+    const bool heading = style == TextStyle::H1 || style == TextStyle::H2 ||
+                         style == TextStyle::Display;
+    ImFont* font = heading && boldFont() != nullptr
+                       ? boldFont()
+                       : (uiFont() != nullptr ? uiFont() : ImGui::GetFont());
+    ImGui::PushFont(font, textSize(style));
+}
+
+TextStyleScope::~TextStyleScope() { ImGui::PopFont(); }
+
+float space(int steps) { return 4.0f * static_cast<float>(steps) * effectiveScale(); }
+float rowHeightToken() { return 30.0f * effectiveScale(); }
+float toolbarRowHeight() {
+    return std::max(34.0f * effectiveScale(), baseFontSize() + 14.0f * effectiveScale());
+}
+float headerHeight() {
+    return std::max(38.0f * effectiveScale(), baseFontSize() + 18.0f * effectiveScale());
+}
+float statusBarHeight() { return 26.0f * effectiveScale(); }
 
 void colorFromHex(const std::string& hex, float out[4]) {
     unsigned int value = 0;

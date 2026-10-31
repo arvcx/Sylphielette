@@ -90,6 +90,34 @@ struct PingReadout {
     bool valid() const { return milliseconds > 0; }
 };
 
+/// What the header's right-hand bot pill shows. Built by the UI manager from
+/// the selected bot's snapshot; `valid` is false when nothing is selected.
+struct HeaderBot {
+    bool valid = false;
+    std::string name;
+    std::string state;
+    std::string world;
+    bool online = false;
+    uint32_t pingMs = 0;
+};
+
+/// One-line bottom status for the workspace: the selected bot, the fleet and
+/// the license. Assembled by the UI manager; empty fields are simply not drawn.
+struct WorkspaceStatus {
+    StatusKind botKind = StatusKind::Neutral;
+    std::string botName;
+    std::string botState;
+    std::string world;
+    std::string fleet;
+    std::string proxy;
+    std::string license;
+    std::string version;
+};
+
+/// Sets the status bar the content region will draw at its foot. Call before
+/// beginContentRegion().
+void setWorkspaceStatus(const WorkspaceStatus& status);
+
 const PageDescriptor& pageDescriptor(Page page);
 Page pageFromIndex(int index);
 
@@ -106,7 +134,8 @@ void endHost();
 /// Slim page title row: the current page's name, the live status line and the
 /// measured ping. The window title is the OS title bar, so the product name and
 /// version are not repeated here.
-void drawHeader(Page page, const std::string& status, const PingReadout& ping);
+void drawHeader(Page page, const std::string& status, const PingReadout& ping,
+                const HeaderBot& bot = {}, bool* botClicked = nullptr);
 
 /// Width of the navigation rail. `compact` is the icons-only form, which the
 /// window falls back to when there is not enough width for the labels.
@@ -132,6 +161,10 @@ void endToolbarRow();
 bool beginActionBar(const char* id);
 void endActionBarRow();
 
+/// The visual weight of an action. One Primary per view: the action the page
+/// exists for. Destructive always goes through confirmAction() as well.
+enum class ButtonVariant : uint8_t { Primary, Secondary, Destructive, Quiet };
+
 /// Action button with an icon and a label. Returns true on click.
 ///
 /// The width defaults to fitting the content, which is what a toolbar of a
@@ -144,7 +177,8 @@ void endActionBarRow();
 /// SameLine(), so a row that needs every button the same size computes it once
 /// and passes it here.
 bool actionButton(const char* glyph, const char* label, bool enabled = true,
-                  const char* tooltip = nullptr, int buttonCount = 0, float width = 0.0f);
+                  const char* tooltip = nullptr, int buttonCount = 0, float width = 0.0f,
+                  ButtonVariant variant = ButtonVariant::Secondary);
 
 /// Opens the content region of the current page. Pair with endPanelPage().
 ///

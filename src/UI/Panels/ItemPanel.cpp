@@ -5,6 +5,7 @@
 #include "UI/UIWidgets.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -32,8 +33,8 @@ void ItemPanel::drawAssets(PanelContext& context) {
     const size_t onDisk = app.assets.atlasCount;
     const size_t embedded = embeddedAtlasCount();
     if (onDisk == 0 && embedded == 0) {
-        coloredText("No sprite atlases available. Tiles render as plain blocks "
-                    "until the download finishes.",
+        coloredText("No sprite atlases available; tiles render as plain blocks carrying "
+                    "their item id.",
                     StatusKind::Warning);
     } else if (onDisk == 0) {
         coloredText(std::to_string(embedded) + " atlases built into the executable; none on disk.",
@@ -60,7 +61,7 @@ void ItemPanel::draw(PanelContext& context) {
         return;
     }
 
-    searchInput("items_query", query_, "Search by name");
+    searchInput("items_query", query_, "Search by name or id");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(140.0f);
     // The combo's labels and the enum it filters by are built from the SAME list,
@@ -104,7 +105,11 @@ void ItemPanel::draw(PanelContext& context) {
     // List + detail.
     const bool ItemsplitVisible = ImGui::BeginTable("##itemsplit", 2, ImGuiTableFlags_SizingStretchProp);
     if (ItemsplitVisible) {
-        ImGui::TableSetupColumn("##list", ImGuiTableColumnFlags_WidthFixed, 260.0f);
+        // The list keeps a share, not a fixed 260: on the 720px minimum that left
+        // the detail pane at roughly a third of the page and clipped long values.
+        ImGui::TableSetupColumn(
+            "##list", ImGuiTableColumnFlags_WidthFixed,
+            std::min(280.0f, ImGui::GetContentRegionAvail().x * 0.42f));
         ImGui::TableSetupColumn("##detail", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableNextColumn();
 
@@ -208,6 +213,11 @@ void ItemPanel::draw(PanelContext& context) {
                                definition->category == sylphie::game::ItemCategory::Ladder;
 
             sectionHeader(definition->name, "#" + std::to_string(definition->id));
+            if (ImGui::Button("Copy id", ImVec2(90.0f, 0.0f))) {
+                const std::string idText = std::to_string(definition->id);
+                ImGui::SetClipboardText(idText.c_str());
+                notify(definition->name + " (id " + idText + ") copied", StatusKind::Success);
+            }
             if (!definition->description.empty()) {
                 mutedText(definition->description);
             }
@@ -254,30 +264,58 @@ void ItemPanel::refreshMatches(const sylphie::game::ItemDatabase& items,
     matchesForFlag_ = flag_;
 
     // A fixed window of 15 rows, scrolled or not: the list is a picker, not a
-    // browser, and one screenful is what fits without a scrollbar. A query
-    // still only searches within this window rather than dumping the whole
-    // database -- the detail pane on the right is where an item is read.
+    // browser, and one screenful is what fits without a scrollbar. The filters
+    // are applied *before* the window: the old order asked search() for fifteen
+    // name matches and only then removed the ones without the flag, so a flag
+    // filter usually returned an empty list while matches existed further down.
     constexpr size_t kItemListLimit = 15;
-    const size_t limit = kItemListLimit;
     const sylphie::game::ItemCategory category =
         (category_ > 0 && category_ <= static_cast<int>(categories.size()))
             ? categories[static_cast<size_t>(category_ - 1)]
             : sylphie::game::ItemCategory::Unknown;
-    std::vector<uint32_t> found = items.search(query_, category, limit);
-    if (flag_ > 0 && flag_ <= 4) {
-        static const uint16_t kFlagValues[] = {sylphie::game::itemFlags::kReturnable,
-                                                sylphie::game::itemFlags::kPublic,
-                                                sylphie::game::itemFlags::kHoliday,
-                                                sylphie::game::itemFlags::kUntradeable};
-        std::vector<uint32_t> filtered;
-        filtered.reserve(found.size());
-        for (const uint32_t id : found) {
-            const sylphie::game::ItemDefinition* definition = items.find(id);
-            if (definition != nullptr && definition->hasFlag(kFlagValues[flag_ - 1])) {
-                filtered.push_back(id);
+    const auto lower = [](std::string text) {
+        std::transform(text.begin(), text.end(), text.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return text;
+    };
+    const bool numericQuery =
+        !query_.empty() &&
+        std::all_of(query_.begin(), query_.end(),
+                    [](unsigned char c) { return std::isdigit(c) != 0; });
+    const std::string needle = lower(query_);
+    static const uint16_t kFlagValues[] = {sylphie::game::itemFlags::kReturnable,
+                                           sylphie::game::itemFlags::kPublic,
+                                           sylphie::game::itemFlags::kHoliday,
+                                           sylphie::game::itemFlags::kUntradeable};
+    std::vector<uint32_t> found;
+    found.reserve(kItemListLimit);
+    for (const uint32_t id : items.ids()) {
+        const sylphie::game::ItemDefinition* definition = items.find(id);
+        if (definition == nullptr) {
+            continue;
+        }
+        if (category != sylphie::game::ItemCategory::Unknown &&
+            definition->category != category) {
+            continue;
+        }
+        if (flag_ > 0 && flag_ <= 4 && !definition->hasFlag(kFlagValues[flag_ - 1])) {
+            continue;
+        }
+        if (!query_.empty()) {
+            if (numericQuery) {
+                // An id prefix, so "2" finds 2, 20..29, 200..; copying an id from
+                // the detail pane and pasting it here is the intended path.
+                if (std::to_string(id).rfind(query_, 0) != 0) {
+                    continue;
+                }
+            } else if (lower(definition->name).find(needle) == std::string::npos) {
+                continue;
             }
         }
-        found = std::move(filtered);
+        found.push_back(id);
+        if (found.size() >= kItemListLimit) {
+            break;
+        }
     }
     matches_ = std::move(found);
 }

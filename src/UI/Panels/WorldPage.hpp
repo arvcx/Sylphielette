@@ -48,6 +48,13 @@ private:
     /// toolbar has been laid out for that frame.
     std::string walkStatus_;
     StatusKind walkStatusKind_ = StatusKind::Neutral;
+    /// Warp target, seeded once per bot. Warping is offered here because this is
+    /// the page that shows the world; the destination is still the user's.
+    std::string warpWorld_;
+    uint32_t warpBotId_ = 0;
+    /// The tile inspector can be collapsed so the map gets the full width on a
+    /// small window. The View menu carries the toggle.
+    bool showInspector_ = true;
 };
 
 } // namespace sylphie::ui

@@ -1,5 +1,6 @@
 #include "UI/Panels/WorldPage.hpp"
 #include "UI/UIChrome.hpp"
+#include "UI/UITheme.hpp"
 #include "UI/UIWidgets.hpp"
 
 #include <algorithm>
@@ -97,7 +98,10 @@ void WorldPage::draw(PanelContext& context) {
                 const float available = ImGui::GetContentRegionAvail().x;
                 const float inspectorWidth =
                     std::clamp(available * kInspectorMaxFraction, kMinInspectorWidth, kInspectorWidth);
-                const float mapWidth = std::max(120.0f, available - inspectorWidth - 8.0f);
+                const float mapWidth =
+                    showInspector_
+                        ? std::max(120.0f, available - inspectorWidth - 8.0f)
+                        : available;
 
                 ImGui::BeginChild("##world_map", ImVec2(mapWidth, 0.0f), ImGuiChildFlags_None);
                 state_.showGrid = showGrid_;
@@ -135,6 +139,31 @@ void WorldPage::draw(PanelContext& context) {
                     emptyState("no sprite cache", "the renderer did not start, so nothing can be drawn");
                 }
 
+                // The gestures are not discoverable from a bare map: a click, a
+                // drag and the wheel do three different things, so they are said
+                // once, in a quiet pill over the corner of the canvas.
+                {
+                    const ImVec2 winPos = ImGui::GetWindowPos();
+                    const ImVec2 winSize = ImGui::GetWindowSize();
+                    const char* legend = "click walk  ·  drag pan  ·  wheel zoom";
+                    const ImVec2 text = ImGui::CalcTextSize(legend);
+                    const ImVec2 pad(8.0f, 4.0f);
+                    const ImVec2 min(winPos.x + 8.0f,
+                                     winPos.y + winSize.y - text.y - pad.y * 2.0f - 8.0f);
+                    const ImVec2 max(min.x + text.x + pad.x * 2.0f, min.y + text.y + pad.y * 2.0f);
+                    const Palette p = palette();
+                    ImGui::GetWindowDrawList()->AddRectFilled(
+                        min, max,
+                        ImGui::ColorConvertFloat4ToU32(
+                            ImVec4(p.background[0], p.background[1], p.background[2], 0.72f)),
+                        activeTheme().rounding);
+                    ImGui::GetWindowDrawList()->AddText(
+                        ImVec2(min.x + pad.x, min.y + pad.y),
+                        ImGui::ColorConvertFloat4ToU32(
+                            ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f)),
+                        legend);
+                }
+
                 ImGui::EndChild();
 
                 // A left click on a tile is a "walk there" request, and it is the
@@ -160,12 +189,14 @@ void WorldPage::draw(PanelContext& context) {
                     }
                 }
 
-                ImGui::SameLine();
-                if (ImGui::BeginChild("##world_inspector", ImVec2(inspectorWidth, 0.0f),
-                                      ImGuiChildFlags_Borders)) {
-                    drawInspector(*bot);
+                if (showInspector_) {
+                    ImGui::SameLine();
+                    if (ImGui::BeginChild("##world_inspector", ImVec2(inspectorWidth, 0.0f),
+                                          ImGuiChildFlags_Borders)) {
+                        drawInspector(*bot);
+                    }
+                    ImGui::EndChild();
                 }
-                ImGui::EndChild();
             }
         }
     }
@@ -195,52 +226,51 @@ void WorldPage::drawToolbar(PanelContext& context, sylphie::bot::Bot& bot) {
             setTooltip("the local player's tile");
         }
 
-        // The warp control is deliberately not here: warping is an action on a
-        // live bot and lives on the bot detail panel. Walking is the one action
-        // this page does own -- it is what a left click on the map means -- and
-        // it is not a button. The right hand toggles and Fit are view-only.
-
-        // Right hand side: the view toggles and a fit-reset. Sized to their own
-        // content rather than actionButton's fixed seventh of the row, which
-        // would leave most of the bar empty at this button count.
-        const float right = ImGui::GetContentRegionMax().x;
-        const char* labels[] = {"Grid", "Players", "Drops", "Walk", "Blocks"};
-        bool* toggles[] = {&showGrid_, &showPlayers_, &showDrops_, &showWalkable_, &blocksOnly_};
-        const char* hints[] = {
-            "Overlay the tile grid",
-            "Draw players and the local character",
-            "Draw dropped items",
-            "Highlight every tile the bot can walk on, using the real collision type",
-            "World-only block view: draw each tile as a category-coloured block, no sprite "
-            "atlas or cosmetics. Players become coloured markers. Turns on automatically "
-            "when no game assets are found"};
-        const size_t count = sizeof(toggles) / sizeof(toggles[0]);
-        const ImGuiStyle& style = ImGui::GetStyle();
-        float width = 0.0f;
-        for (size_t i = 0; i < count; ++i) {
-            width += ImGui::CalcTextSize(labels[i]).x + style.FramePadding.x * 2.0f +
-                     style.ItemSpacing.x;
+        // Warp belongs where the world is looked at. Its destination is still the
+        // user's; the bot detail strip carries the same verb for a fixed page.
+        if (warpBotId_ != bot.id()) {
+            warpBotId_ = bot.id();
+            warpWorld_ = bot.config().world;
         }
-        width += ImGui::CalcTextSize("Fit").x + style.FramePadding.x * 2.0f;
+        ImGui::SameLine(0.0f, 14.0f);
+        static_cast<void>(textField("world_warp_target", warpWorld_, "World to enter", 0, 150.0f));
+        ImGui::SameLine();
+        if (actionButton(icon::World, "Warp", !warpWorld_.empty(), "Enter this world", 0, 0.0f,
+                         ButtonVariant::Primary)) {
+            const core::Status status = bot.warp(warpWorld_, true);
+            walkStatus_ = status.isOk() ? "warp requested to " + warpWorld_
+                                        : status.error().toString();
+            walkStatusKind_ = status.isOk() ? StatusKind::Success : StatusKind::Warning;
+        }
 
-        if (width < right - ImGui::GetCursorPosX()) {
-            ImGui::SameLine(right - width);
-            for (size_t i = 0; i < count; ++i) {
-                ImGui::Checkbox(labels[i], toggles[i]);
-                if (i + 1 < count) {
-                    ImGui::SameLine();
-                }
-                setTooltip(hints[i]);
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Fit")) {
-                // Fit is the one view state to return to: the neutral scale and
-                // a centred world, whatever the wheel did since.
+        // One View menu instead of a row of checkboxes that vanished when the
+        // window was too narrow: a hidden control is worse than a nested one.
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float right = ImGui::GetContentRegionMax().x;
+        const float menuWidth =
+            ImGui::CalcTextSize("View").x + style.FramePadding.x * 2.0f + 16.0f;
+        ImGui::SameLine(std::max(ImGui::GetCursorPosX(), right - menuWidth));
+        if (ImGui::Button("View", ImVec2(menuWidth, 0.0f))) {
+            ImGui::OpenPopup("##world_view_menu");
+        }
+        setTooltip("Map layers, the inspector and the fit reset");
+        if (ImGui::BeginPopup("##world_view_menu")) {
+            ImGui::Checkbox("Grid", &showGrid_);
+            ImGui::Checkbox("Players", &showPlayers_);
+            ImGui::Checkbox("Drops", &showDrops_);
+            ImGui::Checkbox("Walkable", &showWalkable_);
+            ImGui::Checkbox("Blocks only", &blocksOnly_);
+            setTooltip("Draw category-coloured blocks instead of sprites");
+            ImGui::Separator();
+            ImGui::Checkbox("Tile inspector", &showInspector_);
+            setTooltip("The right-hand panel that describes the tile under the pointer");
+            ImGui::Separator();
+            if (ImGui::MenuItem("Fit / recentre")) {
                 state_.panX = 0.0f;
                 state_.panY = 0.0f;
                 state_.zoomFactor = 1.0f;
             }
-            setTooltip("Reset zoom and recentre the map");
+            ImGui::EndPopup();
         }
     }
     endToolbarRow();

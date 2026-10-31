@@ -646,6 +646,7 @@ core::Status World::parse(std::span<const uint8_t> data) {
     tiles_ = std::move(tiles);
     dropped_ = std::move(dropped);
     npcs_.clear();
+    revision_.fetch_add(1, std::memory_order_relaxed);
     return core::Status::ok();
 }
 
@@ -705,6 +706,7 @@ void World::clear() {
     damage_.clear();
     dropped_.clear();
     npcs_.clear();
+    revision_.fetch_add(1, std::memory_order_relaxed);
 }
 
 std::vector<uint8_t> World::serialize() const {
@@ -810,6 +812,7 @@ void World::reset(std::string name) {
     dropped_.clear();
     npcs_.clear();
     nextDroppedUid_ = 1;
+    revision_.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool World::fromIndex(int32_t tileIndex, int32_t& x, int32_t& y) const noexcept {
@@ -854,6 +857,7 @@ void World::applyTileUpdate(int32_t x, int32_t y, const Tile& value) {
     if (value.isLock()) {
         worldLockIndex_ = index(x, y);
     }
+    revision_.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool World::applyTileDamage(int32_t x, int32_t y, int32_t damage) {
@@ -878,6 +882,7 @@ bool World::applyTileDamage(int32_t x, int32_t y, int32_t damage) {
     health -= damage;
     if (health > 0) {
         damage_[tileIndex] = health;
+        revision_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     damage_.erase(tileIndex);
@@ -889,6 +894,7 @@ bool World::applyTileDamage(int32_t x, int32_t y, int32_t damage) {
     Tile cleared;
     cleared.background = found.background;
     found = std::move(cleared);
+    revision_.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -932,6 +938,7 @@ void World::addDroppedItem(DroppedItem item) {
         item.uid = nextDroppedUid_++;
     }
     dropped_.push_back(item);
+    revision_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void World::removeDroppedItem(uint32_t uid) {
@@ -939,6 +946,7 @@ void World::removeDroppedItem(uint32_t uid) {
     dropped_.erase(std::remove_if(dropped_.begin(), dropped_.end(),
                                   [uid](const DroppedItem& item) { return item.uid == uid; }),
                    dropped_.end());
+    revision_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void World::setDroppedItemCount(uint32_t uid, uint8_t count) {
@@ -946,6 +954,7 @@ void World::setDroppedItemCount(uint32_t uid, uint8_t count) {
     for (DroppedItem& item : dropped_) {
         if (item.uid == uid) {
             item.count = count;
+            revision_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
     }
@@ -957,10 +966,12 @@ void World::setNpc(Npc npc) {
     for (Npc& existing : npcs_) {
         if (existing.id == npc.id) {
             existing = npc;
+            revision_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
     }
     npcs_.push_back(npc);
+    revision_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void World::removeNpc(uint8_t id) {
@@ -968,6 +979,7 @@ void World::removeNpc(uint8_t id) {
     npcs_.erase(std::remove_if(npcs_.begin(), npcs_.end(),
                                [id](const Npc& npc) { return npc.id == id; }),
                 npcs_.end());
+    revision_.fetch_add(1, std::memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------------------

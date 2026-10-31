@@ -218,7 +218,10 @@ void SwitchPanel::draw(PanelContext& context) {
             if (table.nextRow()) {
                 // Active: a radio, unchanged semantics.
                 ImGui::TableNextColumn();
-                if (ImGui::RadioButton("##active", context.focusBotId == snapshot.id)) {
+                // The radio shows the *shared* selection, not a second one of
+                // its own: it used to read focusBotId, which nothing else set, so
+                // the Bots page and this page could disagree about "active".
+                if (ImGui::RadioButton("##active", context.selectedBotId == snapshot.id)) {
                     context.focusBotId = snapshot.id;
                     context.selectedBotId = snapshot.id;
                 }

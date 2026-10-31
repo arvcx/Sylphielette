@@ -16,6 +16,8 @@
 #include "Game/Players/Player.hpp"
 #include "UI/Components/DataTable.hpp"
 #include "UI/UIChrome.hpp"
+#include "UI/UINotify.hpp"
+#include "UI/UITheme.hpp"
 #include "UI/UIIcons.hpp"
 #include "UI/UIWidgets.hpp"
 
@@ -127,19 +129,23 @@ void GrowScanPanel::draw(PanelContext& context) {
 
 void GrowScanPanel::refreshIfDue(sylphie::bot::Bot& bot) {
     const game::World& world = bot.world().world();
+    const uint32_t players = static_cast<uint32_t>(bot.players().size());
     const bool keyChanged = !hasScan_ || bot.id() != scannedBotId_ ||
                             world.name() != scannedWorld_ || world.width() != scannedW_ ||
                             world.height() != scannedH_;
     const double now = ImGui::GetTime();
-    const bool due =
-        keyChanged || forceScan_ || (autoRefresh_ && now - lastScanAt_ >= intervalSec_);
+    // "Auto" means "follow the world", not "recount every second": the counter
+    // bumps on every tile edit, drop and npc change, and the player count covers
+    // what is not part of the world model. Manual Refresh still forces a pass.
+    const bool worldChanged = world.revision() != scannedRevision_ ||
+                              players != scannedPlayers_;
+    const bool due = keyChanged || forceScan_ || (autoRefresh_ && worldChanged);
     if (!due) {
         return;
     }
     const game::Player* local = bot.localPlayer();
     scan_ = game::scanWorld(world, bot.items(), local != nullptr ? local->x : 0,
-                            local != nullptr ? local->y : 0,
-                            static_cast<uint32_t>(bot.players().size()));
+                            local != nullptr ? local->y : 0, players);
     hasScan_ = true;
     forceScan_ = false;
     lastScanAt_ = now;
@@ -147,6 +153,8 @@ void GrowScanPanel::refreshIfDue(sylphie::bot::Bot& bot) {
     scannedWorld_ = world.name();
     scannedW_ = world.width();
     scannedH_ = world.height();
+    scannedRevision_ = world.revision();
+    scannedPlayers_ = players;
     ++scanGeneration_;
     if (selectedBlock() == nullptr) {
         selectedId_ = 0;
@@ -176,9 +184,10 @@ void GrowScanPanel::drawToolbar(sylphie::bot::Bot& bot) {
 
         ImGui::SameLine();
         ImGui::Checkbox("Auto", &autoRefresh_);
-        setTooltip("Rescan once a second while this page is open");
+        setTooltip("Rescan whenever the world changes (a tile, a drop, an npc or the player "
+                   "count). Nothing changes, nothing is recounted.");
         ImGui::SameLine();
-        mutedText(autoRefresh_ ? "every 1 s" : "manual");
+        mutedText(autoRefresh_ ? "on change" : "manual");
     }
     endToolbarRow();
 
@@ -209,51 +218,56 @@ void GrowScanPanel::drawToolbar(sylphie::bot::Bot& bot) {
 }
 
 void GrowScanPanel::drawSummary(sylphie::bot::Bot& bot) {
-    // Two cards instead of a naked property grid: the same facts, but grouped
-    // into "the world itself" and "what is lying on it", which is the split the
-    // page is answering. Widths follow the Overview grid's rule -- two columns
-    // when they fit, one otherwise.
+    // A compact two-row strip instead of a pair of cards: the cards' 280px rule
+    // made them stack at the 720px minimum and ate the top of the page before a
+    // single table row was drawn. The same facts, two lines, ~68px.
     const game::WorldScanSummary& s = scan_.summary;
-    const float spacing = ImGui::GetStyle().ItemSpacing.x;
-    const float available = ImGui::GetContentRegionAvail().x;
-    constexpr float kMinCardWidth = 280.0f;
-    const bool twoColumns = available >= kMinCardWidth * 2.0f + spacing;
-    const float cardWidth = twoColumns ? (available - spacing) * 0.5f : 0.0f;
-
+    const Palette p = palette();
+    TextStyleScope caption(TextStyle::Caption);
+    const auto label = [&p](const char* text, bool first) {
+        if (!first) {
+            ImGui::SameLine(0.0f, 14.0f);
+        }
+        ImGui::PushStyleColor(ImGuiCol_Text,
+                              ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f));
+        ImGui::TextUnformatted(text);
+        ImGui::PopStyleColor();
+        ImGui::SameLine(0.0f, 4.0f);
+    };
+    const auto value = [](const std::string& text) {
+        ImGui::TextUnformatted(text.c_str());
+    };
     const auto tilesAndIds = [](uint32_t tiles, uint32_t ids) {
-        return formatCount(tiles) + " tiles, " + formatCount(ids) + " id(s)";
+        return formatCount(tiles) + " (" + formatCount(ids) + " id)";
     };
 
-    if (beginCard("growscan_world", icon::label(icon::World, "World"), cardWidth)) {
-        propertyRow("foreground", tilesAndIds(s.nonEmptyForeground, s.distinctForegroundIds));
-        propertyRow("background", tilesAndIds(s.nonEmptyBackground, s.distinctBackgroundIds));
-        propertyRow("locks", formatCount(s.locks));
-        propertyRow("seeds", formatCount(s.seeds));
-        propertyRow("players here",
-                    formatCount(s.playersPresent) + " player(s), " + formatCount(s.npcsPresent) +
-                        " npc(s)");
+    if (beginToolbarRow("growscan_summary_world")) {
+        label("foreground", true);
+        value(tilesAndIds(s.nonEmptyForeground, s.distinctForegroundIds));
+        label("background", false);
+        value(tilesAndIds(s.nonEmptyBackground, s.distinctBackgroundIds));
+        label("locks", false);
+        value(formatCount(s.locks));
+        label("seeds", false);
+        value(formatCount(s.seeds));
     }
-    endCard();
-    if (twoColumns) {
-        ImGui::SameLine();
-    }
-    if (beginCard("growscan_floor", icon::label(icon::Layers, "On the floor"), cardWidth)) {
-        propertyRow("floating",
-                    formatCount(s.droppedStacks) + " stack(s), " +
-                        formatCount(s.droppedAmount) + " item(s)");
-        propertyRow("gems", formatCount(s.gemStacks) + " stack(s), " +
-                                formatCount(s.gemsOnFloor) + " gem(s)");
-        // Only when the server has said: "0 coins" and "not told yet" are
-        // different facts and only one of them is worth printing.
+    endToolbarRow();
+    if (beginToolbarRow("growscan_summary_floor")) {
+        label("drops", true);
+        value(formatCount(s.droppedStacks) + " (" + formatCount(s.droppedAmount) + ")");
+        label("gems", false);
+        value(formatCount(s.gemStacks) + " (" + formatCount(s.gemsOnFloor) + ")");
+        label("players", false);
+        value(formatCount(s.playersPresent));
+        label("npcs", false);
+        value(formatCount(s.npcsPresent));
         if (bot.hasBalance()) {
-            propertyRow("balance", formatCount(static_cast<uint64_t>(bot.gems())) + " gems, " +
-                                       formatCount(static_cast<uint64_t>(bot.coins())) +
-                                       " coins");
-        } else {
-            propertyRow("balance", "not reported yet");
+            label("balance", false);
+            value(formatCount(static_cast<uint64_t>(bot.gems())) + "g / " +
+                  formatCount(static_cast<uint64_t>(bot.coins())) + "c");
         }
     }
-    endCard();
+    endToolbarRow();
 }
 
 const sylphie::game::ScanBlock* GrowScanPanel::selectedBlock() const {
@@ -406,6 +420,11 @@ void GrowScanPanel::drawBlocks(sylphie::bot::Bot& bot) {
             if (matchOther != other.end()) {
                 propertyRow(row->background ? "also foreground" : "also background",
                             formatCount(matchOther->count) + " tiles");
+            }
+            if (ImGui::Button("Copy id", ImVec2(90.0f, 0.0f))) {
+                const std::string idText = std::to_string(row->id);
+                ImGui::SetClipboardText(idText.c_str());
+                notify(blockName(*row) + " (id " + idText + ") copied", StatusKind::Success);
             }
         } else {
             mutedText("select a block on the left to see its details", true);

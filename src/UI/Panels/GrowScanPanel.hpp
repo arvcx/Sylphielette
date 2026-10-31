@@ -41,6 +41,11 @@ private:
     std::string scannedWorld_;
     int32_t scannedW_ = 0;
     int32_t scannedH_ = 0;
+    /// World revision and player count at the last scan. A rescan only happens
+    /// when one of them moved: a full pass over a large world is milliseconds on
+    /// the UI thread, and a one-second timer used to pay it for nothing.
+    uint64_t scannedRevision_ = 0;
+    uint32_t scannedPlayers_ = 0;
     double lastScanAt_ = 0.0;
     double intervalSec_ = 1.0;
     bool autoRefresh_ = true;

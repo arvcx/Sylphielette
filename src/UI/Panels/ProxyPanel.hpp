@@ -75,6 +75,16 @@ private:
     /// credential key -> password. Cleared when an entry is added or imported,
     /// because a new password for the same key must not be shadowed by the old.
     std::unordered_map<std::string, std::string> passwords_;
+    /// Pool filter and password reveal. The password column shows a placeholder
+    /// by default: a proxy password on screen is a credential a screenshot keeps.
+    std::string poolFilter_;
+    bool showPasswords_ = false;
+    /// Remove is destructive and asks first. The pending entry is kept by key so
+    /// the dialog can name it and the pool can find it after a re-import.
+    bool confirmRemoveOpen_ = false;
+    std::string pendingRemoveHost_;
+    uint16_t pendingRemovePort_ = 0;
+    std::string pendingRemoveUser_;
 
     // Per-row probe state, keyed by host:port. A vector so the panel does not
     // grow a map it would have to prune; the pool is small.

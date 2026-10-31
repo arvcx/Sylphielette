@@ -55,6 +55,10 @@ float g_pillTargetY = 0.0f;
 float g_pillTargetHeight = kNavRowHeight;
 bool g_pillPlaced = false;
 
+/// The status line drawn at the foot of the workspace. Assigned by the UI
+/// manager before beginContentRegion(), read by endContentRegion().
+WorkspaceStatus g_workspaceStatus;
+
 /// The page change transition, also a plain statics pair: there is only ever
 /// one content region, so a keyed value would buy nothing.
 float g_pageFade = 1.0f;
@@ -142,8 +146,8 @@ float pairWidth(const char* glyph, const char* text, float gap) {
 /// the same as a real ImGui button.
 ///
 /// Returns true on click. `id` names the row in the animation store.
-bool motionButton(const char* id, const char* glyph, const char* text, bool enabled,
-                  ImVec2 size) {
+bool motionButton(const char* id, const char* glyph, const char* text, bool enabled, ImVec2 size,
+                  ButtonVariant variant) {
     const Palette p = palette();
     const ImGuiStyle& style = ImGui::GetStyle();
     const float gap = 6.0f;
@@ -177,17 +181,42 @@ bool motionButton(const char* id, const char* glyph, const char* text, bool enab
     const ImVec2 max = ImGui::GetItemRectMax();
     ImDrawList* draw = ImGui::GetWindowDrawList();
     const float rounding = activeTheme().rounding;
-    draw->AddRectFilled(min, max, ImGui::ColorConvertFloat4ToU32(mix(p.surfaceOverlay,
-                                                                    p.surfaceHover, shade)),
-                        rounding);
-    if (focused) {
+
+    ImVec4 fill = mix(p.surfaceOverlay, p.surfaceHover, shade);
+    ImVec4 ink = enabled ? mix(p.textMuted, p.text, shade) : mix(p.textDim, p.textMuted, shade);
+    if (variant == ButtonVariant::Primary) {
+        fill = mix(p.accent, p.accentHover, shade);
+        if (dip > 0.01f) {
+            fill = mix(p.accentActive, p.accentHover, shade * 0.5f);
+        }
+        ink = rgba(p.background);
+        if (!enabled) {
+            fill = mix(p.surfaceOverlay, p.surfaceHover, 0.4f);
+            ink = rgba(p.textDim);
+        }
+    } else if (variant == ButtonVariant::Destructive) {
+        fill = ImVec4(p.error[0], p.error[1], p.error[2], 0.16f + 0.12f * shade);
+        ink = rgba(p.error);
+        if (!enabled) {
+            fill = rgba(p.surfaceOverlay);
+            ink = rgba(p.textDim);
+        }
+    } else if (variant == ButtonVariant::Quiet) {
+        fill = shade > 0.01f ? rgba(p.surfaceHover, 0.6f * shade) : ImVec4(0, 0, 0, 0);
+        ink = enabled ? mix(p.textMuted, p.text, shade) : rgba(p.textDim);
+    }
+    draw->AddRectFilled(min, max, ImGui::ColorConvertFloat4ToU32(fill), rounding);
+    if (variant == ButtonVariant::Secondary && focused) {
         draw->AddRect(min, max, ImGui::ColorConvertFloat4ToU32(rgba(p.accent, 0.8f)), rounding, 0,
                       1.0f);
     }
+    if (variant == ButtonVariant::Primary && enabled) {
+        draw->AddRect(min, max, ImGui::ColorConvertFloat4ToU32(rgba(p.accent, 0.9f)), rounding, 0,
+                      1.0f);
+    }
 
-    const ImVec4 colour = enabled ? mix(p.textMuted, p.text, shade)
-                                  : mix(p.textDim, p.textMuted, shade);
-    ImFont* font = rowFont(shade > 0.5f);
+    const ImVec4 colour = ink;
+    ImFont* font = rowFont(shade > 0.5f || variant == ButtonVariant::Primary);
     const float fontSize = ImGui::GetFontSize();
     const float textWidth = pairWidth(glyph, text, gap);
     float x = min.x + (max.x - min.x - textWidth) * 0.5f;
@@ -260,83 +289,104 @@ bool beginHost() {
 
 void endHost() { ImGui::End(); }
 
-void drawHeader(Page page, const std::string& status, const PingReadout& ping) {
+void drawHeader(Page page, const std::string& status, const PingReadout& ping,
+                const HeaderBot& bot, bool* botClicked) {
     const Palette p = palette();
-    const ImGuiStyle& style = ImGui::GetStyle();
     const PageDescriptor& descriptor = pageDescriptor(page);
-    // A hair over one line of text plus its frame padding. The header used to
-    // carry the product name and version as well, which the window title bar
-    // already shows: two of the same string on screen at once is noise.
-    const float height = style.FontSizeBase + style.FramePadding.y * 1.8f;
+    const float height = headerHeight();
 
     ImGui::PushID("header");
-    ImGui::BeginChild("##header_row", ImVec2(0.0f, height), ImGuiChildFlags_None);
+    ImGui::BeginChild("##header_row", ImVec2(0.0f, height), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::AlignTextToFramePadding();
 
+    // Page identity on the left: icon + title at the H1 size, the shortcut as a
+    // caption beside it. This is the one line that says where the user is.
     {
-        // The icon and the name are the same size but not necessarily the same
-        // face, and the push has to be matched: BoldScope exists for exactly
-        // this, and a bare PopFont here would pop a level a panel pushed.
-        //
-        // Centred in the row: the label pinned left sat next to nothing on the
-        // wide pages and read as a stray glyph, so the pair now sits in the
-        // middle where the eye first lands.
-        BoldScope bold;
-        const float full = ImGui::GetContentRegionAvail().x;
-        const std::string label = std::string(descriptor.glyph) + "  " + descriptor.label;
-        const float labelWidth = ImGui::CalcTextSize(label.c_str()).x;
-        ImGui::SetCursorPosX(std::max(0.0f, (full - labelWidth) * 0.5f));
+        TextStyleScope title(TextStyle::H1);
         ImGui::TextUnformatted(descriptor.glyph);
         ImGui::SameLine(0.0f, 8.0f);
         ImGui::TextUnformatted(descriptor.label);
     }
-    ImGui::SameLine();
-    // The shortcut belongs next to the name it belongs to, not in a tooltip the
-    // reader has to already know about.
-    ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textDim));
-    ImGui::TextUnformatted(descriptor.shortcut);
-    ImGui::PopStyleColor();
-
-    // The measured ping, then the status line, both right aligned. Nothing is
-    // shown until a sample has actually arrived: printing a 0 before the first
-    // exchange would claim a measurement that has not been made.
-    const float cursorX = ImGui::GetCursorPosX();
-    const float right = ImGui::GetContentRegionMax().x;
-    float statusWidth = 0.0f;
-    if (!status.empty() && ImGui::CalcTextSize(status.c_str()).x < right - cursorX) {
-        statusWidth = ImGui::CalcTextSize(status.c_str()).x;
-        ImGui::SameLine(right - statusWidth);
-        ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textMuted));
-        ImGui::TextUnformatted(status.c_str());
+    ImGui::SameLine(0.0f, 10.0f);
+    {
+        TextStyleScope caption(TextStyle::Caption);
+        ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textDim));
+        ImGui::TextUnformatted(descriptor.shortcut);
+        if (!status.empty()) {
+            ImGui::SameLine(0.0f, 10.0f);
+            ImGui::TextUnformatted(status.c_str());
+        }
         ImGui::PopStyleColor();
     }
 
-    if (ping.valid()) {
-        // Eased towards the measurement, so a value that moves by a millisecond
-        // at a time does not re-lay out every frame. Once it has arrived it *is*
-        // the measurement, to the millisecond.
+    const float right = ImGui::GetContentRegionMax().x;
+    const float rowY = ImGui::GetCursorScreenPos().y;
+    const float rowH = std::max(24.0f, height - 8.0f);
+
+    if (bot.valid) {
+        // The selected bot is the context every operational page acts on, so it
+        // lives in the header instead of being implicit. The pill is the one
+        // click that takes the user to the fleet to change it.
+        const float eased =
+            anim::value("header.ping", static_cast<float>(ping.valid() ? ping.milliseconds : 0), 9.0f);
+        const std::string pingText =
+            bot.online && ping.valid()
+                ? "  " + std::to_string(static_cast<uint32_t>(std::lround(eased))) + " ms"
+                : std::string();
+        const std::string label = bot.name + "  " + bot.state +
+                                  (bot.world.empty() ? std::string() : "  ·  " + bot.world) + pingText;
+        const ImVec2 textSize = ImGui::CalcTextSize(label.c_str());
+        const float pillWidth = std::min(textSize.x + 42.0f, right * 0.55f);
+        const float pillX = right - pillWidth;
+        ImGui::SetCursorScreenPos(ImVec2(ImGui::GetWindowPos().x + pillX, rowY));
+        ImGui::InvisibleButton("##bot_pill", ImVec2(pillWidth, rowH));
+        const bool clicked = ImGui::IsItemClicked();
+        const bool hovered = ImGui::IsItemHovered();
+        if (clicked && botClicked != nullptr) {
+            *botClicked = true;
+        }
+        if (hovered) {
+            setTooltip("Selected bot - click to open the fleet and switch");
+        }
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const ImVec2 min = ImGui::GetItemRectMin();
+        const ImVec2 max = ImGui::GetItemRectMax();
+        draw->AddRectFilled(min, max,
+                            ImGui::ColorConvertFloat4ToU32(
+                                rgba(hovered ? p.surfaceHover : p.surfaceOverlay)),
+                            activeTheme().rounding);
+        const ImVec4 dot = statusColor(bot.online ? StatusKind::Success : StatusKind::Idle);
+        const float dotSize = ImGui::GetFontSize() * 0.55f;
+        const float baseline = min.y + (max.y - min.y - ImGui::GetFontSize()) * 0.5f;
+        draw->AddText(ImGui::GetFont(), dotSize,
+                      ImVec2(min.x + 12.0f, baseline + ImGui::GetFontSize() * 0.25f),
+                      ImGui::ColorConvertFloat4ToU32(dot), icon::CircleDot);
+        const std::string shown = ellipsize(label, pillWidth - 40.0f);
+        draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+                      ImVec2(min.x + 30.0f, baseline),
+                      ImGui::ColorConvertFloat4ToU32(rgba(p.text)), shown.c_str());
+        if (shown != label) {
+            if (hovered) {
+                setTooltip(label);
+            }
+        }
+    } else if (ping.valid()) {
         const float eased =
             anim::value("header.ping", static_cast<float>(ping.milliseconds), 9.0f);
         const uint32_t shown = static_cast<uint32_t>(std::lround(eased));
-        const std::string text =
-            "ping " + std::to_string(shown) + " ms" +
-            (ping.label.empty() ? std::string() : "  " + ping.label);
+        const std::string text = "ping " + std::to_string(shown) + " ms";
         const float width = ImGui::CalcTextSize(text.c_str()).x;
-        if (width < right - cursorX) {
-            ImGui::SameLine(right - statusWidth - width - style.ItemSpacing.x);
-            // The colour is a reading of the measured number, not a separate
-            // judgement: under 60ms is a healthy link, over 150ms is one the
-            // user can feel. The thresholds are the only arbitrary part.
-            const float* colour = p.success;
-            if (ping.milliseconds >= 150) {
-                colour = p.error;
-            } else if (ping.milliseconds >= 60) {
-                colour = p.warning;
-            }
-            ImGui::PushStyleColor(ImGuiCol_Text, rgba(colour));
-            ImGui::TextUnformatted(text.c_str());
-            ImGui::PopStyleColor();
+        ImGui::SameLine(right - width);
+        const float* colour = p.success;
+        if (ping.milliseconds >= 150) {
+            colour = p.error;
+        } else if (ping.milliseconds >= 60) {
+            colour = p.warning;
         }
+        ImGui::PushStyleColor(ImGuiCol_Text, rgba(colour));
+        ImGui::TextUnformatted(text.c_str());
+        ImGui::PopStyleColor();
     }
 
     ImGui::EndChild();
@@ -702,13 +752,64 @@ NavResult drawNavigation(Page current, bool compact, const NavFooter& footer) {
                       "discord.gg/GUZtptNGkw");
     }
     ImGui::SetCursorScreenPos(ImVec2(left + kNavIndent, footerBottom - lineHeight));
-    ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textDim));
     if (compact) {
-        ImGui::TextUnformatted(SYLPHIE_VERSION_STRING);
+        // The icons-only rail has no room for the footer lines, so one Account
+        // row carries all of them in a popup. Without it a 720x480 window loses
+        // the license summary, the update check and sign-out entirely.
+        ImGui::PushID("rail_account");
+        ImGui::InvisibleButton("##account",
+                               ImVec2(std::max(1.0f, footerRight - left - kNavIndent * 2.0f),
+                                      lineHeight));
+        const bool accountHovered = ImGui::IsItemHovered();
+        const bool accountClicked = ImGui::IsItemClicked();
+        if (accountHovered) {
+            setTooltip("Account, license and links");
+        }
+        const ImVec2 accountPos = ImGui::GetItemRectMin();
+        const float accountBaseline =
+            accountPos.y + (lineHeight - ImGui::GetFontSize()) * 0.5f;
+        draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+                      ImVec2(accountPos.x + (lineHeight - ImGui::GetFontSize()) * 0.5f,
+                             accountBaseline),
+                      ImGui::ColorConvertFloat4ToU32(
+                          rgba(accountHovered ? p.text : p.textDim)),
+                      icon::User);
+        if (accountClicked) {
+            ImGui::OpenPopup("##account_popup");
+        }
+        ImGui::SetNextWindowBgAlpha(0.98f);
+        if (ImGui::BeginPopup("##account_popup")) {
+            ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textMuted));
+            ImGui::TextUnformatted(footer.version.c_str());
+            ImGui::PopStyleColor();
+            if (!footer.updateText.empty() && ImGui::MenuItem(footer.updateText.c_str())) {
+                result.openUpdate = true;
+            }
+            if (!footer.licenseText.empty() &&
+                ImGui::MenuItem(footer.licenseText.c_str())) {
+                result.openLicense = true;
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Community")) {
+                result.openCommunity = true;
+            }
+            if (ImGui::MenuItem("Hub")) {
+                result.openHub = true;
+            }
+            if (footer.showSignOut) {
+                ImGui::Separator();
+                if (ImGui::MenuItem("Sign out")) {
+                    result.signOut = true;
+                }
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::PopID();
     } else {
+        ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textDim));
         ImGui::TextUnformatted("Ctrl+/ commands");
+        ImGui::PopStyleColor();
     }
-    ImGui::PopStyleColor();
 
     // A hairline between rail and page, drawn last so the rows' hover states
     // cannot leave a gap in it.
@@ -740,21 +841,90 @@ bool beginContentRegion(Page page) {
     // A fade and a six pixel lift. The alpha floor keeps the swap legible in
     // the first frame instead of flashing an empty region.
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.35f + 0.65f * eased);
+    // The workspace owns the page area and the status bar under it, so every
+    // page keeps the same footer without adding one to each panel. Its own
+    // border is off: the content child already draws one, and a border around
+    // the pair would read as a double frame.
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
+    ImGui::BeginChild("##workspace", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     ImGui::SetNextWindowPos(ImVec2(pos.x, pos.y + 6.0f * (1.0f - eased)));
-    return ImGui::BeginChild("##content", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
+    return ImGui::BeginChild("##content", ImVec2(0.0f, -statusBarHeight()),
+                             ImGuiChildFlags_None);
 }
 
 void endContentRegion() {
+    ImGui::EndChild();  // page content
+    ImGui::PopStyleVar();
+
+    const Palette p = palette();
+    const ImVec4 muted = rgba(p.textMuted);
+    const ImVec4 dim = rgba(p.textDim);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, rgba(p.surface));
+    ImGui::BeginChild("##statusbar", ImVec2(0.0f, statusBarHeight()), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    const float right = ImGui::GetContentRegionMax().x;
+    {
+        TextStyleScope caption(TextStyle::Caption);
+        const ImVec2 dotPos = ImGui::GetCursorScreenPos();
+        const float baseline = dotPos.y + 2.0f;
+        if (!g_workspaceStatus.botName.empty()) {
+            ImGui::GetWindowDrawList()->AddText(
+                ImGui::GetFont(), ImGui::GetFontSize(),
+                ImVec2(dotPos.x + 8.0f, baseline),
+                ImGui::ColorConvertFloat4ToU32(statusColor(g_workspaceStatus.botKind)),
+                icon::CircleDot);
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 22.0f);
+            ImGui::PushStyleColor(ImGuiCol_Text, muted);
+            ImGui::TextUnformatted(g_workspaceStatus.botName.c_str());
+            ImGui::PopStyleColor();
+            if (!g_workspaceStatus.botState.empty()) {
+                ImGui::SameLine();
+                ImGui::PushStyleColor(ImGuiCol_Text, dim);
+                ImGui::TextUnformatted(("· " + g_workspaceStatus.botState).c_str());
+                ImGui::PopStyleColor();
+            }
+            if (!g_workspaceStatus.world.empty()) {
+                ImGui::SameLine();
+                ImGui::PushStyleColor(ImGuiCol_Text, muted);
+                ImGui::TextUnformatted(("· " + g_workspaceStatus.world).c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+        std::string rightText;
+        const auto append = [&rightText](const std::string& part) {
+            if (part.empty()) {
+                return;
+            }
+            if (!rightText.empty()) {
+                rightText += "   ";
+            }
+            rightText += part;
+        };
+        append(g_workspaceStatus.fleet);
+        append(g_workspaceStatus.proxy);
+        append(g_workspaceStatus.license);
+        append(g_workspaceStatus.version);
+        if (!rightText.empty()) {
+            const float width = ImGui::CalcTextSize(rightText.c_str()).x;
+            if (width < right - 16.0f) {
+                ImGui::SameLine(right - width);
+                ImGui::PushStyleColor(ImGuiCol_Text, dim);
+                ImGui::TextUnformatted(rightText.c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+    }
     ImGui::EndChild();
+    ImGui::PopStyleColor();
+    ImGui::EndChild();  // workspace
     ImGui::PopStyleVar();
 }
 
 bool beginToolbarRow(const char* id) {
-    const ImGuiStyle& style = ImGui::GetStyle();
     ImGui::PushID(id);
-    return ImGui::BeginChild("##toolbarrow",
-                             ImVec2(0.0f, style.FontSizeBase + style.FramePadding.y * 1.8f),
+    return ImGui::BeginChild("##toolbarrow", ImVec2(0.0f, toolbarRowHeight()),
                              ImGuiChildFlags_None);
 }
 
@@ -765,17 +935,12 @@ void endToolbarRow() {
 }
 
 bool beginActionBar(const char* id) {
-    const ImGuiStyle& style = ImGui::GetStyle();
     ImGui::PushID(id);
-    return ImGui::BeginChild("##actionbar",
-                             ImVec2(0.0f, style.FontSizeBase + style.FramePadding.y * 3.0f),
+    return ImGui::BeginChild("##actionbar", ImVec2(0.0f, actionBarHeight()),
                              ImGuiChildFlags_None);
 }
 
-float actionBarHeight() {
-    const ImGuiStyle& style = ImGui::GetStyle();
-    return style.FontSizeBase + style.FramePadding.y * 3.0f;
-}
+float actionBarHeight() { return toolbarRowHeight() + 4.0f; }
 
 void endActionBarRow() {
     ImGui::EndChild();
@@ -784,7 +949,7 @@ void endActionBarRow() {
 }
 
 bool actionButton(const char* glyph, const char* label, bool enabled, const char* tooltip,
-                  int buttonCount, float width) {
+                  int buttonCount, float width, ButtonVariant variant) {
     // Content width by default. A caller that wants equal columns either passes
     // the button count of its row, which is what the old hard coded seventh of
     // the row was really trying to say, or computes the width itself when the
@@ -793,7 +958,7 @@ bool actionButton(const char* glyph, const char* label, bool enabled, const char
     if (width <= 0.0f && buttonCount > 0) {
         width = ImGui::GetContentRegionAvail().x / static_cast<float>(buttonCount);
     }
-    const bool pressed = motionButton(label, glyph, label, enabled, ImVec2(width, 0.0f));
+    const bool pressed = motionButton(label, glyph, label, enabled, ImVec2(width, 0.0f), variant);
     hintTooltip(tooltip);
     return pressed;
 }
@@ -819,8 +984,33 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
     if (count <= 0) {
         return -1;
     }
-    const Palette p = palette();
+    // If the row cannot fit, a combo replaces it. Silently clipping a tab (or
+    // wrapping it out of the strip) makes a section unreachable; a combo keeps
+    // every section one click away at any width.
     const float padX = 14.0f;
+    float total = 0.0f;
+    for (int i = 0; i < count; ++i) {
+        total += ImGui::CalcTextSize(labels[i]).x + padX * 2.0f + 4.0f;
+    }
+    if (total > ImGui::GetContentRegionAvail().x - 4.0f) {
+        ImGui::PushID(id);
+        ImGui::SetNextItemWidth(std::min(260.0f, ImGui::GetContentRegionAvail().x));
+        const int safe = std::clamp(current, 0, count - 1);
+        int picked = -1;
+        if (ImGui::BeginCombo("##sections_combo", labels[safe])) {
+            for (int i = 0; i < count; ++i) {
+                ImGui::PushID(i);
+                if (ImGui::Selectable(labels[i], i == safe)) {
+                    picked = i;
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::PopID();
+        return picked;
+    }
+    const Palette p = palette();
     const float rowHeight = ImGui::GetFontSize() + 10.0f;
     const float underline = 2.0f;
     const float rounding = activeTheme().rounding;
@@ -910,6 +1100,12 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
     ImGui::PopID();
     return pressed;
 }
+
+// ---------------------------------------------------------------------------
+// Content region + bottom status bar
+// ---------------------------------------------------------------------------
+
+void setWorkspaceStatus(const WorkspaceStatus& status) { g_workspaceStatus = status; }
 
 // ---------------------------------------------------------------------------
 // Settings form

@@ -34,10 +34,27 @@ void statusDotSmall(StatusKind kind, const std::string& tooltip = {});
 /// Section title with a thin rule underneath.
 void sectionHeader(const std::string& title, const std::string& hint = {});
 
+/// One heading component for the whole app. Page titles are large, card titles
+/// are one step above body text, and inline group labels are captions; the rule
+/// under the title is kept for page sections only, because a rule inside a card
+/// already has a border.
+enum class SectionLevel : uint8_t { Page, Card, Inline };
+void sectionLabel(const std::string& title, const std::string& hint = {},
+                 SectionLevel level = SectionLevel::Page);
+
 /// Key/value row used in detail panels.
 
 /// Left aligned label + right aligned value, like a properties table.
 void propertyRow(const std::string& key, const std::string& value);
+/// Same, with the value tinted by a status (a refusal, a count that matters).
+void propertyRow(const std::string& key, const std::string& value, StatusKind kind);
+
+/// A destructive-action confirmation modal. `open` is a *request* flag: set it
+/// to true and call this every frame; the flag is cleared when the popup opens.
+/// Returns true once, on the frame the confirm button is pressed. The caller
+/// performs the destructive action and never relies on a toast for it.
+bool confirmAction(const char* id, bool& open, const std::string& title,
+                   const std::string& body, const std::string& confirmLabel = "Delete");
 
 /// Badge / chip.
 void badge(const std::string& text, StatusKind kind = StatusKind::Neutral);

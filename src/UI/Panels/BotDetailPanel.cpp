@@ -5,6 +5,7 @@
 #include "UI/UIAsync.hpp"
 #include "UI/UIIcons.hpp"
 #include "UI/UIChrome.hpp"
+#include "UI/UINotify.hpp"
 #include "UI/UITheme.hpp"
 #include "UI/UIWidgets.hpp"
 #include "UI/UIFonts.hpp"
@@ -233,15 +234,51 @@ void BotDetailPanel::draw(PanelContext& context) {
         ImGui::Dummy(ImVec2(0.0f, 2.0f));
     }
 
-    const char* tabGlyphs[] = {icon::Chart,     icon::Clock,     icon::World, icon::Bots,
-                               icon::UserGroup, icon::ListCheck, icon::Console};
+    // The verbs a page visitor needs most are on every tab, not buried in
+    // Overview cards: connect/disconnect leads, warp is a field away, and leave
+    // is the safe exit. The Overview copies remain (they carry the same rules).
+    const bot::BotSnapshot stripSnap = bot->snapshot();
+    if (stripWarpBotId_ != bot->id()) {
+        stripWarpBotId_ = bot->id();
+        stripWarp_ = bot->config().world;
+    }
+    if (beginToolbarRow("botdetail_actions")) {
+        const bool online = bot::isOnline(stripSnap.state);
+        const bool busy = botIsBusy(stripSnap.state);
+        if (actionButton(online ? icon::Stop : icon::Run,
+                         online ? "Disconnect" : "Connect", !busy,
+                         online ? "Close this session and stay offline"
+                                : "Log this bot in; a world is a separate warp",
+                         0, 0.0f, ButtonVariant::Primary)) {
+            if (online) {
+                static_cast<void>(bot->stop(bot::DisconnectReason::UserRequest));
+            } else {
+                startBotAsync(*context.app, bot->id());
+            }
+        }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(150.0f);
+        static_cast<void>(textField("strip_warp", stripWarp_, "World to enter", 0, 150.0f));
+        ImGui::SameLine();
+        if (actionButton(icon::World, "Warp", !stripWarp_.empty(), "Enter this world")) {
+            const core::Status warped = bot->warp(stripWarp_, true);
+            notify(warped.isOk() ? "warp requested" : warped.error().toString(),
+                   warped.isOk() ? StatusKind::Success : StatusKind::Warning);
+        }
+        ImGui::SameLine();
+        if (actionButton(icon::SignOut, "Leave world", bot->hasWorld(),
+                         "Leave the current world and stay connected")) {
+            static_cast<void>(bot->leaveWorld());
+        }
+    }
+    endToolbarRow();
+
     const char* tabLabels[] = {"Overview", "Session",    "World", "Inventory",
                                "Players",  "Automation", "Logs"};
     constexpr int tabCount = 7;
     constexpr int kLogsTabIndex = 6;
 
-    const int clickedTab =
-        drawTabRow("##botdetailtabs_bar", tabGlyphs, tabLabels, tabCount, tab_, 40.0f);
+    const int clickedTab = sectionTabs("##botdetailtabs", tab_, tabLabels, tabCount);
     if (clickedTab >= 0) {
         tab_ = clickedTab;
     }
@@ -945,7 +982,7 @@ void BotDetailPanel::drawInventory(sylphie::bot::Bot& bot) {
     // (Mori keeps the same `HashMap<u16, InventoryItem>`). The old grid numbered
     // 200 slots and drew the slot index for every empty one, which is where the
     // wall of stray digits came from -- there is no "slot 137" in the protocol.
-    const std::vector<sylphie::game::Inventory::Entry> items = inventory.entries();
+    std::vector<sylphie::game::Inventory::Entry> items = inventory.entries();
 
     ImGui::Text("%zu item stack%s, %zu of %zu slots used", items.size(),
                 items.size() == 1 ? "" : "s", inventory.usedSlots(),
@@ -1000,6 +1037,31 @@ void BotDetailPanel::drawInventory(sylphie::bot::Bot& bot) {
                      {"Count", 70.0f, false, true, false, true}},
                     ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                         ImGuiTableFlags_SizingFixedFit);
+    // The header click happened last frame; sorting before begin() is what makes
+    // this frame's rows come out in the order the user asked for. The header was
+    // a dead affordance until 2026-10-31n: it drew the arrows and nothing read
+    // sortedColumn().
+    if (const int sortColumn = table.sortedColumn(); sortColumn >= 0) {
+        const bool ascending = table.ascending();
+        std::stable_sort(items.begin(), items.end(),
+                         [&](const sylphie::game::Inventory::Entry& a,
+                             const sylphie::game::Inventory::Entry& b) {
+                             if (sortColumn == 0) {
+                                 return ascending ? a.id < b.id : a.id > b.id;
+                             }
+                             if (sortColumn == 2) {
+                                 return ascending ? a.count < b.count : a.count > b.count;
+                             }
+                             const std::string aName = bot.items() != nullptr
+                                                           ? bot.items()->nameOf(a.id)
+                                                           : std::string();
+                             const std::string bName = bot.items() != nullptr
+                                                           ? bot.items()->nameOf(b.id)
+                                                           : std::string();
+                             const int compared = _stricmp(aName.c_str(), bName.c_str());
+                             return ascending ? compared < 0 : compared > 0;
+                         });
+    }
     if (table.begin()) {
         for (const sylphie::game::Inventory::Entry& entry : items) {
             ImGui::PushID(static_cast<int>(entry.id));
@@ -1077,24 +1139,33 @@ void BotDetailPanel::drawInventory(sylphie::bot::Bot& bot) {
         ImGui::EndDisabled();
         ImGui::SameLine();
         if (actionButton(icon::SignOut, "Drop", true,
-                         "Drop the whole stack on the ground; the server opens the amount "
-                         "dialog and the bot answers it",
-                         0, actionWidth)) {
-            const core::Status status = bot.drop(selected->id);
-            inventoryStatus_ = status.isOk() ? "dropping " + name : status.error().toString();
-            inventoryStatusKind_ = status.isOk() ? StatusKind::Success : StatusKind::Warning;
+                         "Drop the whole stack on the ground; asks first",
+                         0, actionWidth, ButtonVariant::Quiet)) {
+            confirmDrop_ = true;
         }
         ImGui::SameLine();
         if (actionButton(icon::Delete, "Trash", true,
-                         "Destroy the whole stack; the server opens the trash dialog and the "
-                         "bot answers it",
-                         0, actionWidth)) {
-            const core::Status status = bot.trash(selected->id);
-            inventoryStatus_ = status.isOk() ? "trashing " + name : status.error().toString();
-            inventoryStatusKind_ = status.isOk() ? StatusKind::Success : StatusKind::Warning;
+                         "Destroy the whole stack; asks first",
+                         0, actionWidth, ButtonVariant::Destructive)) {
+            confirmTrash_ = true;
         }
     }
     endToolbarRow();
+    const std::string stack = name + " x" + std::to_string(selected->count);
+    if (confirmAction("inventory_drop", confirmDrop_, "Drop the whole stack?",
+                      stack + " will leave the bag and fall on the ground.",
+                      "Drop")) {
+        const core::Status status = bot.drop(selected->id);
+        inventoryStatus_ = status.isOk() ? "dropping " + name : status.error().toString();
+        inventoryStatusKind_ = status.isOk() ? StatusKind::Success : StatusKind::Warning;
+    }
+    if (confirmAction("inventory_trash", confirmTrash_, "Destroy the whole stack?",
+                      stack + " will be deleted permanently. This cannot be undone.",
+                      "Trash")) {
+        const core::Status status = bot.trash(selected->id);
+        inventoryStatus_ = status.isOk() ? "trashing " + name : status.error().toString();
+        inventoryStatusKind_ = status.isOk() ? StatusKind::Success : StatusKind::Warning;
+    }
     if (!inventoryStatus_.empty()) {
         coloredText(inventoryStatus_, inventoryStatusKind_);
     }
@@ -1103,6 +1174,13 @@ void BotDetailPanel::drawInventory(sylphie::bot::Bot& bot) {
 void BotDetailPanel::drawPlayers(sylphie::bot::Bot& bot) {
     searchInput("players_filter", playerFilter_, "Filter by name");
     ImGui::Separator();
+
+    if (bot.players().snapshot().empty()) {
+        emptyState("nobody here",
+                   bot.hasWorld() ? "the server has not reported any player in this world"
+                                  : "join a world to see who is in it");
+        return;
+    }
 
     const bool PlayersVisible = ImGui::BeginTable("##players", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg);
     if (PlayersVisible) {

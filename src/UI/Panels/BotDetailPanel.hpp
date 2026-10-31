@@ -142,11 +142,19 @@ private:
     /// state: the wire answer is what it reports, not a value the panel keeps.
     std::string inventoryStatus_;
     StatusKind inventoryStatusKind_ = StatusKind::Neutral;
+    /// Destructive inventory verbs ask first: the whole stack leaves the bag, and
+    /// an accidental click is not recoverable.
+    bool confirmDrop_ = false;
+    bool confirmTrash_ = false;
 
     /// The Place-and-break card on the PnB tab. The mask and the block id are
     /// the bot's own config; only the last Start/Stop outcome is session state.
     std::string pnbStatus_;
     StatusKind pnbStatusKind_ = StatusKind::Neutral;
+    /// The persistent action strip's warp target, seeded once per bot from its
+    /// configured world (the same rule as every other editor on this page).
+    std::string stripWarp_;
+    uint32_t stripWarpBotId_ = 0;
     /// The item id field's buffer. Seeded from the bot's config once per bot,
     /// the same rule the chat spammer and the proxy editor follow: seeding
     /// every frame would fight the cursor while the user types.

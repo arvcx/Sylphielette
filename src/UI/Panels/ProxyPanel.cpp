@@ -168,6 +168,14 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     sectionHeader("Proxy pool",
                   std::to_string(entries.size()) + " entr" + (entries.size() == 1 ? "y" : "ies"));
 
+    if (!entries.empty()) {
+        searchInput("proxy_filter", poolFilter_, "Filter host, user or country");
+        ImGui::SameLine();
+        ImGui::Checkbox("Show passwords", &showPasswords_);
+        setTooltip("Reveals the stored password column. Off by default: a screenshot should not "
+                   "carry a credential.");
+    }
+
     if (entries.empty()) {
         emptyState("no proxies configured", "add one below, or switch the mode to None",
                    icon::Wrench);
@@ -278,6 +286,22 @@ void ProxyPanel::drawTable(core::AppContext& app) {
 
     // Sorted before begin(); the header click happened last frame.
     std::vector<ProxyEntry> rows = entries;
+    if (!poolFilter_.empty()) {
+        std::string needle = poolFilter_;
+        std::transform(needle.begin(), needle.end(), needle.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const auto lower = [](std::string text) {
+            std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            return text;
+        };
+        std::erase_if(rows, [&](const ProxyEntry& entry) {
+            return lower(entry.host).find(needle) == std::string::npos &&
+                   lower(entry.user).find(needle) == std::string::npos &&
+                   lower(entry.country).find(needle) == std::string::npos;
+        });
+    }
     if (table.sortedColumn() >= 0) {
         const int column = table.sortedColumn();
         const bool asc = table.ascending();
@@ -342,7 +366,7 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                     if (password.empty()) {
                         table.emptyCell(cPassword, "not stored");
                     } else {
-                        table.textCell(cPassword, password);
+                        table.textCell(cPassword, showPasswords_ ? password : "hidden");
                     }
                 }
             }
@@ -462,21 +486,42 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                        "known yet.");
             ImGui::SameLine();
             if (ImGui::SmallButton(("Remove##" + key).c_str())) {
-                pool.remove(entry.host, entry.port, entry.user);
-                // Persist immediately, the same two writes the Save button makes.
-                // Without this the removal only lived in memory: the pool reloads
-                // from `proxy.pool` on the next start and the entry the user just
-                // deleted came back.
-                const core::Status saved = app.bots->saveProxyPool();
-                static_cast<void>(app.saveAll());
-                if (!saved.isOk()) {
-                    notify("could not save the proxy pool: " + saved.error().toString(),
-                           StatusKind::Error);
-                }
+                // Asks first: a pool entry can be the only thing keeping a live
+                // bot from leaving through this machine's own address.
+                pendingRemoveHost_ = entry.host;
+                pendingRemovePort_ = entry.port;
+                pendingRemoveUser_ = entry.user;
+                confirmRemoveOpen_ = true;
             }
         }
     }
     table.end();
+
+    const std::string removeLabel = pendingRemoveHost_ + ":" +
+                                    std::to_string(pendingRemovePort_) +
+                                    (pendingRemoveUser_.empty()
+                                         ? std::string()
+                                         : " (" + pendingRemoveUser_ + ")");
+    if (confirmAction("proxy_remove", confirmRemoveOpen_, "Remove this proxy?",
+                      removeLabel + " will leave the pool, and every bot assigned to it "
+                                    "will stop using it.",
+                      "Remove")) {
+        // Persist immediately, the same two writes the Save button makes.
+        // Without this the removal only lived in memory: the pool reloads from
+        // `proxy.pool` on the next start and the entry the user just deleted
+        // came back.
+        pool.remove(pendingRemoveHost_, pendingRemovePort_, pendingRemoveUser_);
+        const core::Status saved = app.bots->saveProxyPool();
+        static_cast<void>(app.saveAll());
+        if (saved.isOk()) {
+            notify(removeLabel + " removed", StatusKind::Success);
+        } else {
+            notify("could not save the proxy pool: " + saved.error().toString(),
+                   StatusKind::Error);
+        }
+        pendingRemoveHost_.clear();
+        pendingRemoveUser_.clear();
+    }
 
     // A down entry is the actionable error state (PRD G-8): say why, not just
     // that it is down.

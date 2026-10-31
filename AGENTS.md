@@ -13,7 +13,13 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-10-31m (the place-and-break
+**Newest work is the block "Finished as of 2026-10-31n (a whole-app UI/UX pass:
+a type scale, one button/tab/section vocabulary, a header that names the selected
+bot and a bottom status bar — read before touching `UITheme`'s `TextStyle`,
+`sectionLabel`, `confirmAction`, `sectionTabs`, `beginToolbarRow`, the header/rail,
+or any page that was re-laid-out)" below.**
+
+**The block below is "Finished as of 2026-10-31m (the place-and-break
 card is two steps for a new user: tap tiles, pick a block — read before touching
 `BotDetailPanel::drawReachGrids`)" below.**
 
@@ -39,6 +45,103 @@ login, so the Inventory tab names which of three states it is in; place-and-brea
 takes a typed item id and runs until the bag is empty; GrowScan is a card page —
 read before touching `BotConnection::performLogin`, `acknowledgeLogon`,
 `Bot::applyInventoryState`, `PlaceBreakTask`, or `GrowScanPanel`)" below.**
+
+====================================================================
+=Finished as of 2026-10-31n (a whole-app UI/UX pass: a type scale, one
+button/tab/section vocabulary, a header that names the selected bot and a bottom
+status bar — read before touching `UITheme`'s `TextStyle`, `sectionLabel`,
+`confirmAction`, `sectionTabs`, `beginToolbarRow`, the header/rail, or any page
+that was re-laid-out)
+
+**The problem was hierarchy, not palette.** Every string was 13.5px with bold as
+the only difference, buttons were 21 `actionButton` against 43 raw
+`ImGui::Button`, tabs and section headings had three idioms each, and controls
+were unreachable at the documented minimum (Console's row, Switch's action
+column, the Executor bar). This pass keeps the graphite identity and gives the
+app one vocabulary:
+
+- **`UITheme` type scale** (`TextStyle`): Caption 0.85, Body 1.0, H2 1.06 bold,
+  H1 1.40 bold, Display 1.63. `TextStyleScope` pushes the face/size and pops in
+  its destructor. H2 started at 1.18 and read as a second page title in a
+  capture; it is one step, not two.
+- **Rounding is 8 everywhere**: `Theme::rounding`, `UIManager::refreshTheme`'s
+  config fallback (was 5), `Config.cpp`'s default (was 4). Layout tokens:
+  `rowHeightToken`, `toolbarRowHeight` (34px floor, was ~22), `headerHeight`
+  (38px floor), `statusBarHeight` (26px), `space(n)`.
+- **Components**: `sectionLabel(Page|Card|Inline)` (Page = H1 + rule, Card =
+  bold H2, Inline = caption); `confirmAction(id, open, title, body, label)` for
+  every destructive verb; `propertyRow(key, value, StatusKind)`; `ButtonVariant
+  {Primary, Secondary, Destructive, Quiet}` on `actionButton` (six existing
+  arguments unchanged, the variant is a seventh); `sectionTabs` falls back to a
+  combo when the row cannot fit (so a tab is never clipped or wrapped out of
+  reach); `beginToolbarRow` uses the token height.
+- **Shell**: the header is page icon + H1 + shortcut, with a bot pill on the
+  right (state dot, name, state, world, ping) that opens the Bots page so the
+  context is switchable from any page. The rail collapses to icons below
+  900x600 instead of shrinking nine rows to 20px, and its footer becomes one
+  **Account** row whose popup carries version, update, license, community, Hub
+  and sign-out (at 480 the full footer is unreachable). The content region is a
+  workspace with a 26px **status bar** (selected bot/state/world left; fleet,
+  proxy mode, license and version right). Toasts sit above that bar.
+
+**Pages, by highest-impact change:**
+
+- **Bots**: Add bot is a toolbar Primary that opens a modal containing the same
+  `drawCreateForm`; the form is gone from the sidebar, so the fleet table gets
+  the page and the form is reachable without scrolling. The 2x2 action grid is
+  Add/Start all/Stop all/Save (Clear filter duplicated the search box's own X
+  and was removed).
+- **Bot detail**: a persistent action strip (Connect/Disconnect Primary, Warp
+  field + button, Leave world) above the tabs, on every tab; the seven-tab row
+  uses the responsive `sectionTabs`; the Inventory table now honours its sort
+  headers (they were a dead affordance) and Drop/Trash confirm with the stack
+  count; Players has an empty state instead of a header-only table.
+- **World**: Warp field + Primary button in the toolbar, one **View** popup
+  carrying Grid/Players/Drops/Walkable/Blocks/inspector/Fit (the old checkbox
+  row silently disappeared when it did not fit), a `click walk · drag pan ·
+  wheel zoom` legend over the canvas, and an inspector that can be collapsed so
+  the map takes the full width.
+- **Console**: Copy/Export/Auto scroll/Timestamps moved into a **More** menu
+  (the row overflowed at the minimum); Export reports the path and line count
+  through a toast and exports the *filtered* lines; a zero-match view is an
+  explicit empty state, not a black box.
+- **Executor**: the script name is ellipsised (it pushed Files/Scan/binding off
+  the row), the action bar drops Console below 640px so four buttons + Hot
+  reload fit, and the unsaved-switch decision is drawn **above** the disabled
+  editor instead of below it (where the editor's height had pushed Discard/Save
+  off the page).
+- **Database**: search matches an **id prefix** as well as a name; the flag
+  filter is applied before the 15-row window (it used to filter the window and
+  return nothing while matches existed further down); the list share adapts
+  instead of a fixed 260px; the detail pane has a Copy id button; the stale
+  "until the download finishes" line is gone.
+- **GrowScan**: the two summary cards became a two-row compact strip (the 280px
+  card rule stacked them at 720 and ate the page before any table); a rescan
+  now runs only when `World::revision()` or the player count changes, not once a
+  second; the block detail has Copy id.
+- **Proxy**: pool search, passwords hidden behind "Show passwords", Remove goes
+  through `confirmAction` and reports the save through a toast.
+- **Switch**: the Active radio reads `context.selectedBotId` (it read a private
+  `focusBotId` nothing else set, so Bots and Switch could disagree).
+
+**Engine**: `World::revision()` (atomic, bumped by parse/clear/reset and every
+tile, damage, drop and npc mutation) is the only engine change; GrowScan uses
+it. `World.revisionAdvancesOnEveryMutation` pins it. `Theme.theTypeScaleIsOrderedAndTheRadiusIsEight`
+pins the scale and radius.
+
+Verified 2026-10-31n: Debug and Release build with no new warnings.
+**GameTests 207/207, UITests 26/26, ProtocolTests 29/29, SmokeTests 45/45.**
+A Debug smoke run against a throwaway `SYLPHIE_HOME` exited 0 with 0
+`imgui-error`, 0 ERROR, 0 FATAL and `9 pages`. Captures at 1120x720 (the
+documented 720x480 minimum on this 150% display) were reviewed: the H1 page
+title, the one-row header, the rail, the Bots page and the bottom status bar all
+draw; the H2 size was reduced after the first capture. **Not verified/not done:
+any page with real data** (no live bot — every account is banned, so the tables
+and the bot pill were only seen empty); the compact icon rail path (the window
+stayed above the 900px width at this DPI); the Proxy add/import modal and the
+Switch column budget at 720 (search/masking/confirm and the radio unification
+landed, the modal and the adaptive columns did not); and the Logs filtered
+count. Treat those as the next UI step, not as done.
 
 ====================================================================
 =Finished as of 2026-10-31m (the place-and-break card is two steps for a new

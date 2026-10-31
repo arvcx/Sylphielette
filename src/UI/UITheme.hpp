@@ -93,10 +93,10 @@ struct Theme {
     // makes a tool feel like a form, because every row eats a third of its
     // height in padding. The numbers here fit a table-driven tool: enough
     // separation to scan, not enough to scroll past a dozen rows.
-    // Metrics, PRD2 §6.2: 8px rounding, an 8px spacing grid. The rounding was
-    // raised from 8 to 10 so tables, cards and buttons read as soft rather than
-    // sharply cut, which is the "halus" look the redesign asks for.
-    float rounding = 10.0f;
+    // Metrics: an 8px rounding and an 8px grid. Held at 8 rather than 10: a
+    // 10px radius on a 28px control reads as a lozenge, and the design system
+    // derives badge/control/card radii from this one value.
+    float rounding = 8.0f;
     float itemSpacing = 8.0f;
     float framePadding = 8.0f;
     float windowPadding = 8.0f;
@@ -105,6 +105,38 @@ struct Theme {
     float dpiScale = 1.0f;
     bool compactRows = true;
 };
+
+/// The type scale. The UI is a dense tool, but a tool still needs hierarchy:
+/// a page title, a card title, body text and captions are four different jobs,
+/// and drawing all of them at 13.5px (the state before 2026-10-31n) made every
+/// page read as one flat wall of labels.
+enum class TextStyle : uint8_t {
+    Caption,
+    Body,
+    H2,
+    H1,
+    Display,
+};
+
+/// Pixel size for a style at the current font scale and DPI.
+float textSize(TextStyle style);
+
+/// Pushes the face and size for a style; pops in the destructor, so a caller
+/// cannot leave a font on the stack. Bold faces are used for H1/H2 when loaded.
+struct TextStyleScope {
+    explicit TextStyleScope(TextStyle style);
+    ~TextStyleScope();
+    TextStyleScope(const TextStyleScope&) = delete;
+    TextStyleScope& operator=(const TextStyleScope&) = delete;
+};
+
+/// Layout tokens, in pixels at the current DPI.
+float rowHeightToken();
+float toolbarRowHeight();
+float headerHeight();
+float statusBarHeight();
+/// One spacing step (4 px grid) at the current DPI.
+float space(int steps);
 
 /// Applies the theme to ImGui. Call once after context creation and whenever the
 /// appearance settings change. Safe to call repeatedly: the style is rebuilt from

@@ -36,6 +36,7 @@
 // (arvcx/GTBot-JS, the GrowNest Rust engine) and against a real items.dat and
 // a real .rttex atlas captured from the game client.
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <shared_mutex>
@@ -262,6 +263,13 @@ public:
     // The scalars below are fixed for the lifetime of a loaded world, so they
     // are read without taking the world lock.
     [[nodiscard]] bool loaded() const noexcept { return width_ > 0 && height_ > 0; }
+    /// Bumped on every mutation (parse, tile change, damage, drop, npc). A reader
+    /// that aggregates the whole world (GrowScan) uses it to tell "nothing
+    /// changed" from "rescan": a full pass costs milliseconds on a large world
+    /// and must not run every frame or every second for no reason.
+    [[nodiscard]] uint64_t revision() const noexcept {
+        return revision_.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] const std::string& name() const noexcept { return name_; }
     void setName(std::string value) { name_ = std::move(value); }
     [[nodiscard]] int32_t width() const noexcept { return width_; }
@@ -369,6 +377,7 @@ public:
                                  Tile& out);
 
     mutable std::shared_mutex mutex_;
+    std::atomic<uint64_t> revision_{0};
     /// The local bot's own user id, for `hasLockAccess`. Zero means "not known
     /// yet", which never matches a lock's owner or access list.
     uint32_t accessUid_ = 0;
