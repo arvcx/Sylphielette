@@ -1902,56 +1902,60 @@ void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot, PanelContext& contex
             // value is the cell's flat index, and reachGrid() writes it back on
             // click; the click handler below toggles that cell's bit.
             cell.value = row * kGrid + column;
-            cell.enabled = true;
-            cell.lit = (mask & (1u << cell.value)) != 0;
             // The middle is the bot's own tile; it is the anchor the other eight
-            // are read from.
+            // are read from, and nothing can be built there. Disabled rather
+            // than selectable-and-refused, so a lay user cannot pick a tile that
+            // silently does nothing.
             cell.anchor = row == 1 && column == 1;
-            cell.tooltip = (row == 1 && column == 1) ? "the bot's own tile"
-                                                     : "place and break here";
+            cell.enabled = !cell.anchor;
+            cell.lit = !cell.anchor && (mask & (1u << cell.value)) != 0;
+            cell.tooltip = "Tap to build here";
             cells.push_back(std::move(cell));
         }
     }
 
     if (beginCard("reach", icon::label(icon::World, "Place and break"), cardWidth)) {
-        mutedText("Toggle the tiles in the 3x3 square around the bot, then start the loop: "
-                  "the bot places the chosen block on every selected empty tile and punches "
-                  "it until it breaks.",
-                  true);
+        // Two numbered steps, because the whole feature is "where" and "what";
+        // everything else on this card is feedback for those two answers.
+        mutedText("1. Tap the tiles around the bot where it should build.", true);
         int clicked = -1;
         if (reachGrid("place_break_pos", cells, kGrid, clicked, kCell)) {
             bot.togglePlaceBreakCell(clicked % kGrid, clicked / kGrid);
         }
-        const uint16_t shown = bot.placeBreakMask();
-        int count = 0;
-        for (uint16_t bit = shown; bit != 0; bit >>= 1) {
-            count += bit & 1u;
+        uint16_t shown = bot.placeBreakMask();
+        if ((shown & (1u << 4)) != 0) {
+            // Older cards let the centre be picked; the bot's own tile can never
+            // take a block, so drop the bit instead of failing on it every pass.
+            shown = static_cast<uint16_t>(shown & ~(1u << 4));
+            bot.setPlaceBreakMask(shown);
+            if (context.app != nullptr && context.app->bots != nullptr) {
+                static_cast<void>(context.app->bots->save());
+            }
         }
-        mutedText(count == 0 ? "No tiles selected."
-                             : std::to_string(count) + (count == 1 ? " tile selected." : " tiles selected."));
+        int count = 0;
+        for (int i = 0; i < kGrid * kGrid; ++i) {
+            if (cells[static_cast<size_t>(i)].anchor) {
+                continue; // the bot's own tile is never part of the selection
+            }
+            count += (shown & (1u << i)) != 0 ? 1 : 0;
+        }
+        mutedText(count == 0 ? "No tiles picked yet"
+                             : std::to_string(count) +
+                                   (count == 1 ? " tile picked" : " tiles picked"));
 
-        ImGui::Separator();
+        ImGui::Dummy(ImVec2(0.0f, 2.0f));
+        mutedText("2. Pick the block to place.", true);
 
-        // The block is an item id the user types, because that is the loop's
-        // contract: place *this* id, punch it back, repeat until the bag has
-        // none of it. The bag list below is a shortcut for the ids the bot
-        // actually carries; the field is the source of truth and the value
-        // bots.json stores.
         const game::ItemDatabase* catalogue = bot.items();
         if (pnbItemBotId_ != bot.id()) {
             // Seeded once per bot, like the chat spammer: reseeding every frame
-            // would overwrite the field while it is being typed in.
+            // would overwrite the selection while the user changes it.
             pnbItemBotId_ = bot.id();
             const uint16_t saved = bot.placeBreakItem();
             pnbItemText_ = saved == 0 ? std::string() : std::to_string(saved);
         }
-        static_cast<void>(textField("pnb_item_id", pnbItemText_, "Item id, e.g. 2",
-                                    ImGuiInputTextFlags_CharsDecimal, 130.0f));
-        const bool itemEdited = ImGui::IsItemDeactivatedAfterEdit();
-        setTooltip("The foreground block id to place. It has to be in the bot's bag.");
-
-        // Parse and classify the typed id exactly once; everything below (the
-        // status line, the quick list highlight, Start) reads these answers.
+        // Parse the stored id once; the combo, the status line and Start all
+        // read the same answer.
         uint32_t typedValue = 0;
         bool numeric = !pnbItemText_.empty();
         for (const char c : pnbItemText_) {
@@ -1969,87 +1973,89 @@ void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot, PanelContext& contex
         const bool isBlock = typedDefinition != nullptr &&
                              typedDefinition->actionType == game::itemType::kForegroundBlock;
         const uint32_t bagCount = typedId != 0 ? bot.inventory().countOf(typedId) : 0;
-        if (itemEdited) {
-            // The field is the durable setting, valid or not: a typo has to be
-            // visible next time the card opens, not silently replaced.
-            bot.setPlaceBreakItem(typedId);
-            if (context.app != nullptr && context.app->bots != nullptr) {
-                static_cast<void>(context.app->bots->save());
-            }
-        }
-
         const std::string typedName =
             typedDefinition != nullptr && !typedDefinition->name.empty()
                 ? typedDefinition->name
                 : "item #" + std::to_string(typedId);
-        if (typedId == 0) {
-            mutedText(numeric ? "type the foreground block id to place"
-                              : "that is not an item id");
-        } else if (typedDefinition == nullptr) {
-            coloredText("items.dat does not know item " + std::to_string(typedId),
-                        StatusKind::Warning, true);
-        } else if (!isBlock) {
-            coloredText(typedName + " (#" + std::to_string(typedId) +
-                            ") is not a foreground block",
-                        StatusKind::Warning, true);
-        } else if (bagCount == 0) {
-            coloredText(typedName + " (#" + std::to_string(typedId) +
-                            ") is not in the bot's bag",
-                        StatusKind::Warning, true);
-        } else {
-            coloredText(typedName + " (#" + std::to_string(typedId) + ") - " +
-                            std::to_string(bagCount) + " in the bag",
-                        StatusKind::Success, true);
-        }
 
-        // Quick pick from the bag: the ids the bot actually carries, with the
-        // count the loop will spend. Clicking one writes the field.
+        // The blocks the bot actually carries: the only ones it can place, so
+        // the list itself enforces a rule a new user cannot know.
         std::vector<sylphie::game::Inventory::Entry> blocks;
         if (catalogue != nullptr) {
             for (const sylphie::game::Inventory::Entry& entry : bot.inventory().entries()) {
-                const sylphie::game::ItemDefinition* definition = catalogue->find(entry.id);
+                const game::ItemDefinition* definition = catalogue->find(entry.id);
                 if (definition != nullptr &&
-                    definition->actionType == sylphie::game::itemType::kForegroundBlock) {
+                    definition->actionType == game::itemType::kForegroundBlock) {
                     blocks.push_back(entry);
                 }
             }
         }
-        if (blocks.empty()) {
-            mutedText("no foreground blocks in the bag yet; the loop places what the bag holds",
-                      true);
-        } else {
-            DataTable table("##pnb_blocks",
-                            {{"In the bag", 0.0f, true, true, false, false},
-                             {"Count", 54.0f, false, true, false, true}},
-                            ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-                                ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollY);
-            if (table.begin(ImVec2(0.0f, 104.0f))) {
-                for (const sylphie::game::Inventory::Entry& entry : blocks) {
-                    ImGui::PushID(static_cast<int>(entry.id));
-                    if (table.nextRow()) {
-                        const float nameWidth = table.nextColumn(0);
-                        const std::string name = catalogue->nameOf(entry.id);
-                        const std::string label =
-                            (name.empty() ? ("item #" + std::to_string(entry.id))
-                                          : (name + " #" + std::to_string(entry.id)));
-                        const std::string shownLabel = ellipsize(label, nameWidth);
-                        if (ImGui::Selectable(shownLabel.c_str(), entry.id == typedId,
-                                              ImGuiSelectableFlags_None, ImVec2(nameWidth, 0.0f))) {
-                            pnbItemText_ = std::to_string(entry.id);
-                            bot.setPlaceBreakItem(entry.id);
-                            if (context.app != nullptr && context.app->bots != nullptr) {
-                                static_cast<void>(context.app->bots->save());
-                            }
-                        }
-                        if (ImGui::IsItemHovered()) {
-                            setTooltip(label + " - click to use this id");
-                        }
-                        table.numberCell(1, std::to_string(entry.count));
+        const auto blockLabel = [&](const sylphie::game::Inventory::Entry& entry) {
+            const std::string name = catalogue->nameOf(entry.id);
+            return (name.empty() ? "item #" + std::to_string(entry.id) : name) + " (#" +
+                   std::to_string(entry.id) + ")  x" + std::to_string(entry.count);
+        };
+
+        std::string chosenLabel = "Choose a block";
+        for (const sylphie::game::Inventory::Entry& entry : blocks) {
+            if (entry.id == typedId) {
+                chosenLabel = blockLabel(entry);
+            }
+        }
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+        const bool listOpen = ImGui::BeginCombo("##pnb_block", chosenLabel.c_str());
+        if (listOpen) {
+            for (const sylphie::game::Inventory::Entry& entry : blocks) {
+                ImGui::PushID(static_cast<int>(entry.id));
+                if (ImGui::Selectable(blockLabel(entry).c_str(), entry.id == typedId)) {
+                    pnbItemText_ = std::to_string(entry.id);
+                    bot.setPlaceBreakItem(entry.id);
+                    if (context.app != nullptr && context.app->bots != nullptr) {
+                        static_cast<void>(context.app->bots->save());
                     }
-                    ImGui::PopID();
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        setTooltip("Only blocks the bot is carrying can be placed");
+        if (blocks.empty()) {
+            coloredText("The bag has no blocks right now. Pick some up first.",
+                        StatusKind::Warning, true);
+        } else if (typedId == 0) {
+            mutedText("Pick one of the blocks above.");
+        } else if (!isBlock) {
+            coloredText(typedName + " (#" + std::to_string(typedId) +
+                            ") is not a block the bot can place",
+                        StatusKind::Warning, true);
+        } else if (bagCount == 0) {
+            coloredText(typedName + " is not in the bag any more", StatusKind::Warning, true);
+        } else {
+            coloredText("Will place " + typedName + " (#" + std::to_string(typedId) + ") - " +
+                            std::to_string(bagCount) + " in the bag",
+                        StatusKind::Success, true);
+        }
+
+        // The typed id is still there, folded away. A script user or someone
+        // copying an id from the Database page keeps the old control without it
+        // being the first thing a new user has to understand.
+        if (ImGui::TreeNode("Advanced: use an item id")) {
+            static_cast<void>(textField("pnb_item_id", pnbItemText_, "Item id, e.g. 2",
+                                        ImGuiInputTextFlags_CharsDecimal, 130.0f));
+            const bool itemEdited = ImGui::IsItemDeactivatedAfterEdit();
+            setTooltip("The foreground block id to place. It has to be in the bot's bag.");
+            if (itemEdited) {
+                bot.setPlaceBreakItem(typedId);
+                if (context.app != nullptr && context.app->bots != nullptr) {
+                    static_cast<void>(context.app->bots->save());
                 }
             }
-            table.end();
+            if (typedId != 0 && !numeric) {
+                mutedText("that is not an item id");
+            } else if (typedId != 0 && typedDefinition == nullptr) {
+                mutedText("items.dat does not know item " + std::to_string(typedId));
+            }
+            ImGui::TreePop();
         }
 
         // Start/Stop. The task itself re-validates everything (the id, the bag,
@@ -2106,8 +2112,10 @@ void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot, PanelContext& contex
                 ImGui::SameLine();
                 if (count == 0) {
                     mutedText("pick at least one tile");
+                } else if (blocks.empty()) {
+                    mutedText("the bag has no blocks");
                 } else if (!isBlock) {
-                    mutedText("type the foreground block id first");
+                    mutedText("pick a block first");
                 } else if (bagCount == 0) {
                     mutedText("the bag has none of that block");
                 }
@@ -2150,13 +2158,8 @@ void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot, PanelContext& contex
             coloredText(pnbStatus_, pnbStatusKind_);
         }
         pnbWasRunning_ = running;
-        // Stated because it reads as a bug otherwise: the centre cell is the
-        // tile the bot stands on, the server refuses a block there, and the
-        // task gives up on a cell after three unconfirmed placements.
-        mutedText("The loop places the typed block on every selected tile, punches it back out, "
-                  "and repeats until the bag has none of that id left. The centre cell is the "
-                  "bot's own tile; a placement there is refused, so the loop leaves it alone "
-                  "after a few tries.",
+        mutedText("The bot builds on every tile you picked, breaks the block again, and repeats "
+                  "until the bag runs out.",
                   true);
     }
     endCard();

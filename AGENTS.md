@@ -13,7 +13,11 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-10-31l (the login no longer
+**Newest work is the block "Finished as of 2026-10-31m (the place-and-break
+card is two steps for a new user: tap tiles, pick a block — read before touching
+`BotDetailPanel::drawReachGrids`)" below.**
+
+**The block below is "Finished as of 2026-10-31l (the login no longer
 eats the world-select menu — verified live — and place-and-break now says when
 it did not start — read before touching `acknowledgeLogon`, the PnB card's
 Start, or `PlaceBreakTask`'s refusal logging)" below.**
@@ -35,6 +39,45 @@ login, so the Inventory tab names which of three states it is in; place-and-brea
 takes a typed item id and runs until the bag is empty; GrowScan is a card page —
 read before touching `BotConnection::performLogin`, `acknowledgeLogon`,
 `Bot::applyInventoryState`, `PlaceBreakTask`, or `GrowScanPanel`)" below.**
+
+====================================================================
+=Finished as of 2026-10-31m (the place-and-break card is two steps for a new
+user: tap tiles, pick a block — read before touching
+`BotDetailPanel::drawReachGrids`)
+
+**The PnB card was a control panel; it is now two numbered steps.** Everything a
+new user needs is "where" and "what":
+
+1. **"Tap the tiles around the bot where it should build"** over the 3x3 grid,
+   with the count underneath. The centre cell (the bot's own tile) is now
+   `enabled = false` with the bot glyph as its anchor — it could never take a
+   placement, and a selectable tile that silently fails was the worst part of
+   the old card. A stored mask that still has bit 4 set is cleared and saved
+   once on draw, so the loop cannot waste its three confirmation tries on it.
+2. **"Pick the block to place"** is a combo of the foreground blocks the bot is
+   carrying, labelled `Dirt (#2)  x8`. The bag list is what enforces "the id
+   must be in the inventory": there is nothing to choose that cannot be
+   placed. The status line under it is one sentence (green `Will place Dirt
+   (#2) - 8 in the bag`, or exactly what is wrong).
+
+**The typed item id still exists, folded under "Advanced: use an item id"**
+(a `TreeNode`): the same field, the same persistence, for a script user or an
+id copied from the Database page. Do not delete it — the owner asked for a typed
+id first and for lay-user simplicity second; both requirements live on this card
+only because one is collapsed.
+
+The bottom explanation is one sentence ("builds on every tile you picked, breaks
+the block again, repeats until the bag runs out") instead of three; the old
+centre-cell disclaimer is gone with the disabled cell. Start/Stop, the
+`starting`/`did not start` reporting from 2026-10-31l, and the "N left in the
+bag" line are unchanged.
+
+Verified 2026-10-31m: Debug and Release build with no new warnings; GameTests
+206/206, UITests 25/25, ProtocolTests 29/29, SmokeTests 45/45; a Debug smoke run
+against a throwaway `SYLPHIE_HOME` exited 0 with 0 `imgui-error`/ERROR/FATAL.
+**Not verified visually: the card was not drawn in a window this time** — it
+needs a bot selected on the Automation → PnB tab, and no capture harness was
+run; the layout is the two-step composition above plus the widget-level tests.
 
 ====================================================================
 =Finished as of 2026-10-31l (the login no longer eats the world-select menu —
