@@ -63,7 +63,7 @@ constexpr float kColumnOverhead = 11.0f;
 /// last one past the table's right edge, where ImGui hover-tests nothing. The
 /// Remove button needs its own confirmation, so the buttons are also the reason
 /// this column is the widest fixed one.
-constexpr float kActionsWidth = 170.0f;
+constexpr float kActionsWidth = 150.0f;
 
 constexpr float kBotTableFullCost = (36.0f + 170.0f + 48.0f + 92.0f + 84.0f + 70.0f + 60.0f +
                                      72.0f + kActionsWidth) +
@@ -184,7 +184,7 @@ void BotsPanel::draw(PanelContext& context) {
     }
     searchInput("bots_filter", filter_, "Filter bots by name or world");
     ImGui::SameLine();
-    mutedText(std::to_string(toolbarStats.loginsLastHour) + " logins/h");
+    mutedText("· " + std::to_string(toolbarStats.loginsLastHour) + " logins/h");
     setTooltip("Every login attempt in the last hour, all bots summed. The server counts logins "
                "per account, so this is the budget a Start press is about to spend.");
 
@@ -215,7 +215,7 @@ void BotsPanel::draw(PanelContext& context) {
     }
 
 
-    sectionHeader("Your bots", "select a bot to view details, or use its row actions");
+    sectionHeader("Your bots", "· Select a bot to view details, or use its row actions");
 
     // Split: list on the left, the selected bot and the create form on the
     // right. The create form has to be reachable or there is no way to make a
@@ -358,6 +358,18 @@ void BotsPanel::drawTable(PanelContext& context) {
         worldW = 50.0f;
         scriptW = 44.0f;
         taskW = 48.0f;
+        // These are the widths that fit a ~698px table. Anything wider used to
+        // leave the difference to the stretch spacer, so a compact rail at
+        // 860px handed the table 80px it never spent and names still ellipsised
+        // to "Demo...". The columns a reader scans get the surplus instead.
+        constexpr float kMediumBudget = 698.0f;
+        const float extra = std::max(0.0f, tableWidth - kMediumBudget);
+        // Name, status and world are what a fleet row is read for; the rest
+        // already fit their placeholders at the base widths. This is what turns
+        // "creat..." back into "created" and "W..." back into "World".
+        nameW += extra * 0.35f;
+        statusW += extra * 0.28f;
+        worldW += extra * 0.37f;
     }
     if (tableWidth < 700.0f) {
         // Narrow: still every column, but the least-informative ones are only
@@ -377,7 +389,7 @@ void BotsPanel::drawTable(PanelContext& context) {
     // leftover squeezed the data columns and the Remove button. A trailing
     // spacer takes the remaining width instead.
     DataTable table("##botlist",
-                    {{"Id", idW, false, true, true, false},
+                    {{"ID", idW, false, true, true, false},
                      {"Name", nameW, false, true, false, false},
                      {"Ping", pingW, false, true, true, false},
                      {"Status", statusW, false, true, false, false},
@@ -488,23 +500,39 @@ void BotsPanel::drawTable(PanelContext& context) {
 
                 // Proxy: the resolved link state, the same one the Switch page
                 // shows. An icon plus a word, because colour alone is not a
-                // signal a colour-blind user can read.
+                // signal a colour-blind user can read. The words are the short
+                // forms: "Not connected" is 13 characters into a column that
+                // holds about five, so the whole cell rendered as "No..." and
+                // read as a bug. An absent link is the same "-" the other empty
+                // cells use, and the hover says what is known.
                 const float proxyWidth = table.nextColumn(kColProxy);
                 const sylphie::bot::BotProxyStatus proxy =
                     sylphie::bot::resolveProxyStatus(snapshot, pool);
                 const StatusKind proxyState = proxyKind(proxy.state);
-                const char* proxyIcon = proxyGlyph(proxy.state);
-                const float proxyIconWidth = ImGui::CalcTextSize(proxyIcon).x + 4.0f;
-                const std::string proxyLabel = sylphie::bot::toString(proxy.state);
-                ImGui::PushStyleColor(ImGuiCol_Text, statusColor(proxyState));
-                ImGui::TextUnformatted(proxyIcon);
-                ImGui::PopStyleColor();
-                ImGui::SameLine(0.0f, 4.0f);
-                textEllipsized(proxyLabel, std::max(0.0f, proxyWidth - proxyIconWidth),
-                               proxyState);
-                if (!proxy.host.empty() && ImGui::IsItemHovered()) {
-                    setTooltip(proxy.detail.empty() ? proxy.host
-                                                    : proxy.host + " — " + proxy.detail);
+                if (proxy.state == sylphie::bot::ProxyLinkState::NotConnected) {
+                    textEllipsized("-", proxyWidth, StatusKind::Idle);
+                    if (ImGui::IsItemHovered()) {
+                        setTooltip(proxy.host.empty()
+                                       ? std::string("Not connected")
+                                       : "Not connected · will use " + proxy.host);
+                    }
+                } else {
+                    const char* proxyIcon = proxyGlyph(proxy.state);
+                    const float proxyIconWidth = ImGui::CalcTextSize(proxyIcon).x + 4.0f;
+                    const std::string proxyLabel =
+                        proxy.state == sylphie::bot::ProxyLinkState::ProxyDown
+                            ? "Down"
+                            : sylphie::bot::toString(proxy.state);
+                    ImGui::PushStyleColor(ImGuiCol_Text, statusColor(proxyState));
+                    ImGui::TextUnformatted(proxyIcon);
+                    ImGui::PopStyleColor();
+                    ImGui::SameLine(0.0f, 4.0f);
+                    textEllipsized(proxyLabel, std::max(0.0f, proxyWidth - proxyIconWidth),
+                                   proxyState);
+                    if (!proxy.host.empty() && ImGui::IsItemHovered()) {
+                        setTooltip(proxy.detail.empty() ? proxy.host
+                                                        : proxy.host + " — " + proxy.detail);
+                    }
                 }
 
                 if (snapshot.worldName.empty()) {
@@ -615,13 +643,13 @@ void BotsPanel::drawSelectedBot(PanelContext& context) {
         // bot" floating in the sidebar was noise, and with no bots at all there
         // is nothing to select.
         if (app.bots->count() > 0) {
-            mutedText("select a bot to see its summary");
+            mutedText("Select a bot to see its summary");
         }
         return;
     }
     const sylphie::bot::BotSnapshot snapshot = bot->snapshot();
 
-    sectionHeader(snapshot.name, "id " + std::to_string(snapshot.id));
+    sectionHeader(snapshot.name, "ID " + std::to_string(snapshot.id));
     propertyRow("state", sylphie::bot::toString(snapshot.state));
     propertyRow("activity", sylphie::bot::toString(snapshot.activity));
     propertyRow("world", snapshot.worldName.empty() ? "-" : snapshot.worldName);
@@ -908,9 +936,9 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
             ImGui::BeginDisabled(true);
             ImGui::Button("Signing in...", ImVec2(-1.0f, 0.0f));
             ImGui::EndDisabled();
-            coloredText("finish any captcha or 2FA in the browser window", StatusKind::Idle, true);
+            coloredText("Finish any captcha or 2FA in the browser window", StatusKind::Idle, true);
             if (!googleAccountName_.empty()) {
-                coloredText("if this account has no Growtopia account yet, it is created as " +
+                coloredText("If this account has no Growtopia account yet, it is created as " +
                                 googleAccountName_,
                             StatusKind::Idle, true);
             }
@@ -1100,7 +1128,7 @@ core::Status BotsPanel::performCreate(core::AppContext& app, PanelContext& conte
     }
     createError_.clear();
     context.selectedBotId = id.value();
-    notify("created bot " + config.name, StatusKind::Success);
+    notify("Created bot " + config.name, StatusKind::Success);
     name_.clear();
     username_.clear();
     password_.clear();

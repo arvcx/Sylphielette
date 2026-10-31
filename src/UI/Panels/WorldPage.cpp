@@ -339,7 +339,7 @@ void WorldPage::drawInspector(sylphie::bot::Bot& bot) {
 
     const game::Tile* tile = world.tile(x, y);
     if (tile == nullptr) {
-        mutedText("that tile is outside the world");
+        mutedText("That tile is outside the world");
         return;
     }
 
@@ -417,7 +417,7 @@ void WorldPage::drawAssetStatus(PanelContext& context) {
     }
     const game::AssetProbe& assets = context.app->assets;
     if (!assets.root.empty() && assets.itemsPath.empty()) {
-        coloredText("no items.dat under " + assets.root +
+        coloredText("No items.dat under " + assets.root +
                         "; item names and sprites are unavailable",
                     StatusKind::Warning);
     } else if (assets.root.empty()) {
@@ -430,7 +430,7 @@ void WorldPage::drawAssetStatus(PanelContext& context) {
             first += path;
         }
         if (!first.empty()) {
-            mutedText("searched: " + first);
+            mutedText("Searched: " + first);
         }
     }
 }

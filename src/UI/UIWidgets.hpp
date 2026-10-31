@@ -226,6 +226,16 @@ std::string formatBytes(uint64_t bytes);
 std::string formatDuration(uint64_t milliseconds);
 std::string formatCount(uint64_t value);
 
+/// "1 tile" / "3 tiles": the count and its noun as a phrase. Panels used to
+/// print "tile(s)", which reads as debug output in a sentence a user is meant
+/// to read. `plural` is only needed where a trailing "s" is wrong ("entry" →
+/// "entries", "ID" → "IDs"). The second overload takes an already formatted
+/// number for counts that go through formatCount().
+std::string countLabel(uint64_t count, const std::string& singular,
+                       const std::string& plural = {});
+std::string countLabel(const std::string& formatted, uint64_t count,
+                       const std::string& singular, const std::string& plural = {});
+
 /// Formats a millisecond value for a control's own readout: "750 ms", "1 s",
 /// "1.5 s". Unlike formatDuration() it never switches to "1m 0s": a slider's
 /// value stays in one unit until the value itself changes unit.

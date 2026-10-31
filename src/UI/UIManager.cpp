@@ -193,9 +193,15 @@ WorkspaceStatus workspaceStatusFor(const PanelContext& context,
             }
             logins += each->loginsLastHour();
         }
-        status.fleet = std::to_string(bots.count()) + " bot(s), " + std::to_string(online) +
-                       " online, " + std::to_string(inWorld) + " in world, " +
-                       std::to_string(logins) + " logins/h";
+        // "1 bot(s)" is the kind of jagged text that makes a status bar read as
+        // debug output; the count is the first number a user looks at, so it
+        // gets the right plural.
+        const std::string botCount = bots.count() == 1
+                                         ? "1 bot"
+                                         : std::to_string(bots.count()) + " bots";
+        status.fleet = botCount + ", " + std::to_string(online) + " online, " +
+                       std::to_string(inWorld) + " in world, " + std::to_string(logins) +
+                       " logins/h";
         if (const bot::Bot* selected = bots.find(context.selectedBotId); selected != nullptr) {
             const bot::BotSnapshot snapshot = selected->snapshot();
             status.botKind = statusKindFor(snapshot.state);
@@ -1175,33 +1181,33 @@ NavFooter UIManager::buildNavFooter() const {
         const core::UpdateChecker& updates = context_.app->updates;
         switch (updates.state()) {
         case core::UpdateState::Checking:
-            footer.updateText = "checking for updates...";
+            footer.updateText = "Checking for updates...";
             footer.updateKind = StatusKind::Neutral;
             break;
         case core::UpdateState::UpToDate:
-            footer.updateText = "up to date";
+            footer.updateText = "Up to date";
             footer.updateKind = StatusKind::Success;
             break;
         case core::UpdateState::Available: {
             const std::optional<core::ReleaseInfo> release = updates.release();
             footer.updateText = release.has_value() && !release->version.empty()
-                                    ? "update " + release->version
-                                    : "update available";
+                                    ? "Update " + release->version
+                                    : "Update available";
             footer.updateKind = StatusKind::Warning;
             break;
         }
         case core::UpdateState::Failed:
-            footer.updateText = "update check failed";
+            footer.updateText = "Update check failed";
             footer.updateKind = StatusKind::Error;
             footer.updateClickable = true;
             break;
         case core::UpdateState::Disabled:
-            footer.updateText = "updates off";
+            footer.updateText = "Updates off";
             footer.updateKind = StatusKind::Neutral;
             break;
         case core::UpdateState::Idle:
         default:
-            footer.updateText = "check for updates";
+            footer.updateText = "Check for updates";
             footer.updateKind = StatusKind::Neutral;
             footer.updateClickable = true;
             break;
@@ -1742,7 +1748,7 @@ void UIManager::drawCommandPalette() {
         ImGui::TextUnformatted(icon::label(icon::Console, "Command"));
         ImGui::PopStyleColor();
         ImGui::SameLine();
-        mutedText("type to filter, Enter to run, Esc to close");
+        mutedText("Type to filter, Enter to run, Esc to close");
 
         char buffer[256] = "";
         std::strncpy(buffer, commandPaletteQuery_.c_str(), sizeof(buffer) - 1);
@@ -1778,7 +1784,7 @@ void UIManager::drawCommandPalette() {
                                                        : "no command matches that");
             }
         } else {
-            mutedText("the command registry is not running");
+            mutedText("The command registry is not running");
         }
     }
     ImGui::End();

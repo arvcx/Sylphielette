@@ -34,7 +34,7 @@ void ItemPanel::drawAssets(PanelContext& context) {
     const size_t embedded = embeddedAtlasCount();
     if (onDisk == 0 && embedded == 0) {
         coloredText("No sprite atlases available; tiles render as plain blocks carrying "
-                    "their item id.",
+                    "their item ID.",
                     StatusKind::Warning, true);
     } else if (onDisk == 0) {
         coloredText(std::to_string(embedded) + " atlases built into the executable; none on disk.",
@@ -52,7 +52,7 @@ void ItemPanel::draw(PanelContext& context) {
 
     // The source line is always shown, because whether a real items.dat was
     // read decides how much of the panel is real data.
-    mutedText("source: " + app.items.source() + "  (" + std::to_string(app.items.size()) +
+    mutedText("Source: " + app.items.source() + "  (" + std::to_string(app.items.size()) +
               " items)");
     drawAssets(context);
     if (!app.items.loaded()) {
@@ -61,7 +61,7 @@ void ItemPanel::draw(PanelContext& context) {
         return;
     }
 
-    searchInput("items_query", query_, "Search by name or id");
+    searchInput("items_query", query_, "Search by name or ID");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(140.0f);
     // The combo's labels and the enum it filters by are built from the SAME list,
@@ -121,7 +121,7 @@ void ItemPanel::draw(PanelContext& context) {
         // are drawn one Selectable at a time was what made the list flicker as the
         // wheel moved.
         DataTable table("##itemlist",
-                        {{"Id", 60.0f, false, true, true, false},
+                        {{"ID", 60.0f, false, true, true, false},
                          {"Name", 0.0f, true, true, false, false}},
                         ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                             ImGuiTableFlags_SizingFixedFit);
@@ -183,10 +183,10 @@ void ItemPanel::draw(PanelContext& context) {
                         // id column is where a wrong id comes from.
                         const std::string idText = std::to_string(id);
                         ImGui::SetClipboardText(idText.c_str());
-                        notify(full + " (id " + idText + ") copied", StatusKind::Success);
+                        notify(full + " (ID " + idText + ") copied", StatusKind::Success);
                     }
                     if (ImGui::IsItemHovered()) {
-                        setTooltip(full + " · click to copy id " + std::to_string(id));
+                        setTooltip(full + " · click to copy ID " + std::to_string(id));
                     }
                 }
                 ImGui::PopID();
@@ -198,7 +198,7 @@ void ItemPanel::draw(PanelContext& context) {
         const sylphie::game::ItemDefinition* definition =
             app.items.find(static_cast<uint32_t>(std::max(0, selectedItem_)));
         if (definition == nullptr) {
-            mutedText("select an item");
+            mutedText("Select an item");
         } else {
             // Short and to the point: the few facts a user looks an item up for,
             // so nothing has to be scrolled for. The raw record fields (material,
@@ -213,10 +213,10 @@ void ItemPanel::draw(PanelContext& context) {
                                definition->category == sylphie::game::ItemCategory::Ladder;
 
             sectionHeader(definition->name, "#" + std::to_string(definition->id));
-            if (ImGui::Button("Copy id", ImVec2(90.0f, 0.0f))) {
+            if (ImGui::Button("Copy ID", ImVec2(90.0f, 0.0f))) {
                 const std::string idText = std::to_string(definition->id);
                 ImGui::SetClipboardText(idText.c_str());
-                notify(definition->name + " (id " + idText + ") copied", StatusKind::Success);
+                notify(definition->name + " (ID " + idText + ") copied", StatusKind::Success);
             }
             if (!definition->description.empty()) {
                 mutedText(definition->description);

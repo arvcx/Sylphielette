@@ -32,7 +32,7 @@ void PlayerPanel::draw(PanelContext& context) {
     if (PlayersVisible) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Bot");
-        ImGui::TableSetupColumn("Id", ImGuiTableColumnFlags_WidthFixed, 60.0f);
+        ImGui::TableSetupColumn("ID", ImGuiTableColumnFlags_WidthFixed, 60.0f);
         ImGui::TableSetupColumn("Name");
         ImGui::TableSetupColumn("X", ImGuiTableColumnFlags_WidthFixed, 50.0f);
         ImGui::TableSetupColumn("Y", ImGuiTableColumnFlags_WidthFixed, 50.0f);

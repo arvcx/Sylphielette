@@ -19,15 +19,15 @@ namespace sylphie::ui {
 namespace {
 
 const PageDescriptor kPages[] = {
-    {Page::Bots, "Bots", icon::Bots, "Ctrl+1", "fleet and accounts"},
-    {Page::List, "List", icon::List, "Ctrl+2", "fleet table"},
-    {Page::Executor, "Executor", icon::Executor, "Ctrl+3", "Lua scripts"},
-    {Page::Console, "Console", icon::Console, "Ctrl+4", "every bot's log"},
-    {Page::World, "World", icon::World, "Ctrl+5", "loaded map"},
-    {Page::Proxy, "Proxy", icon::Proxy, "Ctrl+6", "outbound SOCKS5 pool"},
-    {Page::Switch, "Switch", icon::Switch, "Ctrl+7", "quick bot switch"},
-    {Page::Database, "Database", icon::Database, "Ctrl+8", "item catalogue"},
-    {Page::GrowScan, "GrowScan", icon::ViewError, "Ctrl+9", "world contents"},
+    {Page::Bots, "Bots", icon::Bots, "Ctrl+1", "Fleet and accounts"},
+    {Page::List, "List", icon::List, "Ctrl+2", "Fleet overview"},
+    {Page::Executor, "Executor", icon::Executor, "Ctrl+3", "Lua script editor"},
+    {Page::Console, "Console", icon::Console, "Ctrl+4", "Every bot's log"},
+    {Page::World, "World", icon::World, "Ctrl+5", "Loaded map"},
+    {Page::Proxy, "Proxy", icon::Proxy, "Ctrl+6", "SOCKS5 proxy pool"},
+    {Page::Switch, "Switch", icon::Switch, "Ctrl+7", "Quick bot switching"},
+    {Page::Database, "Database", icon::Database, "Ctrl+8", "Item catalogue"},
+    {Page::GrowScan, "GrowScan", icon::ViewError, "Ctrl+9", "World contents"},
 };
 
 constexpr int kPageCount = static_cast<int>(sizeof(kPages) / sizeof(kPages[0]));
@@ -309,34 +309,47 @@ void drawHeader(Page page, const std::string& status, const PingReadout& ping,
     // Page identity on the left: icon + title at the H1 size, the shortcut as a
     // caption beside it. This is the one line that says where the user is.
     //
-    // The caption block shares the H1 baseline (PRD §5.1): a plain SameLine
-    // puts it at the top of the taller title, which reads as a superscript and
-    // made the subtitle look detached on every tab.
-    const float titleTop = ImGui::GetCursorPosY();
-    float titleHeight = 0.0f;
+    // The caption block shares the H1 baseline (PRD §5.1). Two things are
+    // needed for that in this ImGui branch. The obvious one is to align the two
+    // *ascents* rather than the line-box bottoms, because a baseline is what a
+    // reader aligns on. The subtle one is to end the H1 line before placing the
+    // caption: SameLine() + SetCursorPosY() leaves the H1's origin in the line
+    // bookkeeping, so the first caption (the shortcut) lands on the baseline and
+    // the second (the subtitle) is drawn back at the top of the title. That was
+    // the caption floating a line above its own row.
+    float titleAscent = 0.0f;
+    ImVec2 titleMin;
+    ImVec2 titleMax;
     {
         TextStyleScope title(TextStyle::H1);
         ImGui::TextUnformatted(descriptor.glyph);
         ImGui::SameLine(0.0f, 8.0f);
         ImGui::TextUnformatted(descriptor.label);
-        titleHeight = ImGui::GetItemRectSize().y;
+        titleAscent = ImGui::GetFontBaked()->Ascent;
+        titleMin = ImGui::GetItemRectMin();
+        titleMax = ImGui::GetItemRectMax();
     }
-    ImGui::SameLine(0.0f, 10.0f);
+    ImGui::NewLine();
     {
         TextStyleScope caption(TextStyle::Caption);
-        const float captionHeight = ImGui::GetTextLineHeight();
-        ImGui::SetCursorPosY(titleTop + std::max(0.0f, titleHeight - captionHeight));
+        const float captionAscent = ImGui::GetFontBaked()->Ascent;
+        ImGui::SetCursorScreenPos(
+            ImVec2(titleMax.x + 10.0f, titleMin.y + titleAscent - captionAscent));
         ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textDim));
         ImGui::TextUnformatted(descriptor.shortcut);
         if (!status.empty()) {
-            ImGui::SameLine(0.0f, 10.0f);
+            ImGui::SameLine(0.0f, 8.0f);
             ImGui::TextUnformatted(status.c_str());
         }
         // A one-line purpose, only when there is room for it: the H1 alone left
         // the wide header half empty and said where but not what for.
         if (descriptor.subtitle != nullptr && descriptor.subtitle[0] != '\0' &&
             ImGui::GetIO().DisplaySize.x >= 900.0f) {
-            ImGui::SameLine(0.0f, 12.0f);
+            ImGui::SameLine(0.0f, 10.0f);
+            ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textDim));
+            ImGui::TextUnformatted("·");
+            ImGui::PopStyleColor();
+            ImGui::SameLine(0.0f, 10.0f);
             ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textMuted));
             ImGui::TextUnformatted(descriptor.subtitle);
             ImGui::PopStyleColor();
@@ -359,9 +372,12 @@ void drawHeader(Page page, const std::string& status, const PingReadout& ping,
             anim::value("header.ping", static_cast<float>(ping.valid() ? ping.milliseconds : 0), 9.0f);
         const std::string pingText =
             bot.online && ping.valid()
-                ? "  " + std::to_string(static_cast<uint32_t>(std::lround(eased))) + " ms"
+                ? "  ·  " + std::to_string(static_cast<uint32_t>(std::lround(eased))) + " ms"
                 : std::string();
-        const std::string label = bot.name + "  " + bot.state +
+        // One dot between every fact, like the status bar below: "DemoBot ·
+        // created · FARM · 42 ms" reads as four fields, where plain spaces ran
+        // the name and the state together.
+        const std::string label = bot.name + "  ·  " + bot.state +
                                   (bot.world.empty() ? std::string() : "  ·  " + bot.world) + pingText;
         const ImVec2 textSize = ImGui::CalcTextSize(label.c_str());
         const float pillWidth = std::min(textSize.x + 42.0f, right * 0.55f);
@@ -938,7 +954,7 @@ NavResult drawNavigation(Page current, bool compact, const NavFooter& footer) {
         ImGui::PopID();
     } else {
         ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textDim));
-        ImGui::TextUnformatted("Ctrl+/ commands");
+        ImGui::TextUnformatted("Ctrl+/ for commands");
         ImGui::PopStyleColor();
     }
 
@@ -1030,9 +1046,16 @@ void endContentRegion() {
                 ImGui::PopStyleColor();
             }
         } else {
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 10.0f);
+            // The same dot and indent as the selected state, in the dim colour:
+            // an empty half would read as "this bar failed to load", and the
+            // status bar is the one line that is always on screen.
+            ImGui::GetWindowDrawList()->AddText(
+                ImGui::GetFont(), ImGui::GetFontSize() * 0.9f,
+                ImVec2(dotPos.x + 9.0f, baseline + 1.0f),
+                ImGui::ColorConvertFloat4ToU32(rgba(p.textDim)), icon::CircleDot);
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 22.0f);
             ImGui::PushStyleColor(ImGuiCol_Text, dim);
-            ImGui::TextUnformatted("no bot selected");
+            ImGui::TextUnformatted("No bot selected");
             ImGui::PopStyleColor();
         }
         // The right-hand summary is built against the space the left context

@@ -13,7 +13,14 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-10-31q (the PRD dark-theme
+**Newest work is the block "Finished as of 2026-10-31r (the text pass: the
+type scale was being double-scaled by the monitor DPI, the header subtitle
+floated a line above its own baseline, and the copy mixed cases and "(s)"
+plurals — read before touching `TextStyleScope`, `drawHeader`/`sectionLabel`'s
+caption placement, `propertyRow`/`emptyState`, or the Switch table's column
+ids)" below.**
+
+**The block below is "Finished as of 2026-10-31q (the PRD dark-theme
 pass: every single on/off control is the same switch, section and header
 captions share a baseline, Proxy's Save has its own row, and the Bots/Fleet
 tables keep their columns and row actions at 860px — read before touching
@@ -64,6 +71,85 @@ login, so the Inventory tab names which of three states it is in; place-and-brea
 takes a typed item id and runs until the bag is empty; GrowScan is a card page —
 read before touching `BotConnection::performLogin`, `acknowledgeLogon`,
 `Bot::applyInventoryState`, `PlaceBreakTask`, or `GrowScanPanel`)" below.**
+
+====================================================================
+=Finished as of 2026-10-31r (the text pass: the type scale was double-scaled
+by the monitor DPI, the header subtitle floated above its own row, and the
+copy mixed cases and "(s)" plurals — read before touching `TextStyleScope`,
+`drawHeader`/`sectionLabel`'s caption placement, `propertyRow`/`emptyState`,
+or the Switch table's column ids)
+
+**The type scale was an accident of multiplication, not a choice.** In this
+ImGui branch `ImGui::PushFont(font, size)` takes the *unscaled* base size and
+multiplies it by `style.FontScaleDpi` itself, while `textSize(style)` already
+returns the on-screen pixel size (monitor DPI included). So on the owner's
+150% display the body was correct at 20.25px, but a 0.85 caption became 26px
+(larger than body) and an H1 became 43px. The hierarchy read wrong because
+the ratios were wrong. `TextStyleScope` now pushes `pixels / FontScaleDpi`.
+Two consequences: H2 went 1.06 -> 1.15 (1.06 had been chosen while an H2 was
+silently 1.58x body), and `headerHeight()` went 38 -> 32 logical px for the
+smaller H1. `Theme.theTypeScaleIsOrderedAndTheRadiusIsEight` only pins the
+order, so a future ImGui change to PushFont's scaling contract must be caught
+here — the division is the one line to revisit.
+
+**A second caption on a title row was drawn at the title's top.** SameLine()
++ SetCursorPosY() leaves the H1's origin in `CursorPosPrevLine`; the first
+item lands on the aligned Y but the next SameLine() item is pulled back up to
+the title line. That is why "Ctrl+1" sat on the baseline while "Fleet and
+accounts" floated a line above it. `drawHeader` now closes the title line
+(`NewLine()`), places the caption with `SetCursorScreenPos`, and aligns the
+two *ascents* rather than line-box bottoms. `sectionLabel` uses the same
+shape so a third item on a section header cannot repeat it. The subtitle is
+separated from the shortcut by a dim "·".
+
+**Copy is sentence case, pluralised and clipped text is gone.** `propertyRow`
+and `emptyState` capitalise the first ASCII letter (`sentenceCase`; "id" ->
+"ID"), so the panels' lowercase keys no longer read as log fragments.
+`emptyState` draws its title in `text` at Body and its hint at Caption (both
+used to be the same size and grey). Standalone hints and toasts were
+capitalised across the panels; `countLabel` replaces every "N tile(s) /
+record(s) / script(s) / entry(s)" (Console, GrowScan, Proxy, Executor, Bot
+detail), `formatCount` prints "K" not "k", headers and copy use "ID", the
+status bar says "No bot selected" with a dim dot and pluralises the fleet
+("1 bot", never "1 bot(s)"), the rail footer reads "Updates off" and "Ctrl+/
+for commands", and the update states are capitalised. State tokens
+("created", "in world") stay lowercase on purpose.
+
+**Two cells that always rendered as "No..."** The Bots Proxy cell showed
+"No..." at every width; a not-connected bot now shows "-" (the same empty
+marker as the other columns) with the host in the tooltip, and "Proxy down"
+is "Down". Switch's Proxy cell showed "Direct (n...": it now says "Direct" or
+"Proxy" and keeps the host/explanation on hover; Switch also stopped
+printing "0 ms" for a ping/uptime that was never measured and replaced its
+fleet summary (which the status bar already prints and which was cut at
+720px) with "1 bot · 0 proxied · 0 direct". Bots' medium-width budget now
+hands the leftover width to Name/Status/World instead of the stretch spacer,
+and the actions column went 170 -> 150, which turns "Demo..." and "creat..."
+back into readable text at 860. Nine columns cannot all be full at 860; the
+low-value headers (Ping/World/Script) still ellipsise with tooltips.
+
+**The Switch table reordered itself after a resize.** Its column set is
+built by width (Uptime/Script/Proxy drop below 800/690/610). Changing a
+table's set between frames sends ImGui through its column reconcile path:
+resizing 1120 -> 860 moved the action icons into the Proxy column and
+"Script" after them. The table id now carries the set variant
+(`##switchtable_no_uptime`, `_no_script`, `_min`), so the new set starts as
+a new table instead of being reconciled against the old one. Keep those
+suffixes while the set still varies by width.
+
+Verified 2026-10-31r: Debug and Release solution build with no new warnings
+(the old C4100/C4244/C4005/LNK4006/enet set; Release's post-build signer
+still exits 1 without `ARVC_PFX_PASSWORD`, environmental). **UITests 26/26,
+GameTests 207/207, ProtocolTests 29/29, SmokeTests 45/45.** A Debug smoke run
+against a throwaway `SYLPHIE_HOME` exited 0, logged `9 pages`, 0
+`imgui-error`, 0 ERROR, 0 FATAL. Captures at 1120x720 and 860x600 cover
+Bots, Bot detail (Overview and Automation/PnB), Console, Proxy, World,
+GrowScan, Database, Executor and Switch, plus the 1120 -> 860 resize that
+used to reorder the Switch columns. The Bot detail sub-tab captures used the
+temporary `SYLPHIE_UI_*` Debug hooks (removed before the final build; the
+harness can only post one click per launch). **Not verified: any page with
+live data** — no login, every account banned, so the empty states and one
+offline demo bot are the ceiling.
 
 ====================================================================
 =Finished as of 2026-10-31q (the PRD dark-theme pass — read before touching

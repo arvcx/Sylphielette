@@ -138,7 +138,7 @@ void SwitchPanel::draw(PanelContext& context) {
             // for more than one bot), and a refusal that only reached the log
             // would read as a dead button here.
             const core::Status status = startAllBotsAsync(app);
-            status_ = status.isOk() ? "connecting every bot" : status.error().toString();
+            status_ = status.isOk() ? "Connecting every bot" : status.error().toString();
         }
         ImGui::SameLine();
         if (ImGui::Button(disconnectLabel, ImVec2(buttonWidth(disconnectLabel), 0.0f))) {
@@ -147,7 +147,7 @@ void SwitchPanel::draw(PanelContext& context) {
         ImGui::SameLine();
         if (ImGui::Button(saveLabel, ImVec2(buttonWidth(saveLabel), 0.0f))) {
             const core::Status status = app.bots->save();
-            status_ = status.isOk() ? "bot definitions saved" : status.error().toString();
+            status_ = status.isOk() ? "Bot definitions saved" : status.error().toString();
         }
         ImGui::SameLine();
         // Proxy filter. Narrows the rows in memory; no query of its own.
@@ -157,13 +157,12 @@ void SwitchPanel::draw(PanelContext& context) {
         ImGui::SameLine();
         ImGui::TextUnformatted(icon::Bots);
         ImGui::SameLine();
-        // The summary can get long; textEllipsized keeps it from pushing the
-        // toolbar wider than the window at 720px.
-        textEllipsizedCurrent(std::to_string(stats.total) + " total, " +
-                                  std::to_string(stats.online) + " online, " +
-                                  std::to_string(stats.inWorld) + " in world, " +
-                                  std::to_string(proxied) + " proxied, " +
-                                  std::to_string(direct) + " direct",
+        // Just the split this page filters by. The online and in-world counts
+        // were here too, which is what the status bar already prints: at 720px
+        // the line was cut mid-word rather than stating anything.
+        textEllipsizedCurrent(countLabel(stats.total, "bot") + " · " +
+                                  countLabel(proxied, "proxied", "proxied") + " · " +
+                                  countLabel(direct, "direct", "direct"),
                               StatusKind::Idle);
     }
     endToolbarRow();
@@ -209,23 +208,40 @@ void SwitchPanel::draw(PanelContext& context) {
         logicalOf[static_cast<size_t>(columns.size())] = logical;
         columns.push_back(std::move(column));
     };
+    // The world column is the stretch one, so every pixel the fixed columns give
+    // back goes to the header that was reading "W.". The values still ellipsise
+    // with a tooltip at narrow widths.
     addColumn(kColActive, {"Active", 46.0f, false, false, false, false});
-    addColumn(kColBot, {"Bot", 140.0f, false, true, false, false});
-    addColumn(kColState, {"State", 96.0f, false, true, false, false});
+    addColumn(kColBot, {"Bot", 124.0f, false, true, false, false});
+    addColumn(kColState, {"State", 104.0f, false, true, false, false});
     addColumn(kColWorld, {"World", 0.0f, true, true, false, false});
-    addColumn(kColPing, {"Ping", 62.0f, false, true, true, false});
+    addColumn(kColPing, {"Ping", 58.0f, false, true, true, false});
     if (tableWidth >= 800.0f) {
         addColumn(kColUptime, {"Uptime", 84.0f, false, true, true, false});
     }
     if (tableWidth >= 690.0f) {
-        addColumn(kColScript, {"Script", 110.0f, false, true, false, false});
+        addColumn(kColScript, {"Script", 92.0f, false, true, false, false});
     }
     if (tableWidth >= 610.0f) {
-        addColumn(kColProxy, {"Proxy", 120.0f, false, true, false, false});
+        addColumn(kColProxy, {"Proxy", 108.0f, false, true, false, false});
     }
-    addColumn(kColActions, {"", 122.0f, false, false, false, true});
+    addColumn(kColActions, {"", 110.0f, false, false, false, true});
 
-    DataTable table("##switchtable", std::move(columns),
+    // The column set changes with the width, and ImGui reconciles the columns
+    // by position when a table's set changes between frames: resizing the
+    // window across a breakpoint reordered the tail (the action icons landed in
+    // the Proxy column and "Script" moved after them). A table id per set means
+    // the new layout starts as a new table instead of being reconciled against
+    // the old one. Crossing a breakpoint costs one frame, which is correct.
+    std::string tableId = "##switchtable";
+    if (tableWidth < 610.0f) {
+        tableId += "_min";
+    } else if (tableWidth < 690.0f) {
+        tableId += "_no_script";
+    } else if (tableWidth < 800.0f) {
+        tableId += "_no_uptime";
+    }
+    DataTable table(tableId.c_str(), std::move(columns),
                     ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY);
 
     const int sorted = table.sortedColumn();
@@ -275,9 +291,21 @@ void SwitchPanel::draw(PanelContext& context) {
                 table.textCell(columnIndex[kColWorld],
                                snapshot.worldName.empty() ? "-" : snapshot.worldName,
                                StatusKind::Idle);
-                table.textCell(columnIndex[kColPing], std::to_string(snapshot.pingMs) + " ms");
+                // "0 ms" is not a measurement, it is the absence of one: the
+                // same "-" the other columns use keeps a stopped bot from
+                // looking like a session with no latency.
+                if (snapshot.pingMs == 0) {
+                    table.emptyCell(columnIndex[kColPing]);
+                } else {
+                    table.textCell(columnIndex[kColPing], std::to_string(snapshot.pingMs) + " ms");
+                }
                 if (columnIndex[kColUptime] >= 0) {
-                    table.textCell(columnIndex[kColUptime], formatDuration(snapshot.uptimeMs));
+                    if (online(snapshot.state)) {
+                        table.textCell(columnIndex[kColUptime],
+                                       formatDuration(snapshot.uptimeMs));
+                    } else {
+                        table.emptyCell(columnIndex[kColUptime]);
+                    }
                 }
                 if (columnIndex[kColScript] >= 0) {
                     table.textCell(columnIndex[kColScript],
@@ -294,9 +322,11 @@ void SwitchPanel::draw(PanelContext& context) {
                     const float proxyGlyphWidth = ImGui::CalcTextSize(glyph).x + 4.0f;
                     std::string label = sylphie::bot::toString(row.proxy.state);
                     if (row.proxy.state == sylphie::bot::ProxyLinkState::NotConnected) {
-                        label = row.proxy.host.empty()
-                                    ? "Direct (not connected)"
-                                    : "Proxy: " + row.proxy.host + " (not connected)";
+                        // The column is 108px: "Direct (not connected)" cut to
+                        // "Direct (n..." and said nothing. The word says which
+                        // path the next start will take; the tooltip carries
+                        // the host and the "not connected" part.
+                        label = row.proxy.host.empty() ? "Direct" : "Proxy";
                     }
                     ImGui::PushStyleColor(ImGuiCol_Text, statusColor(kind));
                     ImGui::TextUnformatted(glyph);
@@ -323,14 +353,14 @@ void SwitchPanel::draw(PanelContext& context) {
                     if (ImGui::SmallButton(icon::Stop)) {
                         setTooltip("Disconnect this bot");
                         const core::Status status = app.bots->stop(snapshot.id);
-                        status_ = status.isOk() ? "disconnected " + snapshot.name
+                        status_ = status.isOk() ? "Disconnected " + snapshot.name
                                                 : status.error().toString();
                     }
                     ImGui::SameLine();
                     if (ImGui::SmallButton(icon::Refresh)) {
                         setTooltip("Reconnect this bot");
                         const core::Status status = reconnectBotAsync(app, snapshot.id);
-                        status_ = status.isOk() ? "reconnecting " + snapshot.name
+                        status_ = status.isOk() ? "Reconnecting " + snapshot.name
                                                 : status.error().toString();
                     }
                 } else {
@@ -339,12 +369,12 @@ void SwitchPanel::draw(PanelContext& context) {
                     if (ImGui::SmallButton(icon::Run)) {
                         setTooltip("Connect this bot");
                         const core::Status status = startBotAsync(app, snapshot.id);
-                        status_ = status.isOk() ? "connecting " + snapshot.name
+                        status_ = status.isOk() ? "Connecting " + snapshot.name
                                                 : status.error().toString();
                     }
                     ImGui::EndDisabled();
                     if (ImGui::IsItemHovered() && busy) {
-                        setTooltip(std::string("the bot is ") +
+                        setTooltip(std::string("The bot is ") +
                                    sylphie::bot::toString(snapshot.state));
                     } else {
                         setTooltip("Connect this bot");

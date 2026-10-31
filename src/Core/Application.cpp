@@ -632,7 +632,7 @@ std::vector<std::pair<std::string, std::string>> Application::dashboardStats() c
         // The bytes every bot has pushed to the game servers. This is the
         // "out to Growtopia" number: it is the ENet wire total, not the web
         // login, and it only ever grows until the app is restarted.
-        out.emplace_back("Out", humanBytes(stats.bytesSentTotal));
+        out.emplace_back("Sent", humanBytes(stats.bytesSentTotal));
     }
 
     // Process health, both realtime and both for THIS process only.

@@ -150,13 +150,13 @@ void ScriptPanel::draw(PanelContext& context) {
     // editor, which the editor's own height pushed off the page.
     if (beginToolbarRow("executor_toolbar")) {
         if (app.scripts == nullptr) {
-            coloredText("scripting unavailable", StatusKind::Error);
+            coloredText("Scripting unavailable", StatusKind::Error);
         } else {
             ensureSelectedScript(context, app);
             scripting::LuaScript* current = app.scripts->find(context.selectedScript);
             ImGui::AlignTextToFramePadding();
             if (context.selectedScript.empty()) {
-                mutedText("no scripts");
+                mutedText("No scripts");
             } else {
                 // The name is user data and can be long; an unellipsised string
                 // pushed Files, Scan and the bot binding off the row.
@@ -223,12 +223,13 @@ void ScriptPanel::draw(PanelContext& context) {
                 for (const scripting::ScriptInfo& info : infos) {
                     running += info.state == scripting::ScriptState::Running ? 1 : 0;
                 }
-                std::string summary = std::to_string(infos.size()) + " script(s)";
+                std::string summary = countLabel(static_cast<uint64_t>(infos.size()), "script");
                 if (running > 0) {
                     summary += ", " + std::to_string(running) + " running";
                 }
                 if (app.scripts->hotReloads() > 0) {
-                    summary += ", " + formatCount(app.scripts->hotReloads()) + " hot reload(s)";
+                    summary += ", " + countLabel(formatCount(app.scripts->hotReloads()),
+                                              app.scripts->hotReloads(), "hot reload");
                 }
                 mutedText(summary);
             }
@@ -263,7 +264,7 @@ void ScriptPanel::draw(PanelContext& context) {
 void ScriptPanel::createScript(PanelContext& context) {
     core::AppContext& app = *context.app;
     if (app.scripts == nullptr || newScriptName_.empty()) {
-        status_ = newScriptName_.empty() ? "type a script name first" : "scripting unavailable";
+        status_ = newScriptName_.empty() ? "Type a script name first" : "Scripting unavailable";
         return;
     }
     const core::Result<scripting::LuaScriptPtr> created =
@@ -278,8 +279,8 @@ void ScriptPanel::createScript(PanelContext& context) {
         const core::Status saved = app.scripts->saveScript(newScriptName_, created.value()->info().source);
         context.selectedScript = newScriptName_;
         loadedScript_.clear();
-        status_ = saved.isOk() ? "created " + newScriptName_
-                               : "created in memory, but saving failed: " + saved.error().toString();
+        status_ = saved.isOk() ? "Created " + newScriptName_
+                               : "Created in memory, but saving failed: " + saved.error().toString();
     }
     newScriptName_.clear();
 }
@@ -359,8 +360,8 @@ void ScriptPanel::drawActions(PanelContext& context) {
         if (toggleSwitch("executor_hot_reload", "Hot reload", hotReload,
                          toggleSwitchWidth("Hot reload"))) {
             app.scripts->setHotReload(hotReload);
-            status_ = hotReload ? "hot reload on: editing the file will restart it"
-                                : "hot reload off";
+            status_ = hotReload ? "Hot reload on: editing the file will restart it"
+                                : "Hot reload off";
         }
         if (ImGui::IsItemHovered()) {
             setTooltip("Reloads a running script when its file changes on disk. "
@@ -378,11 +379,11 @@ void ScriptPanel::drawActions(PanelContext& context) {
             // the status line says so, because silently saving would discard the
             // user's choice of what to run and silently refusing would be a lie
             // about what Run did.
-            status_ = "running " + name + " from disk (unsaved changes were not run)";
+            status_ = "Running " + name + " from disk (unsaved changes were not run)";
         } else {
             const core::Status result =
                 running ? app.scripts->stop(name) : app.scripts->run(name);
-            status_ = result.isOk() ? (running ? "stopped " + name : "running " + name)
+            status_ = result.isOk() ? (running ? "Stopped " + name : "Running " + name)
                                     : result.error().toString();
         }
     }
@@ -390,7 +391,7 @@ void ScriptPanel::drawActions(PanelContext& context) {
         const core::Status result = app.scripts->saveScript(name, editor_.source());
         if (result.isOk()) {
             editor_.markSaved();
-            status_ = "saved " + name;
+            status_ = "Saved " + name;
         } else {
             status_ = result.error().toString();
         }
@@ -398,7 +399,7 @@ void ScriptPanel::drawActions(PanelContext& context) {
     if (remove) {
         if (confirmDelete_) {
             const core::Status result = app.scripts->removeScript(name);
-            status_ = result.isOk() ? "deleted " + name : result.error().toString();
+            status_ = result.isOk() ? "Deleted " + name : result.error().toString();
             confirmDelete_ = false;
             if (result.isOk()) {
                 context.selectedScript.clear();
@@ -406,12 +407,12 @@ void ScriptPanel::drawActions(PanelContext& context) {
             }
         } else {
             confirmDelete_ = true;
-            status_ = "press Delete again to confirm removing " + name;
+            status_ = "Press Delete again to confirm removing " + name;
         }
     }
     if (viewError) {
         const std::string error = script != nullptr ? script->info().lastError : std::string();
-        status_ = error.empty() ? "no error reported by " + name : error;
+        status_ = error.empty() ? "No error reported by " + name : error;
     }
     if (showConsole) {
         // Console is a page of its own now, so this asks for the nav to move
@@ -530,7 +531,7 @@ void ScriptPanel::drawEditor(PanelContext& context) {
     core::AppContext& app = *context.app;
     scripting::LuaScript* script = app.scripts->find(context.selectedScript);
     if (script == nullptr) {
-        mutedText("select a script");
+        mutedText("Select a script");
         return;
     }
 
@@ -558,7 +559,7 @@ void ScriptPanel::drawEditor(PanelContext& context) {
         // editor, so the Discard/Save buttons were below the page and the only
         // visible thing was a disabled buffer. The editor stays below (disabled)
         // as context, but the choice is reachable without scrolling anything.
-        coloredText("unsaved changes in " + loadedScript_, StatusKind::Warning);
+        coloredText("Unsaved changes in " + loadedScript_, StatusKind::Warning);
         ImGui::SameLine();
         if (ImGui::SmallButton("Discard")) {
             loadedScript_ = info.name;
@@ -573,7 +574,7 @@ void ScriptPanel::drawEditor(PanelContext& context) {
                 editor_.markSaved();
                 loadedScript_ = info.name;
                 editor_.setSource(info.source);
-                status_ = "saved " + loadedScript_;
+                status_ = "Saved " + loadedScript_;
             } else {
                 status_ = saved.error().toString();
             }
@@ -598,7 +599,7 @@ void ScriptPanel::drawEditor(PanelContext& context) {
         const core::Status saved = app.scripts->saveScript(loadedScript_, editor_.source());
         if (saved.isOk()) {
             editor_.markSaved();
-            status_ = "saved " + loadedScript_;
+            status_ = "Saved " + loadedScript_;
         } else {
             status_ = saved.error().toString();
         }
@@ -620,7 +621,7 @@ void ScriptPanel::drawBotBinding(PanelContext& context) {
             ids.push_back(bot->id());
         }
     }
-    std::string boundName = "none";
+    std::string boundName = "None";
     for (size_t i = 0; i < ids.size(); ++i) {
         if (ids[i] == script->botId()) {
             boundName = names[i];
@@ -635,7 +636,7 @@ void ScriptPanel::drawBotBinding(PanelContext& context) {
     ImGui::SameLine();
     ImGui::SetNextItemWidth(150.0f);
     if (ImGui::BeginCombo("##bindbot", boundName.c_str())) {
-        if (ImGui::Selectable("none", script->botId() == 0)) {
+        if (ImGui::Selectable("None", script->botId() == 0)) {
             static_cast<void>(app.scripts->bindBot(context.selectedScript, 0));
         }
         for (size_t i = 0; i < names.size(); ++i) {
@@ -646,7 +647,7 @@ void ScriptPanel::drawBotBinding(PanelContext& context) {
         ImGui::EndCombo();
     }
     if (ImGui::IsItemHovered()) {
-        setTooltip("the bot this script drives; none means it is not bound to one");
+        setTooltip("The bot this script drives. None means it is not bound to one.");
     }
 }
 

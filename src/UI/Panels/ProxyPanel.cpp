@@ -154,7 +154,7 @@ void ProxyPanel::draw(PanelContext& context) {
 void ProxyPanel::drawMode(core::AppContext& app) {
     bot::ProxyPool& pool = app.bots->proxyPool();
 
-    sectionHeader("Proxy mode", "how bots reach the network");
+    sectionHeader("Proxy mode", "· How bots reach the network");
     ProxyMode mode = pool.routing();
 
     int selected = static_cast<int>(mode);
@@ -201,7 +201,7 @@ void ProxyPanel::drawMode(core::AppContext& app) {
                      "Write the proxy mode and the pool to disk", 0, saveWidth)) {
         static_cast<void>(app.bots->saveProxyPool());
         static_cast<void>(app.saveAll());
-        notify("Proxy settings saved.");
+        notify("Proxy settings saved");
     }
 }
 
@@ -212,7 +212,8 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     const int64_t nowUnix = unixSecondsNow();
 
     sectionHeader("Proxy pool",
-                  std::to_string(entries.size()) + " entr" + (entries.size() == 1 ? "y" : "ies"));
+                  "· " + std::to_string(entries.size()) + " entr" +
+                      (entries.size() == 1 ? "y" : "ies"));
 
     if (!entries.empty()) {
         searchInput("proxy_filter", poolFilter_, "Filter host, user or country");
@@ -245,8 +246,8 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     }
     const int failed = geoFailed_.exchange(0);
     if (failed > 0) {
-        geoMessage_ = std::to_string(failed) +
-                      " lookup(s) got no answer; those cells stay empty rather than guessed.";
+        geoMessage_ = countLabel(static_cast<uint64_t>(failed), "lookup") +
+                      " got no answer; those cells stay empty rather than guessed.";
     }
     if (!geoMessage_.empty()) {
         ImGui::SameLine();
@@ -563,7 +564,7 @@ void ProxyPanel::drawTable(core::AppContext& app) {
         if (saved.isOk()) {
             notify(removeLabel + " removed", StatusKind::Success);
         } else {
-            notify("could not save the proxy pool: " + saved.error().toString(),
+            notify("Could not save the proxy pool: " + saved.error().toString(),
                    StatusKind::Error);
         }
         pendingRemoveHost_.clear();
@@ -575,8 +576,8 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     for (const ProxyEntry& entry : rows) {
         if (entry.isDown()) {
             coloredText(entry.describe() +
-                            " has failed " + std::to_string(entry.consecutiveFailures) +
-                            " check(s) in a row and will not be assigned.",
+                            " has failed " + countLabel(static_cast<uint64_t>(entry.consecutiveFailures), "check") +
+                            " in a row and will not be assigned.",
                         StatusKind::Warning);
         }
     }
@@ -625,7 +626,7 @@ void ProxyPanel::drawAdd(core::AppContext& app) {
                 newPort_.clear();
                 newUser_.clear();
                 newPassword_.clear();
-                notify("Proxy added.");
+                notify("Proxy added");
             } else {
                 coloredText("That proxy is already in the pool.", StatusKind::Warning);
             }
@@ -672,7 +673,7 @@ void ProxyPanel::drawAdd(core::AppContext& app) {
 }
 
 void ProxyPanel::drawHealthSettings(core::AppContext& app) {
-    sectionHeader("Health check", "periodic reachability probe");
+    sectionHeader("Health check", "· Periodic reachability probe");
 
     bool enabled = app.config.getBool("proxy.health_check_enabled", true);
     if (toggleSwitch("proxy_health_enabled", "Check proxies periodically", enabled)) {

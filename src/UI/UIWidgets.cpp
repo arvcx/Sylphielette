@@ -60,6 +60,25 @@ std::array<float, 4> colorFor(StatusKind kind) {
     return std::array<float, 4>{color[0], color[1], color[2], color[3]};
 }
 
+/// Sentence case for a label the caller wrote in lowercase. The panels mix
+/// "State" and "state" between cards, and a property list that switches case
+/// halfway down reads as unfinished. Only the first ASCII letter is touched, so
+/// a number, a path or a proper noun passes through unchanged; "id" is the one
+/// initialism worth spelling properly because it is a column header elsewhere.
+std::string sentenceCase(const std::string& text) {
+    if (text.empty()) {
+        return text;
+    }
+    if (text == "id") {
+        return "ID";
+    }
+    std::string out = text;
+    if (out[0] >= 'a' && out[0] <= 'z') {
+        out[0] = static_cast<char>(out[0] - 'a' + 'A');
+    }
+    return out;
+}
+
 } // namespace
 
 std::string formatBytes(uint64_t bytes) {
@@ -125,12 +144,23 @@ std::string formatCount(uint64_t value) {
     }
     if (value < 1000000) {
         char buffer[32];
-        std::snprintf(buffer, sizeof(buffer), "%.1fk", static_cast<double>(value) / 1000.0);
+        std::snprintf(buffer, sizeof(buffer), "%.1fK", static_cast<double>(value) / 1000.0);
         return buffer;
     }
     char buffer[32];
     std::snprintf(buffer, sizeof(buffer), "%.2fM", static_cast<double>(value) / 1000000.0);
     return buffer;
+}
+
+std::string countLabel(uint64_t count, const std::string& singular,
+                       const std::string& plural) {
+    return countLabel(std::to_string(count), count, singular, plural);
+}
+
+std::string countLabel(const std::string& formatted, uint64_t count,
+                       const std::string& singular, const std::string& plural) {
+    const std::string& noun = count == 1 ? singular : (plural.empty() ? singular + "s" : plural);
+    return formatted + " " + noun;
 }
 
 void statusDotSmall(StatusKind kind, const std::string& tooltip) {
@@ -196,24 +226,31 @@ void sectionLabel(const std::string& title, const std::string& hint, SectionLeve
                                 ? TextStyle::H1
                                 : (level == SectionLevel::Card ? TextStyle::H2
                                                                : TextStyle::Caption);
-    // Both halves of a section header share one baseline (PRD §5.3): SameLine()
-    // alone puts the caption at the *top* of the taller title, which reads as a
-    // superscript. The offset is measured on this frame because the type scale
-    // and the DPI both move the two line heights independently.
-    const float startY = ImGui::GetCursorPosY();
-    float titleHeight = 0.0f;
+    // Both halves of a section header share one baseline (PRD §5.3). The title
+    // and the hint are different sizes, so their baselines are aligned by
+    // ascent, not by lining up the bottom of the two line boxes. The title line
+    // is closed before the hint is placed: with SameLine() + SetCursorPosY()
+    // the line bookkeeping keeps the title's origin, and a second item on that
+    // row would be drawn back at the top of the title (the header subtitle used
+    // to do exactly that).
+    float titleAscent = 0.0f;
+    ImVec2 titleMin;
+    ImVec2 titleMax;
     {
         TextStyleScope scope(style);
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.text[0], p.text[1], p.text[2], 1.0f));
         ImGui::TextUnformatted(title.c_str());
-        titleHeight = ImGui::GetItemRectSize().y;
+        titleAscent = ImGui::GetFontBaked()->Ascent;
+        titleMin = ImGui::GetItemRectMin();
+        titleMax = ImGui::GetItemRectMax();
         ImGui::PopStyleColor();
     }
     if (!hint.empty()) {
-        ImGui::SameLine();
+        ImGui::NewLine();
         TextStyleScope caption(TextStyle::Caption);
-        const float captionHeight = ImGui::GetTextLineHeight();
-        ImGui::SetCursorPosY(startY + std::max(0.0f, titleHeight - captionHeight));
+        const float captionAscent = ImGui::GetFontBaked()->Ascent;
+        ImGui::SetCursorScreenPos(ImVec2(
+            titleMax.x + ImGui::GetStyle().ItemSpacing.x, titleMin.y + titleAscent - captionAscent));
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f));
         ImGui::TextUnformatted(hint.c_str());
         ImGui::PopStyleColor();
@@ -228,14 +265,15 @@ void propertyRow(const std::string& key, const std::string& value) {
 }
 
 void propertyRow(const std::string& key, const std::string& value, StatusKind kind) {
+    const std::string label = sentenceCase(key);
     const float width = ImGui::GetContentRegionAvail().x;
     const ImVec4 valueColour = statusColor(kind);
     const Palette p = palette();
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f));
-    ImGui::TextUnformatted(key.c_str());
+    ImGui::TextUnformatted(label.c_str());
     ImGui::PopStyleColor();
     const float textWidth = ImGui::CalcTextSize(value.c_str()).x;
-    const float labelWidth = std::clamp(ImGui::CalcTextSize(key.c_str()).x + 24.0f, 96.0f, 160.0f);
+    const float labelWidth = std::clamp(ImGui::CalcTextSize(label.c_str()).x + 24.0f, 96.0f, 160.0f);
     if (textWidth < width - labelWidth) {
         ImGui::SameLine(width - textWidth);
     } else {
@@ -918,14 +956,20 @@ void setTooltip(const std::string& text) {
 }
 
 void emptyState(const std::string& title, const std::string& hint, const char* glyph) {
+    // The title and the hint are sentences, and every call site writes them in
+    // lowercase shorthand. Capitalising here rather than in twenty panels is
+    // what keeps the two states ("no bots yet" vs "the bot is not in a world")
+    // from reading like log fragments.
+    const std::string heading = sentenceCase(title);
+    const std::string detail = sentenceCase(hint);
     // An empty state appearing is the one moment a page has nothing to say, so
     // it is the one moment worth moving: it lifts and fades in over a fifth of
     // a second. Keyed on the title, so switching from one reason to another
     // restarts it — the two states are genuinely different events.
     static std::string shownTitle;
     static float progress = 1.0f;
-    if (shownTitle != title) {
-        shownTitle = title;
+    if (shownTitle != heading) {
+        shownTitle = heading;
         progress = 0.0f;
     }
     progress = anim::approach(progress, 1.0f, 10.0f);
@@ -968,9 +1012,13 @@ void emptyState(const std::string& title, const std::string& hint, const char* g
         ImGui::Dummy(ImVec2(0.0f, size + ImGui::GetStyle().ItemSpacing.y));
     }
 
-    ImGui::SetCursorPosX((width - ImGui::CalcTextSize(title.c_str()).x) * 0.5f);
-    coloredText(title, StatusKind::Idle);
-    if (!hint.empty()) {
+    ImGui::SetCursorPosX((width - ImGui::CalcTextSize(heading.c_str()).x) * 0.5f);
+    coloredText(heading, StatusKind::Neutral);
+    if (!detail.empty()) {
+        // The hint is one step down the scale from the title. Both used to be
+        // drawn at body size in the same grey, so an empty state read as two
+        // lines of equal importance rather than a heading and its explanation.
+        TextStyleScope caption(TextStyle::Caption);
         // A hint can be long and the panel narrow, so it is wrapped and centred
         // rather than run off the edge.
         const float wrapWidth = std::max(120.0f, width - 24.0f);
@@ -979,14 +1027,14 @@ void emptyState(const std::string& title, const std::string& hint, const char* g
         // while the words it explains were centred. A hint that fits on one line
         // is centred to match; one that has to wrap keeps the full width so its
         // lines stay flush with each other.
-        const float hintWidth = ImGui::CalcTextSize(hint.c_str()).x;
+        const float hintWidth = ImGui::CalcTextSize(detail.c_str()).x;
         if (hintWidth <= wrapWidth) {
             ImGui::SetCursorPosX((width - hintWidth) * 0.5f);
         }
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrapWidth);
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2],
                                                      1.0f));
-        ImGui::TextUnformatted(hint.c_str());
+        ImGui::TextUnformatted(detail.c_str());
         ImGui::PopStyleColor();
         ImGui::PopTextWrapPos();
     }

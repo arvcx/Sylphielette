@@ -195,7 +195,7 @@ void GrowScanPanel::drawToolbar(sylphie::bot::Bot& bot) {
     // Filters: the search narrows both tabs; the tab-specific control lives on
     // the same line so the page keeps one filter row rather than a stack.
     if (beginToolbarRow("growscan_filters")) {
-        searchInput("growscan_query", query_, "Filter by item name or id");
+        searchInput("growscan_query", query_, "Filter by item name or ID");
         ImGui::SameLine();
         if (subTab_ == 1) {
             static_cast<void>(toggleSwitch("growscan_only_gems", "Only gems", onlyGems_,
@@ -203,17 +203,20 @@ void GrowScanPanel::drawToolbar(sylphie::bot::Bot& bot) {
             setTooltip("Show only the gem drops");
             ImGui::SameLine();
             const game::WorldScanSummary& s = scan_.summary;
-            mutedText(formatCount(s.droppedStacks) + " stack(s), " +
-                      formatCount(s.droppedAmount) + " item(s) on the floor");
+            mutedText(countLabel(formatCount(s.droppedStacks), s.droppedStacks, "stack") + ", " +
+                      countLabel(formatCount(s.droppedAmount), s.droppedAmount, "item") +
+                      " on the floor");
         } else {
             ImGui::SetNextItemWidth(150.0f);
             static const char* kLayers[] = {"All layers", "Foreground", "Background"};
             ImGui::Combo("##growscan_layer", &layer_, kLayers, 3);
             setTooltip("Count foreground blocks, background blocks, or both");
             ImGui::SameLine();
-            mutedText(formatCount(static_cast<uint64_t>(scan_.foreground.size() +
-                                                        scan_.background.size())) +
-                      " distinct id(s) in this world");
+            const uint64_t distinct =
+                static_cast<uint64_t>(scan_.foreground.size() + scan_.background.size());
+            mutedText(countLabel(formatCount(distinct), distinct, "distinct ID",
+                                 "distinct IDs") +
+                      " in this world");
         }
     }
     endToolbarRow();
@@ -335,7 +338,7 @@ void GrowScanPanel::rebuildView(int sortColumn, bool ascending) {
 
 void GrowScanPanel::drawBlocks(sylphie::bot::Bot& bot) {
     DataTable table("##growscan_blocks",
-                    {{"Id", 54.0f, false, true, true, false},
+                    {{"ID", 54.0f, false, true, true, false},
                      {"Item", 0.0f, true, true, false, false},
                      {"Layer", 42.0f, false, true, false, false},
                      {"Count", 64.0f, false, true, false, true},
@@ -423,13 +426,13 @@ void GrowScanPanel::drawBlocks(sylphie::bot::Bot& bot) {
                 propertyRow(row->background ? "also foreground" : "also background",
                             formatCount(matchOther->count) + " tiles");
             }
-            if (ImGui::Button("Copy id", ImVec2(90.0f, 0.0f))) {
+            if (ImGui::Button("Copy ID", ImVec2(90.0f, 0.0f))) {
                 const std::string idText = std::to_string(row->id);
                 ImGui::SetClipboardText(idText.c_str());
-                notify(blockName(*row) + " (id " + idText + ") copied", StatusKind::Success);
+                notify(blockName(*row) + " (ID " + idText + ") copied", StatusKind::Success);
             }
         } else {
-            mutedText("select a block on the left to see its details", true);
+            mutedText("Select a block on the left to see its details", true);
         }
         ImGui::EndTable();
     }
@@ -441,8 +444,9 @@ void GrowScanPanel::drawFloating(sylphie::bot::Bot& bot) {
     // The filter row above carries "Only gems" and the totals; this line is the
     // one fact worth colour: gems are on the floor and worth walking to.
     if (s.gemStacks > 0) {
-        coloredText(formatCount(s.gemStacks) + " gem stack(s) on the floor, " +
-                        formatCount(s.gemsOnFloor) + " gem(s)",
+        coloredText(countLabel(formatCount(s.gemStacks), s.gemStacks, "gem stack") +
+                        " on the floor, " +
+                        countLabel(formatCount(s.gemsOnFloor), s.gemsOnFloor, "gem"),
                     StatusKind::Warning);
     }
 
@@ -465,13 +469,13 @@ void GrowScanPanel::drawFloating(sylphie::bot::Bot& bot) {
         if (scan_.drops.empty()) {
             emptyState("nothing on the floor", "this world has no dropped items right now");
         } else {
-            mutedText("no drops match the filter");
+            mutedText("No drops match the filter");
         }
         return;
     }
 
     DataTable table("##growscan_drops",
-                    {{"Id", 54.0f, false, true, true, false},
+                    {{"ID", 54.0f, false, true, true, false},
                      {"Item", 0.0f, true, true, false, false},
                      {"Stacks", 54.0f, false, true, false, true},
                      {"Amount", 62.0f, false, true, false, true},
@@ -493,7 +497,7 @@ void GrowScanPanel::drawFloating(sylphie::bot::Bot& bot) {
                                                     nameWidth);
                 ImGui::TextUnformatted(label.c_str());
                 if (group.name.empty() && ImGui::IsItemHovered()) {
-                    setTooltip("the item catalogue does not know this id");
+                    setTooltip("The item catalogue does not know this ID");
                 }
                 table.numberCell(2, std::to_string(group.stacks));
                 table.numberCell(3, std::to_string(group.amount));

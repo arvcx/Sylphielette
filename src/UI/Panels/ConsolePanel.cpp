@@ -180,7 +180,7 @@ void ConsolePanel::draw(PanelContext& context) {
         // so it belongs at the front where its effect is visible.
         ImGui::SetNextItemWidth(150.0f);
         if (botFilter_ == 0) {
-            if (ImGui::BeginCombo("##bot_filter", "all bots")) {
+            if (ImGui::BeginCombo("##bot_filter", "All bots")) {
                 for (const sylphie::bot::BotSnapshot& candidate : app.bots->snapshots()) {
                     const std::string label =
                         "#" + std::to_string(candidate.id) + " " + candidate.name;
@@ -194,7 +194,7 @@ void ConsolePanel::draw(PanelContext& context) {
             const std::string label = "#" + std::to_string(botFilter_) + " " +
                                       (botFilterName_.empty() ? "(deleted)" : botFilterName_);
             if (ImGui::BeginCombo("##bot_filter", label.c_str())) {
-                if (ImGui::Selectable("all bots", false)) {
+                if (ImGui::Selectable("All bots", false)) {
                     focusBot(0, {});
                 }
                 for (const sylphie::bot::BotSnapshot& candidate : app.bots->snapshots()) {
@@ -255,7 +255,7 @@ void ConsolePanel::draw(PanelContext& context) {
         if (ImGui::BeginPopup("##console_more")) {
             if (ImGui::MenuItem("Copy filtered lines")) {
                 copyVisible();
-                notify("copied the visible lines", StatusKind::Success);
+                notify("Copied the visible lines", StatusKind::Success);
             }
             if (ImGui::MenuItem("Export to file")) {
                 const std::string path = app.storage.path("logs/console-export.txt");
@@ -275,9 +275,9 @@ void ConsolePanel::draw(PanelContext& context) {
                         ++written;
                     }
                 }
-                notify(stream ? "exported " + std::to_string(written) + " line(s) to " +
+                notify(stream ? "Exported " + countLabel(written, "line") + " to " +
                                     path
-                              : "could not write " + path,
+                              : "Could not write " + path,
                        stream ? StatusKind::Success : StatusKind::Error);
             }
             ImGui::Separator();
@@ -352,13 +352,13 @@ void ConsolePanel::draw(PanelContext& context) {
         unseen = buffer_.size() - std::min(buffer_.size(), snapshot.size());
     }
     if (paused_) {
-        coloredText("paused — " + std::to_string(buffer_.size()) + " record(s) buffered, " +
+        coloredText("Paused — " + countLabel(buffer_.size(), "record") + " buffered, " +
                         std::to_string(unseen) + " unseen",
                     StatusKind::Warning);
     } else {
         const std::string scope =
             botFilter_ == 0 ? std::string() : (" of " + std::to_string(botFilter_));
-        mutedText(std::to_string(total) + " record(s)" + scope);
+        mutedText(countLabel(total, "record") + scope);
     }
     // PRD C-6: the control that un-parks the view. Auto-scroll switching itself
     // off when the user scrolls up is the behaviour; this is how they turn it back

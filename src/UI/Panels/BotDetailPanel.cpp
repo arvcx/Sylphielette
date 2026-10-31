@@ -262,7 +262,7 @@ void BotDetailPanel::draw(PanelContext& context) {
         ImGui::SameLine();
         if (actionButton(icon::World, "Warp", !stripWarp_.empty(), "Enter this world")) {
             const core::Status warped = bot->warp(stripWarp_, true);
-            notify(warped.isOk() ? "warp requested" : warped.error().toString(),
+            notify(warped.isOk() ? "Warp requested" : warped.error().toString(),
                    warped.isOk() ? StatusKind::Success : StatusKind::Warning);
         }
         ImGui::SameLine();
@@ -368,7 +368,7 @@ void BotDetailPanel::drawOverview(sylphie::bot::Bot& bot, PanelContext& context)
             actionStatus_ = okText != nullptr ? okText : std::string();
             actionStatusKind_ = StatusKind::Success;
         } else if (sylphie::bot::pacedOut(status)) {
-            actionStatus_ = "queued behind the pacer";
+            actionStatus_ = "Queued behind the pacer";
             actionStatusKind_ = StatusKind::Neutral;
         } else {
             actionStatus_ = status.error().message();
@@ -397,7 +397,7 @@ void BotDetailPanel::drawOverview(sylphie::bot::Bot& bot, PanelContext& context)
                     sayText_.clear();
                     sayStatus_.clear();
                 } else if (sylphie::bot::pacedOut(status)) {
-                    sayStatus_ = "paced";
+                    sayStatus_ = "Waiting for the pacer";
                     sayStatusKind_ = StatusKind::Neutral;
                 } else {
                     sayStatus_ = status.error().message();
@@ -511,14 +511,14 @@ void BotDetailPanel::drawOverview(sylphie::bot::Bot& bot, PanelContext& context)
         setTooltip("Leaves the world and stays connected, waiting for a join_request.");
         ImGui::SameLine();
         if (ImGui::Button("Warp", ImVec2(kVerbWidth, 0.0f)) && bots != nullptr) {
-            reportAction(bots->warp(bot.id(), warpWorld_, true), "warp requested");
+            reportAction(bots->warp(bot.id(), warpWorld_, true), "Warp requested");
         }
         setTooltip("Change world. Rides the slowest pacer clock, and cancels running "
                    "automation, which would otherwise farm coordinates from the world it "
                    "just left.");
         ImGui::EndDisabled();
         if (!warpWorld_.empty() && !bot.canWarp(warpWorld_).isOk()) {
-            mutedText("not now: offline, already there, or the warp pacer is waiting");
+            mutedText("Not now: offline, already there, or the warp pacer is waiting");
         }
 
         // Connect and Disconnect. They go through BotManager so the login gate,
@@ -536,7 +536,7 @@ void BotDetailPanel::drawOverview(sylphie::bot::Bot& bot, PanelContext& context)
         const float halfVerb = (ImGui::GetContentRegionAvail().x - spacing) * 0.5f;
         ImGui::BeginDisabled(online || connectBusy || bots == nullptr || context.app == nullptr);
         if (ImGui::Button("Connect", ImVec2(halfVerb, 0.0f))) {
-            reportAction(sylphie::ui::startBotAsync(*context.app, bot.id()), "login queued");
+            reportAction(sylphie::ui::startBotAsync(*context.app, bot.id()), "Login queued");
         }
         ImGui::EndDisabled();
         setTooltip("The web login, then the game session, run in the background so the window "
@@ -570,7 +570,7 @@ void BotDetailPanel::drawOverview(sylphie::bot::Bot& bot, PanelContext& context)
         ImGui::SameLine(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - respawnWidth);
         ImGui::BeginDisabled(!online);
         if (ImGui::Button(kRespawn)) {
-            reportAction(bot.respawn(), "respawn requested");
+            reportAction(bot.respawn(), "Respawn requested");
         }
         ImGui::EndDisabled();
         setTooltip("action|respawn, the same verb the reference clients send");
@@ -608,7 +608,7 @@ void BotDetailPanel::drawOverview(sylphie::bot::Bot& bot, PanelContext& context)
                         if (bot.automation() != nullptr) {
                             bot.automation()->cancelAll();
                         }
-                        actionStatus_ = "automation cancelled";
+                        actionStatus_ = "Automation cancelled";
                         actionStatusKind_ = StatusKind::Neutral;
                     } else {
                         reportAction(bot.moveTo(snapshot.x + (col - 1), snapshot.y + (row - 1)),
@@ -619,7 +619,7 @@ void BotDetailPanel::drawOverview(sylphie::bot::Bot& bot, PanelContext& context)
             ImGui::EndTable();
         }
         ImGui::Unindent(padIndent);
-        mutedText("one tile per press; a refusal here is the pacer, not a failure", true);
+        mutedText("One tile per press; a refusal here is the pacer, not a failure", true);
     }
     endCard();
     // No nextColumn() here: this card closes the first grid row, so the next one
@@ -681,7 +681,7 @@ void BotDetailPanel::drawOverview(sylphie::bot::Bot& bot, PanelContext& context)
         }
 
         const sylphie::bot::BotConfig::AutoFarmSettings& autoFarm = bot.config().autoFarm;
-        propertyRow("range", std::to_string(bot.collectRangeTiles()) + " tile(s)");
+        propertyRow("range", countLabel(bot.collectRangeTiles(), "tile"));
         propertyRow("gems", autoFarm.ignoreGems ? "ignored" : "collected");
         propertyRow("essences", autoFarm.ignoreEssences ? "ignored" : "collected");
         mutedText("The filters and the range are on the AutoFarm tab.");
@@ -697,7 +697,7 @@ void BotDetailPanel::drawOverview(sylphie::bot::Bot& bot, PanelContext& context)
             } else {
                 const core::Status queued = bot.automation()->enqueue(built.value().front());
                 if (queued.isOk()) {
-                    collectStatus_ = "queued";
+                    collectStatus_ = "Queued";
                     collectStatusKind_ = StatusKind::Success;
                 } else {
                     collectStatus_ = queued.error().toString();
@@ -816,7 +816,7 @@ void BotDetailPanel::drawSession(sylphie::bot::Bot& bot, PanelContext& context) 
     // are different questions and only the second one has a form.
     if (beginCard("session_proxy_edit", icon::label(icon::Shield, "Proxy"), cardWidth)) {
         if (context.app == nullptr || context.app->bots == nullptr) {
-            mutedText("the bot manager is not running");
+            mutedText("The bot manager is not running");
         } else {
             if (proxySyncedFor_ != bot.id()) {
                 // Seeded from the config once per bot, not every frame: a
@@ -857,7 +857,7 @@ void BotDetailPanel::drawSession(sylphie::bot::Bot& bot, PanelContext& context) 
             } else {
                 // Stated rather than left blank, because "no proxy" is a real
                 // setting here and not the absence of one.
-                mutedText("the web login and the game traffic both leave from this machine", true);
+                mutedText("The web login and the game traffic both leave from this machine", true);
             }
 
             const bool online = sylphie::bot::isOnline(snapshot.state);
@@ -884,7 +884,7 @@ void BotDetailPanel::drawSession(sylphie::bot::Bot& bot, PanelContext& context) 
                     badge("live: direct", StatusKind::Neutral);
                 }
             } else {
-                mutedText("not connected: the settings are what the next start will use", true);
+                mutedText("Not connected: the settings are what the next start will use", true);
             }
             if (!proxyStatus_.empty()) {
                 coloredText(proxyStatus_, proxyStatusKind_, true);
@@ -902,7 +902,7 @@ void BotDetailPanel::drawSession(sylphie::bot::Bot& bot, PanelContext& context) 
     // a bot that is quietly "direct".
     if (beginCard("session_proxy", icon::label(icon::Proxy, "Connection path"), cardWidth)) {
         if (context.app == nullptr || context.app->bots == nullptr) {
-            mutedText("the bot manager is not running");
+            mutedText("The bot manager is not running");
         } else {
             const sylphie::bot::BotProxyStatus link =
                 sylphie::bot::resolveProxyStatus(snapshot, context.app->bots->proxyPool());
@@ -968,10 +968,10 @@ void BotDetailPanel::applyProxyEdit(sylphie::bot::Bot& bot, PanelContext& contex
     }
     proxyStatusKind_ = StatusKind::Success;
     if (!proxyUse_) {
-        proxyStatus_ = online ? "reconnected with no proxy" : "saved: direct, no proxy";
+        proxyStatus_ = online ? "Reconnected with no proxy" : "Saved: direct, no proxy";
     } else {
-        proxyStatus_ = online ? "reconnected through " + proxyHost_
-                              : "saved: through " + proxyHost_ + " when it starts";
+        proxyStatus_ = online ? "Reconnected through " + proxyHost_
+                              : "Saved: through " + proxyHost_ + " when it starts";
     }
     LUM_INFO(kSubsystem, "bot %u: %s", bot.id(), proxyStatus_.c_str());
 }
@@ -1033,7 +1033,7 @@ void BotDetailPanel::drawInventory(sylphie::bot::Bot& bot) {
     }
 
     DataTable table("##inventory",
-                    {{"Id", 70.0f, false, true, true, false},
+                    {{"ID", 70.0f, false, true, true, false},
                      {"Item", 0.0f, true, true, false, false},
                      {"Count", 70.0f, false, true, false, true}},
                     ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
@@ -1101,7 +1101,7 @@ void BotDetailPanel::drawInventory(sylphie::bot::Bot& bot) {
         items.begin(), items.end(),
         [&](const sylphie::game::Inventory::Entry& e) { return e.id == selectedItemId_; });
     if (selected == items.end()) {
-        mutedText("select an item above");
+        mutedText("Select an item above");
         return;
     }
     const std::string name = bot.items() != nullptr ? bot.items()->nameOf(selected->id)
@@ -1196,7 +1196,7 @@ void BotDetailPanel::drawPlayers(sylphie::bot::Bot& bot) {
     }
 
     DataTable table("##players",
-                    {{"Id", 60.0f, false, true, true, false},
+                    {{"ID", 60.0f, false, true, true, false},
                      {"Name", 0.0f, true, true, false, false},
                      {"X", 50.0f, false, true, true, false},
                      {"Y", 50.0f, false, true, true, false},
@@ -1254,7 +1254,7 @@ void BotDetailPanel::drawPlayers(sylphie::bot::Bot& bot) {
 
 void BotDetailPanel::drawAutomation(sylphie::bot::Bot& bot, PanelContext& context) {
     if (bot.automation() == nullptr) {
-        mutedText("automation is not available");
+        mutedText("Automation is not available");
         return;
     }
 
@@ -1354,7 +1354,7 @@ void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
         if (toggleSwitch("autofarm_enabled", "Enabled", enabled) && bot.automation() != nullptr) {
             if (enabled) {
                 if (!bot.hasWorld()) {
-                    autoFarmStatus_ = "the bot needs to be in a world";
+                    autoFarmStatus_ = "The bot needs to be in a world";
                     autoFarmStatusKind_ = StatusKind::Warning;
                 } else {
                     const auto built = sylphie::bot::PresetLibrary::build("auto-farm", bot);
@@ -1374,7 +1374,7 @@ void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
                 // "No automation task named auto-farm" is exactly the state the
                 // switch asked for, so only a real refusal is worth printing.
                 if (cancelled.isOk()) {
-                    autoFarmStatus_ = "stopped";
+                    autoFarmStatus_ = "Stopped";
                     autoFarmStatusKind_ = StatusKind::Idle;
                 } else {
                     autoFarmStatus_ = cancelled.error().toString();
@@ -1433,7 +1433,7 @@ void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
                     cells.push_back(std::move(cell));
                 }
             }
-            mutedText("Collect radius: " + std::to_string(radius) + " tile(s)");
+            mutedText("Collect radius: " + countLabel(radius, "tile"));
             int clicked = radius;
             if (reachGrid("autofarm_range", cells, kGrid, clicked, kCell)) {
                 bot.setCollectRangeTiles(clicked);
@@ -1568,7 +1568,7 @@ void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
         ImGui::Separator();
         // One line, not three property rows: these three are the pacer's health
         // and are read together, and a row each turns a summary into a table.
-        mutedText("allowed " + std::to_string(bot.pacer().allowed()) + " · refused " +
+        mutedText("Allowed " + std::to_string(bot.pacer().allowed()) + " · refused " +
                   std::to_string(bot.pacer().refused()) + " · last delay " +
                   formatDelay(static_cast<uint64_t>(bot.pacer().lastDelayMs())));
         if (bot.pacer().refused() > 0) {
@@ -1612,7 +1612,7 @@ void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
             sylphie::bot::AutomationConfig config = bot.fleet()->config();
             const std::vector<std::string> modules = bot.fleetModuleNames();
             if (modules.empty()) {
-                mutedText("no fleet modules are attached");
+                mutedText("No fleet modules are attached");
             }
             for (const std::string& moduleName : modules) {
                 bool on = config.isEnabledFor(moduleName, bot.id());
@@ -1701,7 +1701,7 @@ void BotDetailPanel::drawChatSpam(sylphie::bot::Bot& bot, PanelContext& context)
             ImGuiChildFlags_Borders);
         if (previewOpen) {
             if (previewLines.empty()) {
-                mutedText("nothing to preview yet");
+                mutedText("Nothing to preview yet");
             } else {
                 for (const std::string& line : previewLines) {
                     growtopiaText(line, ImGui::GetColorU32(ImGuiCol_Text));
@@ -1735,13 +1735,13 @@ void BotDetailPanel::drawChatSpam(sylphie::bot::Bot& bot, PanelContext& context)
             if (actionButton(icon::Run, "Start", !haveTask, "Queue the spammer.")) {
                 const std::vector<std::string> lines = splitChatLines(chatSpamMessages_);
                 if (lines.empty()) {
-                    chatSpamStatus_ = "type at least one line first";
+                    chatSpamStatus_ = "Type at least one line first";
                     chatSpamStatusKind_ = StatusKind::Warning;
                 } else if (!bot.hasWorld()) {
                     // Chat has nowhere to go without a world, and the task's
                     // start() refuses it. Say so here rather than queueing a
                     // task that will fail on its first tick.
-                    chatSpamStatus_ = "the bot needs to be in a world";
+                    chatSpamStatus_ = "The bot needs to be in a world";
                     chatSpamStatusKind_ = StatusKind::Warning;
                 } else {
                     auto task = std::make_shared<sylphie::bot::ChatSpamTask>(
@@ -1750,7 +1750,7 @@ void BotDetailPanel::drawChatSpam(sylphie::bot::Bot& bot, PanelContext& context)
                     if (queued.isOk()) {
                         chatSpamTask_ = std::move(task);
                         chatSpamBotId_ = bot.id();
-                        chatSpamStatus_ = "queued";
+                        chatSpamStatus_ = "Queued";
                         chatSpamStatusKind_ = StatusKind::Success;
                     } else {
                         chatSpamStatus_ = queued.error().toString();
@@ -1767,7 +1767,7 @@ void BotDetailPanel::drawChatSpam(sylphie::bot::Bot& bot, PanelContext& context)
                 // the user is farming beside it.
                 chatSpamTask_->requestStop();
                 chatSpamTask_.reset();
-                chatSpamStatus_ = "stopping";
+                chatSpamStatus_ = "Stopping";
                 chatSpamStatusKind_ = StatusKind::Idle;
             }
             ImGui::EndDisabled();
@@ -1856,7 +1856,7 @@ void BotDetailPanel::drawAutoPlant(sylphie::bot::Bot& bot) {
                 seeds.begin(), seeds.end(),
                 [&](const sylphie::game::Inventory::Entry& e) { return e.id == plantSeedId_; });
             if (chosen == seeds.end()) {
-                mutedText("select a seed above; nothing is planted until you do");
+                mutedText("Select a seed above; nothing is planted until you do");
             } else {
                 if (beginToolbarRow("plant_actions")) {
                     if (actionButton(
@@ -1865,7 +1865,7 @@ void BotDetailPanel::drawAutoPlant(sylphie::bot::Bot& bot) {
                         const core::Status status = bot.automation()->enqueue(
                             std::make_shared<sylphie::bot::ReplantTask>(chosen->id, 1, 110));
                         if (status.isOk()) {
-                            plantStatus_ = "planting " + catalogue->nameOf(chosen->id);
+                            plantStatus_ = "Planting " + catalogue->nameOf(chosen->id);
                             plantStatusKind_ = StatusKind::Success;
                         } else {
                             plantStatus_ = status.error().toString();
@@ -1985,7 +1985,7 @@ void BotDetailPanel::drawAutoFishing(sylphie::bot::Bot& bot, PanelContext& conte
                                      : "Cast at the chosen water tile until stopped.")) {
                 if (running) {
                     const core::Status stopped = bot.automation()->cancelTaskNamed("auto-fish");
-                    fishStatus_ = stopped.isOk() ? "stopped" : stopped.error().toString();
+                    fishStatus_ = stopped.isOk() ? "Stopped" : stopped.error().toString();
                     fishStatusKind_ = stopped.isOk() ? StatusKind::Idle : StatusKind::Error;
                 } else {
                     const auto built = sylphie::bot::PresetLibrary::build("auto-fish", bot);
@@ -2007,7 +2007,7 @@ void BotDetailPanel::drawAutoFishing(sylphie::bot::Bot& bot, PanelContext& conte
             }
             if (!settings.configured()) {
                 ImGui::SameLine();
-                mutedText("pick a bait and a water tile first");
+                mutedText("Pick a bait and a water tile first");
             }
         }
         endToolbarRow();
@@ -2183,11 +2183,11 @@ void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot, PanelContext& contex
         // The typed id is still there, folded away. A script user or someone
         // copying an id from the Database page keeps the old control without it
         // being the first thing a new user has to understand.
-        if (ImGui::TreeNode("Advanced: use an item id")) {
+        if (ImGui::TreeNode("Advanced: use an item ID")) {
             static_cast<void>(textField("pnb_item_id", pnbItemText_, "Item id, e.g. 2",
                                         ImGuiInputTextFlags_CharsDecimal, 130.0f));
             const bool itemEdited = ImGui::IsItemDeactivatedAfterEdit();
-            setTooltip("The foreground block id to place. It has to be in the bot's bag.");
+            setTooltip("The foreground block ID to place. It has to be in the bot's bag.");
             if (itemEdited) {
                 bot.setPlaceBreakItem(typedId);
                 if (context.app != nullptr && context.app->bots != nullptr) {
@@ -2195,7 +2195,7 @@ void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot, PanelContext& contex
                 }
             }
             if (typedId != 0 && !numeric) {
-                mutedText("that is not an item id");
+                mutedText("That is not an item ID");
             } else if (typedId != 0 && typedDefinition == nullptr) {
                 mutedText("items.dat does not know item " + std::to_string(typedId));
             }
@@ -2219,10 +2219,10 @@ void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot, PanelContext& contex
                 pnbWasRunning_ = false;
                 if (running) {
                     const core::Status stopped = bot.automation()->cancelTaskNamed("place-break");
-                    pnbStatus_ = stopped.isOk() ? "stopped" : stopped.error().toString();
+                    pnbStatus_ = stopped.isOk() ? "Stopped" : stopped.error().toString();
                     pnbStatusKind_ = stopped.isOk() ? StatusKind::Idle : StatusKind::Error;
                 } else if (!bot.hasWorld()) {
-                    pnbStatus_ = "the bot needs to be in a world";
+                    pnbStatus_ = "The bot needs to be in a world";
                     pnbStatusKind_ = StatusKind::Warning;
                 } else {
                     // Commit the typed id before building the task. It is
@@ -2255,13 +2255,13 @@ void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot, PanelContext& contex
             if (!running && !configured) {
                 ImGui::SameLine();
                 if (count == 0) {
-                    mutedText("pick at least one tile");
+                    mutedText("Pick at least one tile");
                 } else if (blocks.empty()) {
-                    mutedText("the bag has no blocks");
+                    mutedText("The bag has no blocks");
                 } else if (!isBlock) {
-                    mutedText("pick a block first");
+                    mutedText("Pick a block first");
                 } else if (bagCount == 0) {
-                    mutedText("the bag has none of that block");
+                    mutedText("The bag has none of that block");
                 }
             }
             if (running) {
@@ -2278,7 +2278,7 @@ void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot, PanelContext& contex
                 pnbStartPending_ = false;
             } else if (ImGui::GetTime() - pnbStartAt_ >= 1.0) {
                 pnbStartPending_ = false;
-                pnbStatus_ = "the loop did not start; the bot's System log has the reason";
+                pnbStatus_ = "The loop did not start; the bot's System log has the reason";
                 pnbStatusKind_ = StatusKind::Warning;
             }
         }
@@ -2290,11 +2290,11 @@ void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot, PanelContext& contex
             if (isBlock && typedId != 0 && bagCount == 0 && count > 0) {
                 // The requested end state: the loop spent every block it was
                 // given, which is the one completion worth naming.
-                coloredText("the loop finished: the bag has no block #" +
+                coloredText("The loop finished: the bag has no block #" +
                                 std::to_string(typedId) + " left",
                             StatusKind::Success);
             } else {
-                coloredText("the loop finished", StatusKind::Idle);
+                coloredText("The loop finished", StatusKind::Idle);
             }
             pnbStatus_.clear();
             pnbStatusKind_ = StatusKind::Neutral;
@@ -2455,13 +2455,17 @@ void BotDetailPanel::drawLogs(sylphie::bot::Bot& bot, PanelContext& context) {
         }
         ++shown;
     }
-    const std::string noun = packetView ? " frame(s) captured"
-                           : worldView ? " game message(s) for this bot"
-                           : logTab_ == 0 ? " line(s) for this bot"
-                                          : " record(s) for this bot";
+    const char* singular = packetView ? "frame captured"
+                            : worldView ? "game message for this bot"
+                            : logTab_ == 0 ? "line for this bot"
+                                           : "record for this bot";
+    const char* plural = packetView ? "frames captured"
+                          : worldView ? "game messages for this bot"
+                          : logTab_ == 0 ? "lines for this bot"
+                                         : "records for this bot";
     mutedText(shown == records.size()
-                  ? std::to_string(shown) + noun
-                  : std::to_string(shown) + " of " + std::to_string(records.size()) + noun);
+                  ? countLabel(shown, singular, plural)
+                  : std::to_string(shown) + " of " + countLabel(records.size(), singular, plural));
     ImGui::Separator();
 
     const Palette p = palette();

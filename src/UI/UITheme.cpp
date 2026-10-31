@@ -45,10 +45,11 @@ float textSize(TextStyle style) {
     switch (style) {
     case TextStyle::Caption: factor = 0.85f; break;
     case TextStyle::Body: factor = 1.0f; break;
-    // Card and section titles are one step over body, bold. At 1.18 a section
-    // heading read nearly as large as the page title above it; at 1.00 it lost
-    // its size distinction entirely (the bold face was doing all the work).
-    case TextStyle::H2: factor = 1.06f; break;
+    // Card and section titles are one deliberate step over body, bold. This
+    // ratio is applied once now that PushFont no longer double-scales by the
+    // monitor DPI: 1.06 was chosen while an H2 was silently 1.58x body, and
+    // with that corrected it would be almost indistinguishable from a label.
+    case TextStyle::H2: factor = 1.15f; break;
     case TextStyle::H1: factor = 1.40f; break;
     case TextStyle::Display: factor = 1.63f; break;
     }
@@ -61,7 +62,15 @@ TextStyleScope::TextStyleScope(TextStyle style) {
     ImFont* font = heading && boldFont() != nullptr
                        ? boldFont()
                        : (uiFont() != nullptr ? uiFont() : ImGui::GetFont());
-    ImGui::PushFont(font, textSize(style));
+    // textSize() is the on-screen pixel size. PushFont() takes the *unscaled*
+    // base size and ImGui multiplies it by FontScaleDpi itself, so handing it
+    // textSize() applies the monitor scale twice: at 150% a 13.5px body became
+    // 20.25, a 0.85 caption became 26, and an H1 became 43. That made the type
+    // scale an accident of multiplication instead of the designed ratio (the
+    // header title dominated every page and captions read as body text).
+    const float pixels = textSize(style);
+    const float dpi = ImGui::GetStyle().FontScaleDpi;
+    ImGui::PushFont(font, dpi > 0.0f ? pixels / dpi : pixels);
 }
 
 TextStyleScope::~TextStyleScope() { ImGui::PopFont(); }
@@ -72,7 +81,10 @@ float toolbarRowHeight() {
     return std::max(34.0f * effectiveScale(), baseFontSize() + 14.0f * effectiveScale());
 }
 float headerHeight() {
-    return std::max(38.0f * effectiveScale(), baseFontSize() + 18.0f * effectiveScale());
+    // Sized for the H1 it actually holds. It was 38 logical px while the title
+    // was accidentally 43 physical px tall on a 150% display, so the row only
+    // looked right because the title overflowed it.
+    return std::max(32.0f * effectiveScale(), baseFontSize() + 12.0f * effectiveScale());
 }
 float statusBarHeight() { return 26.0f * effectiveScale(); }
 
