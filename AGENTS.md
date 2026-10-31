@@ -13,7 +13,12 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-10-31o (the polish pass: one
+**Newest work is the block "Finished as of 2026-10-31p (the tab-strip ghost
+box, one padding scale for every page and card, and a balanced PnB tab — read
+before touching `sectionTabs`' animation, `beginPanelPage`/`beginCard` padding,
+or the title bar's right inset)" below.**
+
+**The block below is "Finished as of 2026-10-31o (the polish pass: one
 hairline per group instead of per row, a header that states the page's purpose
 and the missing bot, and the Bots toolbar as one row — read before touching
 `endToolbarRow`, `drawHeader`'s pill, the status bar fallback, or
@@ -51,6 +56,64 @@ login, so the Inventory tab names which of three states it is in; place-and-brea
 takes a typed item id and runs until the bag is empty; GrowScan is a card page —
 read before touching `BotConnection::performLogin`, `acknowledgeLogon`,
 `Bot::applyInventoryState`, `PlaceBreakTask`, or `GrowScanPanel`)" below.**
+
+====================================================================
+=Finished as of 2026-10-31p (the tab-strip ghost box, one padding scale for
+every page and card, and a balanced PnB tab — read before touching
+`sectionTabs`' animation, `beginPanelPage`/`beginCard` padding, or the title
+bar's right inset)
+
+**The grey rounded box floating over the Bot detail tab strip was `sectionTabs`'
+own selected-pill animation.** Three function-local `static` floats
+(`targetX`, `targetWidth`, `placed`) were shared by **every** `sectionTabs`
+caller. The Bots page's section strip ran first each frame and wrote its pill
+coordinates; the Bot detail strip then animated the same keyed values from the
+other row's geometry, so a soft accent box appeared above the tabs at
+coordinates belonging to a different strip. The fix: the selected rect is
+measured from the labels before drawing the strip, and the animation is keyed by
+the strip's own id (`<id>.tab.x`/`.w`). There are no statics left in the
+function.
+
+While there, the strip got one spacing scale: `padX = space(3)`, `gap = space(1)`,
+`rowHeight = fontSize + space(2)`, and an underline of `max(2, 2*dpi)` in
+`accent`. Every label is drawn on the same centred baseline, so the seven tabs
+line up at any DPI.
+
+**Padding now comes from one place.** `beginPanelPage` pushes
+`WindowPadding = space(2)` for the page child (both overloads) and
+`endPanelPage` pops it; every page therefore shares the same inner edge.
+`beginCard` adds `ImGuiChildFlags_AlwaysUseWindowPadding`, so a card's content
+(and its title) no longer sits against the card border — the PnB Settings text
+was the visible case. The Movement hint is wrapped; it used to be clipped at the
+card edge.
+
+**The PnB tab is balanced.** The 3x3 card gets 42% of the row, clamped to
+260..360px, and the settings card takes the remainder (minimum 300px); the old
+50/50 split pressed the right card's text against its edge. The 3x3 cell is
+`max(28, space(6))`, so it scales with DPI. The four switches — Enabled,
+AutoCollect, Ignore Gems, Ignore Essences — are one evenly spaced list (one
+`space(1)` gap after every row, including Enabled), and the AutoCollect radius
+ring follows the list instead of splitting it.
+
+**The window controls now share the page inset.** `drawTitleBar` starts its
+button block at `space(2)` from the right edge, which is the same inset the
+header's bot pill uses, so the header and the min/max/close controls line up on
+every tab.
+
+Verified 2026-10-31p: Debug + Release build with no new warnings; GameTests
+207/207, UITests 26/26, ProtocolTests 29/29, SmokeTests 45/45; a Debug smoke run
+against a throwaway `SYLPHIE_HOME` exited 0 with 0 `imgui-error`, 0 ERROR and 0
+FATAL. Captures at 1120x720 and 860x600 with a real saved bot (selected through
+a temporary `SYLPHIE_UI_SELECT_BOT` Debug hook, removed before the final build)
+show: Bots with a row and the selected-bot summary, Bot detail on Overview /
+Session / World / Inventory / Players / Automation / Logs, and Automation > PnB
+at both sizes. The ghost box is gone, the tab labels share a baseline, the PnB
+toggles are evenly spaced, and the grid/settings split leaves the right card
+readable. The cards' fill is deliberately subtle (surfaceRaised is ~6 RGB steps
+from the page) — the visible change is the added inner padding, not a new card
+colour. **Not verified: any page with live data** (no login; every account is
+banned) and the Automation content still needs a scroll at 720 because it is
+taller than the page — that is content, not clipping.
 
 ====================================================================
 =Finished as of 2026-10-31o (the polish pass: one hairline per group instead of

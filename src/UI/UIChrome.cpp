@@ -1097,11 +1097,16 @@ bool actionButton(const char* glyph, const char* label, bool enabled, const char
 bool beginPanelPage(const char* id) { return beginPanelPage(id, ImVec2(0.0f, 0.0f)); }
 
 bool beginPanelPage(const char* id, const ImVec2& size) {
+    // Every page's inner padding comes from the theme's spacing scale, not from
+    // whatever the surrounding child happened to inherit. That is what makes
+    // Bots, Bot detail, Automation and the rest share one edge inset.
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(space(2), space(2)));
     ImGui::PushID(id);
     return ImGui::BeginChild("##page", size, ImGuiChildFlags_None);
 }
 
 bool beginPanelPage(const char* id, const ImVec2& size, ImGuiWindowFlags flags) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(space(2), space(2)));
     ImGui::PushID(id);
     return ImGui::BeginChild("##page", size, ImGuiChildFlags_None, flags);
 }
@@ -1109,19 +1114,25 @@ bool beginPanelPage(const char* id, const ImVec2& size, ImGuiWindowFlags flags) 
 void endPanelPage() {
     ImGui::EndChild();
     ImGui::PopID();
+    ImGui::PopStyleVar();
 }
 
 int sectionTabs(const char* id, int current, const char* const labels[], int count) {
     if (count <= 0) {
         return -1;
     }
-    // If the row cannot fit, a combo replaces it. Silently clipping a tab (or
-    // wrapping it out of the strip) makes a section unreachable; a combo keeps
-    // every section one click away at any width.
-    const float padX = 14.0f;
+    // One spacing scale for the strip: a scaled horizontal pad, a scaled gap
+    // and a row height derived from the font, so two tab rows (Bots sections
+    // and Bot detail) line up with each other at every DPI.
+    const float padX = space(3);
+    const float gap = space(1);
+    const float rowHeight = ImGui::GetFontSize() + space(2);
+    const float underline = std::max(2.0f, 2.0f * (activeTheme().dpiScale > 0.0f
+                                                       ? activeTheme().dpiScale
+                                                       : 1.0f));
     float total = 0.0f;
     for (int i = 0; i < count; ++i) {
-        total += ImGui::CalcTextSize(labels[i]).x + padX * 2.0f + 4.0f;
+        total += ImGui::CalcTextSize(labels[i]).x + padX * 2.0f + gap;
     }
     if (total > ImGui::GetContentRegionAvail().x - 4.0f) {
         ImGui::PushID(id);
@@ -1142,39 +1153,43 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
         return picked;
     }
     const Palette p = palette();
-    const float rowHeight = ImGui::GetFontSize() + 10.0f;
-    const float underline = 2.0f;
     const float rounding = activeTheme().rounding;
+    const int safe = std::clamp(current, 0, count - 1);
 
     ImGui::PushID(id);
     ImGui::BeginChild("##sections", ImVec2(0.0f, rowHeight + underline),
                       ImGuiChildFlags_None,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
-    // The selected tab is a filled pill with the accent's soft background and a
-    // 2px accent bar under its foot; the tab it leaves eases back to the muted
-    // label. Both the fill and the bar slide on the animation clock, which is
-    // what makes the change read as movement rather than a cut (PRD §6.4). The
-    // geometry tracks the previous frame's rectangles, the same one-frame
-    // approach the navigation marker uses.
-    static float targetX = 0.0f;
-    static float targetWidth = 0.0f;
-    static bool placed = false;
-    const std::string key = std::string(id) + ".tab";
-
     ImDrawList* draw = ImGui::GetWindowDrawList();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const float fullLeft = origin.x;
     const float fullRight = ImGui::GetContentRegionMax().x;
+    const std::string key = std::string(id) + ".tab";
+
+    // The selected position is computed from the labels *before* drawing, so the
+    // animation is keyed to this row's id. It used to be three function-static
+    // floats shared by every sectionTabs caller: the Bots section strip's box
+    // then animated to coordinates that belonged to the Bot detail tab row,
+    // which is the grey rounded box that appeared to float over the tabs.
+    float selectedX = fullLeft;
+    float selectedWidth = 0.0f;
+    for (int i = 0; i < count; ++i) {
+        const float width = ImGui::CalcTextSize(labels[i]).x + padX * 2.0f;
+        if (i == safe) {
+            selectedWidth = width;
+        } else if (i < safe) {
+            selectedX += width + gap;
+        }
+    }
 
     // A dim rule under the whole strip for the baseline the accent bar rides on.
     draw->AddRectFilled(ImVec2(fullLeft, origin.y + rowHeight),
                         ImVec2(fullRight, origin.y + rowHeight + underline),
                         ImGui::ColorConvertFloat4ToU32(rgba(p.border)));
-    if (placed) {
-        const float x = anim::value(key + ".x", targetX, 18.0f);
-        const float w = anim::value(key + ".w", targetWidth, 18.0f);
-        // The sliding soft fill, sitting behind the labels.
+    {
+        const float x = anim::value(key + ".x", selectedX, 18.0f);
+        const float w = anim::value(key + ".w", selectedWidth, 18.0f);
         draw->AddRectFilled(ImVec2(x, origin.y), ImVec2(x + w, origin.y + rowHeight),
                             ImGui::ColorConvertFloat4ToU32(rgba(p.accentSoft, 0.9f)), rounding);
         draw->AddRectFilled(ImVec2(x, origin.y + rowHeight),
@@ -1185,7 +1200,7 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
     int pressed = -1;
     float x = fullLeft;
     for (int i = 0; i < count; ++i) {
-        const bool selected = i == current;
+        const bool selected = i == safe;
         const float width = ImGui::CalcTextSize(labels[i]).x + padX * 2.0f;
         ImGui::SetCursorScreenPos(ImVec2(x, origin.y));
         ImGui::PushID(i);
@@ -1209,23 +1224,17 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
                           ImGui::ColorConvertFloat4ToU32(rgba(p.accent, 0.8f)), rounding, 0, 1.0f);
         }
         ImFont* font = rowFont(selected);
-        // Selected reads in the bright text on the soft accent fill; inactive is
-        // the muted label, so the contrast between the two is a full step.
         const ImVec4 colour = selected ? rgba(p.text) : mix(p.textMuted, p.text, shade * 0.6f);
+        // Every label shares one baseline, centred in the same row height.
         draw->AddText(font, ImGui::GetFontSize(),
                       ImVec2(x + padX, origin.y + (rowHeight - ImGui::GetFontSize()) * 0.5f),
                       ImGui::ColorConvertFloat4ToU32(colour), labels[i]);
 
-        if (selected) {
-            targetX = x;
-            targetWidth = width;
-        }
         if (clicked) {
             pressed = i;
         }
-        x += width + 4.0f;
+        x += width + gap;
     }
-    placed = true;
 
     ImGui::EndChild();
     ImGui::PopID();

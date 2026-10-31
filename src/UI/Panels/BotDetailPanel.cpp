@@ -282,7 +282,7 @@ void BotDetailPanel::draw(PanelContext& context) {
     if (clickedTab >= 0) {
         tab_ = clickedTab;
     }
-    ImGui::Dummy(ImVec2(0.0f, 4.0f));
+    ImGui::Dummy(ImVec2(0.0f, space(1)));
 
     // Keep wire capture alive while its view is up, and only then. It is a
     // formatted line per frame, so the lease is re-armed here every frame and
@@ -619,7 +619,7 @@ void BotDetailPanel::drawOverview(sylphie::bot::Bot& bot, PanelContext& context)
             ImGui::EndTable();
         }
         ImGui::Unindent(padIndent);
-        mutedText("one tile per press; a refusal here is the pacer, not a failure");
+        mutedText("one tile per press; a refusal here is the pacer, not a failure", true);
     }
     endCard();
     // No nextColumn() here: this card closes the first grid row, so the next one
@@ -1305,16 +1305,27 @@ void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
     // instead of four screens apart.
     const float spacing = ImGui::GetStyle().ItemSpacing.x;
     const float available = ImGui::GetContentRegionAvail().x;
+    constexpr float kMinGridWidth = 260.0f;
+    constexpr float kMinSettingsWidth = 300.0f;
+    const bool twoColumns = available >= kMinGridWidth + kMinSettingsWidth + spacing;
+    // The grid is a fixed 3x3, so it does not need half the page; the settings
+    // column gets the remainder. The old 50/50 split left the labels and hints
+    // in the right card pressed against its edge.
+    const float gridWidth =
+        twoColumns ? std::clamp(available * 0.42f, kMinGridWidth, 360.0f) : 0.0f;
+    const float settingsWidth =
+        twoColumns ? std::max(kMinSettingsWidth, available - gridWidth - spacing) : 0.0f;
+    // The lower cards keep the half-and-half rule.
     constexpr float kMinCardWidth = 280.0f;
-    const bool twoColumns = available >= kMinCardWidth * 2.0f + spacing;
-    const float cardWidth = twoColumns ? (available - spacing) * 0.5f : 0.0f;
+    const float cardWidth =
+        available >= kMinCardWidth * 2.0f + spacing ? (available - spacing) * 0.5f : 0.0f;
     const auto nextColumn = [&] {
         if (twoColumns) {
             ImGui::SameLine();
         }
     };
 
-    drawReachGrids(bot, context, cardWidth);
+    drawReachGrids(bot, context, gridWidth);
     nextColumn();
 
     // -- PnB Settings --------------------------------------------------------
@@ -1329,7 +1340,7 @@ void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
     const bool running = bot.automation() != nullptr &&
                          bot.automation()->hasTaskNamed("auto-farm");
     const sylphie::bot::BotConfig farmConfig = bot.config();
-    if (beginCard("autofarm_settings", icon::label(icon::Wrench, "PnB Settings"), cardWidth)) {
+    if (beginCard("autofarm_settings", icon::label(icon::Wrench, "PnB Settings"), settingsWidth)) {
         bool settingsChanged = false;
         sylphie::bot::BotConfig::AutoFarmSettings settings = farmConfig.autoFarm;
 
@@ -1372,11 +1383,28 @@ void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
         }
         setTooltip("Run the farm on this bot. Turning this off cancels the running farm; "
                    "turning it on queues it.");
-
+        // The four switches are one list: equal row height and one spacing token
+        // between every pair, including Enabled, so the labels and the switches
+        // form a grid. The radius ring (a detail of AutoCollect) used to sit
+        // between two of them, which broke that rhythm; it now follows the list.
+        const auto rowGap = [] { ImGui::Dummy(ImVec2(0.0f, space(1))); };
+        rowGap();
         ImGui::BeginDisabled(!running);
         settingsChanged |= toggleSwitch("autofarm_autocollect", "AutoCollect", settings.autoCollect);
         setTooltip("Pick up drops in range while the farm runs. Lives in the same task as the "
                    "farm because the automation queue runs one task at a time.");
+        rowGap();
+        settingsChanged |=
+            toggleSwitch("autofarm_ignore_gems", "Ignore Gems", settings.ignoreGems);
+        setTooltip("Leave gems (item 112) on the floor. Default is to collect them: a gem is "
+                   "currency and takes no bag slot.");
+        rowGap();
+        settingsChanged |= toggleSwitch("autofarm_ignore_essences", "Ignore Essences",
+                                        settings.ignoreEssences);
+        setTooltip("Leave essences (fire 5024, water 5026, earth 5028, wind 5030) on the "
+                   "floor.");
+        rowGap();
+        ImGui::EndDisabled();
 
         // The ring, only when AutoCollect is on: a range for a collector that
         // does not exist is the dummy control this whole card exists to avoid.
@@ -1384,8 +1412,9 @@ void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
         // lit when chebyshev(row,col) < radius, and a click sets
         // clamp(chebyshev+1, 1, 5).
         if (settings.autoCollect) {
+            ImGui::BeginDisabled(!running);
             constexpr int kGrid = 9;
-            constexpr float kCell = 22.0f;
+            const float kCell = std::max(20.0f, space(4));
             const int radius = bot.collectRangeTiles();
             std::vector<GridCell> cells;
             cells.reserve(kGrid * kGrid);
@@ -1411,17 +1440,8 @@ void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
                     static_cast<void>(context.app->bots->save());
                 }
             }
+            ImGui::EndDisabled();
         }
-
-        settingsChanged |=
-            toggleSwitch("autofarm_ignore_gems", "Ignore Gems", settings.ignoreGems);
-        setTooltip("Leave gems (item 112) on the floor. Default is to collect them: a gem is "
-                   "currency and takes no bag slot.");
-        settingsChanged |= toggleSwitch("autofarm_ignore_essences", "Ignore Essences",
-                                        settings.ignoreEssences);
-        setTooltip("Leave essences (fire 5024, water 5026, earth 5028, wind 5030) on the "
-                   "floor.");
-        ImGui::EndDisabled();
 
         if (settingsChanged) {
             bot.setAutoFarmSettings(settings);
@@ -2012,7 +2032,9 @@ void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot, PanelContext& contex
     // AutoFarm card now; this grid is the positions, and a click toggles one
     // cell, so a user can farm a shape rather than a single tile.
     constexpr int kGrid = 3;
-    constexpr float kCell = 28.0f;
+    // The cell follows the spacing scale, so the grid grows with DPI instead of
+    // staying a 28px cluster in a 150%-scaled card.
+    const float kCell = std::max(28.0f, space(6));
 
     const uint16_t mask = bot.placeBreakMask();
     std::vector<GridCell> cells;

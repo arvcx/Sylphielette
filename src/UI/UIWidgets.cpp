@@ -675,7 +675,8 @@ bool beginCard(const std::string& id, const std::string& title, float width) {
     const bool open =
         ImGui::BeginChild("##card", ImVec2(width, 0.0f),
                           ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY |
-                              ImGuiChildFlags_AlwaysAutoResize);
+                              ImGuiChildFlags_AlwaysAutoResize |
+                              ImGuiChildFlags_AlwaysUseWindowPadding);
     if (open && !title.empty()) {
         sectionHeader(title);
     }

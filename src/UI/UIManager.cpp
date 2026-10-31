@@ -744,7 +744,11 @@ void UIManager::drawTitleBar() {
     const ImVec2 barSize = ImGui::GetWindowSize();
     const float buttonWidth = barSize.y;
     const int buttonCount = gatedLayout_ ? 2 : 3;
-    const float buttonsWidth = buttonWidth * static_cast<float>(buttonCount);
+    // The same right inset the page header uses, so the window controls and the
+    // header's bot pill sit on one vertical line on every tab.
+    const float rightInset = space(2);
+    const float buttonsWidth =
+        buttonWidth * static_cast<float>(buttonCount) + rightInset;
     ImDrawList* draw = ImGui::GetWindowDrawList();
 
     // The drag strip covers everything to the left of the buttons. It carries
@@ -794,6 +798,7 @@ void UIManager::drawTitleBar() {
     }
 
     float x = barPos.x + barSize.x - buttonsWidth;
+
 
     // Minimise.
     {
