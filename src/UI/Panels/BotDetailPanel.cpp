@@ -2075,6 +2075,14 @@ void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot, PanelContext& contex
                     pnbStatus_ = "the bot needs to be in a world";
                     pnbStatusKind_ = StatusKind::Warning;
                 } else {
+                    // Commit the typed id before building the task. It is
+                    // normally written when the field loses focus, but a Start
+                    // pressed in the same gesture must not run the *previous*
+                    // id from bots.json.
+                    bot.setPlaceBreakItem(typedId);
+                    if (context.app != nullptr && context.app->bots != nullptr) {
+                        static_cast<void>(context.app->bots->save());
+                    }
                     const auto built = sylphie::bot::PresetLibrary::build("place-break", bot);
                     if (built.hasError()) {
                         pnbStatus_ = built.error().toString();
@@ -2082,9 +2090,14 @@ void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot, PanelContext& contex
                     } else {
                         const core::Status queued =
                             bot.automation()->enqueue(built.value().front());
-                        pnbStatus_ = queued.isOk() ? "started" : queued.error().toString();
+                        pnbStatus_ = queued.isOk() ? "starting" : queued.error().toString();
                         pnbStatusKind_ =
                             queued.isOk() ? StatusKind::Success : StatusKind::Error;
+                        if (queued.isOk()) {
+                            pnbStartPending_ = true;
+                            pnbStartAt_ = ImGui::GetTime();
+                            pnbStartsAtPress_ = bot.automation()->stats().started;
+                        }
                     }
                 }
             }
@@ -2105,6 +2118,18 @@ void BotDetailPanel::drawReachGrids(sylphie::bot::Bot& bot, PanelContext& contex
             }
         }
         endToolbarRow();
+        // A queued task the manager refused (no world, the bag changed, a local
+        // refusal in start()) disappears without ever showing as running; say
+        // so instead of leaving "starting" on the card.
+        if (pnbStartPending_) {
+            if (running || bot.automation()->stats().started > pnbStartsAtPress_) {
+                pnbStartPending_ = false;
+            } else if (ImGui::GetTime() - pnbStartAt_ >= 1.0) {
+                pnbStartPending_ = false;
+                pnbStatus_ = "the loop did not start; the bot's System log has the reason";
+                pnbStatusKind_ = StatusKind::Warning;
+            }
+        }
         // The loop ended on its own (bag spent, or no tile would take a
         // placement) without the user pressing anything: say why rather than
         // leaving "started" on the card forever. Checked before the stored

@@ -13,7 +13,12 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-10-31k (the item-data refresh
+**Newest work is the block "Finished as of 2026-10-31l (the login no longer
+eats the world-select menu — verified live — and place-and-break now says when
+it did not start — read before touching `acknowledgeLogon`, the PnB card's
+Start, or `PlaceBreakTask`'s refusal logging)" below.**
+
+**The block below is "Finished as of 2026-10-31k (the item-data refresh
 is no longer sent during login — it ate the world-select menu; it is an
 on-demand Inventory action now — read before touching `acknowledgeLogon`,
 `BotConnection::requestItemData`/`joinWorld`, or `Bot::dispatchGameUpdate`)" 
@@ -30,6 +35,61 @@ login, so the Inventory tab names which of three states it is in; place-and-brea
 takes a typed item id and runs until the bag is empty; GrowScan is a card page —
 read before touching `BotConnection::performLogin`, `acknowledgeLogon`,
 `Bot::applyInventoryState`, `PlaceBreakTask`, or `GrowScanPanel`)" below.**
+
+====================================================================
+=Finished as of 2026-10-31l (the login no longer eats the world-select menu —
+verified live — and place-and-break now says when it did not start — read before
+touching `acknowledgeLogon`, the PnB card's Start, or `PlaceBreakTask`'s
+refusal logging)
+
+**The 2026-10-31k change is verified live: with the item-data refresh out of the
+login, the world flow is back.** The owner's 15:02 run logged on, received the
+welcome burst and `inventory: 7 item(s)` at login, and **entered GM1ALIAKB
+automatically** without a `join_request` — the menu/redirect path the refresh had
+been suppressing. So the refresh stays out of `acknowledgeLogon`; it is the
+Inventory tab's on-demand action.
+
+**That same run ended in a 60-day AUTO-BAN at 15:04:49**, two minutes after the
+world load and ~30 s after `Collected 8 Dirt. Rarity: 1`. The server's own text
+was `Ban mod added, 60 days left` / `AUTO-BANNED BY SYSTEM`; the client latched
+it (`the server refused this account ... not logged in again until its
+credentials change`). Nothing in the run points at a malformed packet: the only
+tile action the log shows is the collection. The risk factors on this machine are
+recorded, not fixable here: ~10 logins on that one account in ~90 minutes from
+the same IP with no proxy, an IP that already lost eight accounts to auto-bans on
+2026-10-22, and **old Sylphie builds still present** (the log interleaves a
+15:03:59 Release session with the pre-2026-10-21 HTTP proxy and 8 pages, i.e. a
+build without the single-instance guard), so multiple instances/accounts could
+log in from one machine. The client cannot see or undo a server ban; do not
+spend more logins on a banned account, and do not treat this as a packet bug.
+
+**Place-and-break in an unlocked world should work, and the packet path is the
+capture's own** (`TILE_CHANGE_REQ` with the item id, then a State with `0xC20`;
+the fist is 18). The 15:02 session never logged `place and break started: block 2
+on 3 tile(s)`, so the task never ran — the likeliest blocker is the typed id
+against the bag at the moment Start was pressed (the login bag held 7 items; the
+8 Dirt only arrived at 15:04:15, well after the attempts began). Three changes
+make that answerable instead of silent:
+
+- **Start commits the typed id before building the task.** The field normally
+  writes on focus loss; a Start pressed in the same gesture must not run the
+  previous id from `bots.json`.
+- **A queued task the manager refuses is reported.** `pnbStartPending_` +
+  `AutomationStats::started` at the press: if the counter does not move and the
+  task is not running within a second, the card says *the loop did not start;
+  the bot's System log has the reason* instead of leaving `starting` on screen.
+- **The first local refusal per cell is logged at INFO** in `PlaceBreakTask`
+  (out of reach, no local player, the bag changed between the check and the
+  call); repeats stay at Debug.
+
+Note the on-disk `sylphie.log` was truncated at `15:02:48` (the session ended
+before the logger flushed), so the owner's UI copy is the record for that run.
+
+Verified 2026-10-31l: Debug and Release build with no new warnings; GameTests
+206/206, UITests 25/25, ProtocolTests 29/29, SmokeTests 45/45; a Debug smoke run
+against a throwaway `SYLPHIE_HOME` exited 0 with 0 `imgui-error`/ERROR/FATAL.
+**Not verified live: the PnB card's new messages and an actual place in an
+unlocked world** — that needs an unbanned account.
 
 ====================================================================
 =Finished as of 2026-10-31k (the item-data refresh is no longer sent during

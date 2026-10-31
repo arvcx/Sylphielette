@@ -216,10 +216,18 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                 cell.pendingUntilMs = now + kPlaceConfirmMs;
             } else {
                 // A transport refusal (not connected) or a local one (the bag
-                // ran out between the check and the call).
+                // ran out between the check and the call, the target is out of
+                // reach, no local player). The first refusal per cell is INFO:
+                // "nothing happened" with the reason only in a debug log is
+                // unanswerable for the user watching the bot.
                 ++cell.placeFailures;
-                LUM_DEBUG(kSubsystem, "%s place on %d,%d failed: %s", bot.name().c_str(), x, y,
-                          status.error().toString().c_str());
+                if (cell.placeFailures == 1) {
+                    LUM_INFO(kSubsystem, "%s place on %d,%d failed: %s", bot.name().c_str(), x,
+                             y, status.error().toString().c_str());
+                } else {
+                    LUM_DEBUG(kSubsystem, "%s place on %d,%d failed: %s", bot.name().c_str(), x,
+                              y, status.error().toString().c_str());
+                }
             }
             index_ = (cellIndex + 1) % cells_.size();
             nextActionAtMs_ = now + actionDelayMs_;

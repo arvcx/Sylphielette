@@ -155,6 +155,16 @@ private:
     /// Last frame's run state, so a loop that ends on its own (the bag ran out)
     /// can say so instead of leaving "running" on the card.
     bool pnbWasRunning_ = false;
+    /// Start was pressed and the queued task has not been observed running yet.
+    /// The manager runs start() on the next tick; if it refuses (no world, no
+    /// bag, bad block), the entry disappears without the card ever seeing it
+    /// run — which used to leave "started" on screen with nothing happening.
+    bool pnbStartPending_ = false;
+    double pnbStartAt_ = 0.0;
+    /// `AutomationStats::started` at the press. A task that started and
+    /// finished inside the grace window still counts as started because the
+    /// counter moved; only a task the manager refused leaves it unmoved.
+    uint64_t pnbStartsAtPress_ = 0;
 };
 
 } // namespace sylphie::ui
