@@ -196,15 +196,24 @@ void sectionLabel(const std::string& title, const std::string& hint, SectionLeve
                                 ? TextStyle::H1
                                 : (level == SectionLevel::Card ? TextStyle::H2
                                                                : TextStyle::Caption);
+    // Both halves of a section header share one baseline (PRD §5.3): SameLine()
+    // alone puts the caption at the *top* of the taller title, which reads as a
+    // superscript. The offset is measured on this frame because the type scale
+    // and the DPI both move the two line heights independently.
+    const float startY = ImGui::GetCursorPosY();
+    float titleHeight = 0.0f;
     {
         TextStyleScope scope(style);
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.text[0], p.text[1], p.text[2], 1.0f));
         ImGui::TextUnformatted(title.c_str());
+        titleHeight = ImGui::GetItemRectSize().y;
         ImGui::PopStyleColor();
     }
     if (!hint.empty()) {
         ImGui::SameLine();
         TextStyleScope caption(TextStyle::Caption);
+        const float captionHeight = ImGui::GetTextLineHeight();
+        ImGui::SetCursorPosY(startY + std::max(0.0f, titleHeight - captionHeight));
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f));
         ImGui::TextUnformatted(hint.c_str());
         ImGui::PopStyleColor();
@@ -692,14 +701,20 @@ void endCard() {
     ImGui::PopID();
 }
 
-bool toggleSwitch(const std::string& id, const std::string& label, bool& value) {
+float toggleSwitchWidth(const std::string& label) {
+    constexpr float kTrackWidth = 34.0f;
+    return ImGui::CalcTextSize(label.c_str()).x + space(2) + kTrackWidth;
+}
+
+bool toggleSwitch(const std::string& id, const std::string& label, bool& value, float width) {
     const Palette p = palette();
     const float rowHeight = ImGui::GetFrameHeight();
     const float trackWidth = 34.0f;
     const float trackHeight = 18.0f;
     const float trackRadius = trackHeight * 0.5f;
     const float origin = ImGui::GetCursorScreenPos().x;
-    const float rowWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float rowWidth =
+        width > 0.0f ? width : std::max(1.0f, ImGui::GetContentRegionAvail().x);
 
     ImGui::PushID(id.c_str());
     // One invisible button over the whole row is what makes the label part of the
@@ -720,9 +735,16 @@ bool toggleSwitch(const std::string& id, const std::string& label, bool& value) 
     // interactive, it is just drawn, so the alpha has to come onto the hand
     // painted pixels or a disabled row reads as "on" with nothing moved.
     const float alpha = ImGui::GetStyle().Alpha;
+    // A long label cannot run under the track: it is cut with an ellipsis and
+    // the full sentence hangs on the tooltip, which is the same rule every
+    // other possibly-long string in the app follows.
+    const std::string shown = ellipsize(label, std::max(1.0f, rowWidth - trackWidth - space(2)));
     draw->AddText(ImVec2(origin, textY),
                   ImGui::ColorConvertFloat4ToU32(ImVec4(p.text[0], p.text[1], p.text[2], alpha)),
-                  label.c_str());
+                  shown.c_str());
+    if (shown != label && hovered) {
+        ImGui::SetTooltip("%s", label.c_str());
+    }
 
     // The knob travels and the track brightens on the same tween, so the flip
     // reads as one movement. anim::value snaps on the first frame it is asked

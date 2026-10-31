@@ -51,7 +51,12 @@ $hwnd = $p.MainWindowHandle
 if ($hwnd -eq 0) { Write-Output "no window"; Stop-Process -Id $p.Id -Force; exit 1 }
 
 if ($Width -gt 0 -and $Height -gt 0) {
-    [W]::SetWindowPos($hwnd, [IntPtr]::Zero, 60, 60, $Width, $Height, 0x0040) | Out-Null
+    # HWND_TOPMOST, not HWND_TOP: CopyFromScreen copies whatever the desktop is
+    # showing at the client's pixels, and a window that is merely "top" can sit
+    # under Discord or a terminal. This bit the PRD pass once and produced a
+    # screenshot of another application.
+    [W]::SetWindowPos($hwnd, [IntPtr](-1), 60, 60, $Width, $Height, 0x0040) | Out-Null
+    [W]::SetForegroundWindow($hwnd) | Out-Null
     Start-Sleep -Milliseconds 900
 }
 
@@ -100,7 +105,7 @@ if ($WheelX -ge 0 -and $WheelY -ge 0 -and $WheelNotches -ne 0) {
     for ($i = 0; $i -lt $WheelNotches; $i++) {
         $delta = -120
         $wp = (($delta -band 0xFFFF) -shl 16)
-        $wx = ([W]::P)::new()
+        $wx = New-Object W+P
         $wx.X = $pt.X + $WheelX; $wx.Y = $pt.Y + $WheelY
         $lp = (($wx.Y -shl 16) -bor ($wx.X -band 0xFFFF))
         [W]::PostMessage($hwnd, 0x020A, [IntPtr]$wp, [IntPtr]$lp) | Out-Null
@@ -109,6 +114,11 @@ if ($WheelX -ge 0 -and $WheelY -ge 0 -and $WheelNotches -ne 0) {
     Start-Sleep -Milliseconds 500
 }
 
+# Pin it again immediately before the grab: the 9s startup wait is long enough
+# for another window to take the foreground on its own.
+[W]::SetWindowPos($hwnd, [IntPtr](-1), 0, 0, 0, 0, 0x0003) | Out-Null
+[W]::SetForegroundWindow($hwnd) | Out-Null
+Start-Sleep -Milliseconds 300
 $bmp = New-Object System.Drawing.Bitmap $cw, $ch
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.CopyFromScreen($pt.X, $pt.Y, 0, 0, (New-Object System.Drawing.Size($cw, $ch)))
@@ -117,5 +127,10 @@ $g.Dispose(); $bmp.Dispose()
 Write-Output ("saved " + $Out)
 
 $p.CloseMainWindow() | Out-Null
-Start-Sleep -Seconds 2
-if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+# Wait for the graceful shutdown to finish before the next launch: the app's
+# single-instance guard makes a second start exit immediately, which the next
+# capture in a batch reads as "no window".
+if (-not $p.WaitForExit(8000)) {
+    Stop-Process -Id $p.Id -Force
+    $p.WaitForExit(3000) | Out-Null
+}

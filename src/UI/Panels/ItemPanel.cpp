@@ -35,7 +35,7 @@ void ItemPanel::drawAssets(PanelContext& context) {
     if (onDisk == 0 && embedded == 0) {
         coloredText("No sprite atlases available; tiles render as plain blocks carrying "
                     "their item id.",
-                    StatusKind::Warning);
+                    StatusKind::Warning, true);
     } else if (onDisk == 0) {
         coloredText(std::to_string(embedded) + " atlases built into the executable; none on disk.",
                     StatusKind::Success);

@@ -73,7 +73,11 @@ DataTable::DataTable(const char* id, std::vector<TableColumn> columns, ImGuiTabl
     // passes its own flags composes them with `|`, and a panel that got it
     // wrong would ship a table whose columns the user can drag out of order or
     // scroll sideways — which is exactly what G-4 and G-11 forbid.
-    flags_ = (flags & ~forbiddenFlags()) | ImGuiTableFlags_None;
+    // NoSavedSettings: column order and widths must come from this column list
+    // every frame. A saved table layout survived a column-count change and put
+    // the last two columns in the wrong order; a table whose columns are fixed by
+    // contract has nothing to restore.
+    flags_ = (flags & ~forbiddenFlags()) | ImGuiTableFlags_NoSavedSettings;
     // G-11: the body scrolls, and only the body. ScrollY is not forced on —
     // a caller embedding a table inside its own scrolling child wants a table
     // that grows with its rows — but ScrollX is, because a data table is never
@@ -134,10 +138,12 @@ bool DataTable::begin(ImVec2 size) {
         ImGuiTableColumnFlags columnFlags =
         column.stretch ? ImGuiTableColumnFlags_WidthStretch
                         : ImGuiTableColumnFlags_WidthFixed;
-        ImGui::TableSetupColumn(column.hiddenLabel ? "##col" : column.label, columnFlags,
+        // A hidden column still needs a unique ID: two hidden columns sharing
+        // "##col" collide, and ImGui then reconciles them as if a column moved.
+        const std::string hidden = "##col" + std::to_string(i);
+        ImGui::TableSetupColumn(column.hiddenLabel ? hidden.c_str() : column.label, columnFlags,
                                 column.width);
     }
-
     ImDrawList* draw = ImGui::GetWindowDrawList();
     applyHeaderClicks(draw);
     // The sort the caller should use was published before begin() ran, so commit
@@ -204,10 +210,13 @@ void DataTable::applyHeaderClicks(ImDrawList* draw) {
                           rgba(active ? p.text : (hovered ? p.textMuted : p.textDim))),
                       label.c_str());
         if (hovered) {
+            // A header that had to be ellipsised still has to say what it is.
             // The column's own explanation wins when it has one; otherwise the
-            // generic "click to sort" note.
+            // full label, then the generic "click to sort" note.
             if (column.tooltip[0] != '\0') {
                 setTooltip(column.tooltip);
+            } else if (label != column.label) {
+                setTooltip(std::string(column.label) + " — click to sort");
             } else {
                 setTooltip(active ? (pending_.ascending ? "Sorted ascending. Click to reverse."
                                                          : "Sorted descending. Click to reverse.")

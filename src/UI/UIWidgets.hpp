@@ -154,7 +154,20 @@ void endCard();
 /// and the whole row clickable. Returns true on the frame the value was flipped.
 ///
 /// The state it edits is the caller's; this only draws it and reports the flip.
-bool toggleSwitch(const std::string& id, const std::string& label, bool& value);
+/// This is the only control the app uses for a single on/off setting (PRD §5.4);
+/// a checkbox remains for a genuine multi-select list such as the World view
+/// layers.
+///
+/// `width` of 0 fills the row, which is what a settings card wants. Pass
+/// toggleSwitchWidth() for a compact switch in a toolbar, then SameLine() the
+/// next control.
+bool toggleSwitch(const std::string& id, const std::string& label, bool& value,
+                  float width = 0.0f);
+
+/// Width toggleSwitch() takes when it is placed inline: the label, the gap and
+/// the track. Measuring it through this function keeps the toolbar call sites
+/// from repeating the track's pixel width.
+float toggleSwitchWidth(const std::string& label);
 
 /// Slider for a millisecond delay. The readout is "N ms" below one second and
 /// switches to seconds ("1.5 s", "3 s") from 1000 ms up — four-digit

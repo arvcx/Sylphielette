@@ -13,7 +13,15 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-10-31p (the tab-strip ghost
+**Newest work is the block "Finished as of 2026-10-31q (the PRD dark-theme
+pass: every single on/off control is the same switch, section and header
+captions share a baseline, Proxy's Save has its own row, and the Bots/Fleet
+tables keep their columns and row actions at 860px — read before touching
+`toggleSwitch`, `sectionLabel`/`drawHeader`, `DataTable`'s column setup,
+`BotsPanel::drawTable`, `FleetPanel::draw`'s stat tiles, or `ConsolePanel`'s
+destructor)" below.**
+
+**The block below is "Finished as of 2026-10-31p (the tab-strip ghost
 box, one padding scale for every page and card, and a balanced PnB tab — read
 before touching `sectionTabs`' animation, `beginPanelPage`/`beginCard` padding,
 or the title bar's right inset)" below.**
@@ -56,6 +64,67 @@ login, so the Inventory tab names which of three states it is in; place-and-brea
 takes a typed item id and runs until the bag is empty; GrowScan is a card page —
 read before touching `BotConnection::performLogin`, `acknowledgeLogon`,
 `Bot::applyInventoryState`, `PlaceBreakTask`, or `GrowScanPanel`)" below.**
+
+====================================================================
+=Finished as of 2026-10-31q (the PRD dark-theme pass — read before touching
+`toggleSwitch`'s width, `sectionLabel`/`drawHeader` baselines, `DataTable`'s
+column setup, the Bots/Fleet tables, or `ConsolePanel`'s sink lifetime)
+
+**The PRD's remaining deviations from "one dark system" were the controls, not
+the palette.** The graphite theme, type scale and shell already stood. This pass
+closed the rest:
+
+- **One binary control.** `toggleSwitch` gained an optional width and
+  `toggleSwitchWidth(label)`: a settings row fills its card, a toolbar filter
+  sits inline. Every single on/off setting now uses it — Proxy health/failover,
+  Bot detail proxy and jitter, Bots remember/force-direct, GrowScan Auto/Only
+  gems, List Online only, Players Local only, Executor Hot reload, Logs Auto
+  scroll. Checkboxes remain only where they mean multi-select (World view
+  layers, wire-log gates, per-bot module list); radios remain selection.
+- **Captions sit on the title's baseline.** `sectionLabel` and `drawHeader`
+  measure the height difference and move the caption down; SameLine alone put a
+  caption at the top of the H1/H2 line.
+- **Proxy page.** Mode radios are separated by `space(4)`; the explanation
+  wraps; Save moved to its own right-aligned action row; the health and import
+  copy wraps; the two single settings are switches.
+- **Bots table.** The column *set* is fixed (nine data columns + a stretch
+  spacer + a fixed actions column). Dynamically removing a column sent this
+  ImGui branch through its reconcile path and reordered Proxy/World; only the
+  widths change at <880/<700. Row actions are icon buttons with tooltips
+  (Start, Stop, Logs, Remove) because four labelled buttons need ~270px; Remove
+  still takes a second press ("Sure?", red). The spacer puts the actions at the
+  table's right edge.
+- **List page.** Its stats strip wraps to two rows at 1120/860, and the tile
+  layout's `SetCursorScreenPos` left the cursor past the last item. ImGui
+  asserts on that; a `Dummy` after the group fixes it (the page used to abort).
+  The fleet table keeps all nine columns, with Gems fixed and a stretch spacer,
+  and adaptive widths so the Gems column is never clipped.
+- **DataTable.** `ImGuiTableFlags_NoSavedSettings` (a saved layout must never
+  outrank the declared columns) and unique hidden-column IDs (`##colN`, not a
+  shared `##col`); a header ellipsised by width now carries its full label on
+  the tooltip.
+- **Shutdown crash fixed.** `ConsolePanel` never removed its logger sink; the
+  logger flushes at static destruction, after the UI, and called `append()` on
+  a dead panel (ACCESS_VIOLATION in `mtx_do_lock`). The destructor now clears a
+  shared alive flag, removes the "ui" sink and waits on the buffer lock.
+- **Capture harness** (`tools/capture-sylphie.ps1`): pins the window
+  `HWND_TOPMOST` before both the resize and the grab (CopyFromScreen captured
+  Discord without it) and waits for the process to exit before the next batch
+  launch; its wheel branch used a bad struct constructor and now works.
+
+Verified 2026-10-31q: Debug and Release build (the Release post-build signer
+still exits 1 without `ARVC_PFX_PASSWORD`, environmental; the exe is produced).
+UITests 26/26, GameTests 207/207, ProtocolTests 29/29, SmokeTests 45/45. A
+Debug smoke run against a throwaway `SYLPHIE_HOME` exited 0, logged `9 pages`,
+0 `imgui-error`, 0 ERROR, 0 FATAL, and shut down without a crash report.
+Captures at 1120x720 and 860x600 cover Bots, List, Executor, Console, World,
+Proxy, Switch, Database, GrowScan and all seven Bot-detail tabs (Automation PnB
+and Chat), with one saved demo bot selected through a temporary Debug env hook
+(removed before the final build). **Not verified: any live world/login data** —
+every account is banned, so GrowScan/World show their empty states, the proxy
+pool is empty, and the tables were captured with one offline bot. At 860 the
+table names and a few headers ellipsise (full text on hover); the status bar
+drops its version/right segments instead of overlapping.
 
 ====================================================================
 =Finished as of 2026-10-31p (the tab-strip ghost box, one padding scale for

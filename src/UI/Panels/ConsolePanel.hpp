@@ -6,7 +6,9 @@
 #include "UI/PanelContext.hpp"
 #include "Core/Logger.hpp"
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -98,6 +100,10 @@ private:
     uint64_t listenerId_ = 0;
     bool attached_ = false;
     bool settingsSeeded_ = false;
+    /// Shared with the log-sink callback so a record arriving after this panel
+    /// was destroyed is dropped instead of touching a dead object. The logger
+    /// flushes at static destruction, after the UI is gone.
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 };
 
 } // namespace sylphie::ui

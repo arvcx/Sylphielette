@@ -838,7 +838,8 @@ void BotDetailPanel::drawSession(sylphie::bot::Bot& bot, PanelContext& context) 
                           static_cast<unsigned>(config.proxyPort));
             }
 
-            ImGui::Checkbox("Use a SOCKS5 proxy", &proxyUse_);
+            static_cast<void>(
+                toggleSwitch("bd_proxy_use", "Use a SOCKS5 proxy", proxyUse_));
             if (proxyUse_) {
                 // Host and port share a row -- the port needs four digits,
                 // nothing more -- and the two credentials share the next.
@@ -1524,7 +1525,7 @@ void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
         // disabled while the switch is off, because a jitter value nothing reads
         // is the dummy control this card's neighbour exists to avoid.
         bool dynamicDelay = current.jitterMs > 0;
-        if (ImGui::Checkbox("Dynamic delay (jitter)", &dynamicDelay)) {
+        if (toggleSwitch("pacing_jitter", "Dynamic delay (jitter)", dynamicDelay)) {
             if (dynamicDelay && jitterMs == 0) {
                 jitterMs = 250;
             }
@@ -2422,7 +2423,11 @@ void BotDetailPanel::drawLogs(sylphie::bot::Bot& bot, PanelContext& context) {
         }
         setTooltip("Copy the filtered lines to the clipboard");
         ImGui::SameLine();
-        ImGui::Checkbox("Auto scroll", &logAutoScroll_);
+        static_cast<void>(toggleSwitch("bot_logs_autoscroll", "Auto scroll",
+                                       logAutoScroll_,
+                                       toggleSwitchWidth("Auto scroll")));
+        setTooltip("Follow new lines. Scrolling up turns it off so the view does not jump "
+                   "while you read.");
         ImGui::SameLine();
         searchInput("bot_logs_filter", logFilter_, "Search messages");
         // No severity combo on the wire view: every packet line is written at one

@@ -44,6 +44,7 @@ enum BotColumn {
     kColWorld,
     kColScript,
     kColTask,
+    kColSpacer,
     kColActions,
 };
 
@@ -62,11 +63,14 @@ constexpr float kColumnOverhead = 11.0f;
 /// last one past the table's right edge, where ImGui hover-tests nothing. The
 /// Remove button needs its own confirmation, so the buttons are also the reason
 /// this column is the widest fixed one.
-constexpr float kActionsWidth = 186.0f;
+constexpr float kActionsWidth = 170.0f;
 
 constexpr float kBotTableFullCost = (36.0f + 170.0f + 48.0f + 92.0f + 84.0f + 70.0f + 60.0f +
                                      72.0f + kActionsWidth) +
                                     9.0f * kColumnOverhead;
+/// The table's column set never changes (see drawTable): changing it makes ImGui
+/// reconcile the column IDs, and in this branch that reordered the last two.
+/// Narrow windows shrink the widths instead, so the actions stay reachable.
 
 /// Orders the rows for the column the shared table header is sorted by
 /// (PRD G-5). The component owns *which* column; this owns what comparing two
@@ -78,7 +82,7 @@ constexpr float kBotTableFullCost = (36.0f + 170.0f + 48.0f + 92.0f + 84.0f + 70
 /// re-sorting it by name just because a column is clickable would be noise.
 void sortBots(std::vector<sylphie::bot::BotSnapshot>& rows, int column, bool ascending,
               const sylphie::bot::ProxyPool& pool) {
-    if (column < 0 || column == kColActions) {
+    if (column < 0 || column == kColActions || column == kColSpacer) {
         return;
     }
     // A string compare on a bot name is case insensitive: "alice" and "Alice"
@@ -329,16 +333,60 @@ void BotsPanel::drawTable(PanelContext& context) {
     //
     // Long bot names ellipsise at 170px with the full name in the tooltip, which
     // is what the table component does for every cell.
+    // The column *set* is fixed: removing a column changes the IDs at every
+    // following index, which sends this ImGui branch through its column
+    // reconcile path and reorders the tail of the table. Only the widths adapt,
+    // so every column keeps its identity and the row actions stay inside the
+    // table at 860px.
+    const float tableWidth = ImGui::GetContentRegionAvail().x;
+    float idW = 36.0f;
+    float nameW = 170.0f;
+    float pingW = 48.0f;
+    float statusW = 80.0f;
+    float proxyW = 72.0f;
+    float worldW = 64.0f;
+    float scriptW = 60.0f;
+    float taskW = 72.0f;
+    if (tableWidth < 880.0f) {
+        // Medium: name and the detail columns give way so the actions column
+        // keeps room for all four icons.
+        idW = 28.0f;
+        nameW = 104.0f;
+        pingW = 44.0f;
+        statusW = 64.0f;
+        proxyW = 56.0f;
+        worldW = 50.0f;
+        scriptW = 44.0f;
+        taskW = 48.0f;
+    }
+    if (tableWidth < 700.0f) {
+        // Narrow: still every column, but the least-informative ones are only
+        // readable on hover rather than clipped off the edge.
+        idW = 26.0f;
+        nameW = 84.0f;
+        pingW = 40.0f;
+        statusW = 58.0f;
+        proxyW = 50.0f;
+        worldW = 44.0f;
+        scriptW = 40.0f;
+        taskW = 42.0f;
+    }
+
+    // The actions column is fixed, not the stretch column: the four buttons
+    // need their measured width, and letting the stretch column absorb the
+    // leftover squeezed the data columns and the Remove button. A trailing
+    // spacer takes the remaining width instead.
     DataTable table("##botlist",
-                    {{"Id", 36.0f, false, true, true, false},
-                     {"Name", 170.0f, false, true, false, false},
-                     {"Ping", 48.0f, false, true, true, false},
-                     {"Status", 92.0f, false, true, false, false},
-                     {"Proxy", 84.0f, false, true, false, false},
-                     {"World", 70.0f, false, true, false, false},
-                     {"Script", 60.0f, false, true, false, false},
-                     {"Task", 72.0f, false, true, false, false},
-                     {"", kActionsWidth, true, false, false, true}},
+                    {{"Id", idW, false, true, true, false},
+                     {"Name", nameW, false, true, false, false},
+                     {"Ping", pingW, false, true, true, false},
+                     {"Status", statusW, false, true, false, false},
+                     {"Proxy", proxyW, false, true, false, false},
+                     {"World", worldW, false, true, false, false},
+                     {"Script", scriptW, false, true, false, false},
+                     {"Task", taskW, false, true, false, false},
+                     {"", 0.0f, true, false, false, true},
+                     {"", kActionsWidth, false, false, false, true}},
                     ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY);
     // Sort before begin(): the header click that changed the order happened last
     // frame, so reading sortedColumn() now is what makes this frame's rows come
@@ -478,6 +526,9 @@ void BotsPanel::drawTable(PanelContext& context) {
                                              sylphie::bot::toString(snapshot.taskState) + ")");
                 }
 
+                // The stretch spacer sits before the actions, so the icon group
+                // stays at the table's right edge instead of floating mid-row.
+                static_cast<void>(table.nextColumn(kColSpacer));
                 static_cast<void>(table.nextColumn(kColActions));
                 // The login (web handshake + ENet, and any login-gate wait) runs
                 // on the task pool, not here: this thread owns the frame, and a
@@ -485,28 +536,36 @@ void BotsPanel::drawTable(PanelContext& context) {
                 // The button is disabled while a transition is in flight so a
                 // second click cannot queue a second login for the same bot.
                 const bool busy = botIsBusy(snapshot.state);
+                // Icons, not labels: four labelled buttons need ~270px, which
+                // pushed Remove past the table edge at 860. The label of each
+                // action is on its tooltip, and the destructive one still asks
+                // for a second press.
                 ImGui::BeginDisabled(busy);
-                if (ImGui::SmallButton("Start")) {
+                if (ImGui::SmallButton(icon::Run)) {
                     static_cast<void>(startBotAsync(app, snapshot.id));
                 }
-                if (ImGui::IsItemHovered() && busy) {
-                    setTooltip(std::string("the bot is ") + sylphie::bot::toString(snapshot.state));
+                if (ImGui::IsItemHovered()) {
+                    setTooltip(busy
+                                   ? std::string("the bot is ") +
+                                         sylphie::bot::toString(snapshot.state)
+                                   : std::string("Start this bot"));
                 }
                 ImGui::EndDisabled();
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Stop")) {
+                ImGui::SameLine(0.0f, 4.0f);
+                if (ImGui::SmallButton(icon::Stop)) {
                     static_cast<void>(app.bots->stop(snapshot.id));
                 }
-                ImGui::SameLine();
+                setTooltip("Stop this bot");
+                ImGui::SameLine(0.0f, 4.0f);
                 // The bot's own Logs tab, World view: the login/console stream
                 // this row action is about. The global Console keeps its own
                 // filter for reading a whole fleet in one place.
-                if (ImGui::SmallButton("Log")) {
+                if (ImGui::SmallButton(icon::Console)) {
                     context.openBotLogsFor = snapshot.id;
                     context.openBotLogsTab = 1;
                 }
                 setTooltip("Open this bot's Logs, world view");
-                ImGui::SameLine();
+                ImGui::SameLine(0.0f, 4.0f);
                 // Remove deletes the bot *and* the credential SecureStorage holds
                 // under its key, which is not something a single stray click
                 // should do. The first press arms this row and the second
@@ -519,6 +578,10 @@ void BotsPanel::drawTable(PanelContext& context) {
                         ImGui::ColorConvertFloat4ToU32(
                             ImVec4(armPalette.error[0], armPalette.error[1], armPalette.error[2],
                                    0.22f)));
+                    ImGui::PushStyleColor(
+                        ImGuiCol_Text,
+                        ImVec4(armPalette.error[0], armPalette.error[1], armPalette.error[2],
+                               1.0f));
                     if (ImGui::SmallButton("Sure?")) {
                         static_cast<void>(app.bots->remove(snapshot.id));
                         if (context.selectedBotId == snapshot.id) {
@@ -526,13 +589,13 @@ void BotsPanel::drawTable(PanelContext& context) {
                         }
                         removalArmed_ = 0;
                     }
-                    ImGui::PopStyleColor();
-                    setTooltip("press again to delete this bot and its stored credential");
+                    ImGui::PopStyleColor(2);
+                    setTooltip("Click again to remove this bot for good");
                 } else {
-                    if (ImGui::SmallButton("Remove")) {
+                    if (ImGui::SmallButton(icon::Delete)) {
                         removalArmed_ = snapshot.id;
                     }
-                    setTooltip("Remove this bot from the fleet");
+                    setTooltip("Remove this bot (asks for a second click)");
                 }
             }
             ImGui::PopID();
@@ -726,7 +789,8 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
         }
     }
 
-    ImGui::Checkbox("Remember credentials", &rememberCredentials_);
+    static_cast<void>(
+        toggleSwitch("remember_credentials", "Remember credentials", rememberCredentials_));
 
     // The Google pane and its state only matter in Google mode, but the object
     // is kept anyway so a finished sign-in is not lost when the user clicks away
@@ -844,11 +908,11 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
             ImGui::BeginDisabled(true);
             ImGui::Button("Signing in...", ImVec2(-1.0f, 0.0f));
             ImGui::EndDisabled();
-            coloredText("finish any captcha or 2FA in the browser window", StatusKind::Idle);
+            coloredText("finish any captcha or 2FA in the browser window", StatusKind::Idle, true);
             if (!googleAccountName_.empty()) {
                 coloredText("if this account has no Growtopia account yet, it is created as " +
                                 googleAccountName_,
-                            StatusKind::Idle);
+                            StatusKind::Idle, true);
             }
         } else {
             // Which path the URL fetch will take, said plainly before the click:
@@ -861,7 +925,8 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
                                                      : "proxy pool (or direct)";
                 coloredText(std::string("sign-in fetch will use: ") + path, StatusKind::Idle);
             }
-            ImGui::Checkbox("Force direct (ignore proxy)", &googleUseDirect_);
+            static_cast<void>(toggleSwitch("google_use_direct", "Force direct (ignore proxy)",
+                                           googleUseDirect_));
             if (ImGui::Button("Sign in with Google", ImVec2(-1.0f, 0.0f))) {
                 googleTokenStored_ = false;
                 googleAutoCreated_ = false;

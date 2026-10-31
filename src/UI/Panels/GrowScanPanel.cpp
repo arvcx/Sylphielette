@@ -183,7 +183,8 @@ void GrowScanPanel::drawToolbar(sylphie::bot::Bot& bot) {
         setTooltip("Scan the loaded world again now");
 
         ImGui::SameLine();
-        ImGui::Checkbox("Auto", &autoRefresh_);
+        static_cast<void>(toggleSwitch("growscan_auto", "Auto", autoRefresh_,
+                                       toggleSwitchWidth("Auto")));
         setTooltip("Rescan whenever the world changes (a tile, a drop, an npc or the player "
                    "count). Nothing changes, nothing is recounted.");
         ImGui::SameLine();
@@ -197,7 +198,8 @@ void GrowScanPanel::drawToolbar(sylphie::bot::Bot& bot) {
         searchInput("growscan_query", query_, "Filter by item name or id");
         ImGui::SameLine();
         if (subTab_ == 1) {
-            ImGui::Checkbox("Only gems", &onlyGems_);
+            static_cast<void>(toggleSwitch("growscan_only_gems", "Only gems", onlyGems_,
+                                           toggleSwitchWidth("Only gems")));
             setTooltip("Show only the gem drops");
             ImGui::SameLine();
             const game::WorldScanSummary& s = scan_.summary;

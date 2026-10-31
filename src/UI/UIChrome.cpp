@@ -308,15 +308,24 @@ void drawHeader(Page page, const std::string& status, const PingReadout& ping,
 
     // Page identity on the left: icon + title at the H1 size, the shortcut as a
     // caption beside it. This is the one line that says where the user is.
+    //
+    // The caption block shares the H1 baseline (PRD §5.1): a plain SameLine
+    // puts it at the top of the taller title, which reads as a superscript and
+    // made the subtitle look detached on every tab.
+    const float titleTop = ImGui::GetCursorPosY();
+    float titleHeight = 0.0f;
     {
         TextStyleScope title(TextStyle::H1);
         ImGui::TextUnformatted(descriptor.glyph);
         ImGui::SameLine(0.0f, 8.0f);
         ImGui::TextUnformatted(descriptor.label);
+        titleHeight = ImGui::GetItemRectSize().y;
     }
     ImGui::SameLine(0.0f, 10.0f);
     {
         TextStyleScope caption(TextStyle::Caption);
+        const float captionHeight = ImGui::GetTextLineHeight();
+        ImGui::SetCursorPosY(titleTop + std::max(0.0f, titleHeight - captionHeight));
         ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textDim));
         ImGui::TextUnformatted(descriptor.shortcut);
         if (!status.empty()) {
@@ -998,9 +1007,16 @@ void endContentRegion() {
                 ImGui::ColorConvertFloat4ToU32(statusColor(g_workspaceStatus.botKind)),
                 icon::CircleDot);
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 22.0f);
+            // A long bot name must not run under the right-hand summary. It is
+            // ellipsised to a share of the bar and the full name is on hover.
+            const std::string shownName =
+                ellipsize(g_workspaceStatus.botName, std::max(80.0f, right * 0.42f));
             ImGui::PushStyleColor(ImGuiCol_Text, muted);
-            ImGui::TextUnformatted(g_workspaceStatus.botName.c_str());
+            ImGui::TextUnformatted(shownName.c_str());
             ImGui::PopStyleColor();
+            if (shownName != g_workspaceStatus.botName) {
+                setTooltip(g_workspaceStatus.botName);
+            }
             if (!g_workspaceStatus.botState.empty()) {
                 ImGui::SameLine();
                 ImGui::PushStyleColor(ImGuiCol_Text, dim);
@@ -1019,28 +1035,33 @@ void endContentRegion() {
             ImGui::TextUnformatted("no bot selected");
             ImGui::PopStyleColor();
         }
+        // The right-hand summary is built against the space the left context
+        // actually left over, not against the bar's full width: at 860px the two
+        // used to overlap, and the bar is the one line always on screen. Segments
+        // are added by importance and the ones that do not fit are dropped
+        // instead of colliding or being cut mid-word.
+        const float leftEdge = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+        const float budget = std::max(0.0f, right - leftEdge - 24.0f);
         std::string rightText;
-        const auto append = [&rightText](const std::string& part) {
+        const auto appendIfFits = [&rightText, budget](const std::string& part) {
             if (part.empty()) {
                 return;
             }
-            if (!rightText.empty()) {
-                rightText += "   ";
+            const std::string candidate = rightText.empty() ? part : rightText + " · " + part;
+            if (ImGui::CalcTextSize(candidate.c_str()).x <= budget) {
+                rightText = candidate;
             }
-            rightText += part;
         };
-        append(g_workspaceStatus.fleet);
-        append(g_workspaceStatus.proxy);
-        append(g_workspaceStatus.license);
-        append(g_workspaceStatus.version);
+        appendIfFits(g_workspaceStatus.fleet);
+        appendIfFits(g_workspaceStatus.proxy);
+        appendIfFits(g_workspaceStatus.license);
+        appendIfFits(g_workspaceStatus.version);
         if (!rightText.empty()) {
             const float width = ImGui::CalcTextSize(rightText.c_str()).x;
-            if (width < right - 16.0f) {
-                ImGui::SameLine(right - width);
-                ImGui::PushStyleColor(ImGuiCol_Text, dim);
-                ImGui::TextUnformatted(rightText.c_str());
-                ImGui::PopStyleColor();
-            }
+            ImGui::SameLine(right - width);
+            ImGui::PushStyleColor(ImGuiCol_Text, dim);
+            ImGui::TextUnformatted(rightText.c_str());
+            ImGui::PopStyleColor();
         }
     }
     ImGui::EndChild();

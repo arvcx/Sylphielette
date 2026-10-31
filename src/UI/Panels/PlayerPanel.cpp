@@ -23,7 +23,8 @@ void PlayerPanel::draw(PanelContext& context) {
 
     searchInput("players_filter", filter_, "Filter by name");
     ImGui::SameLine();
-    ImGui::Checkbox("Local only", &onlyLocal_);
+    static_cast<void>(toggleSwitch("players_local_only", "Local only", onlyLocal_,
+                                   toggleSwitchWidth("Local only")));
     ImGui::Separator();
 
     const bool PlayersVisible = ImGui::BeginTable("##players", 7,

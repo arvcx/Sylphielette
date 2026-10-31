@@ -38,19 +38,10 @@ enum Column {
 /// What ImGui adds on top of a declared fixed width (cell padding + border).
 constexpr float kColumnOverhead = 11.0f;
 
-/// Widths chosen so the nine reference columns fit a 900px page. Below that the
-/// table keeps its width and the page is expected to scroll; a data table never
-/// scrolls horizontally here (G-4/G-11), so squeezing instead would clip the
-/// last columns where ImGui hover-tests nothing.
-constexpr float kIdWidth = 36.0f;
-constexpr float kNameWidth = 160.0f;
-constexpr float kLevelWidth = 64.0f;
-constexpr float kPingWidth = 56.0f;
-constexpr float kStatusWidth = 150.0f;
-constexpr float kProxyWidth = 140.0f;
-constexpr float kWorldWidth = 84.0f;
-constexpr float kPositionWidth = 88.0f;
-constexpr float kGemsWidth = 56.0f;
+/// Widths are chosen in draw() from the table's actual width: the nine columns
+/// keep their topology, and Gems stays a fixed column with a stretch spacer
+/// after it. A data table never scrolls horizontally here (G-4/G-11), so
+/// squeezing instead would clip the last column where ImGui hover-tests nothing.
 
 /// The page's reference width. Used only to decide whether the statistics strip
 /// fits four tiles on one row.
@@ -203,7 +194,8 @@ void FleetPanel::draw(PanelContext& context) {
     // --- filter ---------------------------------------------------------- //
     searchInput("fleet_filter", filter_, "Search for bots...");
     ImGui::SameLine();
-    ImGui::Checkbox("Online only", &onlyOnline_);
+    static_cast<void>(toggleSwitch("fleet_online_only", "Online only", onlyOnline_,
+                                   toggleSwitchWidth("Online only")));
 
     if (!filter_.empty() || onlyOnline_) {
         std::erase_if(rows, [&](const bot::BotSnapshot& snapshot) {
@@ -241,16 +233,53 @@ void FleetPanel::draw(PanelContext& context) {
         std::max(ImGui::GetContentRegionAvail().y - statStripHeight,
                  ImGui::GetTextLineHeightWithSpacing() * 6.0f);
 
+    // Fixed column topology, adaptive widths. Gems stays a real fixed column
+    // with a stretch spacer after it; as the stretch column it was squeezed off
+    // the right edge at 1120 and every width below that.
+    const float fleetWidth = ImGui::GetContentRegionAvail().x;
+    float idW = 36.0f;
+    float nameW = 140.0f;
+    float levelW = 64.0f;
+    float pingW = 56.0f;
+    float statusW = 110.0f;
+    float proxyW = 100.0f;
+    float worldW = 84.0f;
+    float positionW = 80.0f;
+    float gemsW = 56.0f;
+    if (fleetWidth < 880.0f) {
+        idW = 32.0f;
+        nameW = 110.0f;
+        levelW = 56.0f;
+        pingW = 48.0f;
+        statusW = 80.0f;
+        proxyW = 80.0f;
+        worldW = 70.0f;
+        positionW = 70.0f;
+        gemsW = 56.0f;
+    }
+    if (fleetWidth < 760.0f) {
+        idW = 28.0f;
+        nameW = 90.0f;
+        levelW = 48.0f;
+        pingW = 40.0f;
+        statusW = 70.0f;
+        proxyW = 64.0f;
+        worldW = 56.0f;
+        positionW = 58.0f;
+        gemsW = 44.0f;
+    }
+
     DataTable table("##fleetlist",
-                    {{"ID", kIdWidth, false, true, true, false},
-                     {"Name", kNameWidth, false, true, false, false},
-                     {"Level", kLevelWidth, false, true, true, false},
-                     {"Ping", kPingWidth, false, true, true, false},
-                     {"Status", kStatusWidth, false, true, false, false},
-                     {"Proxy", kProxyWidth, false, true, false, false},
-                     {"World", kWorldWidth, false, true, false, false},
-                     {"Position", kPositionWidth, false, true, false, false},
-                     {"Gems", kGemsWidth, true, true, true, false}},
+                    {{"ID", idW, false, true, true, false},
+                     {"Name", nameW, false, true, false, false},
+                     {"Level", levelW, false, true, true, false},
+                     {"Ping", pingW, false, true, true, false},
+                     {"Status", statusW, false, true, false, false},
+                     {"Proxy", proxyW, false, true, false, false},
+                     {"World", worldW, false, true, false, false},
+                     {"Position", positionW, false, true, false, false},
+                     {"Gems", gemsW, false, true, true, false},
+                     {"", 0.0f, true, false, false, true}},
                     ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY);
 
     // Rows are packed: a fleet page exists to show as many bots as fit, and the
@@ -437,6 +466,15 @@ void FleetPanel::draw(PanelContext& context) {
         // A dash is a fact ("not known"), not a zero: this build has no per-item
         // gem value to sum.
         tile("fleet_gems", "Gems", "-", StatusKind::Idle, "not tracked by this build");
+
+        // The tile layout moves the cursor with SetCursorScreenPos. When the
+        // strip wraps to a second row, the last move points at empty space, and
+        // ImGui asserts if the page ends without submitting an item there (it
+        // reads the move as extending the parent without a size). A zero-size
+        // Dummy is that item; it has no visual effect.
+        if (!oneRow) {
+            ImGui::Dummy(ImVec2(0.0f, 1.0f));
+        }
     }
 
     endPanelPage();

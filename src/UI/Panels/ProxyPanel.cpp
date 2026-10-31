@@ -1,5 +1,6 @@
 #include "UI/Panels/ProxyPanel.hpp"
 #include "UI/UIChrome.hpp"
+#include "UI/UITheme.hpp"
 #include "UI/UIWidgets.hpp"
 
 #include <algorithm>
@@ -157,33 +158,47 @@ void ProxyPanel::drawMode(core::AppContext& app) {
     ProxyMode mode = pool.routing();
 
     int selected = static_cast<int>(mode);
+    // One gap token between the three options (PRD §7): the default item
+    // spacing made the labels read as separate controls instead of one choice.
+    const float choiceGap = space(4);
     if (ImGui::RadioButton("None (direct)", &selected, static_cast<int>(ProxyMode::None))) {
         pool.setRouting(ProxyMode::None);
     }
-    ImGui::SameLine();
+    ImGui::SameLine(0.0f, choiceGap);
     if (ImGui::RadioButton("Single proxy for all bots", &selected, static_cast<int>(ProxyMode::Single))) {
         pool.setRouting(ProxyMode::Single);
     }
-    ImGui::SameLine();
+    ImGui::SameLine(0.0f, choiceGap);
     if (ImGui::RadioButton("One proxy per bot", &selected, static_cast<int>(ProxyMode::PerBot))) {
         pool.setRouting(ProxyMode::PerBot);
     }
 
+    // The explanation sits under the choice and wraps instead of running into
+    // the Save button: a sentence clipped at the panel edge is the layout bug
+    // the PRD names explicitly.
     if (pool.routing() == ProxyMode::None) {
-        mutedText("Every bot connects from this machine's own address.");
+        mutedText("Every bot connects from this machine's own address.", true);
     } else if (pool.routing() == ProxyMode::Single) {
         if (pool.empty()) {
-            coloredText("No proxy is set, so bots cannot start. Add one below.", StatusKind::Warning);
+            coloredText("No proxy is set, so bots cannot start. Add one below.",
+                        StatusKind::Warning, true);
         } else {
             const ProxyEntry first = pool.entries().front();
-            mutedText("All bots share " + first.describe() + ".");
+            mutedText("All bots share " + first.describe() + ".", true);
         }
     } else {
-        mutedText("Each bot draws its own entry from the pool below.");
+        mutedText("Each bot draws its own entry from the pool below.", true);
     }
 
-    ImGui::SameLine();
-    if (ImGui::Button("Save")) {
+    // Save is the section's action and gets its own row, right aligned, rather
+    // than following the description on the same line where it read as the
+    // last words of the sentence.
+    ImGui::Dummy(ImVec2(0.0f, space(1)));
+    const float saveWidth = 112.0f;
+    const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), right - saveWidth));
+    if (actionButton(icon::Save, "Save", true,
+                     "Write the proxy mode and the pool to disk", 0, saveWidth)) {
         static_cast<void>(app.bots->saveProxyPool());
         static_cast<void>(app.saveAll());
         notify("Proxy settings saved.");
@@ -202,7 +217,8 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     if (!entries.empty()) {
         searchInput("proxy_filter", poolFilter_, "Filter host, user or country");
         ImGui::SameLine();
-        ImGui::Checkbox("Show passwords", &showPasswords_);
+        static_cast<void>(toggleSwitch("proxy_show_passwords", "Show passwords", showPasswords_,
+                                       toggleSwitchWidth("Show passwords")));
         setTooltip("Reveals the stored password column. Off by default: a screenshot should not "
                    "carry a credential.");
     }
@@ -629,7 +645,7 @@ void ProxyPanel::drawAdd(core::AppContext& app) {
     if (showImport_) {
         textArea("proxy_import", importText_, ImVec2(0.0f, 120.0f));
         mutedText("One per line: host:port, host:port:user, or host:port:user:password."
-                  " Passwords are stored encrypted and never written to the pool file.");
+                  " Passwords are stored encrypted and never written to the pool file.", true);
         if (ImGui::Button("Import", ImVec2(104.0f, 0.0f))) {
             std::vector<std::pair<std::string, std::string>> passwords;
             const auto added = pool.importText(importText_, &passwords);
@@ -659,7 +675,7 @@ void ProxyPanel::drawHealthSettings(core::AppContext& app) {
     sectionHeader("Health check", "periodic reachability probe");
 
     bool enabled = app.config.getBool("proxy.health_check_enabled", true);
-    if (ImGui::Checkbox("Check proxies periodically", &enabled)) {
+    if (toggleSwitch("proxy_health_enabled", "Check proxies periodically", enabled)) {
         app.config.setBool("proxy.health_check_enabled", enabled);
         if (app.proxyHealth != nullptr) {
             app.proxyHealth->setEnabled(enabled);
@@ -681,12 +697,13 @@ void ProxyPanel::drawHealthSettings(core::AppContext& app) {
     const bool failover =
         app.config.getString("proxy.failover", "stop") == "failover";
     bool failoverChoice = failover;
-    if (ImGui::Checkbox("Failover to a healthy proxy when one goes down", &failoverChoice)) {
+    if (toggleSwitch("proxy_failover", "Fail over to a healthy proxy when one goes down",
+                     failoverChoice)) {
         app.config.setString("proxy.failover", failoverChoice ? "failover" : "stop");
     }
     mutedText("Off: a bot whose proxy goes down stops with a 'proxy down' status."
               " On: it moves to another healthy entry. Proxy traffic never falls"
-              " back to a direct connection.");
+              " back to a direct connection.", true);
 
     if (app.proxyHealth == nullptr || !app.proxyHealth->enabled()) {
         mutedText("Health checking is off; the columns above show the last known state.");

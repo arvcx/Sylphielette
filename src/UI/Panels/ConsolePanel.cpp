@@ -75,7 +75,19 @@ std::string timestampText(const core::LogRecord& record) {
 
 } // namespace
 
-ConsolePanel::~ConsolePanel() = default;
+ConsolePanel::~ConsolePanel() {
+    if (!attached_) {
+        return;
+    }
+    // The global logger outlives the UI and flushes its queue at static
+    // destruction; without this, that flush called append() on this destroyed
+    // panel and crashed on its mutex. The shared flag makes a callback that
+    // already copied the sink harmless, and the lock below waits for any one
+    // that is already inside append().
+    alive_->store(false, std::memory_order_release);
+    core::Logger::instance().removeSink("ui");
+    const std::lock_guard lock(mutex_);
+}
 
 void ConsolePanel::focusBot(uint32_t botId, std::string name) {
     botFilter_ = botId;
@@ -106,8 +118,14 @@ void ConsolePanel::draw(PanelContext& context) {
     beginPanelPage("console");
 
     if (!attached_) {
+        const std::shared_ptr<std::atomic<bool>> alive = alive_;
         auto sink = std::make_shared<core::CallbackLogSink>(
-            [this](const core::LogRecord& record) { append(record); });
+            [this, alive](const core::LogRecord& record) {
+                if (!alive->load(std::memory_order_acquire)) {
+                    return;
+                }
+                append(record);
+            });
         core::Logger::instance().addSink(sink);
         listenerId_ = 1;
         attached_ = true;

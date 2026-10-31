@@ -356,7 +356,8 @@ void ScriptPanel::drawActions(PanelContext& context) {
         // as a property row lived inside this fixed-height bar and was clipped;
         // it is part of the summary line above the split now.
         bool hotReload = app.scripts->hotReload();
-        if (ImGui::Checkbox("Hot reload##executor_hot_reload", &hotReload)) {
+        if (toggleSwitch("executor_hot_reload", "Hot reload", hotReload,
+                         toggleSwitchWidth("Hot reload"))) {
             app.scripts->setHotReload(hotReload);
             status_ = hotReload ? "hot reload on: editing the file will restart it"
                                 : "hot reload off";
