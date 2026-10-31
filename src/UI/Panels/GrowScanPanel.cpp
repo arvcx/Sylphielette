@@ -108,12 +108,13 @@ void GrowScanPanel::draw(PanelContext& context) {
             drawToolbar(*bot);
             drawSummary(*bot);
 
+            ImGui::Dummy(ImVec2(0.0f, 2.0f));
             static const char* kTabs[] = {"Blocks", "Floating"};
             const int picked = sectionTabs("growscan_tabs", subTab_, kTabs, 2);
             if (picked >= 0) {
                 subTab_ = picked;
             }
-            ImGui::Dummy(ImVec2(0.0f, 4.0f));
+            ImGui::Dummy(ImVec2(0.0f, 2.0f));
             if (subTab_ == 1) {
                 drawFloating(*bot);
             } else {
@@ -154,16 +155,18 @@ void GrowScanPanel::refreshIfDue(sylphie::bot::Bot& bot) {
 
 void GrowScanPanel::drawToolbar(sylphie::bot::Bot& bot) {
     static_cast<void>(bot);
+    // Two compact rows rather than one long one: the world identity and its
+    // controls first, the filters second. A single row ran out of width at the
+    // documented 720x480 minimum and clipped the search field.
     if (beginToolbarRow("growscan_toolbar")) {
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(icon::label(icon::ViewError, scannedWorld_.c_str()));
+        setTooltip("The loaded world, as the server sent it");
         ImGui::SameLine();
-        mutedText(std::to_string(scannedW_) + " x " + std::to_string(scannedH_));
-        setTooltip("world size in tiles");
-
+        mutedText(std::to_string(scannedW_) + " x " + std::to_string(scannedH_) + " world");
         ImGui::SameLine();
-        mutedText(formatCount(scan_.summary.tilesScanned) + " tiles");
-        setTooltip("every tile scanned, in one pass under the world's read lock");
+        mutedText(formatCount(scan_.summary.tilesScanned) + " tiles scanned");
+        setTooltip("every tile, in one pass under the world's read lock");
 
         ImGui::SameLine();
         if (ImGui::Button("Refresh", ImVec2(78.0f, 0.0f))) {
@@ -172,48 +175,85 @@ void GrowScanPanel::drawToolbar(sylphie::bot::Bot& bot) {
         setTooltip("Scan the loaded world again now");
 
         ImGui::SameLine();
-        ImGui::Checkbox("Auto-refresh", &autoRefresh_);
+        ImGui::Checkbox("Auto", &autoRefresh_);
         setTooltip("Rescan once a second while this page is open");
-
         ImGui::SameLine();
-        searchInput("growscan_query", query_, "Filter item name");
+        mutedText(autoRefresh_ ? "every 1 s" : "manual");
+    }
+    endToolbarRow();
+
+    // Filters: the search narrows both tabs; the tab-specific control lives on
+    // the same line so the page keeps one filter row rather than a stack.
+    if (beginToolbarRow("growscan_filters")) {
+        searchInput("growscan_query", query_, "Filter by item name or id");
+        ImGui::SameLine();
+        if (subTab_ == 1) {
+            ImGui::Checkbox("Only gems", &onlyGems_);
+            setTooltip("Show only the gem drops");
+            ImGui::SameLine();
+            const game::WorldScanSummary& s = scan_.summary;
+            mutedText(formatCount(s.droppedStacks) + " stack(s), " +
+                      formatCount(s.droppedAmount) + " item(s) on the floor");
+        } else {
+            ImGui::SetNextItemWidth(150.0f);
+            static const char* kLayers[] = {"All layers", "Foreground", "Background"};
+            ImGui::Combo("##growscan_layer", &layer_, kLayers, 3);
+            setTooltip("Count foreground blocks, background blocks, or both");
+            ImGui::SameLine();
+            mutedText(formatCount(static_cast<uint64_t>(scan_.foreground.size() +
+                                                        scan_.background.size())) +
+                      " distinct id(s) in this world");
+        }
     }
     endToolbarRow();
 }
 
 void GrowScanPanel::drawSummary(sylphie::bot::Bot& bot) {
+    // Two cards instead of a naked property grid: the same facts, but grouped
+    // into "the world itself" and "what is lying on it", which is the split the
+    // page is answering. Widths follow the Overview grid's rule -- two columns
+    // when they fit, one otherwise.
     const game::WorldScanSummary& s = scan_.summary;
-    const bool open = ImGui::BeginTable("##growscan_summary", 2, ImGuiTableFlags_SizingStretchProp);
-    if (open) {
-        ImGui::TableSetupColumn("##sum_left", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("##sum_right", ImGuiTableColumnFlags_WidthStretch);
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float available = ImGui::GetContentRegionAvail().x;
+    constexpr float kMinCardWidth = 280.0f;
+    const bool twoColumns = available >= kMinCardWidth * 2.0f + spacing;
+    const float cardWidth = twoColumns ? (available - spacing) * 0.5f : 0.0f;
 
-        ImGui::TableNextColumn();
-        propertyRow("foreground", std::to_string(s.nonEmptyForeground) + " tiles, " +
-                                      std::to_string(s.distinctForegroundIds) + " item(s)");
-        propertyRow("background", std::to_string(s.nonEmptyBackground) + " tiles, " +
-                                      std::to_string(s.distinctBackgroundIds) + " item(s)");
-        propertyRow("locks", std::to_string(s.locks));
-        propertyRow("seeds", std::to_string(s.seeds));
+    const auto tilesAndIds = [](uint32_t tiles, uint32_t ids) {
+        return formatCount(tiles) + " tiles, " + formatCount(ids) + " id(s)";
+    };
 
-        ImGui::TableNextColumn();
-        propertyRow("floating", std::to_string(s.droppedStacks) + " stack(s), " +
-                                    std::to_string(s.droppedAmount) + " item(s)");
-        propertyRow("gems on floor",
-                    std::to_string(s.gemStacks) + " stack(s), " +
-                        std::to_string(s.gemsOnFloor) + " gem(s)");
-        propertyRow("players / npcs", std::to_string(s.playersPresent) + " / " +
-                                          std::to_string(s.npcsPresent));
+    if (beginCard("growscan_world", icon::label(icon::World, "World"), cardWidth)) {
+        propertyRow("foreground", tilesAndIds(s.nonEmptyForeground, s.distinctForegroundIds));
+        propertyRow("background", tilesAndIds(s.nonEmptyBackground, s.distinctBackgroundIds));
+        propertyRow("locks", formatCount(s.locks));
+        propertyRow("seeds", formatCount(s.seeds));
+        propertyRow("players here",
+                    formatCount(s.playersPresent) + " player(s), " + formatCount(s.npcsPresent) +
+                        " npc(s)");
+    }
+    endCard();
+    if (twoColumns) {
+        ImGui::SameLine();
+    }
+    if (beginCard("growscan_floor", icon::label(icon::Layers, "On the floor"), cardWidth)) {
+        propertyRow("floating",
+                    formatCount(s.droppedStacks) + " stack(s), " +
+                        formatCount(s.droppedAmount) + " item(s)");
+        propertyRow("gems", formatCount(s.gemStacks) + " stack(s), " +
+                                formatCount(s.gemsOnFloor) + " gem(s)");
         // Only when the server has said: "0 coins" and "not told yet" are
         // different facts and only one of them is worth printing.
         if (bot.hasBalance()) {
             propertyRow("balance", formatCount(static_cast<uint64_t>(bot.gems())) + " gems, " +
                                        formatCount(static_cast<uint64_t>(bot.coins())) +
                                        " coins");
+        } else {
+            propertyRow("balance", "not reported yet");
         }
-        ImGui::EndTable();
     }
-    ImGui::Separator();
+    endCard();
 }
 
 const sylphie::game::ScanBlock* GrowScanPanel::selectedBlock() const {
@@ -296,22 +336,22 @@ void GrowScanPanel::drawBlocks(sylphie::bot::Bot& bot) {
         rebuildView(sortColumn, ascending);
     }
 
-    const bool splitOpen = ImGui::BeginTable("##growscan_split", 2,
-                                             ImGuiTableFlags_SizingStretchProp);
+    // The list keeps a readable fixed share of the width; the detail pane takes
+    // the rest. A flat 340 px list left ~120 px for the detail at the 720 px
+    // minimum, which read as a broken page.
+    const float splitWidth = std::clamp(ImGui::GetContentRegionAvail().x * 0.44f, 250.0f,
+                                        380.0f);
+    const bool splitOpen =
+        ImGui::BeginTable("##growscan_split", 2, ImGuiTableFlags_SizingStretchProp);
     if (splitOpen) {
-        ImGui::TableSetupColumn("##scan_list", ImGuiTableColumnFlags_WidthFixed, 340.0f);
+        ImGui::TableSetupColumn("##scan_list", ImGuiTableColumnFlags_WidthFixed, splitWidth);
         ImGui::TableSetupColumn("##scan_detail", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableNextColumn();
 
-        // The layer filter sits above the list: it narrows which rows exist,
-        // while the toolbar's search narrows both tabs.
-        ImGui::SetNextItemWidth(150.0f);
-        static const char* kLayers[] = {"All layers", "Foreground", "Background"};
-        ImGui::Combo("##growscan_layer", &layer_, kLayers, 3);
-        setTooltip("Count foreground blocks, background blocks, or both");
-
         if (view_.empty()) {
-            mutedText("no blocks match the filter");
+            mutedText(scan_.foreground.empty() && scan_.background.empty()
+                          ? "this world has no blocks on either layer"
+                          : "no blocks match the filter");
         } else if (table.begin(ImVec2(0.0f, ImGui::GetContentRegionAvail().y))) {
             for (const game::ScanBlock* row : view_) {
                 ImGui::PushID(static_cast<int>(row->id) * 2 + (row->background ? 1 : 0));
@@ -338,6 +378,9 @@ void GrowScanPanel::drawBlocks(sylphie::bot::Bot& bot) {
         ImGui::TableNextColumn();
         if (const game::ScanBlock* row = selectedBlock(); row != nullptr) {
             sectionHeader(blockName(*row));
+            badge(row->background ? "background layer" : "foreground layer",
+                  row->background ? StatusKind::Idle : StatusKind::Neutral);
+            ImGui::Dummy(ImVec2(0.0f, 2.0f));
             propertyRow("id", std::to_string(row->id));
             if (bot.items() != nullptr) {
                 if (const game::ItemDefinition* definition = bot.items()->find(row->id);
@@ -350,11 +393,22 @@ void GrowScanPanel::drawBlocks(sylphie::bot::Bot& bot) {
             } else {
                 propertyRow("type", "item catalogue unavailable");
             }
-            propertyRow("layer", row->background ? "background" : "foreground");
-            propertyRow("count", std::to_string(row->count));
-            propertyRow("share", shareOf(scan_.summary, row->count));
+            propertyRow("tiles", formatCount(row->count));
+            propertyRow("share", shareOf(scan_.summary, row->count) + " of all scanned tiles");
+            // The same id can sit on both layers, and each layer is counted on
+            // its own; saying so here stops "but I counted more dirt than that"
+            // from reading as a scan bug.
+            const std::vector<game::ScanBlock>& other =
+                row->background ? scan_.foreground : scan_.background;
+            const auto matchOther = std::find_if(
+                other.begin(), other.end(),
+                [&](const game::ScanBlock& candidate) { return candidate.id == row->id; });
+            if (matchOther != other.end()) {
+                propertyRow(row->background ? "also foreground" : "also background",
+                            formatCount(matchOther->count) + " tiles");
+            }
         } else {
-            mutedText("select a block to see its details");
+            mutedText("select a block on the left to see its details", true);
         }
         ImGui::EndTable();
     }
@@ -363,16 +417,13 @@ void GrowScanPanel::drawBlocks(sylphie::bot::Bot& bot) {
 void GrowScanPanel::drawFloating(sylphie::bot::Bot& bot) {
     static_cast<void>(bot);
     const game::WorldScanSummary& s = scan_.summary;
-    coloredText(std::to_string(s.gemStacks) + " gem stack(s) on the floor (" +
-                    std::to_string(s.gemsOnFloor) + " gem(s))",
-                s.gemStacks > 0 ? StatusKind::Warning : StatusKind::Idle);
-    ImGui::SameLine();
-    ImGui::Checkbox("Only gems", &onlyGems_);
-    setTooltip("Show only the gem drops");
-    ImGui::SameLine();
-    mutedText(formatCount(s.droppedStacks) + " stack(s), " + formatCount(s.droppedAmount) +
-              " item(s) in total");
-    ImGui::Separator();
+    // The filter row above carries "Only gems" and the totals; this line is the
+    // one fact worth colour: gems are on the floor and worth walking to.
+    if (s.gemStacks > 0) {
+        coloredText(formatCount(s.gemStacks) + " gem stack(s) on the floor, " +
+                        formatCount(s.gemsOnFloor) + " gem(s)",
+                    StatusKind::Warning);
+    }
 
     std::vector<DropGroup> groups = groupDrops(scan_);
     const std::string needle = lowered(query_);

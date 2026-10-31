@@ -14,6 +14,10 @@ $env:SYLPHIE_HOME = $Root
 
 $proc = Start-Process -FilePath $exe -PassThru
 Start-Sleep -Seconds $RunSeconds
+# A Process object caches MainWindowHandle from its first read; without this the
+# handle can still be "0" even though the window is up, and the post goes nowhere
+# (or the argument conversion throws).
+$proc.Refresh()
 
 Add-Type @"
 using System;

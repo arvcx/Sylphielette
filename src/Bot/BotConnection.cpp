@@ -27,6 +27,10 @@ namespace {
 
 constexpr const char* kSubsystem = "bot.connection";
 constexpr size_t kMaxPendingWrite = 8u * 1024u * 1024u;
+/// Frames kept from the login phase for the reactor to dispatch. The login
+/// window sees a handful at most (the bag, a spawn, a State); the cap only
+/// exists so a misbehaving server cannot grow the buffer without bound.
+constexpr size_t kMaxLoginBacklog = 64;
 
 /// Every connection whose reactor is running, for the crash path only. A plain
 /// vector behind its own mutex: the connect/stop paths touch it once per
@@ -854,6 +858,21 @@ core::Status BotConnection::acknowledgeLogon() {
         log(core::LogLevel::Debug, "bot %u already sent enter_game, ignoring a repeat logon", botId_);
         return Status::ok();
     }
+    // The retail client announces its item data version and then enters the
+    // game, in that order (GrowTrace 2026-10-30, the fresh-account capture:
+    // `action|refresh_item_data` -> SEND_ITEM_DATABASE -> `action|enter_game`).
+    // Sylphie never sent the first one, and a live 2026-10-31 session that
+    // reached a world still never received the bag; the captured client sends
+    // it and always has. The reply is a ~1 MB SEND_ITEM_DATABASE that this
+    // client has no use for (items.dat ships beside the exe), so it is ignored
+    // by the dispatcher's default case. Best effort: a send failure here must
+    // not cost the login.
+    const core::Status refreshed =
+        sendText(protocol::netid::Text, "action|refresh_item_data\n");
+    if (!refreshed.isOk()) {
+        log(core::LogLevel::Debug, "bot %u refresh_item_data failed: %s", botId_,
+            refreshed.error().toString().c_str());
+    }
     const core::Status sent = sendText(protocol::netid::Text, "action|enter_game\n");
     if (!sent.isOk()) {
         // Put the latch back so a later attempt can still try.
@@ -928,6 +947,8 @@ core::Status BotConnection::followRedirect(const protocol::VariantList& data) {
 }
 
 core::Status BotConnection::performLogin(const BotCredentials& credentials) {
+    // A previous attempt's leftovers must not be delivered into this session.
+    loginBacklog_.clear();
     // The server opens with a ServerHello the moment the ENet connection is
     // up; only then does the client answer, with three NUL terminated
     // `key|value` lines. The answer is not fixed: after an OnSendToServer
@@ -1047,6 +1068,15 @@ core::Status BotConnection::performLogin(const BotCredentials& credentials) {
                         continue; // a single bad update must not drop the login
                     }
                     if (update.value().packetType() != protocol::packetType::kCallFunction) {
+                        // A non-CallFunction frame in the logon window used to
+                        // be dropped here. The bag is the one that matters: the
+                        // retail server sends it once per session (as part of
+                        // the login burst), so a frame lost here was lost for the
+                        // session. The reactor dispatches these on its first
+                        // read (see onGameReadable).
+                        if (loginBacklog_.size() < kMaxLoginBacklog) {
+                            loginBacklog_.push_back(packet);
+                        }
                         continue;
                     }
                     protocol::ByteReader reader(update.value().extraData());
@@ -1301,6 +1331,20 @@ void BotConnection::pumpOnce() {
 
 void BotConnection::onGameReadable() {
     std::array<uint8_t, 16384> buffer{};
+
+    // Frames performLogin read but left for the reactor, because the login loop
+    // only acts on CallFunctions. A bag or spawn that lands in that window is
+    // dispatched here or never, and the bag is not resent.
+    if (!loginBacklog_.empty()) {
+        std::vector<protocol::GamePacket> backlog;
+        backlog.swap(loginBacklog_);
+        for (const protocol::GamePacket& packet : backlog) {
+            ++packetsReceived_;
+            if (!dispatch(packet)) {
+                return;
+            }
+        }
+    }
 
     // Drain whatever the de-framer already holds before reading more.
     //

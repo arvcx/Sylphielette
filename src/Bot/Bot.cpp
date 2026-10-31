@@ -851,6 +851,11 @@ core::Status Bot::stop(DisconnectReason reason) {
     connection_.disconnect(reason);
     world_.reset("");
     players_.clear();
+    // The bag belongs to the session that carried it. Keeping it after a
+    // disconnect showed a stale inventory on a bot that is no longer logged in,
+    // and the next login's SendInventoryState replaces it anyway.
+    inventory_.clear();
+    inventoryReceived_.store(false);
     setState(BotState::Disconnected);
     disconnectReason_.store(reason);
     return Status::ok();
@@ -2034,6 +2039,7 @@ void Bot::applyInventoryState(std::span<const uint8_t> data) {
     static_cast<void>(reader.readU8());
     const uint32_t size = reader.readU32();
     const uint16_t itemCount = reader.readU16();
+    inventoryReceived_.store(true);
 
     // The wire sends pairs, not slots: there is no slot number anywhere in the
     // blob. The game fills the hotbar first and then the backpack, so that is
@@ -2063,8 +2069,12 @@ void Bot::applyInventoryState(std::span<const uint8_t> data) {
         ++slot;
     }
 
-    log(core::LogLevel::Debug, "bot %u inventory: %u items, server reports %u slots, laid out from 0",
-        id_, static_cast<unsigned>(itemCount), static_cast<unsigned>(size));
+    // Info, not Debug: "did the bag ever arrive" is the one fact a user reporting
+    // an empty Inventory tab needs, and at the default level a Debug line leaves
+    // the question unanswerable. The server sends this once per login, so the
+    // line is rare.
+    log(core::LogLevel::Info, "bot %u inventory: %u item(s), server reports %u slots", id_,
+        static_cast<unsigned>(itemCount), static_cast<unsigned>(size));
     if (bus_ != nullptr) {
         core::BotEvent event(core::EventType::InventoryChanged, id_, name_);
         event.detail = std::to_string(inventory_.usedSlots()) + '/' +

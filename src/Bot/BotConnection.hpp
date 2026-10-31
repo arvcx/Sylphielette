@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "Bot/BotCredentials.hpp"
 #include "Bot/BotState.hpp"
@@ -396,6 +397,14 @@ private:
     /// before the socket is opened, so there is no separate login socket left.
     net::ENetEventWrapper gameSocket_;
     protocol::GamePacket::Deframer gameDeframer_;
+    /// Frames the login loop read but does not act on itself (a SendInventoryState
+    /// arriving before the logon-accepted, a State packet, anything that is not a
+    /// CallFunction). performLogin used to drop them with a bare `continue`, and
+    /// the server sends the bag exactly once per session -- so a frame dropped
+    /// there was gone. They are dispatched by the reactor's first read instead.
+    /// Written and handed off on the login thread, read on the reactor thread,
+    /// with `start()` between the two; no lock needed.
+    std::vector<protocol::GamePacket> loginBacklog_;
     /// The SOCKS5 UDP association ENet is pointed at, when a proxy is
     /// configured. Empty otherwise, and ENet talks to the game server directly.
     net::Socks5UdpRelay relay_;

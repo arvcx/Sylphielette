@@ -97,6 +97,15 @@ core::Status PlaceBreakTask::start(Bot& bot) {
     if (bot.localPlayer() == nullptr) {
         return Error(ErrorCode::PLAYER_NOT_FOUND, "place and break needs a local player");
     }
+    // The item id has to be in the bag: the loop consumes one block per
+    // placement and the server will refuse a place it does not own. The card
+    // checks the same thing before enabling Start, so this is the engine's own
+    // half of the rule rather than a UI courtesy.
+    if (!bot.inventory().has(blockItem_)) {
+        return Error(ErrorCode::INVALID_ARGUMENT,
+                     "the bot has none of item " + std::to_string(blockItem_) + " in the bag")
+            .with("item", std::to_string(blockItem_));
+    }
     for (const CellOffset& offset : cellsForMask(mask_)) {
         Cell cell;
         cell.dx = offset.dx;
@@ -126,10 +135,14 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
 
     const game::Player& player = *bot.localPlayer();
     const game::World& world = bot.world().world();
-    const bool haveBlock = bot.inventory().has(blockItem_);
-    bool emptyTile = false;
-    bool ourBlock = false;
-    bool breakableBlock = false;
+    // The bag is re-read every pass: the loop's whole end condition is "the
+    // block id the user typed is no longer in the bag", so a cached count would
+    // keep placing after the last one was spent.
+    const uint32_t stock = bot.inventory().countOf(blockItem_);
+    const bool haveBlock = stock > 0;
+    bool pending = false;    // a placement is waiting for the server's echo
+    bool ourBlock = false;   // a selected tile still holds our block
+    bool emptyTile = false;  // a selected tile is empty
 
     for (size_t step = 0; step < cells_.size(); ++step) {
         const size_t cellIndex = (index_ + step) % cells_.size();
@@ -153,6 +166,7 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
             if (foreground == blockItem_) {
                 cell.pendingUntilMs = 0; // confirmed: the punch comes next
             } else if (now < cell.pendingUntilMs) {
+                pending = true;
                 continue;
             } else {
                 // Sent, never echoed: the server refused it or the packet was
@@ -167,11 +181,7 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
         }
         if (foreground == 0) {
             emptyTile = true;
-            if (cell.placeFailures >= kMaxPlaceFailures) {
-                continue;
-            }
-        }
-        if (foreground == blockItem_) {
+        } else if (foreground == blockItem_) {
             ourBlock = true;
             if (cell.punchesLeft < 0) {
                 // Remaining server-side health when known, floored at four so a
@@ -180,15 +190,18 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                 // is given up on.
                 cell.punchesLeft = std::max<int32_t>(4, world.tileHealth(x, y));
             }
-            if (cell.punchesLeft > 0) {
-                breakableBlock = true;
-            }
         }
 
+        // One decision table for the loop, shared with the unit test: an empty
+        // tile with a block in the bag is placed on, our own block is punched,
+        // anything else is left alone.
         switch (actionFor(foreground, blockItem_, haveBlock, cell.punchesLeft)) {
         case CellAction::Skip:
             continue;
         case CellAction::Place: {
+            if (cell.placeFailures >= kMaxPlaceFailures) {
+                continue;
+            }
             ++attempts_;
             lastAction_ = CellAction::Place;
             lastTileX_ = x;
@@ -221,6 +234,9 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
             if (pacedOut(status)) {
                 return TaskState::Waiting;
             }
+            // The tile's own health is the server's answer: a punch that broke
+            // the block shows up as an empty tile next pass, not as a budget
+            // refund. The budget only stops a tile that will not break.
             --cell.punchesLeft;
             if (status.isOk()) {
                 ++punched_;
@@ -237,14 +253,27 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
 
     ++cycles_;
     index_ = 0;
-    if (!emptyTile && !ourBlock) {
-        // Every selected cell holds something that is not ours: nothing here is
-        // this task's to touch.
-        return TaskState::Completed;
-    }
-    if (!haveBlock && !breakableBlock) {
-        // The bag is empty and every one of our blocks is stuck; there is
-        // nothing left to place and nothing left to break.
+    if (!pending) {
+        // A whole pass with nothing this task may do. Name the reason: it is
+        // the difference between "the blocks ran out" (the requested loop) and
+        // "somebody else is standing on every selected tile".
+        if (!haveBlock && !ourBlock) {
+            LUM_INFO(kSubsystem, "%s place and break finished: no block %u left in the bag",
+                     bot.name().c_str(), static_cast<unsigned>(blockItem_));
+        } else if (!haveBlock) {
+            LUM_INFO(kSubsystem,
+                     "%s place and break finished: the bag is out and the remaining block(s) "
+                     "would not break",
+                     bot.name().c_str());
+        } else if (!emptyTile) {
+            LUM_INFO(kSubsystem,
+                     "%s place and break finished: no selected tile is free to place on",
+                     bot.name().c_str());
+        } else {
+            LUM_INFO(kSubsystem,
+                     "%s place and break finished: the server refused every selected tile",
+                     bot.name().c_str());
+        }
         return TaskState::Completed;
     }
     nextActionAtMs_ = now + kIdleCycleMs;

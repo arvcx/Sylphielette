@@ -341,6 +341,11 @@ public:
 
     [[nodiscard]] game::Inventory& inventory() { return inventory_; }
     [[nodiscard]] const game::Inventory& inventory() const { return inventory_; }
+    /// Whether the server has sent the bag at all this session. Distinct from
+    /// `inventory().usedSlots() == 0`: "the server reported an empty bag" and
+    /// "the bag never arrived" are different facts, and only one is worth
+    /// telling the user to wait for.
+    [[nodiscard]] bool inventoryReceived() const noexcept { return inventoryReceived_.load(); }
 
     [[nodiscard]] BotConnection& connection() { return connection_; }
     [[nodiscard]] const BotConnection& connection() const { return connection_; }
@@ -889,6 +894,9 @@ private:
     BotWorld world_;
     game::PlayerManager players_;
     game::Inventory inventory_;
+    /// Set by the first SendInventoryState of a session, cleared on stop. The
+    /// packet is sent once per login, so this is "did the server tell us".
+    std::atomic<bool> inventoryReceived_{false};
     ActionPacer pacer_;
     std::unique_ptr<AutomationManager> automation_;
 

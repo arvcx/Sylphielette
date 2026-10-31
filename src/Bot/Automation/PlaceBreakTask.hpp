@@ -2,17 +2,23 @@
 
 // Place and break (PnB).
 //
-// The classic power-farming loop: put one block on each selected tile of the
-// 3x3 square around the bot, then punch it back out, forever. The tiles are
+// The classic power-farming loop, driven by an item id the user types: put that
+// block on each selected tile of the 3x3 square around the bot, punch it back
+// out, and repeat until the bag has none of that id left. The tiles are
 // `BotConfig::placeBreakMask` (bit `row * 3 + col`, so the three cells *above*
 // the bot are mask 0b111) and the block is `BotConfig::placeBreakItem` -- both
 // the user's own settings from the Automation tab -- and every action goes
 // through `Bot::place` / `Bot::punch`, so the Tile pacer, the reach check and
 // the two-packet tile action are the same ones every other verb uses.
 //
-// The rules that keep it safe to leave running are all in `actionFor`: nothing
-// is placed without the block in the bag, nothing is punched unless it is *our*
-// block, and a cell is abandoned once it has spent its punch budget.
+// `start()` refuses an id the catalogue does not know, an id that is not a
+// foreground block, and an id the bag does not carry: the loop consumes one
+// block per placement, so "the block is in the inventory" is part of the task's
+// definition rather than a hint. The rules that keep it safe to leave running
+// are all in `actionFor`: nothing is placed without the block in the bag,
+// nothing is punched unless it is *our* block, and a cell is abandoned once it
+// has spent its punch budget. A pass with nothing left to do ends the task and
+// says why in the log (the bag ran out, or no selected tile would take it).
 
 #include <cstddef>
 #include <cstdint>

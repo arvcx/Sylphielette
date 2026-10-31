@@ -147,6 +147,14 @@ private:
     /// the bot's own config; only the last Start/Stop outcome is session state.
     std::string pnbStatus_;
     StatusKind pnbStatusKind_ = StatusKind::Neutral;
+    /// The item id field's buffer. Seeded from the bot's config once per bot,
+    /// the same rule the chat spammer and the proxy editor follow: seeding
+    /// every frame would fight the cursor while the user types.
+    std::string pnbItemText_;
+    uint32_t pnbItemBotId_ = 0;
+    /// Last frame's run state, so a loop that ends on its own (the bag ran out)
+    /// can say so instead of leaving "running" on the card.
+    bool pnbWasRunning_ = false;
 };
 
 } // namespace sylphie::ui

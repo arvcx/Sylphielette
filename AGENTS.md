@@ -13,9 +13,114 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-10-31h (GrowScan: a page that
-counts every block, drop and gem in the loaded world — read before touching
-`WorldScan`, `GrowScanPanel`, or the nine-page nav)" below.**
+**Newest work is the block "Finished as of 2026-10-31i (the bag is not sent at
+login, so the Inventory tab names which of three states it is in; place-and-break
+takes a typed item id and runs until the bag is empty; GrowScan is a card page —
+read before touching `BotConnection::performLogin`, `acknowledgeLogon`,
+`Bot::applyInventoryState`, `PlaceBreakTask`, or `GrowScanPanel`)" below.**
+
+====================================================================
+=Finished as of 2026-10-31i (the bag is not sent at login, so the Inventory tab
+names which of three states it is in; place-and-break takes a typed item id and
+runs until the bag is empty; GrowScan is a card page — read before touching
+`BotConnection::performLogin`, `acknowledgeLogon`, `Bot::applyInventoryState`,
+`PlaceBreakTask`, or `GrowScanPanel`)
+
+**The bag is not sent on a normal login, and three live sessions proved it.**
+On 2026-10-31 the owner's account (`osuwardika@gmail.com`) was logged in three
+times (14:11, 14:13 and 14:14, Debug, a copied `SYLPHIE_HOME`) with debug
+logging. Each session reached `logon accepted` (one redirect, hop 1), received
+the world-menu burst and `SEND_MAP_DATA`, and entered a world (ANANDAKHANEM,
+GM1ALIAKB after a real `join_request`). **Not one `SEND_INVENTORY` (type 9)
+arrived in any of them** — grep the whole session for `packet type 9` and there
+is none. The only inventory packets in the entire log are the 2026-10-30 20:01
+(2 items) and 22:29 (7 items) sessions, both of which were the fresh account's
+tutorial burst on that same day. So the account is not broken: the server
+simply did not send the bag, and an empty Inventory tab was the truth.
+
+That makes three things true, and they are the ones to keep:
+
+- **`Bot::inventoryReceived()` is the fact, not `usedSlots() == 0`.** Set by the
+  first valid `SendInventoryState` of a session, cleared by `Bot::stop()`, which
+  now also clears the bag: an inventory belongs to the session that carried it,
+  and keeping it after a disconnect showed a stale bag on a logged-out bot.
+- **`applyInventoryState` logs at INFO:** `bot N inventory: M item(s), server
+  reports K slots`. It used to be a Debug line, which at the default level left
+  "did the bag ever arrive" unanswerable — the one question a user reporting an
+  empty Inventory tab needs. The server sends this rarely, so the line is cheap.
+- **The Inventory tab's empty state names the state:** not connected → *start the
+  bot first*; connected and `!inventoryReceived()` → *the server has not sent the
+  bag this session, and the System log prints an `inventory:` line when it does*;
+  otherwise → *the server reported no items*. The old "the bag arrives with a
+  world join" text was wrong and is deleted — the live evidence above shows a
+  world join without a bag.
+
+**Two real defects sat next to that, and both are fixed.**
+
+- **`performLogin` dropped every non-CallFunction GameUpdatePacket** with a bare
+  `continue` — so a `SendInventoryState` that landed in the logon window (the
+  bag is sent once per session) was gone before the reactor ever saw it. Frames
+  the login loop does not act on are now kept in `loginBacklog_` (cap 64) and
+  dispatched by `onGameReadable`'s first pass, in order, through the normal
+  `dispatch` path.
+- **The client never sent `action|refresh_item_data`.** The retail 5.61 capture
+  (`GrowTrace` 2026-10-30) sends it immediately before `action|enter_game`; the
+  server answers `SEND_ITEM_DATABASE` (~1 MB, which this client has no use for —
+  `items.dat` ships beside the exe — and the dispatcher's default case ignores).
+  `acknowledgeLogon` now sends it first, best effort. **Whether this makes the
+  server send the bag is UNVERIFIED** — it is the captured client's own sequence,
+  not an invented packet, and the proof is the INFO `inventory:` line. Do not
+  remove it after one session that still has no bag without checking whether
+  `SEND_ITEM_DATABASE` was answered at all.
+
+**Do not spend the owner's account on test logins.** The three sessions above
+were run to get this evidence; the owner then said repeated login/logout can get
+the account flagged and took the live testing from there. Everything below is
+the owner's to verify.
+
+**Place and break is the loop the owner asked for.** The card on the Automation
+→ PnB tab now starts with an **item id field** (`place_break_item` in
+`bots.json`); the bag list below it is a shortcut that writes the same field.
+`PlaceBreakTask::start` refuses an id the catalogue does not know, an id that is
+not a foreground block, and an id the bag does not carry — "the id must be in
+the bot's inventory" is part of the task's definition, not a UI hint. With the
+id valid, the loop alternates place → punch on the selected 3x3 cells, one paced
+action per tick, until `inventory().countOf(id) == 0` and no selected tile still
+holds the block; then it completes and logs one of four reasons (bag empty,
+remaining block would not break, no free tile, every tile refused). The card
+shows `N left in the bag` while running and a one-line "the loop finished: the
+bag has no block #id left" when it ends on its own. The engine re-reads the bag
+every pass, so a count cached at Start cannot outlive the last block.
+
+**GrowScan is a two-card page with one filter row per tab.** The summary is two
+side-by-side cards (World: foreground/background tiles + ids, locks, seeds,
+players/npcs; On the floor: stacks/amounts, gems, balance when known) instead of
+a naked property grid; a second toolbar row carries the search plus the
+tab-specific control (layer combo on Blocks, *Only gems* on Floating). The Blocks
+split's left column is 44% of the width clamped to 250–380 px — the old flat
+340 px left ~120 px for the detail pane at the 720 px minimum — and the detail
+pane names the item, its type/category, tile count, share, and the count on the
+other layer when the same id is used there. The Floating tab keeps its
+nearest-first grouped table; the gem count line only appears when gems exist.
+
+**`tools/shutdown-repro.ps1` needed `$proc.Refresh()`** before reading
+`MainWindowHandle`: a Process object caches its handle from the first read, and
+without the refresh the post went to a null handle (PowerShell threw
+`Cannot convert null to type IntPtr`) even though the window was up. Fixed in
+the tool.
+
+Verified 2026-10-31i: Debug and Release solutions build with no new warning (the
+usual set). **GameTests 205/205**, including the new
+`PlaceBreak.theLoopEndsWhenTheBagHasNoBlockLeft` and the corrected
+`PlaceBreak.startRefusesWhatItCannotActOn` (a world with no bag of the block is
+now refused; the fixture that starts successfully carries a stack);
+**UITests 25/25**, ProtocolTests 29/29, SmokeTests 45/45. A Debug smoke run
+against a throwaway `SYLPHIE_HOME` exited 0 with 0 `imgui-error`, 0 ERROR and 0
+FATAL, and the log read `UI initialised (9 pages, ...)`. **Not verified: the
+populated GrowScan page, the PnB card drawn with a live bag, and whether the
+bag now arrives** — all three need a live login, which is the owner's to run.
+The `inventory:` INFO line is the tell for the last one.
+
 
 **The block below is "Finished as of 2026-10-31g (a Lucifer-style farm
 script now runs: status vocabulary, walking findPath, auto_reconnect, Webhook —
@@ -472,6 +577,11 @@ server reported no items*. The snapshot's `lastError` (e.g. "timed out waiting
 for world data") is drawn under it in warning colour. Nothing about the parser
 changed — that session had no `inventory:` debug line at all, which is the tell
 that no inventory packet arrived.
+
+**Superseded by the 2026-10-31i block above.** "The server sends the bag after a
+world join" is wrong: three live sessions on 2026-10-31 entered worlds (one via a
+real `join_request`) and received no `SendInventoryState` at all. The tab now
+answers from `Bot::inventoryReceived()`, and the `inventory:` line is INFO.
 
 **Not verified: the owner's full farm script against a live world** — the four
 API blockers it hit are fixed and pinned by the case above, but the script's

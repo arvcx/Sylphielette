@@ -3983,10 +3983,36 @@ LUM_TEST(PlaceBreak, startRefusesWhatItCannotActOn) {
     LUM_CHECK_EQ(static_cast<int>(bot::PlaceBreakTask(2, 0b111).start(offline.bot).error().code()),
                  static_cast<int>(ErrorCode::BOT_NO_WORLD));
 
+    // The id must be in the bag: the loop consumes one block per placement,
+    // so a task with nothing to place is refused before a queue slot is spent.
+    CollectingBot emptyBag;
+    LUM_CHECK_EQ(
+        static_cast<int>(bot::PlaceBreakTask(2, 0b111).start(emptyBag.bot).error().code()),
+        static_cast<int>(ErrorCode::INVALID_ARGUMENT));
+
     CollectingBot fixture;
+    fixture.bot.inventory().applyUpdate(0, 2, 50); // a stack of Dirt
     bot::PlaceBreakTask task(2, 0b111);
     LUM_CHECK(task.start(fixture.bot).isOk());
     LUM_CHECK_EQ(task.cellCount(), size_t{3});
+}
+
+LUM_TEST(PlaceBreak, theLoopEndsWhenTheBagHasNoBlockLeft) {
+    // The requested loop is "place, punch, place again, punch again, until the
+    // blocks run out". There is no socket here, so the wire half cannot be
+    // driven; what can be pinned is the end condition: once the bag holds none
+    // of the typed id and no selected tile still carries our block, the task
+    // completes instead of spinning.
+    CollectingBot fixture;
+    fixture.bot.inventory().applyUpdate(0, 2, 5);
+    bot::PlaceBreakTask task(2, 0b111);
+    LUM_CHECK(task.start(fixture.bot).isOk());
+
+    // Spend the bag the way a placement would, then let the loop look again.
+    fixture.bot.inventory().applyUpdate(0, 2, 0);
+    const bot::TaskState state = task.update(fixture.bot, 1000);
+    LUM_CHECK(state == bot::TaskState::Completed);
+    LUM_CHECK_EQ(task.placed(), uint32_t{0});
 }
 
 LUM_TEST(PlaceBreak, theLoopAimsAtTheSelectedRowInOrder) {
