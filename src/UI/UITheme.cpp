@@ -133,6 +133,7 @@ Palette palette() {
         p.live[i] = theme.live[i];
         p.liveSoft[i] = theme.liveSoft[i];
         p.glow[i] = theme.glow[i];
+        p.shadow[i] = theme.shadow[i];
     }
     return p;
 }
@@ -156,7 +157,12 @@ void applyTheme(const Theme& theme) {
     set(ImGuiCol_ChildBg, theme.surface);
     set(ImGuiCol_PopupBg, theme.surfaceRaised);
     set(ImGuiCol_Border, theme.border);
-    set(ImGuiCol_BorderShadow, theme.background, 0.0f);
+    // Was background at alpha 0 (fully off). A flat monochrome UI with no
+    // shadow anywhere reads as a stack of paper cutouts: a card, a popup and
+    // the window behind it all sit at the same visual depth with only a 1px
+    // border to say otherwise. This is deliberately subtle -- see
+    // Theme::shadow -- so it reads as depth, not as a new line colour.
+    set(ImGuiCol_BorderShadow, theme.shadow, theme.shadow[3]);
 
     // Text
     set(ImGuiCol_Text, theme.text);
@@ -251,7 +257,11 @@ void applyTheme(const Theme& theme) {
     // Metrics
     style.WindowRounding = theme.rounding + 1.0f;
     style.ChildRounding = theme.rounding;
-    style.PopupRounding = theme.rounding;
+    // One step rounder than a card. A popup/combo/context-menu is a floating
+    // element, not a structural container the way a card is, and sharing the
+    // card's exact radius was making the command palette and every dropdown
+    // read as "another card" instead of something that floats above the page.
+    style.PopupRounding = theme.rounding + 2.0f;
     style.FrameRounding = theme.rounding;
     style.ScrollbarRounding = theme.rounding + 1.0f;
     style.GrabRounding = theme.rounding - 1.0f;

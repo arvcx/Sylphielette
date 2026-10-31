@@ -42,6 +42,15 @@ struct Theme {
     float border[4] = {0.169f, 0.169f, 0.200f, 1.0f};        // border  #2B2B33
     float borderStrong[4] = {0.557f, 0.557f, 0.604f, 0.50f};  // accent's grey at partial alpha, for focus rings
 
+    /// Drop shadow for a raised surface (popup, card border, floating menu).
+    /// Pure black rather than a step of `background`: the point of a shadow is
+    /// that it reads as *absence of light*, not as another surface colour, and
+    /// a near-black background (#0B0B0D) at low alpha would have just looked
+    /// like a second, blurrier border in the same hue. Kept low alpha (0.35) so
+    /// it stays a one-pixel depth cue -- ImGui offsets BorderShadow by a single
+    /// pixel down-right -- rather than a halo competing with the real border.
+    float shadow[4] = {0.0f, 0.0f, 0.0f, 0.35f};
+
     // Text
     float text[4] = {0.929f, 0.929f, 0.945f, 1.0f};          // text    #EDEDF1
     float textMuted[4] = {0.608f, 0.608f, 0.651f, 1.0f};     // muted   #9B9BA6
@@ -181,6 +190,8 @@ struct Palette {
     float liveSoft[4];
     /// Glow colour, for the active sidebar indicator and focus halos.
     float glow[4];
+    /// Drop shadow for a raised surface. See Theme::shadow.
+    float shadow[4];
 };
 
 Palette palette();

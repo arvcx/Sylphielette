@@ -127,7 +127,16 @@ StatusKind scriptStateKind(scripting::ScriptState state) {
     case scripting::ScriptState::Stopped:
         return StatusKind::Idle;
     default:
-        return StatusKind::Neutral;
+        // "loaded" used to come back as StatusKind::Neutral, which colorFor()
+        // renders in the plain `text` colour -- the same brightness as every
+        // label on the row. On a list where every script sits in this state
+        // most of the time, the badge stopped reading as a status at all: it
+        // was just a bright white pill repeated eight times, as loud as the
+        // file name next to it. "loaded" is a passive state (ready, not doing
+        // anything) exactly like "stopped", so it now shares Idle's muted
+        // colour -- quiet by default, so the cyan "running" badge is the thing
+        // that actually draws the eye when a script is doing something.
+        return StatusKind::Idle;
     }
 }
 
