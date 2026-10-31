@@ -19,15 +19,15 @@ namespace sylphie::ui {
 namespace {
 
 const PageDescriptor kPages[] = {
-    {Page::Bots, "Bots", icon::Bots, "Ctrl+1"},
-    {Page::List, "List", icon::List, "Ctrl+2"},
-    {Page::Executor, "Executor", icon::Executor, "Ctrl+3"},
-    {Page::Console, "Console", icon::Console, "Ctrl+4"},
-    {Page::World, "World", icon::World, "Ctrl+5"},
-    {Page::Proxy, "Proxy", icon::Proxy, "Ctrl+6"},
-    {Page::Switch, "Switch", icon::Switch, "Ctrl+7"},
-    {Page::Database, "Database", icon::Database, "Ctrl+8"},
-    {Page::GrowScan, "GrowScan", icon::ViewError, "Ctrl+9"},
+    {Page::Bots, "Bots", icon::Bots, "Ctrl+1", "fleet and accounts"},
+    {Page::List, "List", icon::List, "Ctrl+2", "fleet table"},
+    {Page::Executor, "Executor", icon::Executor, "Ctrl+3", "Lua scripts"},
+    {Page::Console, "Console", icon::Console, "Ctrl+4", "every bot's log"},
+    {Page::World, "World", icon::World, "Ctrl+5", "loaded map"},
+    {Page::Proxy, "Proxy", icon::Proxy, "Ctrl+6", "outbound SOCKS5 pool"},
+    {Page::Switch, "Switch", icon::Switch, "Ctrl+7", "quick bot switch"},
+    {Page::Database, "Database", icon::Database, "Ctrl+8", "item catalogue"},
+    {Page::GrowScan, "GrowScan", icon::ViewError, "Ctrl+9", "world contents"},
 };
 
 constexpr int kPageCount = static_cast<int>(sizeof(kPages) / sizeof(kPages[0]));
@@ -185,7 +185,13 @@ bool motionButton(const char* id, const char* glyph, const char* text, bool enab
     ImVec4 fill = mix(p.surfaceOverlay, p.surfaceHover, shade);
     ImVec4 ink = enabled ? mix(p.textMuted, p.text, shade) : mix(p.textDim, p.textMuted, shade);
     if (variant == ButtonVariant::Primary) {
+        // Not full-brightness white: the accent is a near-white grey, and at
+        // full strength a Primary read as a hole in the dark UI. A 7% step
+        // towards the background keeps it the lightest control without glare.
         fill = mix(p.accent, p.accentHover, shade);
+        fill.x *= 0.93f;
+        fill.y *= 0.93f;
+        fill.z *= 0.93f;
         if (dip > 0.01f) {
             fill = mix(p.accentActive, p.accentHover, shade * 0.5f);
         }
@@ -317,11 +323,23 @@ void drawHeader(Page page, const std::string& status, const PingReadout& ping,
             ImGui::SameLine(0.0f, 10.0f);
             ImGui::TextUnformatted(status.c_str());
         }
+        // A one-line purpose, only when there is room for it: the H1 alone left
+        // the wide header half empty and said where but not what for.
+        if (descriptor.subtitle != nullptr && descriptor.subtitle[0] != '\0' &&
+            ImGui::GetIO().DisplaySize.x >= 900.0f) {
+            ImGui::SameLine(0.0f, 12.0f);
+            ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textMuted));
+            ImGui::TextUnformatted(descriptor.subtitle);
+            ImGui::PopStyleColor();
+        }
         ImGui::PopStyleColor();
     }
 
     const float right = ImGui::GetContentRegionMax().x;
-    const float rowY = ImGui::GetCursorScreenPos().y;
+    // The child's own top, not the cursor: after the title/caption items the
+    // cursor is already on the next line, and a pill placed there was clipped
+    // out of the 38px header entirely.
+    const float rowY = ImGui::GetWindowPos().y + 4.0f;
     const float rowH = std::max(24.0f, height - 8.0f);
 
     if (bot.valid) {
@@ -371,22 +389,58 @@ void drawHeader(Page page, const std::string& status, const PingReadout& ping,
                 setTooltip(label);
             }
         }
-    } else if (ping.valid()) {
-        const float eased =
-            anim::value("header.ping", static_cast<float>(ping.milliseconds), 9.0f);
-        const uint32_t shown = static_cast<uint32_t>(std::lround(eased));
-        const std::string text = "ping " + std::to_string(shown) + " ms";
-        const float width = ImGui::CalcTextSize(text.c_str()).x;
-        ImGui::SameLine(right - width);
-        const float* colour = p.success;
-        if (ping.milliseconds >= 150) {
-            colour = p.error;
-        } else if (ping.milliseconds >= 60) {
-            colour = p.warning;
+    } else {
+        // No selection is a state worth showing, not an empty corner: a user on
+        // World or GrowScan needs to know a bot is the missing prerequisite, and
+        // the pill is the same one click to the fleet as the real one.
+        const std::string label = "No bot selected  ·  pick one";
+        const float pillWidth =
+            std::min(ImGui::CalcTextSize(label.c_str()).x + 40.0f, right * 0.5f);
+        const float pillX = right - pillWidth;
+        ImGui::SetCursorScreenPos(ImVec2(ImGui::GetWindowPos().x + pillX, rowY));
+        ImGui::InvisibleButton("##no_bot_pill", ImVec2(pillWidth, rowH));
+        const bool clicked = ImGui::IsItemClicked();
+        const bool hovered = ImGui::IsItemHovered();
+        if (clicked && botClicked != nullptr) {
+            *botClicked = true;
         }
-        ImGui::PushStyleColor(ImGuiCol_Text, rgba(colour));
-        ImGui::TextUnformatted(text.c_str());
-        ImGui::PopStyleColor();
+        if (hovered) {
+            setTooltip("No bot is selected - click to open the fleet");
+        }
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const ImVec2 min = ImGui::GetItemRectMin();
+        const ImVec2 max = ImGui::GetItemRectMax();
+        draw->AddRectFilled(min, max,
+                            ImGui::ColorConvertFloat4ToU32(
+                                rgba(hovered ? p.surfaceHover : p.surfaceRaised)),
+                            activeTheme().rounding);
+        const float baseline = min.y + (max.y - min.y - ImGui::GetFontSize()) * 0.5f;
+        draw->AddText(ImGui::GetFont(), ImGui::GetFontSize() * 0.9f,
+                      ImVec2(min.x + 12.0f, baseline), ImGui::ColorConvertFloat4ToU32(rgba(p.textDim)),
+                      icon::CircleDot);
+        const std::string shown = ellipsize(label, pillWidth - 34.0f);
+        draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(min.x + 28.0f, baseline),
+                      ImGui::ColorConvertFloat4ToU32(rgba(p.textMuted)), shown.c_str());
+
+        if (ping.valid()) {
+            const float eased =
+                anim::value("header.ping", static_cast<float>(ping.milliseconds), 9.0f);
+            const uint32_t shownPing = static_cast<uint32_t>(std::lround(eased));
+            const std::string text = "ping " + std::to_string(shownPing) + " ms";
+            const float width = ImGui::CalcTextSize(text.c_str()).x;
+            if (width < pillX - 40.0f) {
+                ImGui::SameLine(pillX - width - 12.0f);
+                const float* colour = p.success;
+                if (ping.milliseconds >= 150) {
+                    colour = p.error;
+                } else if (ping.milliseconds >= 60) {
+                    colour = p.warning;
+                }
+                ImGui::PushStyleColor(ImGuiCol_Text, rgba(colour));
+                ImGui::TextUnformatted(text.c_str());
+                ImGui::PopStyleColor();
+            }
+        }
     }
 
     ImGui::EndChild();
@@ -817,7 +871,7 @@ NavResult drawNavigation(Page current, bool compact, const NavFooter& footer) {
         result.openCommunity = result.openCommunity || clicked;
         draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(left + kNavIndent, pos.y),
                       ImGui::ColorConvertFloat4ToU32(hovered ? rgba(p.accentHover) : rgba(p.accent)),
-                      "discord.gg/GUZtptNGkw");
+                      "Discord");
     }
     ImGui::SetCursorScreenPos(ImVec2(left + kNavIndent, footerBottom - lineHeight));
     if (compact) {
@@ -959,6 +1013,11 @@ void endContentRegion() {
                 ImGui::TextUnformatted(("· " + g_workspaceStatus.world).c_str());
                 ImGui::PopStyleColor();
             }
+        } else {
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 10.0f);
+            ImGui::PushStyleColor(ImGuiCol_Text, dim);
+            ImGui::TextUnformatted("no bot selected");
+            ImGui::PopStyleColor();
         }
         std::string rightText;
         const auto append = [&rightText](const std::string& part) {
@@ -999,7 +1058,11 @@ bool beginToolbarRow(const char* id) {
 void endToolbarRow() {
     ImGui::EndChild();
     ImGui::PopID();
-    ImGui::Separator();
+    // No separator here: pages that stack two toolbar rows drew two rules, which
+    // is what made a screen read as a form. A group ends with an explicit
+    // Separator() where the design wants one; the small gap keeps the rhythm
+    // without a line.
+    ImGui::Dummy(ImVec2(0.0f, 2.0f));
 }
 
 bool beginActionBar(const char* id) {

@@ -3,6 +3,7 @@
 #include "UI/UIWidgets.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -201,7 +202,21 @@ void ScriptPanel::draw(PanelContext& context) {
             // appear only when the file list was shown and only after something
             // had happened, which moved the layout under the cursor.
             if (!status_.empty()) {
-                coloredText(status_, StatusKind::Idle);
+                // A failed save used to be painted in the same grey as "nothing
+                // to report". These messages carry their own words, so classify
+                // the word rather than inventing a second status field on every
+                // assignment.
+                std::string lowered = status_;
+                std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                const bool failed =
+                    lowered.find("error") != std::string::npos ||
+                    lowered.find("fail") != std::string::npos ||
+                    lowered.find("cannot") != std::string::npos ||
+                    lowered.find("could not") != std::string::npos ||
+                    lowered.find("invalid") != std::string::npos ||
+                    lowered.find("denied") != std::string::npos;
+                coloredText(status_, failed ? StatusKind::Error : StatusKind::Idle);
             } else {
                 const std::vector<scripting::ScriptInfo> infos = app.scripts->infos();
                 int running = 0;

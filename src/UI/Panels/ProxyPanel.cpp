@@ -571,14 +571,14 @@ void ProxyPanel::drawAdd(core::AppContext& app) {
 
     // The modal's title is the section title; the form used to draw a second
     // one underneath it.
+    // Two rows in the modal: address on the first, credentials on the second.
+    // Four fields on one line came to ~584px and overflowed the 520px body.
     textField("new_proxy_host", newHost_, "host", 0, 180.0f);
     ImGui::SameLine();
     textField("new_proxy_port", newPort_, "port", 0, 80.0f);
+    textField("new_proxy_user", newUser_, "user (optional)", 0, 170.0f);
     ImGui::SameLine();
-    textField("new_proxy_user", newUser_, "user (optional)", 0, 150.0f);
-    ImGui::SameLine();
-    passwordField("new_proxy_pass", newPassword_, "password (optional)", 150.0f);
-    ImGui::SameLine();
+    passwordField("new_proxy_pass", newPassword_, "password (optional)", 170.0f);
 
     const bool canAdd = !newHost_.empty() && !newPort_.empty();
     ImGui::BeginDisabled(!canAdd);

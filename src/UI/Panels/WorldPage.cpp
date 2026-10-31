@@ -247,10 +247,11 @@ void WorldPage::drawToolbar(PanelContext& context, sylphie::bot::Bot& bot) {
         // window was too narrow: a hidden control is worse than a nested one.
         const ImGuiStyle& style = ImGui::GetStyle();
         const float right = ImGui::GetContentRegionMax().x;
+        const std::string viewLabel = icon::label(icon::CaretDown, "View");
         const float menuWidth =
-            ImGui::CalcTextSize("View").x + style.FramePadding.x * 2.0f + 16.0f;
+            ImGui::CalcTextSize(viewLabel.c_str()).x + style.FramePadding.x * 2.0f + 10.0f;
         ImGui::SameLine(std::max(ImGui::GetCursorPosX(), right - menuWidth));
-        if (ImGui::Button("View", ImVec2(menuWidth, 0.0f))) {
+        if (ImGui::Button(viewLabel.c_str(), ImVec2(menuWidth, 0.0f))) {
             ImGui::OpenPopup("##world_view_menu");
         }
         setTooltip("Map layers, the inspector and the fit reset");

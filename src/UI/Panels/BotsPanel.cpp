@@ -149,50 +149,40 @@ void BotsPanel::draw(PanelContext& context) {
     // disagree with it. `true` because this button starts every bot, including a
     // `start_paused` one, so those count as logins here.
     const core::Status fleetStart = app.bots->preflightStartAll(true);
-    const auto drawFleetCounts = [&toolbarStats] {
-        mutedText(std::to_string(toolbarStats.total) + " bot(s), " +
-                  std::to_string(toolbarStats.online) + " online, " +
-                  std::to_string(toolbarStats.inWorld) + " in world, " +
-                  std::to_string(toolbarStats.loginsLastHour) + " logins/h");
-        if (ImGui::IsItemHovered()) {
-            setTooltip("logins/h counts every login attempt in the last hour, all bots summed. "
-                       "The server counts logins per account, so this is the budget a Start "
-                       "press is about to spend.");
-        }
-    };
-
-    // The verbs are a two-by-two grid, not one long row: at the documented
-    // minimum window a single row of four either clipped its labels or forced
-    // the filter off the line, and a wrapped row of equal columns keeps every
-    // label readable at both sizes. `2` is the column count actionButton() needs
-    // to split the row evenly.
-    drawFleetCounts();
-    searchInput("bots_filter", filter_, "Filter bots by name or world");
+    // One row of verbs, then the filter. Fit-content widths keep the Primary from
+    // becoming a half-page slab, and the fleet counts moved to the status bar --
+    // the page no longer prints the same sentence the footer already does. Only
+    // logins/h stays, beside the button that is about to spend it.
     const std::string startAllHint = fleetStart.isOk()
                                          ? "Start every bot in the fleet"
                                          : std::string(fleetStart.error().message());
-    // Add bot is the page's primary action, so it leads the actions and opens
-    // a modal instead of living at the foot of a sidebar the user has to find.
-    if (actionButton(icon::Bots, "Add bot", true, "Create a new bot", 2, 0.0f,
+    const float addWidth = ImGui::CalcTextSize("Add bot").x + 46.0f;
+    if (actionButton(icon::Bots, "Add bot", true, "Create a new bot", 0, addWidth,
                      ButtonVariant::Primary)) {
         ImGui::OpenPopup("Add bot##add_bot_modal");
     }
     ImGui::SameLine();
     ImGui::BeginDisabled(!fleetStart.isOk());
-    if (actionButton(icon::Run, "Start all", fleetStart.isOk(), startAllHint.c_str(), 2)) {
+    if (actionButton(icon::Run, "Start all", fleetStart.isOk(), startAllHint.c_str())) {
         static_cast<void>(startAllBotsAsync(app));
     }
     ImGui::EndDisabled();
-    if (actionButton(icon::Stop, "Stop all", true, "Disconnect every bot", 2)) {
+    ImGui::SameLine();
+    if (actionButton(icon::Stop, "Stop all", true, "Disconnect every bot")) {
         static_cast<void>(app.bots->stopAll());
     }
     ImGui::SameLine();
-    if (actionButton(icon::Save, "Save", true, "Write bots.json", 2)) {
+    if (actionButton(icon::Save, "Save", true, "Write bots.json")) {
         const core::Status status = app.bots->save();
         if (!status.isOk()) {
             context.runCommand("status");
         }
     }
+    searchInput("bots_filter", filter_, "Filter bots by name or world");
+    ImGui::SameLine();
+    mutedText(std::to_string(toolbarStats.loginsLastHour) + " logins/h");
+    setTooltip("Every login attempt in the last hour, all bots summed. The server counts logins "
+               "per account, so this is the budget a Start press is about to spend.");
 
     // The create form is the same function the sidebar used to host; here it
     // gets a modal with a scrollable body so every field and the Create button
@@ -246,8 +236,10 @@ void BotsPanel::draw(PanelContext& context) {
     // which shrank the split to nothing and clipped the table and the sidebar
     // away; an auto-filling, scrollable page keeps both reachable at any window
     // size.
+    // 8px, not 4: the section header and the toolbar's own 2px gap still added
+    // up past the page's bottom and left a scrollbar on a page that fit.
     const float splitHeight =
-        std::max(ImGui::GetContentRegionAvail().y - 4.0f, ImGui::GetTextLineHeightWithSpacing() * 16.0f);
+        std::max(ImGui::GetContentRegionAvail().y - 8.0f, ImGui::GetTextLineHeightWithSpacing() * 16.0f);
     const ImGuiStyle& style = ImGui::GetStyle();
     const float totalWidth = ImGui::GetContentRegionAvail().x;
 
@@ -371,7 +363,18 @@ void BotsPanel::drawTable(PanelContext& context) {
     // differently -- a filter that matches nothing is not an empty fleet.
     if (rows.empty()) {
         if (totalBots == 0) {
-            emptyState("no bots yet", "use Add bot to create one");
+            emptyState("no bots yet", "create one to get started");
+            // The first-run page should carry the action, not just describe it.
+            // The modal itself is drawn by draw(), which has already run this
+            // frame; OpenPopup takes effect on the next one.
+            const float width = ImGui::CalcTextSize("Add bot").x + 60.0f;
+            const float x = ImGui::GetCursorPosX() +
+                            std::max(0.0f, (ImGui::GetContentRegionAvail().x - width) * 0.5f);
+            ImGui::SetCursorPosX(x);
+            if (actionButton(icon::Bots, "Add bot", true, "Create the first bot", 0, width,
+                             ButtonVariant::Primary)) {
+                ImGui::OpenPopup("Add bot##add_bot_modal");
+            }
         } else {
             emptyState("no bots match the filter",
                        "clear the search box to see all " + std::to_string(totalBots) + " bots");

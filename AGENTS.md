@@ -13,7 +13,13 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-10-31n (a whole-app UI/UX pass:
+**Newest work is the block "Finished as of 2026-10-31o (the polish pass: one
+hairline per group instead of per row, a header that states the page's purpose
+and the missing bot, and the Bots toolbar as one row — read before touching
+`endToolbarRow`, `drawHeader`'s pill, the status bar fallback, or
+`BotsPanel::draw`)" below.**
+
+**The block below is "Finished as of 2026-10-31n (a whole-app UI/UX pass:
 a type scale, one button/tab/section vocabulary, a header that names the selected
 bot and a bottom status bar — read before touching `UITheme`'s `TextStyle`,
 `sectionLabel`, `confirmAction`, `sectionTabs`, `beginToolbarRow`, the header/rail,
@@ -45,6 +51,58 @@ login, so the Inventory tab names which of three states it is in; place-and-brea
 takes a typed item id and runs until the bag is empty; GrowScan is a card page —
 read before touching `BotConnection::performLogin`, `acknowledgeLogon`,
 `Bot::applyInventoryState`, `PlaceBreakTask`, or `GrowScanPanel`)" below.**
+
+====================================================================
+=Finished as of 2026-10-31o (the polish pass: one hairline per group instead of
+per row, a header that states the page's purpose and the missing bot, and the
+Bots toolbar as one row — read before touching `endToolbarRow`, `drawHeader`'s
+pill, the status bar fallback, or `BotsPanel::draw`)
+
+**This is the "kurang dipoles" pass over 2026-10-31n; every behavioural change
+from that block stands.**
+
+- **`endToolbarRow` no longer draws a separator.** It draws a 2px gap. Pages
+  that stacked two rows (Console filters, GrowScan summary, Bots actions) were
+  drawing two or three hairlines in a row, which is what made a screen read as a
+  form. A group that needs a rule draws one `ImGui::Separator()` itself.
+- **The header says what the page is for and who it acts on.** `PageDescriptor`
+  gained a `subtitle` ("fleet and accounts", "loaded map", …) drawn in Caption
+  after the shortcut at >= 900px. With no bot selected the right side draws a
+  muted `No bot selected · pick one` pill with the same hit area as the real bot
+  pill, so World/GrowScan state the prerequisite and one click fixes it. The
+  pill's row is measured from the header child's top, not the cursor — the first
+  capture had it one line lower and clipped out of the 38px header entirely.
+- **The status bar always has a left item**: `no bot selected` in dim text when
+  there is no selection, instead of an empty half.
+- **The rail's Discord line is `Discord`** (the full invite stays in the
+  tooltip); the raw URL was clipped in the 184px rail.
+- **The Primary button is 7% darker** than the accent. At full strength the
+  near-white accent read as a hole in the dark UI.
+- **Bots toolbar is one row**: `Add bot` (Primary, fit-content) · Start all ·
+  Stop all · Save, then the filter and `logins/h`. The old 2x2 grid made the
+  Primary a half-page slab, and the page also printed the fleet counts the
+  status bar already prints; that line is gone. The empty state carries a
+  Primary `Add bot` button that opens the same modal.
+- **Confirm modal**: buttons right-aligned, Cancel then the destructive action.
+  **Proxy add modal**: host/port on one row, user/password on the next (four
+  fields on one line overflowed the 520px body). **World**: the View button now
+  carries a caret. **Executor**: a failed save is classified from its own words
+  (`error`/`fail`/`cannot`/`could not`/`invalid`/`denied`) and painted Error
+  instead of the same grey as "nothing to report".
+
+Verified 2026-10-31o: Debug and Release build with no new warnings; GameTests
+207/207, UITests 26/26, ProtocolTests 29/29, SmokeTests 45/45; a Debug smoke run
+against a throwaway `SYLPHIE_HOME` exited 0 with 0 `imgui-error`, 0 ERROR and 0
+FATAL. A capture at 1120x720 shows the page subtitle, the no-bot pill, the
+one-row Bots toolbar, the first-run Add bot CTA and the status bar's
+`no bot selected`. **Not done from the polish list**: table header colour
+tuning, the toast stripe, a true height unification of raw `Button` vs
+`actionButton` (the softened Primary and the fit-content toolbar reduce the
+mismatch), the Console narrow-width filter fold, and merging the GrowScan
+summary into one strip (the stacked hairlines are gone via `endToolbarRow`).
+The Bots page still shows a page scrollbar when its content mathematically fits;
+the split is 8px short rather than 4px and the remaining pixel is not worth a
+layout rewrite.
 
 ====================================================================
 =Finished as of 2026-10-31n (a whole-app UI/UX pass: a type scale, one

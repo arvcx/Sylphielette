@@ -41,6 +41,8 @@ struct PageDescriptor {
     const char* label;
     const char* glyph;
     const char* shortcut;
+    /// One-line page purpose, drawn beside the shortcut on a wide window.
+    const char* subtitle = "";
 };
 
 /// Everything the navigation rail's footer draws. Assembled from real state by

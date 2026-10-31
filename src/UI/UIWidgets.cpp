@@ -256,6 +256,14 @@ bool confirmAction(const char* id, bool& open, const std::string& title,
         ImGui::PopTextWrapPos();
         ImGui::Dummy(ImVec2(0.0f, 4.0f));
         const Palette p = palette();
+        // A decision's buttons sit together at the right edge, destructive last:
+        // a Cancel/Do pair split across the dialog is the layout that makes a
+        // user click the wrong one.
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float buttonsWidth = 110.0f + 140.0f + style.ItemSpacing.x;
+        const float start = ImGui::GetCursorPosX() +
+                            std::max(0.0f, ImGui::GetContentRegionAvail().x - buttonsWidth);
+        ImGui::SetCursorPosX(start);
         if (ImGui::Button("Cancel", ImVec2(110.0f, 0.0f))) {
             ImGui::CloseCurrentPopup();
         }
