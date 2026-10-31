@@ -196,6 +196,10 @@ public:
 
     /// Requests a world join. The world payload arrives asynchronously.
     core::Status joinWorld(std::string_view worldName);
+    /// Asks the server to resend the item data (`action|refresh_item_data`).
+    /// The Inventory tab calls this when the bag has not arrived; the server
+    /// answers with SEND_ITEM_DATABASE and, on 2026-10-31 sessions, the bag.
+    core::Status requestItemData();
     /// The exact frame a world join puts on the wire. Public and static for the
     /// same reason buildLoginGreeting is: no suite here opens a socket, so the
     /// channel (Text, not GameMessage), the upper-cased name and the absent

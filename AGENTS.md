@@ -13,7 +13,13 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-10-31j (a world join from the
+**Newest work is the block "Finished as of 2026-10-31k (the item-data refresh
+is no longer sent during login — it ate the world-select menu; it is an
+on-demand Inventory action now — read before touching `acknowledgeLogon`,
+`BotConnection::requestItemData`/`joinWorld`, or `Bot::dispatchGameUpdate`)" 
+below.**
+
+**The block below is "Finished as of 2026-10-31j (a world join from the
 world-select screen never sent its request on the channel the door reads, and
 the bag is finally verified live — read before touching
 `BotConnection::joinWorld`/`makeJoinRequest`, `acknowledgeLogon`, or
@@ -24,6 +30,54 @@ login, so the Inventory tab names which of three states it is in; place-and-brea
 takes a typed item id and runs until the bag is empty; GrowScan is a card page —
 read before touching `BotConnection::performLogin`, `acknowledgeLogon`,
 `Bot::applyInventoryState`, `PlaceBreakTask`, or `GrowScanPanel`)" below.**
+
+====================================================================
+=Finished as of 2026-10-31k (the item-data refresh is no longer sent during
+login — it ate the world-select menu; it is an on-demand Inventory action now —
+read before touching `acknowledgeLogon`, `BotConnection::requestItemData`/
+`joinWorld`, or `Bot::dispatchGameUpdate`)
+
+**A second live run (14:49) with the refresh + Text-channel join still could not
+enter a world.** The bag arrived at 14:49:48 (`inventory: 7 item(s)`, 24 s after
+`logon accepted`), and every `join_request` for `anandakhanem` timed out with no
+reply — not even the new `server said while entering a world:` line fired. The
+correlation across the live sessions is the finding:
+
+| session | item-data refresh in login | world-select menu | bag |
+| --- | --- | --- | --- |
+| 13:52, 13:54, 14:13 | no | arrived; server put the bot in a world | no |
+| 14:31, 14:49 | yes | never arrived; joins ignored | yes |
+
+The retail client only sends `action|refresh_item_data` because its own
+items.dat is stale, and it waits for `SEND_ITEM_DATABASE` before
+`action|enter_game`; injecting it into Sylphie's login reorders the server's
+session flow and the menu never comes. A world-select screen that never arrives
+is an unusable bot, so:
+
+- **`acknowledgeLogon` no longer sends the refresh.** The bag is then not
+  guaranteed at login (see 2026-10-31i/j), which the Inventory tab already
+  states honestly.
+- **`BotConnection::requestItemData`** is the on-demand form (Text, netid 2),
+  surfaced as **Request bag** on the Inventory tab's "the server has not sent
+  the bag yet" state. It runs after the session exists, so it cannot disturb the
+  login/menu flow. `Bot::refreshItemData` logs the ask at INFO.
+- **`join_request` stays on Text (netid 2)** — the 2026-10-31j change is kept;
+  both reference clients use Text, and the door that owns the menu is what
+  ignored GameMessage. The 14:49 failure happened with Text joins *and* the
+  refresh, so the refresh is the variable that changed the menu behaviour.
+- **While `EnteringWorld`, every `GameUpdatePacket` the server sends is named at
+  INFO** (`packet type N (NAME, X bytes) while not in world`), so the next
+  failed join shows whether the server answered and with what, instead of only
+  a 30 s timeout.
+
+Verified 2026-10-31k: Debug and Release build with no new warnings; GameTests
+206/206, UITests 25/25, ProtocolTests 29/29, SmokeTests 45/45; a Debug smoke
+run against a throwaway `SYLPHIE_HOME` exited 0 with 0
+`imgui-error`/ERROR/FATAL. **Not verified: the join after the refresh moved out
+of login** — that is the owner's next live run. If it still times out, the new
+`packet type` lines and `server said while entering a world:` line are the
+evidence to read before changing anything else.
+
 
 ====================================================================
 =Finished as of 2026-10-31j (a world join from the world-select screen never
@@ -37,7 +91,10 @@ item(s), server reports 16 slots`, right after the server's "One moment,
 updating item data..." — i.e. the `action|refresh_item_data` step added in the
 block below is what made the server send the bag, in sessions where three
 earlier logins received none. The bag arrives about six seconds after
-`enter_game`, because the item-data update sits in between. **Keep that send.**
+`enter_game`, because the item-data update sits in between. **Superseded by the
+2026-10-31k block above: the send was moved out of the login because the
+world-select menu stopped arriving while it was there. It lives on as the
+Inventory tab's Request bag action.**
 
 **The same session could not enter a world: eight `join_request`s, four per
 login, every one sent on GameMessage (netid 3), drew no answer at all** — two

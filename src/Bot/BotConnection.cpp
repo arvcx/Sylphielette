@@ -858,21 +858,14 @@ core::Status BotConnection::acknowledgeLogon() {
         log(core::LogLevel::Debug, "bot %u already sent enter_game, ignoring a repeat logon", botId_);
         return Status::ok();
     }
-    // The retail client announces its item data version and then enters the
-    // game, in that order (GrowTrace 2026-10-30, the fresh-account capture:
-    // `action|refresh_item_data` -> SEND_ITEM_DATABASE -> `action|enter_game`).
-    // Sylphie never sent the first one, and a live 2026-10-31 session that
-    // reached a world still never received the bag; the captured client sends
-    // it and always has. The reply is a ~1 MB SEND_ITEM_DATABASE that this
-    // client has no use for (items.dat ships beside the exe), so it is ignored
-    // by the dispatcher's default case. Best effort: a send failure here must
-    // not cost the login.
-    const core::Status refreshed =
-        sendText(protocol::netid::Text, "action|refresh_item_data\n");
-    if (!refreshed.isOk()) {
-        log(core::LogLevel::Debug, "bot %u refresh_item_data failed: %s", botId_,
-            refreshed.error().toString().c_str());
-    }
+    // The item data refresh (`action|refresh_item_data`) is deliberately NOT
+    // sent here. It was tried on 2026-10-31i/j and two live sessions showed its
+    // side: the bag arrived, but the world-select menu never did and every
+    // join_request timed out. The retail client only sends it because *its*
+    // items.dat needs updating, and it waits for SEND_ITEM_DATABASE before
+    // enter_game; injecting it into this login reordered the server's session
+    // flow. It is now an on-demand action on the Inventory tab
+    // (`requestItemData`), used after the session is already established.
     const core::Status sent = sendText(protocol::netid::Text, "action|enter_game\n");
     if (!sent.isOk()) {
         // Put the latch back so a later attempt can still try.
@@ -1562,6 +1555,15 @@ protocol::GamePacket BotConnection::makeJoinRequest(std::string_view worldName) 
     }
     return protocol::GamePacket::makeText(
         protocol::netid::Text, "action|join_request\nname|" + name + "\ninvitedWorld|0\n");
+}
+
+core::Status BotConnection::requestItemData() {
+    // What the retail client does when its item database is stale; here it is a
+    // user action on the Inventory tab, never part of the login. The server
+    // answers with SEND_ITEM_DATABASE (~1 MB, ignored by this client) and, on
+    // the sessions seen on 2026-10-31, the bag. Text (netid 2), the same
+    // channel the captured client used for it.
+    return sendText(protocol::netid::Text, "action|refresh_item_data\n");
 }
 
 core::Status BotConnection::joinWorld(std::string_view worldName) {

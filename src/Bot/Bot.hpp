@@ -487,6 +487,12 @@ public:
                             int32_t tileY, int32_t reach);
     core::Status place(int32_t x, int32_t y, uint16_t itemId);
     core::Status drop(uint16_t itemId);
+    /// Asks the server to resend the item data, which is what makes it send the
+    /// bag on the sessions where it did not send one at login. An explicit user
+    /// action (the Inventory tab's button), never part of the login flow: a
+    /// live 2026-10-31 run that sent it during the login lost the world-select
+    /// menu. See BotConnection::requestItemData.
+    core::Status refreshItemData();
     /// Picks up one dropped item. `objectX/Y` is the item's own world pixel
     /// position and `uid` its object id, both as the server sent them. This is
     /// an ItemActivateObjectRequest: the packet points at the object, not at the

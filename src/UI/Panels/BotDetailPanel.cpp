@@ -966,12 +966,30 @@ void BotDetailPanel::drawInventory(sylphie::bot::Bot& bot) {
         } else if (!bot.inventoryReceived()) {
             emptyState("the server has not sent the bag yet",
                        "the bag is the game server's to send, and this session has not received "
-                       "it. The bot's System log prints an 'inventory:' line the moment it does");
+                       "it. Asking for the item data is what makes a live server send it");
+            // The on-demand form of the retail client's item-data refresh: it
+            // belongs here, after the session exists, not in the login (a live
+            // 2026-10-31 login that sent it lost the world-select menu).
+            if (beginToolbarRow("inventory_request")) {
+                if (actionButton(icon::Refresh, "Request bag", true,
+                                 "Ask the server to resend the item data; it responds with the "
+                                 "item database and the bag")) {
+                    const core::Status status = bot.refreshItemData();
+                    inventoryStatus_ = status.isOk() ? "asked the server for the bag"
+                                                     : status.error().toString();
+                    inventoryStatusKind_ =
+                        status.isOk() ? StatusKind::Success : StatusKind::Warning;
+                }
+            }
+            endToolbarRow();
         } else {
             emptyState("the bag is empty", "the server reported no items");
         }
         if (!snapshot.lastError.empty()) {
             coloredText(snapshot.lastError, StatusKind::Warning, true);
+        }
+        if (!inventoryStatus_.empty()) {
+            coloredText(inventoryStatus_, inventoryStatusKind_);
         }
         return;
     }

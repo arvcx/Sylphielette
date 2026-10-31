@@ -1312,6 +1312,14 @@ core::Status Bot::place(int32_t x, int32_t y, uint16_t itemId) {
     return status;
 }
 
+core::Status Bot::refreshItemData() {
+    const core::Status sent = connection_.requestItemData();
+    if (sent.isOk()) {
+        log(core::LogLevel::Info, "bot %u: asked the server to resend the item data", id_);
+    }
+    return sent;
+}
+
 core::Status Bot::drop(uint16_t itemId) {
     if (itemId == 0) {
         return Error(ErrorCode::INVALID_ARGUMENT, "drop requires an item id");
@@ -2122,8 +2130,14 @@ void Bot::dispatchGameUpdate(const protocol::GameUpdatePacket& update) {
     // where SendMapData never came or came malformed, because the packets after
     // login are only counted, not identified, by the transport.
     if (state_.load() != BotState::InWorld) {
-        log(core::LogLevel::Debug, "bot %u packet type %u (%zu bytes) while not in world", id_,
-            static_cast<unsigned>(update.packetType()), update.extraData().size());
+        // While a join is outstanding this is the answer-or-silence question:
+        // every frame the server sends after a join_request is named at INFO so
+        // a 30 s timeout can be told apart from a frame the handler ignored.
+        const bool entering = state_.load() == BotState::EnteringWorld;
+        log(entering ? core::LogLevel::Info : core::LogLevel::Debug,
+            "bot %u packet type %u (%s, %zu bytes) while not in world", id_,
+            static_cast<unsigned>(update.packetType()),
+            protocol::packetType::name(update.packetType()), update.extraData().size());
     }
     switch (update.packetType()) {
     case protocol::packetType::kMapData:
