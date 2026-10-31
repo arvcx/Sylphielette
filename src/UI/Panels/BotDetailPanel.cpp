@@ -1175,46 +1175,80 @@ void BotDetailPanel::drawPlayers(sylphie::bot::Bot& bot) {
     searchInput("players_filter", playerFilter_, "Filter by name");
     ImGui::Separator();
 
-    if (bot.players().snapshot().empty()) {
-        emptyState("nobody here",
-                   bot.hasWorld() ? "the server has not reported any player in this world"
-                                  : "join a world to see who is in it");
+    std::vector<const sylphie::game::Player*> players;
+    for (const sylphie::game::Player* player : bot.players().snapshot()) {
+        if (!playerFilter_.empty() && player->name.find(playerFilter_) == std::string::npos) {
+            continue;
+        }
+        players.push_back(player);
+    }
+    if (players.empty()) {
+        if (bot.players().snapshot().empty()) {
+            emptyState("nobody here",
+                       bot.hasWorld() ? "the server has not reported any player in this world"
+                                      : "join a world to see who is in it");
+        } else {
+            emptyState("no player matches the filter",
+                       "clear the search box to see everyone in the world");
+        }
         return;
     }
 
-    const bool PlayersVisible = ImGui::BeginTable("##players", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg);
-    if (PlayersVisible) {
-        ImGui::TableSetupColumn("Id", ImGuiTableColumnFlags_WidthFixed, 60.0f);
-        ImGui::TableSetupColumn("Name");
-        ImGui::TableSetupColumn("X", ImGuiTableColumnFlags_WidthFixed, 50.0f);
-        ImGui::TableSetupColumn("Y", ImGuiTableColumnFlags_WidthFixed, 50.0f);
-        ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed, 100.0f);
-        ImGui::TableSetupColumn("Local", ImGuiTableColumnFlags_WidthFixed, 60.0f);
-        ImGui::TableHeadersRow();
-
-        for (const sylphie::game::Player* player : bot.players().snapshot()) {
-            if (!playerFilter_.empty() && player->name.find(playerFilter_) == std::string::npos) {
-                continue;
-            }
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::Text("%d", player->netId);
-            ImGui::TableNextColumn();
-            ImGui::TextUnformatted(player->name.c_str());
-            ImGui::TableNextColumn();
-            ImGui::Text("%d", player->x);
-            ImGui::TableNextColumn();
-            ImGui::Text("%d", player->y);
-            ImGui::TableNextColumn();
-            ImGui::TextUnformatted(sylphie::game::toString(player->state));
-            ImGui::TableNextColumn();
-            if (player->isLocal) {
-                badge("local", StatusKind::Running);
-            }
-        }
-        // Only when BeginTable() returned true; see DataTable::begin().
-        ImGui::EndTable();
+    DataTable table("##players",
+                    {{"Id", 60.0f, false, true, true, false},
+                     {"Name", 0.0f, true, true, false, false},
+                     {"X", 50.0f, false, true, true, false},
+                     {"Y", 50.0f, false, true, true, false},
+                     {"State", 100.0f, false, true, false, false},
+                     {"Local", 60.0f, false, true, false, false}},
+                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                        ImGuiTableFlags_SizingFixedFit);
+    if (const int sortColumn = table.sortedColumn(); sortColumn >= 0) {
+        const bool ascending = table.ascending();
+        std::stable_sort(players.begin(), players.end(),
+                         [&](const sylphie::game::Player* a,
+                             const sylphie::game::Player* b) {
+                             switch (sortColumn) {
+                             case 0: return ascending ? a->netId < b->netId : a->netId > b->netId;
+                             case 1: {
+                                 const int compared = _stricmp(a->name.c_str(), b->name.c_str());
+                                 return ascending ? compared < 0 : compared > 0;
+                             }
+                             case 2: return ascending ? a->x < b->x : a->x > b->x;
+                             case 3: return ascending ? a->y < b->y : a->y > b->y;
+                             case 4: {
+                                 const int compared = _stricmp(
+                                     sylphie::game::toString(a->state),
+                                     sylphie::game::toString(b->state));
+                                 return ascending ? compared < 0 : compared > 0;
+                             }
+                             default:
+                                 return ascending ? !a->isLocal && b->isLocal
+                                                  : a->isLocal && !b->isLocal;
+                             }
+                         });
     }
+    if (table.begin()) {
+        for (const sylphie::game::Player* player : players) {
+            ImGui::PushID(player->netId);
+            if (table.nextRow()) {
+                table.textCell(0, std::to_string(player->netId), StatusKind::Idle);
+                table.textCell(1, player->name, StatusKind::Neutral);
+                table.numberCell(2, std::to_string(player->x));
+                table.numberCell(3, std::to_string(player->y));
+                table.textCell(4, sylphie::game::toString(player->state),
+                               player->isLocal ? StatusKind::Success : StatusKind::Neutral);
+                if (player->isLocal) {
+                    static_cast<void>(table.nextColumn(5));
+                    badge("local", StatusKind::Running);
+                } else {
+                    table.emptyCell(5, "-");
+                }
+            }
+            ImGui::PopID();
+        }
+    }
+    table.end();
 }
 
 void BotDetailPanel::drawAutomation(sylphie::bot::Bot& bot, PanelContext& context) {
@@ -1415,6 +1449,14 @@ void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
     // slow it down, and the effective numbers include the jitter they cannot see
     // otherwise. Full width: a labelled slider needs a real track, and half a
     // card leaves it a stub.
+    // The secondary cards sit behind one disclosure: on the documented 720px
+    // window the PnB tab is otherwise four screens of settings, and pacing/stat
+    // controls are not what a user opens this tab to touch. Open by default when
+    // there is room.
+    const ImGuiTreeNodeFlags advancedFlags =
+        ImGui::GetContentRegionAvail().x >= 760.0f ? ImGuiTreeNodeFlags_DefaultOpen
+                                                   : ImGuiTreeNodeFlags_None;
+    if (ImGui::CollapsingHeader("Pacing, automation stats and fleet", advancedFlags)) {
     if (beginCard("pacing", icon::label(icon::Clock, "Action pacing"))) {
         mutedText("A per-verb cooldown the pacer waits out before every packet.");
         // int copies, not int& onto the uint32_t fields: an int& bound to a
@@ -1578,6 +1620,7 @@ void BotDetailPanel::drawPnB(sylphie::bot::Bot& bot, PanelContext& context) {
             propertyRow("fleet size", std::to_string(peers.size()));
         }
         endCard();
+    }
     }
 
 }
@@ -2371,11 +2414,27 @@ void BotDetailPanel::drawLogs(sylphie::bot::Bot& bot, PanelContext& context) {
     }
     endToolbarRow();
 
-    mutedText(std::to_string(records.size()) +
-              (packetView ? " frame(s) captured"
-                          : worldView ? " game message(s) for this bot"
-                                      : logTab_ == 0 ? " line(s) for this bot"
-                                                     : " record(s) for this bot"));
+    // The count is the *visible* count. It used to be the raw ring size, so a
+    // filter that matched nothing still read "120 line(s)" next to an empty
+    // console, which is the kind of number that makes a user distrust the view.
+    size_t shown = 0;
+    for (const sylphie::bot::BotLogRecord& record : records) {
+        if (logSeverity_ > 0 && static_cast<int>(record.level) != logSeverity_ - 1) {
+            continue;
+        }
+        if (!logFilter_.empty() &&
+            game::colorStripped(record.message).find(logFilter_) == std::string::npos) {
+            continue;
+        }
+        ++shown;
+    }
+    const std::string noun = packetView ? " frame(s) captured"
+                           : worldView ? " game message(s) for this bot"
+                           : logTab_ == 0 ? " line(s) for this bot"
+                                          : " record(s) for this bot";
+    mutedText(shown == records.size()
+                  ? std::to_string(shown) + noun
+                  : std::to_string(shown) + " of " + std::to_string(records.size()) + noun);
     ImGui::Separator();
 
     const Palette p = palette();

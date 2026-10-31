@@ -6,6 +6,7 @@
 #include "UI/UIWidgets.hpp"
 
 #include <algorithm>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -191,19 +192,46 @@ void SwitchPanel::draw(PanelContext& context) {
     // The shared table (PRD G-4): fixed columns plus one stretch, no resize, no
     // reorder, no horizontal scroll, ellipsis with a tooltip, sortable headers.
     // World stretches because world names are the variable-length field.
-    DataTable table("##switchtable",
-                    {{"Active", 54.0f, false, false, false, false},
-                     {"Bot", 160.0f, false, true, false, false},
-                     {"State", 110.0f, false, true, false, false},
-                     {"World", 0.0f, true, true, false, false},
-                     {"Ping", 74.0f, false, true, true, false},
-                     {"Uptime", 88.0f, false, true, true, false},
-                     {"Script", 120.0f, false, true, false, false},
-                     {"Proxy", 132.0f, false, true, false, false},
-                     {"", 132.0f, false, false, false, true}},
+    //
+    // The optional columns are dropped by width. A fixed nine-column set came to
+    // ~870px, so on the documented 720px window the actions column landed past
+    // the table's right edge -- where ImGui hover-tests nothing -- and Connect
+    // was drawn but unpressable. The reverse map translates a table column back
+    // to its logical column so the sort still sorts the field the header named.
+    const float tableWidth = ImGui::GetContentRegionAvail().x;
+    std::vector<TableColumn> columns;
+    std::array<int, kColActions + 1> columnIndex;
+    std::array<int, kColActions + 1> logicalOf;
+    columnIndex.fill(-1);
+    logicalOf.fill(-1);
+    const auto addColumn = [&](int logical, TableColumn column) {
+        columnIndex[static_cast<size_t>(logical)] = static_cast<int>(columns.size());
+        logicalOf[static_cast<size_t>(columns.size())] = logical;
+        columns.push_back(std::move(column));
+    };
+    addColumn(kColActive, {"Active", 46.0f, false, false, false, false});
+    addColumn(kColBot, {"Bot", 140.0f, false, true, false, false});
+    addColumn(kColState, {"State", 96.0f, false, true, false, false});
+    addColumn(kColWorld, {"World", 0.0f, true, true, false, false});
+    addColumn(kColPing, {"Ping", 62.0f, false, true, true, false});
+    if (tableWidth >= 800.0f) {
+        addColumn(kColUptime, {"Uptime", 84.0f, false, true, true, false});
+    }
+    if (tableWidth >= 690.0f) {
+        addColumn(kColScript, {"Script", 110.0f, false, true, false, false});
+    }
+    if (tableWidth >= 610.0f) {
+        addColumn(kColProxy, {"Proxy", 120.0f, false, true, false, false});
+    }
+    addColumn(kColActions, {"", 122.0f, false, false, false, true});
+
+    DataTable table("##switchtable", std::move(columns),
                     ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY);
 
-    sortRows(visible, table.sortedColumn(), table.ascending());
+    const int sorted = table.sortedColumn();
+    sortRows(visible,
+             sorted >= 0 && sorted < static_cast<int>(logicalOf.size()) ? logicalOf[sorted] : -1,
+             table.ascending());
 
     // Reserve a line for the status message when there is one, so the table
     // never pushes it below the fold. The page itself does not scroll.
@@ -217,7 +245,7 @@ void SwitchPanel::draw(PanelContext& context) {
             ImGui::PushID(static_cast<int>(snapshot.id));
             if (table.nextRow()) {
                 // Active: a radio, unchanged semantics.
-                ImGui::TableNextColumn();
+                table.nextColumn(columnIndex[kColActive]);
                 // The radio shows the *shared* selection, not a second one of
                 // its own: it used to read focusBotId, which nothing else set, so
                 // the Bots page and this page could disagree about "active".
@@ -227,7 +255,7 @@ void SwitchPanel::draw(PanelContext& context) {
                 }
 
                 // Bot: status dot + name, one line, vertically aligned.
-                const float botWidth = table.nextColumn(kColBot);
+                const float botWidth = table.nextColumn(columnIndex[kColBot]);
                 const float dotWidth = ImGui::GetTextLineHeight() * 0.75f + 4.0f;
                 statusDotSmall(botStateKind(snapshot.state), snapshot.name);
                 ImGui::SameLine(0.0f, 4.0f);
@@ -236,7 +264,7 @@ void SwitchPanel::draw(PanelContext& context) {
                                botStateKind(snapshot.state));
 
                 // State: icon-as-dot and label on one line.
-                const float stateWidth = table.nextColumn(kColState);
+                const float stateWidth = table.nextColumn(columnIndex[kColState]);
                 const float glyphWidth = ImGui::CalcTextSize(icon::Ok).x + 4.0f;
                 statusDotSmall(botStateKind(snapshot.state), sylphie::bot::toString(snapshot.state));
                 ImGui::SameLine(0.0f, 4.0f);
@@ -244,43 +272,53 @@ void SwitchPanel::draw(PanelContext& context) {
                                std::max(0.0f, stateWidth - glyphWidth),
                                botStateKind(snapshot.state));
 
-                table.textCell(kColWorld, snapshot.worldName.empty() ? "-" : snapshot.worldName,
+                table.textCell(columnIndex[kColWorld],
+                               snapshot.worldName.empty() ? "-" : snapshot.worldName,
                                StatusKind::Idle);
-                table.textCell(kColPing, std::to_string(snapshot.pingMs) + " ms");
-                table.textCell(kColUptime, formatDuration(snapshot.uptimeMs));
-                table.textCell(kColScript,
-                               snapshot.scriptName.empty() ? "-" : snapshot.scriptName,
-                               StatusKind::Idle);
+                table.textCell(columnIndex[kColPing], std::to_string(snapshot.pingMs) + " ms");
+                if (columnIndex[kColUptime] >= 0) {
+                    table.textCell(columnIndex[kColUptime], formatDuration(snapshot.uptimeMs));
+                }
+                if (columnIndex[kColScript] >= 0) {
+                    table.textCell(columnIndex[kColScript],
+                                   snapshot.scriptName.empty() ? "-" : snapshot.scriptName,
+                                   StatusKind::Idle);
+                }
 
                 // Proxy: the resolved link state, with an icon, a word and a
                 // tooltip. Password is never in the status struct.
-                const float proxyWidth = table.nextColumn(kColProxy);
-                const StatusKind kind = proxyKind(row.proxy.state);
-                const char* glyph = proxyGlyph(row.proxy.state);
-                const float proxyGlyphWidth = ImGui::CalcTextSize(glyph).x + 4.0f;
-                std::string label = sylphie::bot::toString(row.proxy.state);
-                if (row.proxy.state == sylphie::bot::ProxyLinkState::NotConnected) {
-                    label = row.proxy.host.empty() ? "Direct (not connected)"
-                                                   : "Proxy: " + row.proxy.host + " (not connected)";
-                }
-                ImGui::PushStyleColor(ImGuiCol_Text, statusColor(kind));
-                ImGui::TextUnformatted(glyph);
-                ImGui::PopStyleColor();
-                ImGui::SameLine(0.0f, 4.0f);
-                textEllipsized(label, std::max(0.0f, proxyWidth - proxyGlyphWidth), kind);
-                if (!row.proxy.host.empty()) {
-                    const std::string tip =
-                        (row.proxy.state == sylphie::bot::ProxyLinkState::NotConnected
-                             ? "Will connect through "
-                             : "All of this bot's traffic goes through ") +
-                        row.proxy.host + (row.proxy.detail.empty() ? "" : " -- " + row.proxy.detail);
-                    setTooltip(tip);
-                } else {
-                    setTooltip("No proxy: this bot's traffic leaves from this machine's address");
+                if (columnIndex[kColProxy] >= 0) {
+                    const float proxyWidth = table.nextColumn(columnIndex[kColProxy]);
+                    const StatusKind kind = proxyKind(row.proxy.state);
+                    const char* glyph = proxyGlyph(row.proxy.state);
+                    const float proxyGlyphWidth = ImGui::CalcTextSize(glyph).x + 4.0f;
+                    std::string label = sylphie::bot::toString(row.proxy.state);
+                    if (row.proxy.state == sylphie::bot::ProxyLinkState::NotConnected) {
+                        label = row.proxy.host.empty()
+                                    ? "Direct (not connected)"
+                                    : "Proxy: " + row.proxy.host + " (not connected)";
+                    }
+                    ImGui::PushStyleColor(ImGuiCol_Text, statusColor(kind));
+                    ImGui::TextUnformatted(glyph);
+                    ImGui::PopStyleColor();
+                    ImGui::SameLine(0.0f, 4.0f);
+                    textEllipsized(label, std::max(0.0f, proxyWidth - proxyGlyphWidth), kind);
+                    if (!row.proxy.host.empty()) {
+                        const std::string tip =
+                            (row.proxy.state == sylphie::bot::ProxyLinkState::NotConnected
+                                 ? "Will connect through "
+                                 : "All of this bot's traffic goes through ") +
+                            row.proxy.host +
+                            (row.proxy.detail.empty() ? "" : " -- " + row.proxy.detail);
+                        setTooltip(tip);
+                    } else {
+                        setTooltip(
+                            "No proxy: this bot's traffic leaves from this machine's address");
+                    }
                 }
 
                 // Actions: connect/disconnect/reconnect, one per row.
-                ImGui::TableNextColumn();
+                table.nextColumn(columnIndex[kColActions]);
                 if (online(snapshot.state)) {
                     if (ImGui::SmallButton(icon::Stop)) {
                         setTooltip("Disconnect this bot");

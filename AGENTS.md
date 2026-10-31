@@ -104,7 +104,11 @@ app one vocabulary:
 - **Console**: Copy/Export/Auto scroll/Timestamps moved into a **More** menu
   (the row overflowed at the minimum); Export reports the path and line count
   through a toast and exports the *filtered* lines; a zero-match view is an
-  explicit empty state, not a black box.
+  explicit empty state, not a black box. The filtered index list is cached
+  against a ring mutation counter plus the filter tuple, so an unchanged frame
+  no longer re-runs `colorStripped` over every record; Clear, pause/resume and
+  a record removal bump the counter because the cached indices refer to a
+  snapshot size.
 - **Executor**: the script name is ellipsised (it pushed Files/Scan/binding off
   the row), the action bar drops Console below 640px so four buttons + Hot
   reload fit, and the unsaved-switch decision is drawn **above** the disabled
@@ -119,10 +123,24 @@ app one vocabulary:
   card rule stacked them at 720 and ate the page before any table); a rescan
   now runs only when `World::revision()` or the player count changes, not once a
   second; the block detail has Copy id.
-- **Proxy**: pool search, passwords hidden behind "Show passwords", Remove goes
+- **Proxy**: Add/Import moved into a modal opened by a Primary "Add proxy" (the
+  inline host/port/user/password row overflowed 720 and pushed the pool table
+  down); pool search, passwords hidden behind "Show passwords", Remove goes
   through `confirmAction` and reports the save through a toast.
 - **Switch**: the Active radio reads `context.selectedBotId` (it read a private
-  `focusBotId` nothing else set, so Bots and Switch could disagree).
+  `focusBotId` nothing else set, so Bots and Switch could disagree), and the
+  column set is built by width — Uptime/Script/Proxy are dropped below
+  800/690/610px. A fixed nine-column set was ~870px, so at 720 the actions
+  column landed past the table edge and its buttons were unpressable. A reverse
+  map keeps the header sort pointed at the logical column.
+- **Bot detail Logs**: the count is the visible count (`N of M line(s)`) instead
+  of the raw ring size, so a filter that matches nothing no longer reads
+  "120 line(s)" beside an empty console.
+- **Bot detail Players**: a `DataTable` with sortable Id/Name/X/Y/State/Local,
+  plus separate empty states for "nobody here" and "no player matches".
+- **Bot detail Automation**: Pacing, automation stats and the fleet card sit
+  behind one `CollapsingHeader` (open by default at >= 760px), so the tab is no
+  longer four screens long at 720.
 
 **Engine**: `World::revision()` (atomic, bumped by parse/clear/reset and every
 tile, damage, drop and npc mutation) is the only engine change; GrowScan uses
@@ -133,15 +151,19 @@ Verified 2026-10-31n: Debug and Release build with no new warnings.
 **GameTests 207/207, UITests 26/26, ProtocolTests 29/29, SmokeTests 45/45.**
 A Debug smoke run against a throwaway `SYLPHIE_HOME` exited 0 with 0
 `imgui-error`, 0 ERROR, 0 FATAL and `9 pages`. Captures at 1120x720 (the
-documented 720x480 minimum on this 150% display) were reviewed: the H1 page
-title, the one-row header, the rail, the Bots page and the bottom status bar all
-draw; the H2 size was reduced after the first capture. **Not verified/not done:
-any page with real data** (no live bot — every account is banned, so the tables
-and the bot pill were only seen empty); the compact icon rail path (the window
-stayed above the 900px width at this DPI); the Proxy add/import modal and the
-Switch column budget at 720 (search/masking/confirm and the radio unification
-landed, the modal and the adaptive columns did not); and the Logs filtered
-count. Treat those as the next UI step, not as done.
+documented 720x480 minimum on this 150% display) and at 860x600 were reviewed.
+The compact rail was captured and fixed: the wordmark was clipped mid-letter in
+a 50px rail (it now draws the cube mark) and the wide footer text was drawn
+under the icons (the compact rail now returns after one Account glyph at the
+foot, whose popup carries version/update/license/links/sign-out). The H2 size
+was reduced after the first capture.
+
+**Not verified: any page with real data** (no live bot — every account is
+banned, so the tables and the bot pill were only seen empty), and the Proxy
+modal, Switch column budget, Logs count, Players table and Automation
+disclosure were not captured in a window (they compile and the smoke run is
+clean; they need a click-through with data). That is the remaining UI evidence,
+not missing code.
 
 ====================================================================
 =Finished as of 2026-10-31m (the place-and-break card is two steps for a new

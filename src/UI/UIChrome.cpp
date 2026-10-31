@@ -420,14 +420,17 @@ NavResult drawNavigation(Page current, bool compact, const NavFooter& footer) {
     // How tall the footer block will be, worked out from the bottom so it stays
     // pinned as the rows above it change. The count is deliberately a line or two
     // generous: starting a hair high is invisible, overlapping the rows is not.
-    int footerLines = 4;  // version, hub, community, hint
-    if (!footer.updateText.empty()) {
+    // In the icons-only rail the footer is one Account row; the wide footer's
+    // line budget must not be reserved there or the rows stop well above the
+    // bottom of the rail.
+    int footerLines = compact ? 1 : 4;  // version, hub, community, hint
+    if (!compact && !footer.updateText.empty()) {
         ++footerLines;
     }
-    if (!footer.licenseText.empty()) {
+    if (!compact && !footer.licenseText.empty()) {
         ++footerLines;
     }
-    if (footer.showSignOut) {
+    if (!compact && footer.showSignOut) {
         ++footerLines;
     }
     const float footerHeight =
@@ -509,10 +512,14 @@ NavResult drawNavigation(Page current, bool compact, const NavFooter& footer) {
         const float bylineSize = ImGui::GetFontSize() * 0.78f;
 
         if (compact) {
-            // The icons-only rail has room for the name only.
-            const float offset = (right - left - ImGui::CalcTextSize(name).x) * 0.5f;
-            const float by = brandY + (brandHeight - ImGui::GetFontSize()) * 0.5f;
-            draw->AddText(font, ImGui::GetFontSize(), ImVec2(left + offset, by), textU32, name);
+            // The icons-only rail is 50px wide; the full wordmark does not fit
+            // (it was clipped mid-letter). The product mark is the cube glyph,
+            // centred over the icon column.
+            const ImVec2 glyph = ImGui::CalcTextSize(icon::Bots);
+            const float by = brandY + (brandHeight - glyph.y) * 0.5f;
+            draw->AddText(font, ImGui::GetFontSize(),
+                          ImVec2(left + (right - left - glyph.x) * 0.5f, by), textU32,
+                          icon::Bots);
         } else {
             const float bx = left + kNavIndent;
             const float nameY = brandY + 1.0f;
@@ -576,6 +583,67 @@ NavResult drawNavigation(Page current, bool compact, const NavFooter& footer) {
         y += rowStep;
     }
     g_pillPlaced = true;
+
+    if (compact) {
+        // A 50px rail has no room for the footer text. One account glyph at the
+        // foot opens version, update, license, links and sign-out in a popup;
+        // the wide footer below is skipped entirely.
+        const float lineHeight = style.FontSizeBase + style.ItemSpacing.y;
+        const float footerBottom = ImGui::GetWindowPos().y + ImGui::GetContentRegionMax().y;
+        ImGui::SetCursorScreenPos(ImVec2(left, footerBottom - lineHeight));
+        ImGui::PushID("rail_account_compact");
+        ImGui::InvisibleButton("##account",
+                               ImVec2(std::max(1.0f, right - left), lineHeight));
+        const bool accountHovered = ImGui::IsItemHovered();
+        if (accountHovered) {
+            setTooltip("Account, license and links");
+        }
+        if (ImGui::IsItemClicked()) {
+            ImGui::OpenPopup("##account_popup_compact");
+        }
+        const ImVec2 accountPos = ImGui::GetItemRectMin();
+        const float accountBaseline =
+            accountPos.y + (lineHeight - ImGui::GetFontSize()) * 0.5f;
+        const float accountGlyph = ImGui::CalcTextSize(icon::User).x;
+        draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+                      ImVec2(left + (right - left - accountGlyph) * 0.5f, accountBaseline),
+                      ImGui::ColorConvertFloat4ToU32(
+                          rgba(accountHovered ? p.text : p.textDim)),
+                      icon::User);
+        ImGui::SetNextWindowBgAlpha(0.98f);
+        if (ImGui::BeginPopup("##account_popup_compact")) {
+            ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textMuted));
+            ImGui::TextUnformatted(footer.version.c_str());
+            ImGui::PopStyleColor();
+            if (!footer.updateText.empty() && ImGui::MenuItem(footer.updateText.c_str())) {
+                result.openUpdate = true;
+            }
+            if (!footer.licenseText.empty() &&
+                ImGui::MenuItem(footer.licenseText.c_str())) {
+                result.openLicense = true;
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Community")) {
+                result.openCommunity = true;
+            }
+            if (ImGui::MenuItem("Hub")) {
+                result.openHub = true;
+            }
+            if (footer.showSignOut) {
+                ImGui::Separator();
+                if (ImGui::MenuItem("Sign out")) {
+                    result.signOut = true;
+                }
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::PopID();
+        ImGui::EndChild();
+        ImGui::PopID();
+        ImGui::SameLine(0.0f, gap);
+        result.page = current;
+        return result;
+    }
 
     // Footer: version and channel, the update indicator, the license summary
     // and the community link, stacked at the foot of the rail (PRD V-1..V-9,

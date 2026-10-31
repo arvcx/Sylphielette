@@ -62,6 +62,15 @@ private:
     /// How many records the ring keeps. Read from the config once and applied on
     /// the next append, so the toolbar can change it without a restart.
     size_t maxRecords_ = 5000;
+    /// Bumped under the ring lock by every mutation. The filtered index list is
+    /// cached against it plus the filter tuple: re-running colorStripped over
+    /// 5000 records every frame was the page's whole cost.
+    uint64_t ringVersion_ = 0;
+    uint64_t visibleVersion_ = static_cast<uint64_t>(-1);
+    std::string visibleFilter_;
+    std::string visibleSource_;
+    int visibleSeverity_ = -1;
+    uint32_t visibleBot_ = 0;
     /// Which bot to show, 0 for every bot (PRD C-2). Set from the Bots page's
     /// "Open console" action as well as from the toolbar, so a user can arrive
     /// at a filtered console without touching this page first.

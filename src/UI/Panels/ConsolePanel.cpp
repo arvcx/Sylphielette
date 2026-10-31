@@ -98,6 +98,7 @@ void ConsolePanel::append(const core::LogRecord& record) {
     }
     buffer_.push_back(record);
     buffer_.back().seq = nextSeq_++;
+    ++ringVersion_;
 }
 
 void ConsolePanel::draw(PanelContext& context) {
@@ -196,13 +197,18 @@ void ConsolePanel::draw(PanelContext& context) {
         ImGui::SameLine();
         if (ImGui::Button(paused_ ? "Resume" : "Pause", ImVec2(80.0f, 0.0f))) {
             paused_ = !paused_;
-            if (paused_) {
+            {
                 // Freeze what is on screen: records keep arriving in the
-                // background, so the view is held rather than the buffer.
+                // background, so the view is held rather than the buffer. The
+                // version bump invalidates the cached index list, which refers
+                // to the *other* snapshot's size.
                 std::lock_guard lock(mutex_);
-                frozen_ = buffer_;
-            } else {
-                frozen_.clear();
+                if (paused_) {
+                    frozen_ = buffer_;
+                } else {
+                    frozen_.clear();
+                }
+                ++ringVersion_;
             }
         }
         ImGui::SameLine();
@@ -218,6 +224,7 @@ void ConsolePanel::draw(PanelContext& context) {
                     return record.botId == botFilter_;
                 });
             }
+            ++ringVersion_;
             atBottom_ = true;
         }
         // Copy, Export and the two view switches live in one More menu. At the
@@ -300,11 +307,24 @@ void ConsolePanel::draw(PanelContext& context) {
     // Indices rather than copies: the ring holds up to 200000 records and copying
     // the whole thing every frame is the allocation C-10 forbids. This is the one
     // heap use per frame and it is a single vector of ints.
-    visible_.clear();
-    for (size_t i = 0; i < snapshot.size(); ++i) {
-        if (passesRecord(snapshot[i])) {
-            visible_.push_back(i);
+    // Cached against the ring's mutation counter and the filter tuple. A frame
+    // that changes nothing reuses the previous index list; typing in the search
+    // box or a new record invalidates it. The snapshot itself is still copied
+    // under the lock once per frame, which is a memcpy, not a colour-code walk.
+    if (visibleVersion_ != ringVersion_ || visibleFilter_ != filter_ ||
+        visibleSource_ != source_ || visibleSeverity_ != severity_ ||
+        visibleBot_ != botFilter_) {
+        visible_.clear();
+        for (size_t i = 0; i < snapshot.size(); ++i) {
+            if (passesRecord(snapshot[i])) {
+                visible_.push_back(i);
+            }
         }
+        visibleVersion_ = ringVersion_;
+        visibleFilter_ = filter_;
+        visibleSource_ = source_;
+        visibleSeverity_ = severity_;
+        visibleBot_ = botFilter_;
     }
 
     const size_t total = visible_.size();
@@ -515,6 +535,7 @@ void ConsolePanel::removeRecord(uint64_t seq) {
     // resurrect the line the moment the user resumes.
     std::erase_if(buffer_, [seq](const core::LogRecord& record) { return record.seq == seq; });
     std::erase_if(frozen_, [seq](const core::LogRecord& record) { return record.seq == seq; });
+    ++ringVersion_;
 }
 
 void ConsolePanel::copyVisible() {

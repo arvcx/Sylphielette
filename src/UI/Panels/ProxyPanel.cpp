@@ -110,9 +110,40 @@ void ProxyPanel::draw(PanelContext& context) {
 
     drawMode(app);
     ImGui::Separator();
+    // Adding a proxy is the page's primary action and lives in a modal: inline,
+    // the host/port/user/password row alone overflowed a 720px page and pushed
+    // the pool table down. Import is the same form with its text area open.
+    if (beginToolbarRow("proxy_actions")) {
+        if (actionButton(icon::Proxy, "Add proxy", true,
+                         "Add one proxy by hand", 0, 0.0f, ButtonVariant::Primary)) {
+            showImport_ = false;
+            ImGui::OpenPopup("Add proxy##proxy_add_modal");
+        }
+        ImGui::SameLine();
+        if (actionButton(icon::New, "Import list", true,
+                         "Paste a host:port list", 0, 0.0f)) {
+            showImport_ = true;
+            ImGui::OpenPopup("Add proxy##proxy_add_modal");
+        }
+    }
+    endToolbarRow();
+    ImGui::SetNextWindowSizeConstraints(ImVec2(420.0f, 0.0f),
+                                        ImVec2(640.0f, ImGui::GetIO().DisplaySize.y * 0.9f));
+    if (ImGui::BeginPopupModal("Add proxy##proxy_add_modal", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize)) {
+        const float formHeight =
+            std::max(200.0f, std::min(420.0f, ImGui::GetIO().DisplaySize.y * 0.55f));
+        if (ImGui::BeginChild("##proxy_add_form", ImVec2(0.0f, formHeight))) {
+            drawAdd(app);
+        }
+        ImGui::EndChild();
+        ImGui::Dummy(ImVec2(0.0f, 2.0f));
+        if (ImGui::Button("Close", ImVec2(-1.0f, 0.0f))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
     drawTable(app);
-    ImGui::Separator();
-    drawAdd(app);
     ImGui::Separator();
     drawHealthSettings(app);
 
@@ -538,8 +569,8 @@ void ProxyPanel::drawTable(core::AppContext& app) {
 void ProxyPanel::drawAdd(core::AppContext& app) {
     bot::ProxyPool& pool = app.bots->proxyPool();
 
-    sectionHeader("Add a proxy", "host:port, with optional user and password");
-
+    // The modal's title is the section title; the form used to draw a second
+    // one underneath it.
     textField("new_proxy_host", newHost_, "host", 0, 180.0f);
     ImGui::SameLine();
     textField("new_proxy_port", newPort_, "port", 0, 80.0f);
