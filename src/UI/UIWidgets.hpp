@@ -247,13 +247,18 @@ std::string formatDelay(uint64_t milliseconds);
 /// to stay narrow.
 std::string formatClock(uint64_t milliseconds);
 
-/// Opens the OS folder picker and returns the chosen directory, or an empty
-/// string if the user cancelled. This exists because the app is elevated (PRD
-/// v0.2 ADM-1/ADM-2) and Windows blocks drag-and-drop from a normal-integrity
-/// Explorer onto an elevated window (UIPI), so dropping an install folder on
-/// the window is not available and a picker is the only path (ADM-6).
+/// Opens the OS file picker filtered to .txt and returns the chosen path in
+/// UTF-8; false when the user cancelled. Blocking — it runs its own modal
+/// message loop, so call it from a click handler.
 ///
-/// Blocking: it runs its own modal message loop, so call it from a click
-/// handler, never from a hot path.
+/// This is the fallback for a Release build: the app is elevated (PRD v0.2
+/// ADM-1/ADM-2) and Windows blocks Explorer drag-and-drop onto an elevated
+/// window (UIPI), so dropping a file only works in a Debug run.
+bool pickTextFile(const std::string& title, std::string& outPath);
+
+/// Reads a .txt file chosen from the picker or dropped on the window. Refuses
+/// anything that is not a .txt or is larger than 8 MB, strips a UTF-8 BOM, and
+/// writes one sentence to `error` on failure.
+bool readTextFile(const std::string& utf8Path, std::string& text, std::string& error);
 
 } // namespace sylphie::ui

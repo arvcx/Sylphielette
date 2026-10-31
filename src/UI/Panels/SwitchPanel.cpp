@@ -1,8 +1,10 @@
 #include "UI/Panels/SwitchPanel.hpp"
 #include "UI/Components/DataTable.hpp"
+#include "UI/Panels/AccountFile.hpp"
 #include "UI/Panels/BotStatusText.hpp"
 #include "UI/UIAsync.hpp"
 #include "UI/UIChrome.hpp"
+#include "UI/UINotify.hpp"
 #include "UI/UIWidgets.hpp"
 
 #include <algorithm>
@@ -95,6 +97,10 @@ void SwitchPanel::draw(PanelContext& context) {
         return;
     }
 
+    // A dropped .txt is imported before the snapshot is taken, so the rows for
+    // the accounts it created are already there in this frame.
+    importDroppedFiles(context);
+
     const std::vector<sylphie::bot::BotSnapshot> snapshots = app.bots->snapshots();
     const sylphie::bot::ProxyPool& pool = app.bots->proxyPool();
 
@@ -150,6 +156,16 @@ void SwitchPanel::draw(PanelContext& context) {
             status_ = status.isOk() ? "Bot definitions saved" : status.error().toString();
         }
         ImGui::SameLine();
+        // Imported here rather than on a separate screen because this page is
+        // the fleet a user switches between: a dropped list should land where
+        // the new rows can be seen. Icon-only so the summary keeps its room at
+        // 860px; the tooltip states the two line formats.
+        if (ImGui::Button(icon::New)) {
+            importFileDialog(context);
+        }
+        setTooltip("Import accounts from a .txt: name|ltoken, or user|password "
+                   "(legacy or Google). Drop a .txt on this page to do the same.");
+        ImGui::SameLine();
         // Proxy filter. Narrows the rows in memory; no query of its own.
         const char* filters[] = {"All", "Proxied", "Direct"};
         ImGui::SetNextItemWidth(110.0f);
@@ -168,7 +184,8 @@ void SwitchPanel::draw(PanelContext& context) {
     endToolbarRow();
 
     if (rows.empty()) {
-        emptyState("no bots yet", "create one on the Bots page");
+        emptyState("no bots yet",
+                   "Create one on the Bots page, or drop a .txt of accounts here");
         endPanelPage();
         return;
     }
@@ -397,6 +414,112 @@ void SwitchPanel::draw(PanelContext& context) {
         coloredText(status_, StatusKind::Idle);
     }
     endPanelPage();
+}
+
+void SwitchPanel::importDroppedFiles(PanelContext& context) {
+    for (const std::string& path : context.droppedFiles) {
+        std::string text;
+        std::string error;
+        if (!readTextFile(path, text, error)) {
+            status_ = error;
+            notify(error, StatusKind::Warning);
+            continue;
+        }
+        importAccounts(context, text);
+    }
+}
+
+void SwitchPanel::importFileDialog(PanelContext& context) {
+    std::string path;
+    if (!pickTextFile("Import accounts", path)) {
+        return;
+    }
+    std::string text;
+    std::string error;
+    if (!readTextFile(path, text, error)) {
+        status_ = error;
+        notify(error, StatusKind::Warning);
+        return;
+    }
+    importAccounts(context, text);
+}
+
+void SwitchPanel::importAccounts(PanelContext& context, const std::string& text) {
+    core::AppContext& app = *context.app;
+    const AccountFile parsed = parseAccountFile(text);
+    size_t created = 0;
+    size_t skipped = parsed.rejectedLines.size();
+    std::string firstError;
+
+    const auto fail = [&](const std::string& reason) {
+        ++skipped;
+        if (firstError.empty()) {
+            firstError = reason;
+        }
+    };
+
+    for (const FileAccount& account : parsed.accounts) {
+        if (account.isToken()) {
+            // A name that already exists is refused *before* createFromToken:
+            // that call stores the token under `ltoken.bot.<name>` first, so a
+            // duplicate would overwrite the existing bot's token and then fail
+            // to create anything.
+            const std::string name =
+                account.name.empty() ? app.bots->uniqueTokenBotName() : account.name;
+            if (app.bots->find(name) != nullptr) {
+                fail("a bot named " + name + " already exists");
+                continue;
+            }
+            sylphie::bot::BotConfig config;
+            config.name = name;
+            const core::Result<uint32_t> id =
+                app.bots->createFromToken(name, account.ltoken, config);
+            if (!id.hasError()) {
+                ++created;
+            } else {
+                fail(id.error().toString());
+            }
+            continue;
+        }
+
+        if (app.bots->find(account.username) != nullptr) {
+            fail("a bot named " + account.username + " already exists");
+            continue;
+        }
+        sylphie::bot::BotConfig config;
+        config.name = account.username;
+        config.username = account.username;
+        config.credentialKey = "bot." + account.username;
+        // The password never enters bots.json; Bot::start reads it back from
+        // SecureStorage by the credential key, exactly like the Bots form.
+        const core::Status stored = app.secrets.store(config.credentialKey, account.password);
+        if (!stored.isOk()) {
+            fail(stored.error().toString());
+            continue;
+        }
+        const core::Result<uint32_t> id = app.bots->create(config);
+        if (!id.hasError()) {
+            ++created;
+        } else {
+            fail(id.error().toString());
+        }
+    }
+
+    if (created > 0) {
+        static_cast<void>(app.bots->save());
+    }
+    std::string summary = created == 0 ? std::string("No accounts imported")
+                                       : "Imported " + countLabel(created, "account");
+    if (skipped > 0) {
+        summary += " · " + std::to_string(skipped) + " skipped";
+    }
+    if (created > 0) {
+        status_ = summary;
+        notify(summary, StatusKind::Success);
+    } else {
+        status_ = firstError.empty() ? summary : summary + " · " + firstError;
+        notify(status_, StatusKind::Warning);
+    }
 }
 
 } // namespace sylphie::ui

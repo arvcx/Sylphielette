@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "UI/Render/AtlasTextures.hpp"
 #include "UI/Components/WorldCanvas.hpp"
@@ -60,6 +61,12 @@ struct PanelContext {
     /// the sprite cache rebuilt. UIManager owns the GL texture cache, so the
     /// panel cannot do this itself; asking is the same bargain as requestPage.
     bool requestAssetReload = false;
+
+    /// Files dropped on the window this frame (UTF-8 paths). The UI manager
+    /// only fills this on the pages that accept imports (Proxy and Switch) and
+    /// clears it after the page has drawn; a panel that consumes one reads it
+    /// during draw and does not have to clear the list itself.
+    std::vector<std::string> droppedFiles;
 
     /// Sprite texture cache shared by every world view. Owned by the UI manager
     /// because the OpenGL context it uploads into belongs to the same place.

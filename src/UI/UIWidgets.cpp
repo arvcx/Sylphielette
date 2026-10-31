@@ -2,9 +2,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cfloat>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
 
 #include <imgui.h>
 
@@ -13,8 +18,8 @@
 #if defined(_WIN32)
 // windows.h defines min/max macros that collide with std::min/max and with the
 // ImGui headers, and it must come after them; NOMINMAX and WIN32_LEAN_AND_MEAN
-// keep it to what the folder picker needs. shobjidl_core.h carries
-// IFileOpenDialog.
+// keep it to what the file picker needs. shobjidl.h carries IFileOpenDialog and
+// objbase.h the COM entry points (ole2.h is excluded by WIN32_LEAN_AND_MEAN).
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -22,6 +27,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <objbase.h>
 #include <shobjidl.h>
 #endif
 
@@ -1041,5 +1047,126 @@ void emptyState(const std::string& title, const std::string& hint, const char* g
     ImGui::PopStyleVar();
 }
 
+#if defined(_WIN32)
+namespace {
+
+std::wstring widen(const std::string& utf8) {
+    if (utf8.empty()) {
+        return {};
+    }
+    const int length = MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
+                                           static_cast<int>(utf8.size()), nullptr, 0);
+    if (length <= 0) {
+        return {};
+    }
+    std::wstring wide(static_cast<size_t>(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(),
+                        length);
+    return wide;
+}
+
+std::string narrow(const std::wstring& wide) {
+    if (wide.empty()) {
+        return {};
+    }
+    const int length = WideCharToMultiByte(CP_UTF8, 0, wide.data(),
+                                            static_cast<int>(wide.size()), nullptr, 0, nullptr,
+                                            nullptr);
+    if (length <= 0) {
+        return {};
+    }
+    std::string utf8(static_cast<size_t>(length), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(),
+                        length, nullptr, nullptr);
+    return utf8;
+}
+
+} // namespace
+#endif
+
+bool pickTextFile(const std::string& title, std::string& outPath) {
+    outPath.clear();
+#if defined(_WIN32)
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED |
+                                                            COINIT_DISABLE_OLE1DDE);
+    const bool uninitialize = SUCCEEDED(initialized);
+    bool picked = false;
+    IFileOpenDialog* dialog = nullptr;
+    const HRESULT created = CoCreateInstance(CLSID_FileOpenDialog, nullptr,
+                                             CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
+    if (SUCCEEDED(created) && dialog != nullptr) {
+        DWORD options = 0;
+        if (SUCCEEDED(dialog->GetOptions(&options))) {
+            dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST |
+                               FOS_PATHMUSTEXIST);
+        }
+        const COMDLG_FILTERSPEC filter{L"Text files (*.txt)", L"*.txt"};
+        dialog->SetFileTypes(1, &filter);
+        const std::wstring wideTitle = widen(title);
+        if (!wideTitle.empty()) {
+            dialog->SetTitle(wideTitle.c_str());
+        }
+        if (SUCCEEDED(dialog->Show(nullptr))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dialog->GetResult(&item)) && item != nullptr) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path != nullptr) {
+                    outPath = narrow(std::wstring(path));
+                    picked = !outPath.empty();
+                    CoTaskMemFree(path);
+                }
+                item->Release();
+            }
+        }
+        dialog->Release();
+    }
+    if (uninitialize) {
+        CoUninitialize();
+    }
+    return picked;
+#else
+    static_cast<void>(title);
+    return false;
+#endif
+}
+
+bool readTextFile(const std::string& utf8Path, std::string& text, std::string& error) {
+    text.clear();
+    error.clear();
+    const std::u8string u8(reinterpret_cast<const char8_t*>(utf8Path.data()), utf8Path.size());
+    const std::filesystem::path file(u8);
+    std::string extension = file.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (extension != ".txt") {
+        error = "Only .txt files can be imported.";
+        return false;
+    }
+    std::error_code code;
+    const std::uintmax_t size = std::filesystem::file_size(file, code);
+    if (code) {
+        error = "Could not read " + file.filename().string() + ".";
+        return false;
+    }
+    if (size > 8u * 1024u * 1024u) {
+        error = "That file is larger than 8 MB.";
+        return false;
+    }
+    std::ifstream input(file, std::ios::binary);
+    if (!input) {
+        error = "Could not open " + file.filename().string() + ".";
+        return false;
+    }
+    text.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    // A Notepad/Set-Content file may start with a UTF-8 BOM; left on the first
+    // line it turns the first account's name into something with an invisible
+    // prefix, which is exactly the sort of failure that reads as a parser bug.
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) {
+        text.erase(0, 3);
+    }
+    return true;
+}
 
 } // namespace sylphie::ui

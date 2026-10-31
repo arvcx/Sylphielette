@@ -356,6 +356,23 @@ Status UIManager::initialize(core::Application& application) {
     }
     glfwSetWindowPos(window_, windowX, windowY);
 
+    // File drops from Explorer. The ImGui GLFW backend deliberately avoids the
+    // window user pointer (its own source says so: "this is a single and shared
+    // resource"), so it is free for the app. GLFW runs this on the pollEvents
+    // thread, which is this one, so the list needs no lock.
+    glfwSetWindowUserPointer(window_, this);
+    glfwSetDropCallback(window_, [](GLFWwindow* window, int count, const char** paths) {
+        auto* self = static_cast<UIManager*>(glfwGetWindowUserPointer(window));
+        if (self == nullptr || paths == nullptr) {
+            return;
+        }
+        for (int i = 0; i < count; ++i) {
+            if (paths[i] != nullptr && paths[i][0] != '\0') {
+                self->droppedFiles_.emplace_back(paths[i]);
+            }
+        }
+    });
+
     if (gatedLayout_) {
         // A fixed dialog: min == max == the gate size, so there is nothing to
         // drag and no resize grips while signing in.
@@ -1451,6 +1468,9 @@ bool UIManager::renderFrame() {
         // mid-frame would move io.DisplaySize under the layout that was just
         // built. The next frame starts at the new size.
         fitGateToCard();
+        // A drop on the gate has no importer; do not keep it for a page that
+        // happened to be open behind the gate.
+        droppedFiles_.clear();
         return !windowShouldClose_;
     }
 
@@ -1502,8 +1522,21 @@ bool UIManager::renderFrame() {
         page_ = Page::Bots;
     }
     setWorkspaceStatus(workspaceStatusFor(context_, footer));
+    // A .txt dropped on the window belongs to the page that knows how to read
+    // it. Anywhere else it is a mistake worth naming rather than a file that
+    // silently goes nowhere.
+    if (!droppedFiles_.empty()) {
+        if (page_ == Page::Proxy || page_ == Page::Switch) {
+            context_.droppedFiles = std::move(droppedFiles_);
+            droppedFiles_.clear();
+        } else {
+            notify("Drop .txt files on the Proxy or Switch page", StatusKind::Warning);
+            droppedFiles_.clear();
+        }
+    }
     if (beginContentRegion(page_)) {
         drawPage(page_);
+        context_.droppedFiles.clear();
         // A panel asked for the World page this frame; the switch happens after
         // it has drawn so the click that caused it is not swallowed.
         if (context_.requestWorldPage) {

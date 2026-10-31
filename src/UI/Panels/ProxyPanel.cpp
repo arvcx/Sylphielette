@@ -109,6 +109,8 @@ void ProxyPanel::draw(PanelContext& context) {
         return;
     }
 
+    importDroppedFiles(context);
+
     drawMode(app);
     ImGui::Separator();
     // Adding a proxy is the page's primary action and lives in a modal: inline,
@@ -125,6 +127,13 @@ void ProxyPanel::draw(PanelContext& context) {
                          "Paste a host:port list", 0, 0.0f)) {
             showImport_ = true;
             ImGui::OpenPopup("Add proxy##proxy_add_modal");
+        }
+        ImGui::SameLine();
+        if (actionButton(icon::New, "Import .txt", true,
+                         "Import host:port lines from a .txt. A file dropped on "
+                         "this page is imported the same way.",
+                         0, 0.0f)) {
+            importFileDialog(app);
         }
     }
     endToolbarRow();
@@ -225,7 +234,8 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     }
 
     if (entries.empty()) {
-        emptyState("no proxies configured", "add one below, or switch the mode to None",
+        emptyState("no proxies configured",
+                   "Add one below, drop a .txt list here, or switch the mode to None",
                    icon::Wrench);
         return;
     }
@@ -282,13 +292,30 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     /// A host column narrower than this is ellipsis with nothing to read, so the
     /// optional columns give way before it does.
     constexpr float kMinHostWidth = 120.0f;
+    /// ImGui's own cell padding per column. The fit check used to ignore it, so
+    /// at 1120px the credentials and timings both "fit" and the stretch host
+    /// column was left twenty pixels wide: every imported proxy rendered with no
+    /// address at all. The overhead is what makes the check honest.
+    constexpr float kColumnOverhead = 11.0f;
 
     const float coreWidth =
         kPortWidth + kCountryWidth + kCountWidth + kDotWidth + actionsWidth;
-    const bool showCredentials = coreWidth + kMinHostWidth + kCredentialWidth <= available;
-    const bool showTimings =
-        coreWidth + (showCredentials ? kCredentialWidth : 0.0f) + kMinHostWidth + kTimingWidth <=
-        available;
+    const auto cost = [&](bool credentials, bool timings) {
+        float width = coreWidth + kMinHostWidth;
+        // host, port, country, count, the four status dots, actions.
+        int columns = 9;
+        if (credentials) {
+            width += kCredentialWidth;
+            columns += 2;
+        }
+        if (timings) {
+            width += kTimingWidth;
+            columns += 2;
+        }
+        return width + static_cast<float>(columns) * kColumnOverhead;
+    };
+    const bool showCredentials = cost(true, false) <= available;
+    const bool showTimings = cost(showCredentials, true) <= available;
 
     std::vector<TableColumn> columns;
     auto addCol = [&columns](const char* label, float width, bool stretch, bool sortable,
@@ -648,28 +675,75 @@ void ProxyPanel::drawAdd(core::AppContext& app) {
         mutedText("One per line: host:port, host:port:user, or host:port:user:password."
                   " Passwords are stored encrypted and never written to the pool file.", true);
         if (ImGui::Button("Import", ImVec2(104.0f, 0.0f))) {
-            std::vector<std::pair<std::string, std::string>> passwords;
-            const auto added = pool.importText(importText_, &passwords);
-            if (added.hasError()) {
-                importMessage_ = added.error().toString();
-            } else {
-                for (const auto& [credentialKey, password] : passwords) {
-                    static_cast<void>(app.secrets.store(credentialKey, password));
-                }
-                importMessage_ = "Imported " + std::to_string(added.value()) + " entr" +
-                                 (added.value() == 1 ? "y." : "ies.");
+            std::string message;
+            if (importPoolText(app, importText_, message)) {
                 importText_.clear();
-                static_cast<void>(app.bots->saveProxyPool());
-                static_cast<void>(app.saveAll());
-                // Same reason as the Add button: an imported entry may carry a
-                // password that differs from the cached one.
-                passwords_.clear();
             }
+            importMessage_ = message;
         }
         if (!importMessage_.empty()) {
             mutedText(importMessage_);
         }
     }
+}
+
+bool ProxyPanel::importPoolText(core::AppContext& app, const std::string& text,
+                                std::string& message) {
+    bot::ProxyPool& pool = app.bots->proxyPool();
+    std::vector<std::pair<std::string, std::string>> passwords;
+    const auto added = pool.importText(text, &passwords);
+    if (added.hasError()) {
+        message = added.error().toString();
+        return false;
+    }
+    for (const auto& [credentialKey, password] : passwords) {
+        static_cast<void>(app.secrets.store(credentialKey, password));
+    }
+    static_cast<void>(app.bots->saveProxyPool());
+    static_cast<void>(app.saveAll());
+    // Same reason as the Add button: an imported entry may carry a password
+    // that differs from the cached one.
+    passwords_.clear();
+    message = added.value() == 0
+                  ? std::string("No new proxies; the pool already has them")
+                  : "Imported " + countLabel(added.value(), "entry", "entries");
+    return true;
+}
+
+void ProxyPanel::importDroppedFiles(PanelContext& context) {
+    if (context.droppedFiles.empty() || context.app == nullptr || context.app->bots == nullptr) {
+        return;
+    }
+    core::AppContext& app = *context.app;
+    for (const std::string& path : context.droppedFiles) {
+        std::string text;
+        std::string error;
+        if (!readTextFile(path, text, error)) {
+            notify(error, StatusKind::Warning);
+            continue;
+        }
+        std::string message;
+        const bool imported = importPoolText(app, text, message);
+        importMessage_ = message;
+        notify(message, imported ? StatusKind::Success : StatusKind::Error);
+    }
+}
+
+void ProxyPanel::importFileDialog(core::AppContext& app) {
+    std::string path;
+    if (!pickTextFile("Import proxies", path)) {
+        return;
+    }
+    std::string text;
+    std::string error;
+    if (!readTextFile(path, text, error)) {
+        notify(error, StatusKind::Warning);
+        return;
+    }
+    std::string message;
+    const bool imported = importPoolText(app, text, message);
+    importMessage_ = message;
+    notify(message, imported ? StatusKind::Success : StatusKind::Error);
 }
 
 void ProxyPanel::drawHealthSettings(core::AppContext& app) {

@@ -196,6 +196,11 @@ private:
     GLFWwindow* window_ = nullptr;
     ImGuiContext* imguiContext_ = nullptr;
 
+    /// .txt files dropped on the window since the last frame, in UTF-8. The
+    /// GLFW drop callback appends; renderFrame hands them to the page that
+    /// accepts imports (Proxy, Switch) and clears the list once drawn.
+    std::vector<std::string> droppedFiles_;
+
     /// The renderer. Raw COM pointers rather than ComPtr: this header is included
     /// by panels, and the release order is written out explicitly in
     /// releaseRenderer() anyway, so a smart pointer would only hide it.

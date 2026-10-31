@@ -13,7 +13,12 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-10-31r (the text pass: the
+**Newest work is the block "Finished as of 2026-10-31s (Proxy and Switch now
+import .txt files: a drop from Explorer or the Import .txt picker — read before
+touching the GLFW drop callback, `PanelContext::droppedFiles`,
+`parseAccountFile`, or the Proxy table's fit check)" below.**
+
+**The block below is "Finished as of 2026-10-31r (the text pass: the
 type scale was being double-scaled by the monitor DPI, the header subtitle
 floated a line above its own baseline, and the copy mixed cases and "(s)"
 plurals — read before touching `TextStyleScope`, `drawHeader`/`sectionLabel`'s
@@ -71,6 +76,88 @@ login, so the Inventory tab names which of three states it is in; place-and-brea
 takes a typed item id and runs until the bag is empty; GrowScan is a card page —
 read before touching `BotConnection::performLogin`, `acknowledgeLogon`,
 `Bot::applyInventoryState`, `PlaceBreakTask`, or `GrowScanPanel`)" below.**
+
+====================================================================
+=Finished as of 2026-10-31s (Proxy and Switch now import .txt files: a drop
+from Explorer or the Import .txt picker — read before touching the GLFW drop
+callback, `PanelContext::droppedFiles`, `parseAccountFile`, or the Proxy
+table's fit check)
+
+**The drop path.** `UIManager` installs a `glfwSetDropCallback` and uses the
+GLFW window user pointer (the ImGui backend explicitly does not — its own
+source calls it "a single and shared resource"). The callback only appends
+the UTF-8 paths; `renderFrame` hands them to `PanelContext::droppedFiles`
+when the current page is Proxy or Switch, and every other page gets a toast
+telling the user where a .txt belongs. A drop on the license gate is
+discarded, not queued. Both panels read the file through
+`UIWidgets::readTextFile`: .txt only, 8 MB cap, UTF-8 BOM stripped, CRLF
+handled. A blocked/unknown file produces one sentence, not a silent no-op.
+
+**Release cannot receive an Explorer drop, and that is why each page also
+has a picker.** The Release build runs elevated and Windows blocks
+drag-and-drop across integrity levels (UIPI, the same rule as the Database
+asset-root Browse button). `UIWidgets::pickTextFile` is an IFileOpenDialog
+filtered to `*.txt`; Proxy's `Import .txt` button and Switch's file-icon
+button (tooltip carries the formats) call it. Debug runs are not elevated,
+so the real drop works there — verified by posting WM_DROPFILES.
+
+**Proxy import is the existing parser, not a second one.** Both the modal's
+Import and the drop call `ProxyPanel::importPoolText`, which wraps
+`ProxyPool::importText` (`host:port[:user[:password]]`), stores the passwords
+in SecureStorage, saves the pool and config, and clears the cached passwords.
+The drop's summary is a toast; a re-import of the same file says "No new
+proxies; the pool already has them".
+
+**Switch import creates bots, unstarted.** `src/UI/Panels/AccountFile.{hpp,cpp}`
+is a pure parser (`UITests` pins it): one entry per line, blank lines and
+`#`/`//` comments skipped.
+- `name|ltoken` — a token login. The name is the bot's label and the key for
+  `ltoken.bot.<name>`; `createFromToken` stores the token.
+- `user|password` — a legacy (or Google-labelled) password login. The
+  password goes to SecureStorage under `bot.<user>` and never into bots.json;
+  the config keeps only the credential key.
+- a bare ltoken line — a token login named `token_bot`/`token_botN`.
+- The split is at the **first** pipe because a real ltoken can itself be a
+  `token|rid|mac|wk` record; a secret with a pipe, or at least
+  `kLtokenMinLength` (32) characters and no whitespace, is a token. Anything
+  shorter is a password — Growtopia's password cap is far below 32.
+- A name that already exists is skipped **before** `createFromToken`: that
+  call stores the token first, so a duplicate would overwrite the existing
+  bot's token and then fail to create anything. Imported bots are never
+  started; the fleet is saved once after the loop. The status line and the
+  toast both say `Imported N accounts · M skipped`; when nothing was created
+  the first refusal reason is appended.
+- **A `google` line is a password login here.** The app has no non-interactive
+  Google sign-in: a browser token is the only Google path, so an
+  `email|password` entry creates a bot whose Start will use the password
+  handshake. That is what the format means; do not describe it as a token
+  import.
+
+**A pre-existing Proxy table bug surfaced with the first imported rows.** The
+column fit check ignored ImGui's per-column cell padding, so at 1120px the
+credentials and timings were both admitted and the stretch host column was
+left ~20px wide: every proxy rendered without its address. The check now
+costs `kColumnOverhead` (11px) per column through a `cost()` helper; at 1120
+the timings drop and the host has room, at 860 the credentials drop too. Do
+not remove the overhead from the fit or the host disappears again on a wide
+window.
+
+Verified 2026-10-31s: Debug + Release solution build with no new warnings
+(the old C4100/C4244/C4005/LNK4006/enet set; the Release signer still exits 1
+without `ARVC_PFX_PASSWORD`). **UITests 27/27** (the new
+`AccountFile.separatesTokensFromPasswordsAndReportsBadLines`), GameTests
+207/207, ProtocolTests 29/29, SmokeTests 45/45; a Debug smoke run against a
+throwaway `SYLPHIE_HOME` exited 0 with `9 pages`, 0 `imgui-error`, 0 ERROR,
+0 FATAL. Both pages were verified end-to-end in throwaway profiles by
+posting **WM_DROPFILES**: the account file created alicedemo (password),
+tokendemo (bare 96-char token) and caroldemo (pipe record) with
+`Imported 3 accounts`, and a rerun reported `3 skipped · a bot named
+alicedemo already exists`; the proxy file added 2 entries with
+`Imported 2 entries`, the host column visible, and the password absent from
+bots.json/secrets.json in plaintext. **Not verified: the native file picker**
+(needs a click-through in a real window) and an Explorer drop against a
+Release build (elevated; UIPI blocks it by design, which is why the picker
+exists).
 
 ====================================================================
 =Finished as of 2026-10-31r (the text pass: the type scale was double-scaled

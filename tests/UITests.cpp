@@ -29,6 +29,7 @@
 #include "UI/Login/LoginController.hpp"
 #include "UI/Login/LoginState.hpp"
 #include "UI/Login/LoginView.hpp"
+#include "UI/Panels/AccountFile.hpp"
 #include "UI/Panels/BotStatusText.hpp"
 #include "UI/UIWidgets.hpp"
 
@@ -911,6 +912,78 @@ LUM_TEST(GrowId, aGeneratedNameLooksLikeAPlayersName) {
     std::sort(names.begin(), names.end());
     names.erase(std::unique(names.begin(), names.end()), names.end());
     LUM_CHECK_MSG(names.size() >= 490, "the generator is not drawing from the whole list");
+}
+
+LUM_TEST(AccountFile, separatesTokensFromPasswordsAndReportsBadLines) {
+    // The Switch page accepts a dropped/picked .txt. A line is either
+    // `name|ltoken`, `user|password`, or a bare ltoken; the separator is the
+    // first pipe because a real ltoken may carry pipes of its own. The point of
+    // the test is that a password is never stored as a token (and vice versa),
+    // and that a line nobody could act on is counted rather than guessed at.
+    const std::string token(96, 'A');
+    const std::string pipeToken = "B|1111111111111111|2222222222222222|3333333333333333";
+    std::string file = "# accounts\r\n";
+    file += "\r\n";
+    file += "alice|dirtpass\n";
+    file += "bob|" + token + "\n";
+    file += "carol|" + pipeToken + "\n";
+    file += token + "\n";
+    file += "  dave | spaced pass  \n";
+    file += "// not an entry\n";
+    file += "broken\n";
+    file += "|passwordonly\n";
+    file += "empty|\n";
+    const sylphie::ui::AccountFile parsed = sylphie::ui::parseAccountFile(file);
+    LUM_CHECK(parsed.accounts.size() == 5);
+    LUM_CHECK(parsed.rejectedLines.size() == 3);
+    if (parsed.rejectedLines.size() == 3) {
+        LUM_CHECK(parsed.rejectedLines[0] == 9);
+        LUM_CHECK(parsed.rejectedLines[1] == 10);
+        LUM_CHECK(parsed.rejectedLines[2] == 11);
+    }
+    if (parsed.accounts.size() == 5) {
+        const sylphie::ui::FileAccount& alice = parsed.accounts[0];
+        LUM_CHECK(!alice.isToken());
+        LUM_CHECK(alice.name == "alice");
+        LUM_CHECK(alice.username == "alice");
+        LUM_CHECK(alice.password == "dirtpass");
+
+        const sylphie::ui::FileAccount& bob = parsed.accounts[1];
+        LUM_CHECK(bob.isToken());
+        LUM_CHECK(bob.name == "bob");
+        LUM_CHECK(bob.ltoken == token);
+
+        const sylphie::ui::FileAccount& carol = parsed.accounts[2];
+        LUM_CHECK(carol.isToken());
+        LUM_CHECK(carol.name == "carol");
+        LUM_CHECK(carol.ltoken == pipeToken);
+
+        const sylphie::ui::FileAccount& bare = parsed.accounts[3];
+        LUM_CHECK(bare.isToken());
+        LUM_CHECK(bare.name.empty());
+        LUM_CHECK(bare.ltoken == token);
+
+        const sylphie::ui::FileAccount& dave = parsed.accounts[4];
+        LUM_CHECK(!dave.isToken());
+        LUM_CHECK(dave.username == "dave");
+        LUM_CHECK(dave.password == "spaced pass");
+    }
+
+    // The token/password decision is the length rule, not a guess about the
+    // characters: Growtopia's password cap is far below the 32px floor.
+    const sylphie::ui::AccountFile shortSecret =
+        sylphie::ui::parseAccountFile("x|" + std::string(31, 'a'));
+    LUM_CHECK(shortSecret.accounts.size() == 1);
+    if (shortSecret.accounts.size() == 1) {
+        LUM_CHECK(!shortSecret.accounts[0].isToken());
+        LUM_CHECK(shortSecret.accounts[0].password == std::string(31, 'a'));
+    }
+    const sylphie::ui::AccountFile longSecret =
+        sylphie::ui::parseAccountFile("x|" + std::string(32, 'a'));
+    LUM_CHECK(longSecret.accounts.size() == 1);
+    if (longSecret.accounts.size() == 1) {
+        LUM_CHECK(longSecret.accounts[0].isToken());
+    }
 }
 
 LUM_TEST_MAIN()

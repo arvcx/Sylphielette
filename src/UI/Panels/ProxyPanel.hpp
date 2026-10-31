@@ -43,6 +43,16 @@ private:
     void drawAdd(core::AppContext& app);
     void drawHealthSettings(core::AppContext& app);
 
+    /// Imports host:port[:user[:password]] lines, stores the passwords and saves
+    /// the pool. `message` is one sentence for the modal or the toast; returns
+    /// false when the parse itself failed.
+    bool importPoolText(core::AppContext& app, const std::string& text, std::string& message);
+    /// Imports the .txt files the UI manager routed to this page this frame.
+    void importDroppedFiles(PanelContext& context);
+    /// The elevated-Release fallback for a drop (Windows blocks Explorer drops
+    /// across integrity levels), and a discoverable alternative in Debug.
+    void importFileDialog(core::AppContext& app);
+
     /// Kicks off a per-row GT reachability probe on the task pool and stores the
     /// result in the row's slot. Async: the probe opens a game session, so it
     /// must not run on the frame thread.
