@@ -3056,6 +3056,35 @@ void Bot::handleServerText(const std::string& text) {
     const std::string_view verb =
         view.substr(0, newline == std::string_view::npos ? view.size() : newline);
 
+    // A join the server will not serve is explained on this same channel
+    // ("That world is full", "You can't enter this world", the password
+    // prompt), and until now those lines only reached the Debug log. While the
+    // bot is waiting for world data they are the entire answer to "why is it
+    // timing out", so they are lifted to INFO and colour-stripped. Bounded: the
+    // state lasts at most the 30 s entry timeout, and chat/sound verbs are not
+    // a join answer.
+    if (state_.load() == BotState::EnteringWorld && !verb.empty() &&
+        verb != "action|input" && verb != "action|play_sfx") {
+        std::string line = game::colorStripped(text);
+        // `action|log` carries its words on the next line as `msg|...`; the
+        // marker is wire punctuation, not something a reader wants.
+        const size_t firstBreak = line.find('\n');
+        if (firstBreak != std::string::npos) {
+            line = line.substr(firstBreak + 1);
+        }
+        if (line.rfind("msg|", 0) == 0) {
+            line.erase(0, 4);
+        }
+        const size_t cut = line.find('\n');
+        if (cut != std::string::npos) {
+            line.resize(cut);
+        }
+        if (!line.empty()) {
+            log(core::LogLevel::Info, "bot %u: server said while entering a world: %s", id_,
+                line.c_str());
+        }
+    }
+
     if (verb == "action|request_token") {
         // The server wants a fresh ltoken for this session. nxrth re-runs its
         // login here (`reconnect_main(true)`); a bot that ignores it keeps a

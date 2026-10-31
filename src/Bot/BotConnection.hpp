@@ -196,6 +196,11 @@ public:
 
     /// Requests a world join. The world payload arrives asynchronously.
     core::Status joinWorld(std::string_view worldName);
+    /// The exact frame a world join puts on the wire. Public and static for the
+    /// same reason buildLoginGreeting is: no suite here opens a socket, so the
+    /// channel (Text, not GameMessage), the upper-cased name and the absent
+    /// trailing bar are pinned as a pure function.
+    [[nodiscard]] static protocol::GamePacket makeJoinRequest(std::string_view worldName);
 
     /// Scheduled work, run on the network thread: ping, keep alive, reconnect.
     void start();

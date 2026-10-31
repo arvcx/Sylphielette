@@ -4058,6 +4058,25 @@ LUM_TEST(PlaceBreak, theLoopAimsAtTheSelectedRowInOrder) {
     }
 }
 
+LUM_TEST(WorldJoin, theRequestRidesTextAndCarriesTheUpperCasedName) {
+    // The live failure this pins: eight join_requests sent on GameMessage from
+    // the world-select screen drew no answer at all, while `enter_game` on Text
+    // one second earlier was answered. Both reference clients send every
+    // `action|` on Text, and the retail capture's only GameMessage verbs are
+    // quit_to_exit/quit.
+    const protocol::GamePacket packet = bot::BotConnection::makeJoinRequest("anandakhanem");
+    LUM_CHECK(packet.netId() == protocol::netid::Text);
+    LUM_CHECK_EQ(packet.asText(),
+                 std::string("action|join_request\nname|ANANDAKHANEM\ninvitedWorld|0\n"));
+
+    // A door name travels inside the same field, upper-cased with the world,
+    // exactly as typed: the 2026-10-31 session's 'anandakhanem|pepe' was
+    // answered with a redirect to door PEPE.
+    const protocol::GamePacket door = bot::BotConnection::makeJoinRequest("gm1al|door");
+    LUM_CHECK_EQ(door.asText(),
+                 std::string("action|join_request\nname|GM1AL|DOOR\ninvitedWorld|0\n"));
+}
+
 LUM_TEST(AutoCollect, aDiagonalTileIsInChebyshevRange) {
     // The bot stands at (5,5). The old Euclidean check called (8,8) -- three
     // tiles out on each axis -- 4.24 tiles away and rejected it, while the ring

@@ -13,11 +13,63 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-10-31i (the bag is not sent at
+**Newest work is the block "Finished as of 2026-10-31j (a world join from the
+world-select screen never sent its request on the channel the door reads, and
+the bag is finally verified live — read before touching
+`BotConnection::joinWorld`/`makeJoinRequest`, `acknowledgeLogon`, or
+`Bot::handleServerText`)" below.**
+
+**The block below is "Finished as of 2026-10-31i (the bag is not sent at
 login, so the Inventory tab names which of three states it is in; place-and-break
 takes a typed item id and runs until the bag is empty; GrowScan is a card page —
 read before touching `BotConnection::performLogin`, `acknowledgeLogon`,
 `Bot::applyInventoryState`, `PlaceBreakTask`, or `GrowScanPanel`)" below.**
+
+====================================================================
+=Finished as of 2026-10-31j (a world join from the world-select screen never
+sent its request on the channel the door reads, and the bag is finally verified
+live — read before touching `BotConnection::joinWorld`/`makeJoinRequest`,
+`acknowledgeLogon`, or `Bot::handleServerText`)
+
+**The owner's first live run after 2026-10-31i verified the bag and exposed a
+join bug in the same session.** At 14:31:38 the log read `bot 1 inventory: 7
+item(s), server reports 16 slots`, right after the server's "One moment,
+updating item data..." — i.e. the `action|refresh_item_data` step added in the
+block below is what made the server send the bag, in sessions where three
+earlier logins received none. The bag arrives about six seconds after
+`enter_game`, because the item-data update sits in between. **Keep that send.**
+
+**The same session could not enter a world: eight `join_request`s, four per
+login, every one sent on GameMessage (netid 3), drew no answer at all** — two
+consecutive logins, a 30 s `EnteringWorld` timeout each. One second before the
+first of them `action|enter_game` on Text (netid 2) had been answered, and the
+retail capture's only client GameMessage verbs are `quit_to_exit`/`quit`. Both
+reference clients send every `action|` through their Text channel
+(`Mori::send_text`, GTBot-JS `sendText`). A join sent from *inside* a world had
+worked on GameMessage (13:54, door 'PEPE'), so the world server tolerates it
+while the door/lobby server that owns the world-select screen does not.
+
+What changed:
+
+- `BotConnection::makeJoinRequest(worldName)` is the pure builder (upper-cases
+  the name, no trailing bar, door names keep their `WORLD|DOOR` pipe) and it
+  rides **netid 2**. `joinWorld` sends it. Pinned by
+  `WorldJoin.theRequestRidesTextAndCarriesTheUpperCasedName`.
+- **Do not "fix" `quit_to_exit` to Text.** The retail capture sends it on
+  GameMessage; only `join_request` was on the wrong channel.
+- While `state == EnteringWorld`, `Bot::handleServerText` now logs the server's
+  own text at INFO, colour-stripped and cut to one line, skipping chat and
+  sound verbs. A join refusal ("That world is full", a password prompt) is the
+  answer to a silent timeout and used to reach only the Debug log.
+
+Verified 2026-10-31j: Debug and Release build with no new warning.
+**GameTests 206/206** (the new WorldJoin case), UITests 25/25, ProtocolTests
+29/29, SmokeTests 45/45; a Debug smoke run against a throwaway `SYLPHIE_HOME`
+exited 0 with 0 `imgui-error`/ERROR/FATAL and 9 pages. **Not verified: a world
+join after the channel fix** — the owner's next run is the test. The tells are
+`loaded world '<NAME>'`, or, if it still fails, the new `server said while
+entering a world:` INFO line naming the server's own reason.
+
 
 ====================================================================
 =Finished as of 2026-10-31i (the bag is not sent at login, so the Inventory tab

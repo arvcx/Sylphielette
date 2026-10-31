@@ -1555,11 +1555,20 @@ core::Status BotConnection::sendUpdate(const protocol::GameUpdatePacket& update)
     return sendPacket(update.toPacket());
 }
 
+protocol::GamePacket BotConnection::makeJoinRequest(std::string_view worldName) {
+    std::string name(worldName);
+    for (char& ch : name) {
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+    return protocol::GamePacket::makeText(
+        protocol::netid::Text, "action|join_request\nname|" + name + "\ninvitedWorld|0\n");
+}
+
 core::Status BotConnection::joinWorld(std::string_view worldName) {
     if (worldName.empty()) {
         return Error(ErrorCode::INVALID_ARGUMENT, "world name is empty");
     }
-    // A world join is a GameMessage action, not a packet with its own type.
+    // A world join is a text action, not a packet with its own type.
     //
     // The wire form is byte-for-byte what the real client sends, captured from
     // live traffic (GTProxy `proxy.1.log`, 2026-09-30):
@@ -1568,8 +1577,8 @@ core::Status BotConnection::joinWorld(std::string_view worldName) {
     //   name|GM1AL
     //   invitedWorld: 0
     //
-    // and the server answers with PACKET_SEND_MAP_DATA ~0.4 s later. Two details
-    // are load bearing and were both wrong here before:
+    // and the server answers with PACKET_SEND_MAP_DATA ~0.4 s later. Three
+    // details are load bearing and all three were wrong here before:
     //
     //   * No trailing `|` after the name. `name|<world>|` was copied from
     //     Mori's `name|{name}|{id}`, where the third field is a world id that a
@@ -1580,12 +1589,16 @@ core::Status BotConnection::joinWorld(std::string_view worldName) {
     //     server's lookup does not fold case, so the lower-case name from a
     //     config file ("gm1al") must be folded here — exactly what SylphieJS's
     //     `join_request` does with `.toUpperCase()`.
-    std::string name(worldName);
-    for (char& ch : name) {
-        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    }
-    return sendText(protocol::netid::GameMessage,
-                    "action|join_request\nname|" + name + "\ninvitedWorld|0\n");
+    //   * **It rides netid 2 (Text), not 3 (GameMessage).** Both reference
+    //     clients send every `action|` through their Text channel, and a live
+    //     2026-10-31 session is the evidence: eight join_requests sent on
+    //     GameMessage from the world-select screen drew no reply at all, while
+    //     `enter_game` on Text one second earlier was answered. A join sent from
+    //     *inside* a world happened to work on 3 (the world server tolerates
+    //     it); the door/lobby server that owns the menu does not. `quit_to_exit`
+    //     stays on GameMessage — the retail capture 2026-10-30 sent exactly that
+    //     verb on exactly that channel.
+    return sendPacket(makeJoinRequest(worldName));
 }
 
 void BotConnection::scheduleReconnect() {
