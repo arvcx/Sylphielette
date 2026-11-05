@@ -10,7 +10,7 @@
 #include "UI/UIIcons.hpp"
 #include "UI/UITheme.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -33,8 +33,7 @@ TableSort& sortFor(const char* id) {
 } // namespace
 
 int DataTable::forbiddenFlags() noexcept {
-    return ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable |
-           ImGuiTableFlags_ScrollX | ImGuiTableFlags_Hideable;
+    return ImGuiTableFlags_ScrollX | ImGuiTableFlags_Hideable;
 }
 
 DataTable::DataTable(const char* id, std::vector<TableColumn> columns, ImGuiTableFlags flags)
@@ -65,20 +64,18 @@ DataTable::DataTable(const char* id, std::vector<TableColumn> columns, ImGuiTabl
         columns_.back().stretch = true;
     }
 
-    // In this ImGui the flags that break G-4 and G-11 are all *opt-in*
-    // (Resizable, Reorderable, ScrollX, Hideable), so "enforcing" them means
-    // stripping the caller's bits rather than setting any.
+    // Tables are resizable and reorderable, but never horizontally scrollable
+    // or hideable. Stable column indices keep row data attached to the logical
+    // column even when the user changes its visual position.
     //
-    // They are stripped rather than merely not documented because a panel that
-    // passes its own flags composes them with `|`, and a panel that got it
-    // wrong would ship a table whose columns the user can drag out of order or
-    // scroll sideways — which is exactly what G-4 and G-11 forbid.
-    // NoSavedSettings: column order and widths must come from this column list
-    // every frame. A saved table layout survived a column-count change and put
-    // the last two columns in the wrong order; a table whose columns are fixed by
-    // contract has nothing to restore.
-    flags_ = (flags & ~forbiddenFlags()) | ImGuiTableFlags_NoSavedSettings;
-    // G-11: the body scrolls, and only the body. ScrollY is not forced on —
+    // A panel can still compose extra table behaviour through `flags`; the
+    // forbidden flags are stripped here so the shared layout stays contained.
+    // NoSavedSettings prevents stale widths/order from an older responsive
+    // column set from being restored on a later launch.
+    flags_ = (flags & ~forbiddenFlags()) | ImGuiTableFlags_Resizable |
+             ImGuiTableFlags_Reorderable | ImGuiTableFlags_SizingStretchProp |
+             ImGuiTableFlags_NoSavedSettings;
+    // The body scrolls, and only the body. ScrollY is not forced on, so
     // a caller embedding a table inside its own scrolling child wants a table
     // that grows with its rows — but ScrollX is, because a data table is never
     // wider than its page by design.
@@ -164,7 +161,10 @@ void DataTable::applyHeaderClicks(ImDrawList* draw) {
     const float headerHeight = ImGui::GetTextLineHeight() + style.CellPadding.y * 2.0f;
     const float sortWidth = ImGui::CalcTextSize(icon::CaretDown).x + 4.0f;
 
-    // One pass over the columns, and exactly one TableNextColumn() each.
+    ImGui::TableNextRow(ImGuiTableRowFlags_Headers, headerHeight);
+
+    // One pass over stable column indices. A visual reorder must never move a
+    // row value under a different header.
     //
     // This was two loops: the first walked every column, the second walked the
     // non-sortable ones *again* to give them a height. That put the cursor past
@@ -174,14 +174,29 @@ void DataTable::applyHeaderClicks(ImDrawList* draw) {
     // Bots page, which is the page the app opens on.
     for (size_t i = 0; i < columns_.size(); ++i) {
         const TableColumn& column = columns_[i];
-        ImGui::TableNextColumn();
+        ImGui::TableSetColumnIndex(static_cast<int>(i));
         if (!column.sortable || column.hiddenLabel) {
-            // Still needs an item, or the row's height collapses to nothing and
-            // the body jumps up under the header.
-            ImGui::Dummy(ImVec2(0.0f, headerHeight));
-            // A non-sortable column can still explain itself (a dot column).
-            if (column.tooltip[0] != '\0' && ImGui::IsItemHovered()) {
+            // A non-sortable header is still a header. The old branch only
+            // emitted a dummy item, leaving Password/SOCKS5/HTTP/UDP/GT as
+            // anonymous columns on the Proxy page.
+            ImGui::Dummy(ImVec2(std::max(1.0f, ImGui::GetContentRegionAvail().x), headerHeight));
+            const bool hovered = ImGui::IsItemHovered();
+            const ImVec2 min = ImGui::GetItemRectMin();
+            const ImVec2 max = ImGui::GetItemRectMax();
+            std::string label;
+            if (!column.hiddenLabel) {
+                const float textX = min.x + style.CellPadding.x;
+                label = ellipsize(column.label, max.x - textX - style.CellPadding.x);
+                draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+                              ImVec2(textX, min.y + style.CellPadding.y),
+                              ImGui::ColorConvertFloat4ToU32(
+                                  rgba(hovered ? p.textMuted : p.textDim)),
+                              label.c_str());
+            }
+            if (hovered && column.tooltip[0] != '\0') {
                 setTooltip(column.tooltip);
+            } else if (hovered && !column.hiddenLabel && label != column.label) {
+                setTooltip(column.label);
             }
             continue;
         }
@@ -272,16 +287,19 @@ float DataTable::nextColumn(int index) {
     if (!begun_ || index < 0 || index >= static_cast<int>(columns_.size())) {
         return 0.0f;
     }
-    ImGui::TableNextColumn();
+    ImGui::TableSetColumnIndex(index);
     const TableColumn& column = columns_[static_cast<size_t>(index)];
-    // Whatever the column does not spend on its header is the budget a cell
-    // gets. Without this the last pixel of padding is counted as available and a
-    // cell one character too long clips instead of ellipsising.
+    // Measure the table column itself, not GetContentRegionAvail(). Inside a
+    // table that value can describe the remaining host region after ImGui has
+    // moved the cursor through draw channels; on the Bots table a 170px Name
+    // column consequently reported about 40px and "demo_bot" rendered as
+    // "dem". The table API is the authority for the resolved width after all
+    // fixed/stretch sizing and DPI padding have been applied.
     const ImGuiStyle& style = ImGui::GetStyle();
     const float padding = column.rightAlign
                               ? style.CellPadding.x
                               : style.CellPadding.x * 2.0f;
-    return std::max(0.0f, ImGui::GetContentRegionAvail().x - padding);
+    return std::max(0.0f, ImGui::GetColumnWidth(index) - padding);
 }
 
 void DataTable::textCell(int column, std::string_view text, StatusKind kind) {
@@ -298,4 +316,4 @@ void DataTable::numberCell(int column, const std::string& value) {
     textCell(column, value);
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

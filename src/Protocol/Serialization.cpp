@@ -3,7 +3,7 @@
 #include <cstdio>
 #include <zlib.h>
 
-namespace sylphie::protocol {
+namespace zephyr::protocol {
 
 // ---------------------------------------------------------------------------
 // ByteWriter
@@ -203,4 +203,4 @@ std::vector<uint8_t> ByteReader::readZlibDecompressed(size_t maxOutput) {
     }
 }
 
-} // namespace sylphie::protocol
+} // namespace zephyr::protocol

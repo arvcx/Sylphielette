@@ -2,12 +2,15 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
+#include <cctype>
 #include <string>
 #include <string_view>
 
 #include "Bot/Bot.hpp"
 #include "Bot/BotManager.hpp"
 #include "Core/Logger.hpp"
+#include "Scripting/Bindings/BotAPI.hpp"
 #include "Scripting/ScriptContext.hpp"
 
 extern "C" {
@@ -16,7 +19,7 @@ extern "C" {
 #include <lualib.h>
 }
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 namespace {
 
@@ -95,6 +98,26 @@ int luaGetUsername(lua_State* lua) {
     return 1;
 }
 
+/// Normalise the token records emitted by Kaep-style login helpers. Their
+/// response is commonly `code|name|mac|rid|platform|vid`, while Zephyr's
+/// connection layer accepts `ltoken|rid|mac|wk`. Keep an already packed token
+/// untouched; only enrich a bare ltoken when the identity fields are present.
+std::string normaliseToken(const std::string& raw, const std::string& mac,
+                           const std::string& rid, const std::string& wk,
+                           const std::string& platform) {
+    if (raw.find('|') != std::string::npos || mac.empty() || rid.empty()) {
+        return raw;
+    }
+    std::string identityWk = wk;
+    if (identityWk.empty()) {
+        const char first = platform.empty() ? '\0' : platform.front();
+        if (first == '1' || first == '4') {
+            identityWk = "NONE0";
+        }
+    }
+    return raw + "|" + rid + "|" + mac + "|" + identityWk;
+}
+
 /// addBot(table) — the form Lucifer documents:
 ///
 ///   addBot({ name = "x", password = "y" })
@@ -115,7 +138,7 @@ int luaAddBotCompat(lua_State* lua) {
     }
     if (!lua_istable(lua, 1)) {
         // Not a table: forward to the engine's own addBot(string[, token]).
-        lua_getglobal(lua, "__sylphie_addBot");
+        lua_getglobal(lua, "__zephyr_addBot");
         if (!lua_isfunction(lua, -1)) {
             lua_pushnil(lua);
             lua_pushstring(lua, "addBot needs a table, a name, or a name and a token");
@@ -135,7 +158,17 @@ int luaAddBotCompat(lua_State* lua) {
         return value;
     };
     const std::string name = field("name");
-    const std::string token = field("token");
+    std::string token = field("ltoken");
+    if (token.empty()) {
+        token = field("token");
+    }
+    if (token.empty()) {
+        token = field("secret");
+    }
+    const std::string mac = field("mac");
+    const std::string rid = field("rid");
+    const std::string wk = field("wk");
+    const std::string platform = field("platform");
     const std::string password = field("password");
 
     if (name.empty()) {
@@ -144,15 +177,19 @@ int luaAddBotCompat(lua_State* lua) {
         return 2;
     }
     if (!token.empty()) {
+        token = normaliseToken(token, mac, rid, wk, platform);
+        bot::BotConfig config;
+        config.name = name;
+        config.username = name;
         const core::Result<uint32_t> created =
-            context->bots->createFromToken(name, token, bot::BotConfig{});
+            context->bots->createFromToken(name, token, config);
         if (created.hasError()) {
             lua_pushnil(lua);
             const std::string message = created.error().toString();
             lua_pushlstring(lua, message.data(), message.size());
             return 2;
         }
-        lua_pushinteger(lua, static_cast<lua_Integer>(created.value()));
+        pushObject(lua, kBotMetatableName, static_cast<int>(created.value()));
         return 1;
     }
     if (password.empty()) {
@@ -173,7 +210,7 @@ int luaAddBotCompat(lua_State* lua) {
         lua_pushlstring(lua, message.data(), message.size());
         return 2;
     }
-    lua_pushinteger(lua, static_cast<lua_Integer>(created.value()));
+    pushObject(lua, kBotMetatableName, static_cast<int>(created.value()));
     return 1;
 }
 
@@ -320,17 +357,146 @@ int luaWebhookNew(lua_State* lua) {
     return 1;
 }
 
+bot::Bot* worldManagerBot(lua_State* lua) {
+    ScriptContext* context = contextOf(lua);
+    if (context == nullptr) return nullptr;
+    if (context->bot != nullptr) return context->bot;
+    if (context->bots == nullptr) return nullptr;
+    const auto all = context->bots->all();
+    return all.empty() ? nullptr : all.front();
+}
+
+void saveWorldManager(lua_State* lua, bot::Bot* bot, bot::BotConfig config) {
+    bot->updateConfig(std::move(config));
+    if (ScriptContext* context = contextOf(lua); context != nullptr && context->bots != nullptr) {
+        static_cast<void>(context->bots->save());
+    }
+}
+
+std::string farmNameFromLucifer(std::string name) {
+    // v2.86 can append :itemID after WORLD:DOOR. Zephyr's warp wants the
+    // world and door, with the item ID stored separately in the rotation plan.
+    const size_t colon = name.rfind(':');
+    if (colon != std::string::npos && name.find(':') != colon && colon + 1 < name.size() &&
+        std::all_of(name.begin() + static_cast<std::ptrdiff_t>(colon + 1), name.end(),
+                    [](unsigned char ch) { return std::isdigit(ch) != 0; })) {
+        name.resize(colon);
+    }
+    return name;
+}
+
+int worldManagerAddFarm(lua_State* lua) {
+    bot::Bot* bot = worldManagerBot(lua);
+    if (bot == nullptr) return luaL_error(lua, "world manager needs a bot context");
+    const std::string world = farmNameFromLucifer(luaL_checkstring(lua, 2));
+    if (world.empty() || world.size() > 64) return luaL_error(lua, "invalid farm world");
+    bot::BotConfig config = bot->config();
+    if (std::find(config.rotationWorlds.begin(), config.rotationWorlds.end(), world) ==
+        config.rotationWorlds.end()) config.rotationWorlds.push_back(world);
+    if (lua_isinteger(lua, 3)) config.rotationBlockId = static_cast<uint16_t>(
+        std::clamp<lua_Integer>(lua_tointeger(lua, 3), 0, 65535));
+    saveWorldManager(lua, bot, std::move(config));
+    lua_getfield(lua, 1, "worlds");
+    lua_newtable(lua);
+    lua_pushboolean(lua, 1);
+    lua_setfield(lua, -2, "selected");
+    lua_rawseti(lua, -2, static_cast<lua_Integer>(lua_rawlen(lua, -2) + 1));
+    lua_pop(lua, 1);
+    lua_pushboolean(lua, 1);
+    return 1;
+}
+
+int worldManagerRemoveFarm(lua_State* lua) {
+    bot::Bot* bot = worldManagerBot(lua);
+    if (bot == nullptr) return luaL_error(lua, "world manager needs a bot context");
+    const std::string world = luaL_checkstring(lua, 2);
+    bot::BotConfig config = bot->config();
+    std::erase_if(config.rotationWorlds, [&](const std::string& item) {
+        return item.substr(0, item.find(':')) == world;
+    });
+    saveWorldManager(lua, bot, std::move(config));
+    lua_pushboolean(lua, 1);
+    return 1;
+}
+
+int worldManagerAddStorage(lua_State* lua) {
+    bot::Bot* bot = worldManagerBot(lua);
+    if (bot == nullptr) return luaL_error(lua, "world manager needs a bot context");
+    const std::string world = luaL_checkstring(lua, 2);
+    const lua_Integer type = luaL_checkinteger(lua, 3);
+    if (type == 1) {
+        bot::BotConfig config = bot->config();
+        config.rotationSeedStorageWorld = world;
+        if (lua_isinteger(lua, 4)) config.rotationSeedId = static_cast<uint16_t>(
+            std::clamp<lua_Integer>(lua_tointeger(lua, 4), 0, 65535));
+        saveWorldManager(lua, bot, std::move(config));
+    } else {
+        LUM_WARN("script.compat", "Lucifer pack storage is not supported by Zephyr rotation");
+    }
+    lua_pushboolean(lua, 1);
+    return 1;
+}
+
+int worldManagerRemoveStorage(lua_State* lua) {
+    bot::Bot* bot = worldManagerBot(lua);
+    if (bot == nullptr) return luaL_error(lua, "world manager needs a bot context");
+    if (luaL_checkinteger(lua, 3) == 1) {
+        bot::BotConfig config = bot->config();
+        config.rotationSeedStorageWorld.clear();
+        saveWorldManager(lua, bot, std::move(config));
+    }
+    lua_pushboolean(lua, 1);
+    return 1;
+}
+
+int worldManagerSelectAll(lua_State* lua) {
+    lua_getfield(lua, 1, "worlds");
+    const lua_Integer count = static_cast<lua_Integer>(lua_rawlen(lua, -1));
+    for (lua_Integer i = 1; i <= count; ++i) {
+        lua_rawgeti(lua, -1, i);
+        lua_pushboolean(lua, 1);
+        lua_setfield(lua, -2, "selected");
+        lua_pop(lua, 1);
+    }
+    lua_pop(lua, 1);
+    lua_pushboolean(lua, 1);
+    return 1;
+}
+
+int worldManagerApply(lua_State* lua) { lua_pushboolean(lua, 1); return 1; }
+
+int luaGetWorldManager(lua_State* lua) {
+    lua_newtable(lua);
+    lua_newtable(lua);
+    lua_setfield(lua, -2, "worlds");
+    const luaL_Reg methods[] = {
+        {"addFarm", worldManagerAddFarm}, {"removeFarm", worldManagerRemoveFarm},
+        {"addStorage", worldManagerAddStorage}, {"removeStorage", worldManagerRemoveStorage},
+        {"selectAll", worldManagerSelectAll}, {"apply", worldManagerApply},
+        {nullptr, nullptr}};
+    luaL_setfuncs(lua, methods, 0);
+    return 1;
+}
+
 } // namespace
 
 void installLuciferCompat(lua_State* lua) {    // Keep the engine's own addBot reachable before installing the adapter that
     // wraps it, because the adapter forwards non-table arguments to it.
     lua_getglobal(lua, "addBot");
-    lua_setglobal(lua, "__sylphie_addBot");
+    lua_setglobal(lua, "__zephyr_addBot");
 
     installIfAbsent(lua, "read", luaReadFile);
     installIfAbsent(lua, "write", luaWriteFile);
     installIfAbsent(lua, "getUsername", luaGetUsername);
     installIfAbsent(lua, "removeBot", luaRemoveBot);
+    installIfAbsent(lua, "getWorldManager", luaGetWorldManager);
+
+    lua_newtable(lua);
+    lua_pushinteger(lua, 1);
+    lua_setfield(lua, -2, "seed");
+    lua_pushinteger(lua, 2);
+    lua_setfield(lua, -2, "pack");
+    lua_setglobal(lua, "StorageType");
 
     // Webhook is a table rather than a function, so it gets its own presence
     // check; a real binding would still win.
@@ -350,4 +516,4 @@ void installLuciferCompat(lua_State* lua) {    // Keep the engine's own addBot r
     lua_setglobal(lua, "addBot");
 }
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

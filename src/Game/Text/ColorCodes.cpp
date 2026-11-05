@@ -1,6 +1,6 @@
 #include "Game/Text/ColorCodes.hpp"
 
-namespace sylphie::game {
+namespace zephyr::game {
 namespace {
 
 /// The client's palette, keyed by the character that follows the backtick.
@@ -108,4 +108,4 @@ std::string colorStripped(std::string_view text) {
     return out;
 }
 
-} // namespace sylphie::game
+} // namespace zephyr::game

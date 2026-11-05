@@ -19,7 +19,7 @@
 #include <random>
 #include <string>
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 /// The name for one attempt, drawn from `rng`.
 ///
@@ -31,4 +31,4 @@ namespace sylphie::ui {
 /// The same, seeded from the system entropy source. One call per sign-in.
 [[nodiscard]] std::string generateGrowId();
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

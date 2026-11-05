@@ -2,7 +2,7 @@
 
 // Little endian, bounds checked binary reader/writer.
 //
-// Every byte Sylphie reads from the network goes through these types, so a
+// Every byte Zephyr reads from the network goes through these types, so a
 // malformed or hostile packet produces a PACKET_TRUNCATED error instead of
 // undefined behaviour.
 
@@ -15,7 +15,7 @@
 
 #include "Core/Error.hpp"
 
-namespace sylphie::protocol {
+namespace zephyr::protocol {
 
 class ByteWriter {
 public:
@@ -91,4 +91,4 @@ private:
     bool overflow_ = false;
 };
 
-} // namespace sylphie::protocol
+} // namespace zephyr::protocol

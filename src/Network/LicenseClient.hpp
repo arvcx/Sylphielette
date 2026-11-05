@@ -1,6 +1,6 @@
 #pragma once
 
-// Talks to the Sylphie license server (see ~/Desktop/luminous-license-server).
+// Talks to the Zephyr license server (see ~/Desktop/luminous-license-server).
 //
 // The client never signs anything and holds no key material: it exchanges a
 // short `LUM-XXXX-XXXX-XXXX` code for an RSA signed envelope and hands it to
@@ -18,7 +18,7 @@
 #include "Core/Error.hpp"
 #include "Network/HttpClient.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 /// What the server says about a license, for display only. The app trusts
 /// none of it: everything here is re-derived from the verified envelope.
@@ -67,7 +67,7 @@ struct ActivationFailure {
 
 class LicenseClient {
 public:
-    /// `baseUrl` is the server root, for example http://127.0.0.1:8787.
+    /// `baseUrl` is the server root, for example https://license.example.com.
     explicit LicenseClient(std::string baseUrl, HttpClient& http);
 
     void setBaseUrl(std::string baseUrl);
@@ -108,4 +108,4 @@ private:
     HttpClient& http_;
 };
 
-} // namespace sylphie::net
+} // namespace zephyr::net

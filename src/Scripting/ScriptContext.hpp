@@ -15,16 +15,16 @@
 
 struct lua_State;
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 class Bot;
 class BotManager;
 }
 
-namespace sylphie::game {
+namespace zephyr::game {
 class ItemDatabase;
 }
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 class LuaRuntime;
 class LuaEventDispatcher;
@@ -71,4 +71,4 @@ bool readObject(::lua_State* lua, int stackIndex, const char* typeName, int& out
 int allocateObjectId(::lua_State* lua);
 void releaseObject(::lua_State* lua, int id);
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

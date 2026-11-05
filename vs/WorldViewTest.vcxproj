@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Throwaway diagnostic host: renders one world with the app's own renderer.
-     Standalone on purpose: it is not in Sylphie.sln and it is not wired into
+     Standalone on purpose: it is not in Zephyr.sln and it is not wired into
      any other project, so nothing about the shipped app depends on it.
 
      Build directly:
@@ -27,48 +27,48 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
-    <SylphieRoot Condition="'$(SylphieRoot)'==''">$([MSBuild]::GetDirectoryNameOfFileAbove($(MSBuildThisFileDirectory), Sylphie.sln))\</SylphieRoot>
+    <ZephyrRoot Condition="'$(ZephyrRoot)'==''">$([MSBuild]::GetDirectoryNameOfFileAbove($(MSBuildThisFileDirectory), Zephyr.sln))\</ZephyrRoot>
   </PropertyGroup>
   <PropertyGroup>
-    <OutDir>$(SylphieRoot)build-vs\$(Platform)\$(Configuration)\</OutDir>
-    <IntDir>$(SylphieRoot)build-vs\obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir>
+    <OutDir>$(ZephyrRoot)build-vs\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(ZephyrRoot)build-vs\obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir>
     <TargetName>WorldViewTest</TargetName>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
       <!-- The imgui backends and WebView2 headers are already on the include
-           path through Directory.Build.props / SylphieUI.vcxproj's own defines. -->
-      <PreprocessorDefinitions>SYLPHIE_VERSION_MAJOR=0;SYLPHIE_VERSION_MINOR=1;SYLPHIE_VERSION_PATCH=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+           path through Directory.Build.props / ZephyrUI.vcxproj's own defines. -->
+      <PreprocessorDefinitions>ZEPHYR_VERSION_MAJOR=0;ZEPHYR_VERSION_MINOR=1;ZEPHYR_VERSION_PATCH=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <!-- The embedded tile atlases, so this viewer can prove the resource path
          with no .rttex files anywhere on disk. Same resource include path as
-         vs\Sylphie.vcxproj: the RCDATA paths in the .rc are relative to assets/. -->
+         vs\Zephyr.vcxproj: the RCDATA paths in the .rc are relative to assets/. -->
     <ResourceCompile>
-      <AdditionalIncludeDirectories>$(SylphieRoot)assets;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ZephyrRoot)assets;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ResourceCompile>
     <Link>
-      <!-- Same link inputs as vs\Sylphie.vcxproj: the two app libraries, the two
+      <!-- Same link inputs as vs\Zephyr.vcxproj: the two app libraries, the two
            vendored ones, the vcpkg static libs and the system libraries. -->
       <SubSystem>Windows</SubSystem>
       <EntryPointSymbol>mainCRTStartup</EntryPointSymbol>
       <AdditionalLibraryDirectories>$(OutDir);$(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies Condition="'$(Configuration)'=='Debug'">$(OutDir)SylphieUI.lib;$(OutDir)SylphieEngine.lib;$(OutDir)imgui.lib;$(OutDir)glfw3.lib;$(SylphieRoot)third_party\WebView2\lib\x64\WebView2LoaderStatic.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\lua.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\libssl.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\libcrypto.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\zsd.lib;d3d11.lib;dxgi.lib;gdi32.lib;user32.lib;ws2_32.lib;winmm.lib;advapi32.lib;crypt32.lib;shell32.lib;ole32.lib;psapi.lib;shlwapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <AdditionalDependencies Condition="'$(Configuration)'!='Debug'">$(OutDir)SylphieUI.lib;$(OutDir)SylphieEngine.lib;$(OutDir)imgui.lib;$(OutDir)glfw3.lib;$(SylphieRoot)third_party\WebView2\lib\x64\WebView2LoaderStatic.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\lib\lua.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\lib\libssl.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\lib\libcrypto.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\lib\zs.lib;d3d11.lib;dxgi.lib;gdi32.lib;user32.lib;ws2_32.lib;winmm.lib;advapi32.lib;crypt32.lib;shell32.lib;ole32.lib;psapi.lib;shlwapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies Condition="'$(Configuration)'=='Debug'">$(OutDir)ZephyrUI.lib;$(OutDir)ZephyrEngine.lib;$(OutDir)imgui.lib;$(OutDir)glfw3.lib;$(ZephyrRoot)third_party\WebView2\lib\x64\WebView2LoaderStatic.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\lua.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\libssl.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\libcrypto.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\zsd.lib;d3d11.lib;dxgi.lib;gdi32.lib;user32.lib;ws2_32.lib;winmm.lib;advapi32.lib;crypt32.lib;shell32.lib;ole32.lib;psapi.lib;shlwapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies Condition="'$(Configuration)'!='Debug'">$(OutDir)ZephyrUI.lib;$(OutDir)ZephyrEngine.lib;$(OutDir)imgui.lib;$(OutDir)glfw3.lib;$(ZephyrRoot)third_party\WebView2\lib\x64\WebView2LoaderStatic.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\lib\lua.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\lib\libssl.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\lib\libcrypto.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\lib\zs.lib;d3d11.lib;dxgi.lib;gdi32.lib;user32.lib;ws2_32.lib;winmm.lib;advapi32.lib;crypt32.lib;shell32.lib;ole32.lib;psapi.lib;shlwapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalLibraryDirectories Condition="'$(Configuration)'=='Debug'">$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalLibraryDirectories Condition="'$(Configuration)'!='Debug'">$(VcpkgInstalledDir)\$(VcpkgTriplet)\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="$(SylphieRoot)tools\worldview\main.cpp" />
+    <ClCompile Include="$(ZephyrRoot)tools\worldview\main.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <ResourceCompile Include="SylphieAtlases.rc" />
+    <ResourceCompile Include="ZephyrAtlases.rc" />
   </ItemGroup>
   <!-- Referenced only for ordering and for their output directories; the libs
        themselves are named explicitly above. -->
   <ItemGroup>
-    <ProjectReference Include="SylphieEngine.vcxproj"><Project>{1537DCD5-6F6A-416B-88C7-C159827D76C4}</Project><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference>
-    <ProjectReference Include="SylphieUI.vcxproj"><Project>{F9E5D3D1-2E1E-4F64-85DA-83BCE05DA8B5}</Project><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference>
+    <ProjectReference Include="ZephyrEngine.vcxproj"><Project>{1537DCD5-6F6A-416B-88C7-C159827D76C4}</Project><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference>
+    <ProjectReference Include="ZephyrUI.vcxproj"><Project>{F9E5D3D1-2E1E-4F64-85DA-83BCE05DA8B5}</Project><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference>
     <ProjectReference Include="GLFW.vcxproj"><Project>{A0733DA0-6E15-4D5C-BBAD-FD4B526F8BD4}</Project><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference>
     <ProjectReference Include="ImGui.vcxproj"><Project>{28B71179-D13F-4B1F-8B14-92DD044A3D9A}</Project><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference>
   </ItemGroup>

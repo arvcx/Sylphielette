@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 /// What one candidate directory actually contains. Every field is a real
 /// observation: a path is either there or it is not.
@@ -54,7 +54,7 @@ struct AssetProbe {
 
 /// The directory the running executable lives in, or an empty string when it
 /// cannot be determined. This is the portable-install location: an `items.dat`
-/// dropped next to `Sylphie.exe` is read without any configuration, which is the
+/// dropped next to `Zephyr.exe` is read without any configuration, which is the
 /// layout the product is shipped in.
 [[nodiscard]] std::string executableDirectory();
 
@@ -62,7 +62,7 @@ struct AssetProbe {
 /// platform actually uses for a Growtopia install are listed; there is no
 /// speculative directory and no scan of the whole filesystem.
 ///
-/// The executable's own directory comes first, so a folder holding `Sylphie.exe`
+/// The executable's own directory comes first, so a folder holding `Zephyr.exe`
 /// and `items.dat` wins over any Growtopia install found on the machine.
 ///
 /// On Linux this includes the Wine prefix layout, which is where the client
@@ -78,4 +78,4 @@ struct AssetProbe {
 /// back to a directory that does not hold the game.
 [[nodiscard]] AssetProbe resolveAssetRoot(const std::string& configured = {});
 
-} // namespace sylphie::game
+} // namespace zephyr::game

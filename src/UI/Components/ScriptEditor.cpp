@@ -14,7 +14,7 @@
 #include "UI/UITheme.hpp"
 #include "UI/UIWidgets.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -51,6 +51,16 @@ float lineHeightFor(float size) { return size + kLineSpacing; }
 
 std::string spaces(int count) { return std::string(static_cast<size_t>(count), ' '); }
 
+/// The characters an identifier can be made of. Used by the occurrence marks:
+/// `abc` in `x.abc` is a field name and `abc` in `abcdef` is not a word boundary.
+bool isIdentChar(char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_'; }
+
+bool isBracket(char c) { return c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}'; }
+
+bool isOpenBracket(char c) { return c == '(' || c == '[' || c == '{'; }
+
+char closingBracket(char open) { return open == '(' ? ')' : (open == '[' ? ']' : '}'); }
+
 std::string encodeUtf8(ImWchar c) {
     std::string out;
     if (c < 0x80) {
@@ -82,6 +92,7 @@ void ScriptEditor::setSource(std::string source) {
     caretFollow_ = -1;
     refollow_ = true;
     linesDirty_ = true;
+    ++revision_;
     undo_.clear();
     redo_.clear();
     breakUndoCoalesce_ = true;
@@ -182,6 +193,7 @@ void ScriptEditor::insert(std::string_view text) {
     cursor_ = anchor_ = start + static_cast<int>(text.size());
     dirty_ = source_ != savedSource_;
     linesDirty_ = true;
+    ++revision_;
 }
 
 void ScriptEditor::erase(int start, int count) {
@@ -192,6 +204,7 @@ void ScriptEditor::erase(int start, int count) {
     cursor_ = anchor_ = start;
     dirty_ = source_ != savedSource_;
     linesDirty_ = true;
+    ++revision_;
 }
 
 void ScriptEditor::moveCaret(int offset, bool extendSelection) {
@@ -233,6 +246,7 @@ void ScriptEditor::undo() {
     cursorLine_ = lineOf(cursor_);
     dirty_ = source_ != savedSource_;
     linesDirty_ = true;
+    ++revision_;
     breakUndoCoalesce_ = true; // the next keystroke is a new entry
 }
 
@@ -248,6 +262,7 @@ void ScriptEditor::redo() {
     cursorLine_ = lineOf(cursor_);
     dirty_ = source_ != savedSource_;
     linesDirty_ = true;
+    ++revision_;
     breakUndoCoalesce_ = true;
 }
 
@@ -602,9 +617,187 @@ void ScriptEditor::handleMouse(const ImVec2& size, float textX, float advance, f
     }
 }
 
+void ScriptEditor::refreshMarks() {
+    if (revision_ == marksRevision_ && cursor_ == marksCursor_ && anchor_ == marksAnchor_ &&
+        tokens_.size() == source_.size()) {
+        return;
+    }
+    // The lex is the expensive half, so it follows the buffer only; moving the
+    // caret reuses it.
+    const bool bufferChanged = revision_ != marksRevision_ || tokens_.size() != source_.size();
+    marksRevision_ = revision_;
+    marksCursor_ = cursor_;
+    marksAnchor_ = anchor_;
+    if (bufferChanged) {
+        tokens_ = classifyLua(source_);
+    }
+
+    const auto tokenAt = [this](int offset) {
+        if (offset < 0 || static_cast<size_t>(offset) >= tokens_.size()) {
+            return LuaToken::Plain;
+        }
+        return tokens_[static_cast<size_t>(offset)];
+    };
+    const auto charAt = [this](int offset) -> char {
+        if (offset < 0 || static_cast<size_t>(offset) >= source_.size()) {
+            return '\0';
+        }
+        return source_[static_cast<size_t>(offset)];
+    };
+    // A bracket is only a bracket when the lexer called it an operator: one
+    // inside a string or a comment is text, and pairing it would move the marks
+    // to a place the user cannot see.
+    const auto codeBracket = [&](int offset) {
+        return isBracket(charAt(offset)) && tokenAt(offset) == LuaToken::Operator;
+    };
+
+    matchOpen_ = -1;
+    matchClose_ = -1;
+    // The caret sits between two characters, so the bracket it means is the one
+    // under it when there is one, else the one it was just typed past. Reading
+    // only the first is what makes matching look broken right after typing `(`.
+    int bracketAt = -1;
+    if (codeBracket(cursor_)) {
+        bracketAt = cursor_;
+    } else if (codeBracket(cursor_ - 1)) {
+        bracketAt = cursor_ - 1;
+    }
+    if (bracketAt >= 0) {
+        const char bracket = charAt(bracketAt);
+        int partner = -1;
+        if (isOpenBracket(bracket)) {
+            const char closer = closingBracket(bracket);
+            int depth = 0;
+            for (int i = bracketAt + 1; i < static_cast<int>(source_.size()); ++i) {
+                if (!codeBracket(i)) {
+                    continue;
+                }
+                const char c = charAt(i);
+                if (isOpenBracket(c)) {
+                    ++depth;
+                    continue;
+                }
+                if (depth > 0) {
+                    --depth;
+                    continue;
+                }
+                partner = (c == closer) ? i : -1;
+                break;
+            }
+        } else {
+            const char opener = bracket == ')' ? '(' : (bracket == ']' ? '[' : '{');
+            int depth = 0;
+            for (int i = bracketAt - 1; i >= 0; --i) {
+                if (!codeBracket(i)) {
+                    continue;
+                }
+                const char c = charAt(i);
+                if (!isOpenBracket(c)) {
+                    ++depth;
+                    continue;
+                }
+                if (depth > 0) {
+                    --depth;
+                    continue;
+                }
+                partner = (c == opener) ? i : -1;
+                break;
+            }
+        }
+        if (partner >= 0) {
+            matchOpen_ = std::min(bracketAt, partner);
+            matchClose_ = std::max(bracketAt, partner);
+        }
+    }
+
+    occurrences_.clear();
+    wordStart_ = -1;
+    wordLength_ = 0;
+
+    const int selectionStart = std::min(cursor_, anchor_);
+    const int selectionEnd = std::max(cursor_, anchor_);
+    const auto expand = [&](int offset) {
+        int left = offset;
+        while (left > 0 && isIdentChar(charAt(left - 1))) {
+            --left;
+        }
+        int right = offset;
+        while (right < static_cast<int>(source_.size()) && isIdentChar(charAt(right))) {
+            ++right;
+        }
+        return std::pair<int, int>{left, right};
+    };
+
+    int begin = -1;
+    int end = -1;
+    if (selectionStart != selectionEnd) {
+        bool allIdent = true;
+        for (int i = selectionStart; i < selectionEnd && allIdent; ++i) {
+            allIdent = isIdentChar(charAt(i));
+        }
+        if (allIdent) {
+            begin = selectionStart;
+            end = selectionEnd;
+        }
+    }
+    if (begin < 0) {
+        // `cursor_` is normally inside the word being typed, but at the end of
+        // one it points at the character after it, which is the common case.
+        if (isIdentChar(charAt(cursor_))) {
+            const auto span = expand(cursor_);
+            begin = span.first;
+            end = span.second;
+        } else if (cursor_ > 0 && isIdentChar(charAt(cursor_ - 1))) {
+            const auto span = expand(cursor_ - 1);
+            begin = span.first;
+            end = span.second;
+        }
+    }
+    if (begin < 0 || end - begin < 2) {
+        return;
+    }
+    // Only a name the script itself uses: a keyword, a number or a word inside a
+    // comment has no "other occurrences" worth pointing at.
+    const LuaToken wordToken = tokenAt(begin);
+    if (wordToken != LuaToken::Plain && wordToken != LuaToken::Api &&
+        wordToken != LuaToken::Function) {
+        return;
+    }
+    wordStart_ = begin;
+    wordLength_ = end - begin;
+    const std::string_view word(source_.data() + wordStart_, static_cast<size_t>(wordLength_));
+    constexpr size_t kMaxOccurrences = 200;
+    for (int i = 0; i + wordLength_ <= static_cast<int>(source_.size()); ++i) {
+        if (source_[static_cast<size_t>(i)] != word.front()) {
+            continue;
+        }
+        const LuaToken token = tokenAt(i);
+        if (token != LuaToken::Plain && token != LuaToken::Api && token != LuaToken::Function) {
+            continue;
+        }
+        if (i > 0 && isIdentChar(source_[static_cast<size_t>(i - 1)])) {
+            continue;
+        }
+        if (i + wordLength_ < static_cast<int>(source_.size()) &&
+            isIdentChar(source_[static_cast<size_t>(i + wordLength_)])) {
+            continue;
+        }
+        if (std::string_view(source_.data() + i, static_cast<size_t>(wordLength_)) != word) {
+            continue;
+        }
+        occurrences_.push_back(i);
+        if (occurrences_.size() >= kMaxOccurrences) {
+            break;
+        }
+    }
+}
+
 void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, float height,
                                float fontSize, float gutterWidth, int firstLine, int lastLine) {
     const Palette p = palette();
+    // The mark colours live in the Lua palette, next to the syntax hues they have
+    // to sit beside; the editor palette owns only the selection and the chrome.
+    const LuaPalette& lp = luaPalette();
     ImDrawList* drawList = ImGui::GetWindowDrawList();
     const ImVec2 pos = ImGui::GetCursorScreenPos();
 
@@ -630,6 +823,28 @@ void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, f
         return font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, data, data + offsetInLine).x;
     };
 
+    // Fills a byte range across however many lines it spans. The selection and
+    // the two mark kinds all share it, so every mark maps offsets to x exactly
+    // the way the text does.
+    const auto fillRange = [&](int start, int end, const float (&color)[4]) {
+        if (end <= start) {
+            return;
+        }
+        const int from = std::max(start, lineStart(firstLine));
+        for (int line = lineOf(from); line <= std::min(lineOf(end), lastLine); ++line) {
+            const float y = pos.y + static_cast<float>(line - firstLine) * height;
+            const int rowStart =
+                line == lineOf(from) ? std::max(start, lineStart(line)) : lineStart(line);
+            const int rowEnd = line == lineOf(end) ? end : lineEnd(line);
+            const int lb = lineStart(line);
+            const float x0 = textX + xForOffset(lb, rowStart - lb);
+            const float x1 = textX + xForOffset(lb, rowEnd - lb);
+            drawList->AddRectFilled(ImVec2(x0, y), ImVec2(std::max(x1, x0 + 1.0f), y + height),
+                                    ImGui::GetColorU32(
+                                        ImVec4(color[0], color[1], color[2], color[3])));
+        }
+    };
+
     // Current line band, underneath everything else.
     if (cursorLine_ >= firstLine && cursorLine_ <= lastLine) {
         const float y = pos.y + static_cast<float>(cursorLine_ - firstLine) * height;
@@ -653,20 +868,7 @@ void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, f
     }
 
     if (cursor_ != anchor_) {
-        const int start = std::min(cursor_, anchor_);
-        const int end = std::max(cursor_, anchor_);
-        const int from = std::max(start, lineStart(firstLine));
-        for (int line = lineOf(from); line <= std::min(lineOf(end), lastLine); ++line) {
-            const float y = pos.y + static_cast<float>(line - firstLine) * height;
-            const int rowStart = line == lineOf(from) ? std::max(start, lineStart(line)) : lineStart(line);
-            const int rowEnd = line == lineOf(end) ? end : lineEnd(line);
-            const int lb = lineStart(line);
-            const float x0 = textX + xForOffset(lb, rowStart - lb);
-            const float x1 = textX + xForOffset(lb, rowEnd - lb);
-            drawList->AddRectFilled(ImVec2(x0, y), ImVec2(std::max(x1, x0 + 1.0f), y + height),
-                                    ImGui::GetColorU32(ImVec4(p.editorSelection[0], p.editorSelection[1],
-                                                              p.editorSelection[2], p.editorSelection[3])));
-        }
+        fillRange(std::min(cursor_, anchor_), std::max(cursor_, anchor_), p.editorSelection);
     }
 
     const auto lineHasError = [this](int line) {
@@ -696,8 +898,7 @@ void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, f
                           numberColor, number.c_str());
     }
 
-    bool inBlockComment = false;
-    bool inString = false;
+    LuaLexState lexState;
     for (int line = 0; line < firstLine; ++line) {
         // The tokenizer is line based, so replay the block state of the skipped
         // lines before drawing the first visible one.
@@ -706,13 +907,34 @@ void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, f
         static_cast<void>(tokenizeLua(
             std::string_view(source_).substr(static_cast<size_t>(start),
                                              static_cast<size_t>(end - start)),
-            inBlockComment, inString));
+            lexState));
     }
 
     // The code only is clipped, to the column right of the gutter, so a line
     // scrolled left cannot draw back over the line numbers.
     ImGui::PushClipRect(ImVec2(pos.x + gutterWidth + kGutterGap, pos.y),
                         ImVec2(pos.x + size.x, pos.y + size.y), true);
+
+    // Marks, under the glyphs: every other use of the word at the caret, then
+    // the bracket pair. A mark inside the selection is skipped rather than
+    // stacked -- two translucent fills paint a darker patch, which reads as a
+    // third kind of mark.
+    {
+        const int selectionStart = std::min(cursor_, anchor_);
+        const int selectionEnd = std::max(cursor_, anchor_);
+        for (const int occurrence : occurrences_) {
+            const int occurrenceEnd = occurrence + wordLength_;
+            if (occurrence >= selectionStart && occurrenceEnd <= selectionEnd) {
+                continue;
+            }
+            fillRange(occurrence, occurrenceEnd, lp.wordOccurrence);
+        }
+        if (matchOpen_ >= 0) {
+            fillRange(matchOpen_, matchOpen_ + 1, lp.bracketMatch);
+            fillRange(matchClose_, matchClose_ + 1, lp.bracketMatch);
+        }
+    }
+
     for (int line = firstLine; line <= lastLine; ++line) {
         const float y = pos.y + static_cast<float>(line - firstLine) * height + kLineSpacing * 0.5f;
         const int start = lineStart(line);
@@ -732,7 +954,7 @@ void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, f
             continue;
         }
         const std::string_view view(source_.data() + start, static_cast<size_t>(end - start));
-        for (const LuaSpan& span : tokenizeLua(view, inBlockComment, inString)) {
+        for (const LuaSpan& span : tokenizeLua(view, lexState)) {
             const char* from = view.data() + span.start;
             drawList->AddText(font, fontSize,
                               ImVec2(textX + xForOffset(start, span.start), y),
@@ -834,6 +1056,11 @@ bool ScriptEditor::draw(const std::string& title, const Callbacks& callbacks, bo
         // The clip around the code lives inside drawSurface, around the text
         // only: the gutter sits left of the text column, so clipping the whole
         // surface here clipped the line numbers away with it.
+        //
+        // The marks are refreshed first because they are whole-buffer questions
+        // (a bracket's partner and a word's other uses can be off screen), and
+        // the surface only knows the lines it paints.
+        refreshMarks();
         drawSurface(size, surfaceX, advance, height, fontSize, gutterWidth, firstLine, lastLine);
         handleMouse(size, surfaceX, advance, height, firstLine);
 
@@ -932,4 +1159,4 @@ bool ScriptEditor::draw(const std::string& title, const Callbacks& callbacks, bo
     return focused_;
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

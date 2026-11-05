@@ -8,7 +8,7 @@
 
 #include "Network/TcpSocket.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 namespace {
 
@@ -200,7 +200,7 @@ Status socks5Handshake(Socket& socket, const Endpoint& target, const Socks5Optio
         requestBytes.insert(requestBytes.end(), raw.begin(), raw.end());
     } else if (literalIpv6) {
         requestBytes.push_back(0x04);
-        requestBytes.insert(requestBytes.end(), 16, 0);
+        requestBytes.insert(requestBytes.end(), scratch.begin(), scratch.end());
     } else {
         requestBytes.push_back(0x03);
         requestBytes.push_back(static_cast<uint8_t>(target.host.size()));
@@ -265,4 +265,4 @@ Result<std::unique_ptr<Socket>> connectViaSocks5(const Endpoint& target, const S
     return std::unique_ptr<Socket>(proxy.release());
 }
 
-} // namespace sylphie::net
+} // namespace zephyr::net

@@ -15,7 +15,7 @@
 #include "Core/Encoding.hpp"
 #include "Core/Logger.hpp"
 
-namespace sylphie::crypto {
+namespace zephyr::crypto {
 namespace {
 
 constexpr const char* kSubsystem = "protocol.crypto";
@@ -292,4 +292,4 @@ Result<std::pair<std::string, std::string>> generateRsaKeyPair(int bits) {
         std::string(publicData, static_cast<size_t>(publicSize)));
 }
 
-} // namespace sylphie::crypto
+} // namespace zephyr::crypto

@@ -20,7 +20,7 @@
 #include <thread>
 #include <vector>
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 enum class LogLevel : uint8_t {
     Trace = 0,
@@ -198,27 +198,27 @@ std::string formatMessageV(const char* fmt, va_list args);
 
 } // namespace detail
 
-} // namespace sylphie::core
+} // namespace zephyr::core
 
 // Logging macros. `subsystem` is a compile time literal so the console can group
 // records by module.
 #define LUM_LOG(lum_subsystem, lum_level, ...)                                                \
     do {                                                                                     \
-        ::sylphie::core::Logger& lum_logger = ::sylphie::core::Logger::instance();          \
+        ::zephyr::core::Logger& lum_logger = ::zephyr::core::Logger::instance();          \
         if (lum_logger.isEnabled(lum_level)) {                                               \
-            ::sylphie::core::LogRecord lum_record{};                                        \
+            ::zephyr::core::LogRecord lum_record{};                                        \
             lum_record.level = (lum_level);                                                  \
             lum_record.subsystem = (lum_subsystem);                                          \
             lum_record.source = __func__;                                                    \
-            lum_record.message = ::sylphie::core::detail::formatMessage(__VA_ARGS__);       \
+            lum_record.message = ::zephyr::core::detail::formatMessage(__VA_ARGS__);       \
             lum_record.time = std::chrono::system_clock::now();                              \
             lum_logger.submit(lum_record);                                                   \
         }                                                                                    \
     } while (false)
 
-#define LUM_TRACE(lum_subsystem, ...) LUM_LOG(lum_subsystem, ::sylphie::core::LogLevel::Trace, __VA_ARGS__)
-#define LUM_DEBUG(lum_subsystem, ...) LUM_LOG(lum_subsystem, ::sylphie::core::LogLevel::Debug, __VA_ARGS__)
-#define LUM_INFO(lum_subsystem, ...) LUM_LOG(lum_subsystem, ::sylphie::core::LogLevel::Info, __VA_ARGS__)
-#define LUM_WARN(lum_subsystem, ...) LUM_LOG(lum_subsystem, ::sylphie::core::LogLevel::Warn, __VA_ARGS__)
-#define LUM_ERROR(lum_subsystem, ...) LUM_LOG(lum_subsystem, ::sylphie::core::LogLevel::Error, __VA_ARGS__)
-#define LUM_FATAL(lum_subsystem, ...) LUM_LOG(lum_subsystem, ::sylphie::core::LogLevel::Fatal, __VA_ARGS__)
+#define LUM_TRACE(lum_subsystem, ...) LUM_LOG(lum_subsystem, ::zephyr::core::LogLevel::Trace, __VA_ARGS__)
+#define LUM_DEBUG(lum_subsystem, ...) LUM_LOG(lum_subsystem, ::zephyr::core::LogLevel::Debug, __VA_ARGS__)
+#define LUM_INFO(lum_subsystem, ...) LUM_LOG(lum_subsystem, ::zephyr::core::LogLevel::Info, __VA_ARGS__)
+#define LUM_WARN(lum_subsystem, ...) LUM_LOG(lum_subsystem, ::zephyr::core::LogLevel::Warn, __VA_ARGS__)
+#define LUM_ERROR(lum_subsystem, ...) LUM_LOG(lum_subsystem, ::zephyr::core::LogLevel::Error, __VA_ARGS__)
+#define LUM_FATAL(lum_subsystem, ...) LUM_LOG(lum_subsystem, ::zephyr::core::LogLevel::Fatal, __VA_ARGS__)

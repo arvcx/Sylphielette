@@ -7,8 +7,8 @@
 //   { "payload": "<base64 payload bytes>", "signature": "<base64 RSA signature>" }
 //
 // The payload is itself JSON (licensee, edition, issue/expiry, machine id,
-// enabled features). Only a public key is compiled into Sylphie; signing is
-// performed out of band by the `sylphie-license` tool. No secret ever lives in
+// enabled features). Only a public key is compiled into Zephyr; signing is
+// performed out of band by the `zephyr-license` tool. No secret ever lives in
 // the executable, so a cracked build cannot mint licenses.
 
 #include <cstdint>
@@ -22,7 +22,7 @@
 #include "Core/Features.hpp"
 #include "Core/Json.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 struct LicenseData {
     std::string licensee;
@@ -137,4 +137,4 @@ private:
     bool active_ = false;
 };
 
-} // namespace sylphie::core
+} // namespace zephyr::core

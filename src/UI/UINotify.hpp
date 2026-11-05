@@ -17,7 +17,7 @@
 
 #include "UI/UIWidgets.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 /// Queues a message. Safe to call every frame; the queue is capped, so a
 /// runaway caller cannot grow it. Anything beyond the cap retires the oldest.
@@ -28,4 +28,4 @@ void notify(const std::string& text, StatusKind kind = StatusKind::Neutral);
 void drawNotifications();
 
 /// Drops every queued message. Used when the window is shutting down.
-} // namespace sylphie::ui
+} // namespace zephyr::ui

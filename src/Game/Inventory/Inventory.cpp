@@ -4,7 +4,7 @@
 #include <sstream>
 #include <unordered_map>
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 Inventory::Inventory() {
     slots_.fill(kEmptySlot);
@@ -182,4 +182,4 @@ std::string Inventory::describe() const {
     return out.str();
 }
 
-} // namespace sylphie::game
+} // namespace zephyr::game

@@ -4,7 +4,7 @@
 
 #include "Core/Logger.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 
@@ -221,4 +221,4 @@ void LoginGate::reset() {
     turn_.notify_all();
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

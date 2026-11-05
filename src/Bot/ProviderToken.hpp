@@ -11,6 +11,9 @@
 //   3. Keyed:                 TOKEN:...|RID:...|MAC:...|WK:...|VID:...|...
 //      (also `refreshToken:` as the token key, `platformID:`/`platform:`,
 //      `name:`/`username:`, `cbits:`, `playerAge:`)
+//   4. Compact seller export: [CODE|]MAC:RID:WK:TOKEN
+//      (the five colons inside MAC are preserved; TOKEN is standard base64;
+//       this seller shape implicitly carries Android platform id 4)
 //
 // `WK` is absent from the official export, so it defaults to the literal
 // `NONE0`, which the server keeps as-is. It may also be `NONE0` in a positional
@@ -27,11 +30,12 @@
 
 #include "Bot/BotCredentials.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
-/// True when `text` looks like a provider record rather than a bare ltoken: it
-/// carries keyed `token:`/`refreshToken:` fields, or the positional shapes (an
-/// official `CODE|TOKEN|MAC|RID|PLATFORM` export or a 4-part `TOKEN|RID|MAC|WK`).
+/// True when `text` looks unambiguously like a provider record rather than a
+/// bare ltoken: it carries keyed fields, an official export, or the compact
+/// seller format. The 4-part TOKEN|RID|MAC|WK shape is intentionally ambiguous
+/// with a regular bundled ltoken and defaults to the ltoken login path.
 [[nodiscard]] bool looksLikeProviderToken(std::string_view text);
 
 /// Parses a provider record into `out.provider` and sets the kind/token fields.
@@ -51,4 +55,4 @@ namespace sylphie::bot {
 /// not "the token was refused".
 [[nodiscard]] std::string providerRecordFromSaveDat(std::string_view blob);
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

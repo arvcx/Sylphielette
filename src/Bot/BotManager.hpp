@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "Bot/Bot.hpp"
@@ -22,9 +23,10 @@
 #include "Core/Features.hpp"
 #include "Core/License.hpp"
 #include "Core/Storage.hpp"
+#include "Core/TaskManager.hpp"
 #include "Game/Items/ItemDatabase.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 struct ManagerStats {
     size_t total = 0;
@@ -162,6 +164,7 @@ public:
     /// has no license at all, in which case only the config cap applies.
     void setLicense(const core::LicenseManager* license) { license_ = license; }
     void setSecureStorage(core::SecureStorage* storage);
+    void setTaskManager(core::TaskManager* tasks) { tasks_ = tasks; }
 
     /// Persists bot definitions to the storage tree.
     core::Status save() const;
@@ -181,6 +184,14 @@ private:
     const core::FeatureFlags* features_ = nullptr;
     const core::LicenseManager* license_ = nullptr;
     core::SecureStorage* secureStorage_ = nullptr;
+    core::TaskManager* tasks_ = nullptr;
+
+    struct ReconnectAttempt {
+        uint64_t dueMs = 0;
+        bool submitted = false;
+    };
+    /// Owned by the tick thread. Cleared when a bot is online or stopped.
+    std::unordered_map<uint32_t, ReconnectAttempt> reconnectAttempts_;
 
     ProxyPool proxyPool_;
 
@@ -197,4 +208,4 @@ private:
     std::atomic<bool> stopTicking_{false};
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

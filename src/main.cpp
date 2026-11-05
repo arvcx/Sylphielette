@@ -1,4 +1,4 @@
-// Sylphie — native all-in-one Growtopia automation and network tooling suite.
+// Zephyr — native all-in-one Growtopia automation and network tooling suite.
 //
 // This file is the process entry point. It boots the application, drives the GUI
 // frame loop and shuts everything down in reverse order.
@@ -10,7 +10,7 @@
 // non-zero rather than being silently ignored: a typo that changed nothing is how
 // a job ends up running with the wrong configuration.
 //
-// SYLPHIE_HOME is still honoured for the storage root, because it is an
+// ZEPHYR_HOME is still honoured for the storage root, because it is an
 // environment variable rather than a flag and is how a test run is pointed at a
 // copy instead of the real profile.
 
@@ -35,17 +35,17 @@
 namespace {
 
 void printUsage() {
-    std::printf("Usage: Sylphie\n");
+    std::printf("Usage: Zephyr\n");
     std::printf("\n");
-    std::printf("Sylphie takes no arguments. It requires administrator rights and\n");
+    std::printf("Zephyr takes no arguments. It requires administrator rights and\n");
     std::printf("always opens its own window.\n");
     std::printf("\n");
-    std::printf("To store data somewhere other than %%LOCALAPPDATA%%\\Sylphie, set the\n");
-    std::printf("SYLPHIE_HOME environment variable before launching.\n");
+    std::printf("To store data somewhere other than %%LOCALAPPDATA%%\\Zephyr, set the\n");
+    std::printf("ZEPHYR_HOME environment variable before launching.\n");
 }
 
 #if defined(_WIN32)
-// One Sylphie per user session; a Debug build allows two.
+// One Zephyr per user session; a Debug build allows two.
 //
 // A second instance would share the same storage root and the same bots.json with
 // the first, and the two would interleave their writes. The guard is a *named
@@ -63,8 +63,8 @@ void printUsage() {
 // it makes the Release path observable from a normal non-elevated shell (the
 // elevation gate would otherwise exit first).
 bool acquireInstanceMutex() {
-    const wchar_t* const slots[] = {L"Local\\Sylphie.Instance.0",
-                                    L"Local\\Sylphie.Instance.1"};
+    const wchar_t* const slots[] = {L"Local\\Zephyr.Instance.0",
+                                    L"Local\\Zephyr.Instance.1"};
 #ifdef NDEBUG
     constexpr int kSlots = 1;
 #else
@@ -90,7 +90,7 @@ bool acquireInstanceMutex() {
 }
 #endif
 
-#if defined(_WIN32) && defined(SYLPHIE_REQUIRE_ELEVATION)
+#if defined(_WIN32) && defined(ZEPHYR_REQUIRE_ELEVATION)
 // True when the process token carries administrator rights (ADM-2).
 //
 // Checked at startup rather than trusted from the manifest: the manifest is what
@@ -129,16 +129,16 @@ int main(int argc, char** argv) {
     // the elevation refusal (1) so a log or a script can tell the two apart.
     if (!acquireInstanceMutex()) {
         ::MessageBoxA(nullptr,
-                      "Another Sylphie is already running for this user.\n\n"
+                      "Another Zephyr is already running for this user.\n\n"
                       "Close it before starting a new one.",
-                      "Sylphie is already running",
+                      "Zephyr is already running",
                       MB_ICONERROR | MB_OK | MB_SETFOREGROUND);
         return 3;
     }
 #endif
 
 #if defined(_WIN32)
-#    if defined(SYLPHIE_REQUIRE_ELEVATION)
+#    if defined(ZEPHYR_REQUIRE_ELEVATION)
     if (!isProcessElevated()) {
         // No console is attached — the exe is built with the Windows subsystem —
         // so a stderr line would be invisible to exactly the person who needs to
@@ -150,18 +150,18 @@ int main(int argc, char** argv) {
         // silently with limited rights would read as a licence or storage fault
         // rather than as the missing privilege it actually is.
         ::MessageBoxA(nullptr,
-                      "Sylphie must run as administrator.\n\n"
-                      "Right-click the Sylphie shortcut and choose\n"
+                      "Zephyr must run as administrator.\n\n"
+                      "Right-click the Zephyr shortcut and choose\n"
                       "\"Run as administrator\".",
-                      "Sylphie requires administrator rights",
+                      "Zephyr requires administrator rights",
                       MB_ICONERROR | MB_OK | MB_SETFOREGROUND);
         return 1;
     }
 #    endif
 #endif
 
-    sylphie::core::Application application;
-    sylphie::core::StartupOptions startup;
+    zephyr::core::Application application;
+    zephyr::core::StartupOptions startup;
     // Set explicitly rather than inherited from the struct defaults. These used to
     // come from --no-bots / --no-proxy / --no-scripts, and startBots defaults to
     // false, so leaving them alone would silently skip the whole saved-bot path —
@@ -172,20 +172,20 @@ int main(int argc, char** argv) {
     startup.startBots = true;
     startup.loadScripts = true;
 
-    const sylphie::core::Status status = application.startup(startup);
+    const zephyr::core::Status status = application.startup(startup);
     if (!status.isOk()) {
         std::fprintf(stderr, "startup failed: %s\n", status.error().toString().c_str());
         return 1;
     }
 
-    sylphie::ui::UIManager ui;
-    const sylphie::core::Status uiStatus = ui.initialize(application);
+    zephyr::ui::UIManager ui;
+    const zephyr::core::Status uiStatus = ui.initialize(application);
     if (!uiStatus.isOk()) {
         std::fprintf(stderr, "UI initialisation failed: %s\n", uiStatus.error().toString().c_str());
         static_cast<void>(application.shutdown());
         return 1;
     }
-    const sylphie::core::Status commandStatus = ui.createCommandRegistry();
+    const zephyr::core::Status commandStatus = ui.createCommandRegistry();
     if (!commandStatus.isOk()) {
         std::fprintf(stderr, "command registry failed: %s\n", commandStatus.error().toString().c_str());
         static_cast<void>(application.shutdown());
@@ -200,7 +200,7 @@ int main(int argc, char** argv) {
     }
 
     ui.shutdown();
-    const sylphie::core::ShutdownReport report = application.shutdown();
+    const zephyr::core::ShutdownReport report = application.shutdown();
     if (!report.errors.empty()) {
         for (const std::string& error : report.errors) {
             std::fprintf(stderr, "shutdown: %s\n", error.c_str());

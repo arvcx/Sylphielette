@@ -5,13 +5,13 @@
 // Only the PUBLIC key lives here. The matching private key never enters the
 // repository: licenses are signed by the license server in
 // `~/Desktop/luminous-license-server`, which holds the private key on disk
-// outside any git tree. `SYLPHIE_LICENSE_PUBLIC_KEY` overrides the compiled
+// outside any git tree. `ZEPHYR_LICENSE_PUBLIC_KEY` overrides the compiled
 // key at runtime for development.
 //
 // V1 is the original development key, retired: its private half was never
 // distributed, so no real license can exist under it. It is kept so an
 // archived license still verifies while it is being reissued.
-namespace sylphie::core::keys {
+namespace zephyr::core::keys {
 
 inline constexpr const char* kLicensePublicKeyV1 = R"(-----BEGIN PUBLIC KEY-----
 MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAxI0FxT6Tvp3D14kO8Swq
@@ -38,4 +38,4 @@ TCvwo6hTDemGbteodz4V6BglUymKhuKzJEjujVrkQOe9gKwCkGYr9JhP6nKZCXFr
 jQIDAQAB
 -----END PUBLIC KEY-----)";
 
-} // namespace sylphie::core::keys
+} // namespace zephyr::core::keys

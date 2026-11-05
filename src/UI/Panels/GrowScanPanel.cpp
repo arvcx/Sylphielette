@@ -21,7 +21,7 @@
 #include "UI/UIIcons.hpp"
 #include "UI/UIWidgets.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -32,11 +32,11 @@ std::string lowered(std::string_view text) {
     return out;
 }
 
-std::string blockName(const sylphie::game::ScanBlock& block) {
+std::string blockName(const zephyr::game::ScanBlock& block) {
     return block.name.empty() ? ("unknown item #" + std::to_string(block.id)) : block.name;
 }
 
-std::string shareOf(const sylphie::game::WorldScanSummary& summary, uint32_t count) {
+std::string shareOf(const zephyr::game::WorldScanSummary& summary, uint32_t count) {
     if (summary.tilesScanned == 0) {
         return "-";
     }
@@ -60,10 +60,10 @@ struct DropGroup {
     bool isGem = false;
 };
 
-std::vector<DropGroup> groupDrops(const sylphie::game::WorldScanResult& scan) {
+std::vector<DropGroup> groupDrops(const zephyr::game::WorldScanResult& scan) {
     std::vector<DropGroup> groups;
     std::unordered_map<uint16_t, size_t> indexOf;
-    for (const sylphie::game::ScanDrop& drop : scan.drops) {
+    for (const zephyr::game::ScanDrop& drop : scan.drops) {
         const auto found = indexOf.find(drop.id);
         if (found == indexOf.end()) {
             DropGroup group;
@@ -87,7 +87,7 @@ std::vector<DropGroup> groupDrops(const sylphie::game::WorldScanResult& scan) {
 
 void GrowScanPanel::draw(PanelContext& context) {
     core::AppContext& app = *context.app;
-    sylphie::bot::Bot* bot = nullptr;
+    zephyr::bot::Bot* bot = nullptr;
     if (app.bots != nullptr && context.selectedBotId != 0) {
         bot = app.bots->find(context.selectedBotId);
     }
@@ -127,7 +127,7 @@ void GrowScanPanel::draw(PanelContext& context) {
     endPanelPage();
 }
 
-void GrowScanPanel::refreshIfDue(sylphie::bot::Bot& bot) {
+void GrowScanPanel::refreshIfDue(zephyr::bot::Bot& bot) {
     const game::World& world = bot.world().world();
     const uint32_t players = static_cast<uint32_t>(bot.players().size());
     const bool keyChanged = !hasScan_ || bot.id() != scannedBotId_ ||
@@ -161,7 +161,7 @@ void GrowScanPanel::refreshIfDue(sylphie::bot::Bot& bot) {
     }
 }
 
-void GrowScanPanel::drawToolbar(sylphie::bot::Bot& bot) {
+void GrowScanPanel::drawToolbar(zephyr::bot::Bot& bot) {
     static_cast<void>(bot);
     // Two compact rows rather than one long one: the world identity and its
     // controls first, the filters second. A single row ran out of width at the
@@ -222,7 +222,7 @@ void GrowScanPanel::drawToolbar(sylphie::bot::Bot& bot) {
     endToolbarRow();
 }
 
-void GrowScanPanel::drawSummary(sylphie::bot::Bot& bot) {
+void GrowScanPanel::drawSummary(zephyr::bot::Bot& bot) {
     // A compact two-row strip instead of a pair of cards: the cards' 280px rule
     // made them stack at the 720px minimum and ate the top of the page before a
     // single table row was drawn. The same facts, two lines, ~68px.
@@ -275,7 +275,7 @@ void GrowScanPanel::drawSummary(sylphie::bot::Bot& bot) {
     endToolbarRow();
 }
 
-const sylphie::game::ScanBlock* GrowScanPanel::selectedBlock() const {
+const zephyr::game::ScanBlock* GrowScanPanel::selectedBlock() const {
     if (selectedId_ == 0) {
         return nullptr;
     }
@@ -336,7 +336,7 @@ void GrowScanPanel::rebuildView(int sortColumn, bool ascending) {
     viewAscending_ = ascending;
 }
 
-void GrowScanPanel::drawBlocks(sylphie::bot::Bot& bot) {
+void GrowScanPanel::drawBlocks(zephyr::bot::Bot& bot) {
     DataTable table("##growscan_blocks",
                     {{"ID", 54.0f, false, true, true, false},
                      {"Item", 0.0f, true, true, false, false},
@@ -438,7 +438,7 @@ void GrowScanPanel::drawBlocks(sylphie::bot::Bot& bot) {
     }
 }
 
-void GrowScanPanel::drawFloating(sylphie::bot::Bot& bot) {
+void GrowScanPanel::drawFloating(zephyr::bot::Bot& bot) {
     static_cast<void>(bot);
     const game::WorldScanSummary& s = scan_.summary;
     // The filter row above carries "Only gems" and the totals; this line is the
@@ -511,4 +511,4 @@ void GrowScanPanel::drawFloating(sylphie::bot::Bot& bot) {
     table.end();
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

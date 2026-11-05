@@ -15,7 +15,7 @@
 #include <psapi.h>
 #endif
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 namespace {
 
@@ -145,4 +145,4 @@ bool SecurityIntegrity::tampered() noexcept { return g_tampered.load(std::memory
 
 const std::string& SecurityIntegrity::reason() { return g_reason; }
 
-} // namespace sylphie::core
+} // namespace zephyr::core

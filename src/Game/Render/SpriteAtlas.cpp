@@ -3,7 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 namespace {
 
@@ -280,4 +280,4 @@ bool copySprite(const AtlasImage& atlas, const SpriteRect& rect, AtlasImage& out
     return true;
 }
 
-} // namespace sylphie::game
+} // namespace zephyr::game

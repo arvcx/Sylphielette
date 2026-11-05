@@ -2,17 +2,17 @@ Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
 VisualStudioVersion = 17.0.31903.59
 MinimumVisualStudioVersion = 10.0.40219.1
-Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "Sylphie", "vs\Sylphie.vcxproj", "{A5138D0C-D773-46D8-B48F-4A02B3DD1404}"
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "Zephyr", "vs\Zephyr.vcxproj", "{A5138D0C-D773-46D8-B48F-4A02B3DD1404}"
 EndProject
-Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "SylphieEngine", "vs\SylphieEngine.vcxproj", "{1537DCD5-6F6A-416B-88C7-C159827D76C4}"
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "ZephyrEngine", "vs\ZephyrEngine.vcxproj", "{1537DCD5-6F6A-416B-88C7-C159827D76C4}"
 EndProject
-Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "SylphieUI", "vs\SylphieUI.vcxproj", "{F9E5D3D1-2E1E-4F64-85DA-83BCE05DA8B5}"
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "ZephyrUI", "vs\ZephyrUI.vcxproj", "{F9E5D3D1-2E1E-4F64-85DA-83BCE05DA8B5}"
 EndProject
 Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "GLFW", "vs\GLFW.vcxproj", "{A0733DA0-6E15-4D5C-BBAD-FD4B526F8BD4}"
 EndProject
 Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "ImGui", "vs\ImGui.vcxproj", "{28B71179-D13F-4B1F-8B14-92DD044A3D9A}"
 EndProject
-Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "SylphieTests", "vs\SylphieTests.vcxproj", "{C70C5883-A3D6-4F92-A113-E28C252C7C00}"
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "ZephyrTests", "vs\ZephyrTests.vcxproj", "{C70C5883-A3D6-4F92-A113-E28C252C7C00}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution

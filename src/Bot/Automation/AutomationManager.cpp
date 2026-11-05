@@ -6,7 +6,7 @@
 #include "Bot/BotEvents.hpp"
 #include "Core/Logger.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 constexpr const char* kSubsystem = "bot.automation";
@@ -107,6 +107,17 @@ void AutomationManager::tick(uint64_t now) {
         }
         TaskEntry& entry = queue_.front();
         if (entry.state == TaskState::Pending) {
+            const core::Status started = entry.task->start(*owner_);
+            if (!started.isOk()) {
+                LUM_WARN(kSubsystem, "task '%s' refused to start: %s", entry.task->name(),
+                         started.error().toString().c_str());
+                entry.state = TaskState::Failed;
+                entry.error = started.error();
+                entry.detail = started.error().toString();
+                entry.completedAtMs = now;
+                ++failed_;
+                return;
+            }
             entry.state = TaskState::Running;
             entry.startedAtMs = now;
             ++started_;
@@ -275,4 +286,4 @@ core::JsonValue AutomationManager::toJson() const {
     return root;
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

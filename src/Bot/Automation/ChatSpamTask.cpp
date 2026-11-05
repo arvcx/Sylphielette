@@ -7,7 +7,7 @@
 #include "Bot/BotActions.hpp"
 #include "Core/Logger.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 constexpr const char* kSubsystem = "bot.spam";
@@ -40,14 +40,14 @@ core::Status ChatSpamTask::start(Bot& bot) {
     LUM_INFO(kSubsystem, "%s started the chat spammer: %llu line(s), at least %u ms apart",
              bot.name().c_str(), static_cast<unsigned long long>(messages_.size()),
              static_cast<unsigned>(intervalMs_));
-    index_ = 0;
-    sent_ = 0;
-    nextSendAtMs_ = 0;
+    index_.store(0, std::memory_order_relaxed);
+    sent_.store(0, std::memory_order_relaxed);
+    nextSendAtMs_.store(0, std::memory_order_relaxed);
     return Status::ok();
 }
 
 TaskState ChatSpamTask::update(Bot& bot, uint64_t now) {
-    if (stopRequested_) {
+    if (stopRequested_.load(std::memory_order_acquire)) {
         return TaskState::Cancelled;
     }
     if (!bot.hasWorld()) {
@@ -55,30 +55,32 @@ TaskState ChatSpamTask::update(Bot& bot, uint64_t now) {
         // anyway, so the only way here is a bot that has not joined yet.
         return TaskState::Waiting;
     }
-    if (now < nextSendAtMs_) {
+    const uint64_t nextAt = nextSendAtMs_.load(std::memory_order_relaxed);
+    if (now < nextAt) {
         return TaskState::Waiting;
     }
 
-    const std::string& line = messages_[index_ % messages_.size()];
+    const size_t idx = index_.load(std::memory_order_relaxed);
+    const std::string& line = messages_[idx % messages_.size()];
     const core::Status sent = bot.say(line);
     if (!sent.isOk()) {
         if (pacedOut(sent)) {
             // The pacer refused it and nothing was sent. Wait for the Chat clock
             // rather than the configured interval, and keep the same line.
-            nextSendAtMs_ = std::max(now, bot.pacer().readyAt(ActionKind::Chat));
+            nextSendAtMs_.store(std::max(now, bot.pacer().readyAt(ActionKind::Chat)), std::memory_order_relaxed);
             return TaskState::Waiting;
         }
         LUM_WARN(kSubsystem, "chat spammer: %s", sent.error().toString().c_str());
         // A transient refusal (not connected yet, socket closed). Back off and
         // keep the same line rather than dropping it from the rotation.
-        nextSendAtMs_ = now + kRefusedBackoffMs;
+        nextSendAtMs_.store(now + kRefusedBackoffMs, std::memory_order_relaxed);
         return TaskState::Waiting;
     }
 
-    index_ = (index_ + 1) % messages_.size();
-    ++sent_;
-    nextSendAtMs_ = now + intervalMs_;
+    index_.store((idx + 1) % messages_.size(), std::memory_order_relaxed);
+    sent_.fetch_add(1, std::memory_order_relaxed);
+    nextSendAtMs_.store(now + intervalMs_, std::memory_order_relaxed);
     return TaskState::Waiting;
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

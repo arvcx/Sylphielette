@@ -17,8 +17,9 @@
 #include "Bot/BotManager.hpp"
 #include "Bot/BotProxyStatus.hpp"
 #include "Core/Application.hpp"
+#include "UI/Panels/BotStatusText.hpp"
 #include "UI/UIIcons.hpp"
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -30,6 +31,8 @@ enum SwitchColumn {
     kColBot,
     kColState,
     kColWorld,
+    kColLevel,
+    kColMalady,
     kColPing,
     kColUptime,
     kColScript,
@@ -37,8 +40,8 @@ enum SwitchColumn {
     kColActions,
 };
 
-bool online(sylphie::bot::BotState state) {
-    using sylphie::bot::BotState;
+bool online(zephyr::bot::BotState state) {
+    using zephyr::bot::BotState;
     return state == BotState::Connected || state == BotState::InWorld;
 }
 
@@ -46,8 +49,8 @@ bool online(sylphie::bot::BotState state) {
 /// row is and the proxy status is computed once, before drawing, on the frame
 /// thread reading a snapshot rather than a live Bot.
 struct Row {
-    sylphie::bot::BotSnapshot snapshot;
-    sylphie::bot::BotProxyStatus proxy;
+    zephyr::bot::BotSnapshot snapshot;
+    zephyr::bot::BotProxyStatus proxy;
 };
 
 void sortRows(std::vector<Row>& rows, int column, bool ascending) {
@@ -61,12 +64,18 @@ void sortRows(std::vector<Row>& rows, int column, bool ascending) {
     std::stable_sort(rows.begin(), rows.end(), [&](const Row& a, const Row& b) {
         switch (column) {
         case kColBot:
-            return byText(a.snapshot.name, b.snapshot.name);
+            return byText(botDisplayName(a.snapshot), botDisplayName(b.snapshot));
         case kColState:
             return ascending ? static_cast<int>(a.snapshot.state) < static_cast<int>(b.snapshot.state)
                              : static_cast<int>(a.snapshot.state) > static_cast<int>(b.snapshot.state);
         case kColWorld:
             return byText(a.snapshot.worldName, b.snapshot.worldName);
+        case kColLevel:
+            return ascending ? a.snapshot.level < b.snapshot.level
+                             : a.snapshot.level > b.snapshot.level;
+        case kColMalady:
+            return ascending ? static_cast<int>(a.snapshot.hasMalady) < static_cast<int>(b.snapshot.hasMalady)
+                             : static_cast<int>(a.snapshot.hasMalady) > static_cast<int>(b.snapshot.hasMalady);
         case kColPing:
             return ascending ? a.snapshot.pingMs < b.snapshot.pingMs
                              : a.snapshot.pingMs > b.snapshot.pingMs;
@@ -101,8 +110,8 @@ void SwitchPanel::draw(PanelContext& context) {
     // the accounts it created are already there in this frame.
     importDroppedFiles(context);
 
-    const std::vector<sylphie::bot::BotSnapshot> snapshots = app.bots->snapshots();
-    const sylphie::bot::ProxyPool& pool = app.bots->proxyPool();
+    const std::vector<zephyr::bot::BotSnapshot> snapshots = app.bots->snapshots();
+    const zephyr::bot::ProxyPool& pool = app.bots->proxyPool();
 
     // Resolve every row's proxy status once, up front, from the snapshot and the
     // pool. Doing it here rather than inside the draw loop means the toolbar
@@ -110,15 +119,15 @@ void SwitchPanel::draw(PanelContext& context) {
     // single seam the SOCKS5 health-check rework plugs into.
     std::vector<Row> rows;
     rows.reserve(snapshots.size());
-    for (const sylphie::bot::BotSnapshot& snapshot : snapshots) {
-        rows.push_back(Row{snapshot, sylphie::bot::resolveProxyStatus(snapshot, pool)});
+    for (const zephyr::bot::BotSnapshot& snapshot : snapshots) {
+        rows.push_back(Row{snapshot, zephyr::bot::resolveProxyStatus(snapshot, pool)});
     }
 
-    const sylphie::bot::ManagerStats stats = app.bots->stats();
+    const zephyr::bot::ManagerStats stats = app.bots->stats();
     size_t proxied = 0;
     size_t direct = 0;
     for (const Row& row : rows) {
-        using sylphie::bot::ProxyLinkState;
+        using zephyr::bot::ProxyLinkState;
         if (row.proxy.state == ProxyLinkState::Proxied) {
             ++proxied;
         } else if (row.proxy.state == ProxyLinkState::Direct) {
@@ -163,8 +172,9 @@ void SwitchPanel::draw(PanelContext& context) {
         if (ImGui::Button(icon::New)) {
             importFileDialog(context);
         }
-        setTooltip("Import accounts from a .txt: name|ltoken, or user|password "
-                   "(legacy or Google). Drop a .txt on this page to do the same.");
+        setTooltip("Import accounts from a .txt: name|ltoken, "
+                   "name|MAC:RID:WK:TOKEN, or user|password (legacy or Google). "
+                   "Drop a .txt on this page to do the same.");
         ImGui::SameLine();
         // Proxy filter. Narrows the rows in memory; no query of its own.
         const char* filters[] = {"All", "Proxied", "Direct"};
@@ -195,7 +205,7 @@ void SwitchPanel::draw(PanelContext& context) {
     std::vector<Row> visible;
     visible.reserve(rows.size());
     for (const Row& row : rows) {
-        using sylphie::bot::ProxyLinkState;
+        using zephyr::bot::ProxyLinkState;
         if (proxyFilter_ == 1 && row.proxy.state != ProxyLinkState::Proxied) {
             continue;
         }
@@ -205,8 +215,20 @@ void SwitchPanel::draw(PanelContext& context) {
         visible.push_back(row);
     }
 
-    // The shared table (PRD G-4): fixed columns plus one stretch, no resize, no
-    // reorder, no horizontal scroll, ellipsis with a tooltip, sortable headers.
+    if (visible.empty()) {
+        emptyState("no bots match the filter",
+                   proxyFilter_ == 1 ? "no bot is currently proxied"
+                                     : "no bot is currently direct");
+        if (!status_.empty()) {
+            ImGui::Separator();
+            coloredText(status_, StatusKind::Idle);
+        }
+        endPanelPage();
+        return;
+    }
+
+    // The shared table: fixed columns plus one stretch, resizable and
+    // reorderable, no horizontal scroll, ellipsis with a tooltip, sortable headers.
     // World stretches because world names are the variable-length field.
     //
     // The optional columns are dropped by width. A fixed nine-column set came to
@@ -228,10 +250,12 @@ void SwitchPanel::draw(PanelContext& context) {
     // The world column is the stretch one, so every pixel the fixed columns give
     // back goes to the header that was reading "W.". The values still ellipsise
     // with a tooltip at narrow widths.
-    addColumn(kColActive, {"Active", 46.0f, false, false, false, false});
+    addColumn(kColActive, {"Active", 52.0f, false, false, false, false});
     addColumn(kColBot, {"Bot", 124.0f, false, true, false, false});
     addColumn(kColState, {"State", 104.0f, false, true, false, false});
     addColumn(kColWorld, {"World", 0.0f, true, true, false, false});
+    addColumn(kColLevel, {"Level", 72.0f, false, true, true, false});
+    addColumn(kColMalady, {"Malady", 76.0f, false, true, false, false});
     addColumn(kColPing, {"Ping", 58.0f, false, true, true, false});
     if (tableWidth >= 800.0f) {
         addColumn(kColUptime, {"Uptime", 84.0f, false, true, true, false});
@@ -274,14 +298,20 @@ void SwitchPanel::draw(PanelContext& context) {
         table.begin(ImVec2(0.0f, std::max(0.0f, ImGui::GetContentRegionAvail().y - statusHeight)));
     if (tableVisible) {
         for (const Row& row : visible) {
-            const sylphie::bot::BotSnapshot& snapshot = row.snapshot;
+            const zephyr::bot::BotSnapshot& snapshot = row.snapshot;
             ImGui::PushID(static_cast<int>(snapshot.id));
             if (table.nextRow()) {
-                // Active: a radio, unchanged semantics.
+                // Active: a radio, centred and small.
                 table.nextColumn(columnIndex[kColActive]);
                 // The radio shows the *shared* selection, not a second one of
                 // its own: it used to read focusBotId, which nothing else set, so
                 // the Bots page and this page could disagree about "active".
+                {
+                    const float radioSize = ImGui::CalcTextSize("##active").x;
+                    const float colWidth = 52.0f;
+                    const float offset = std::max(0.0f, (colWidth - radioSize) * 0.5f);
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + offset);
+                }
                 if (ImGui::RadioButton("##active", context.selectedBotId == snapshot.id)) {
                     context.focusBotId = snapshot.id;
                     context.selectedBotId = snapshot.id;
@@ -290,24 +320,37 @@ void SwitchPanel::draw(PanelContext& context) {
                 // Bot: status dot + name, one line, vertically aligned.
                 const float botWidth = table.nextColumn(columnIndex[kColBot]);
                 const float dotWidth = ImGui::GetTextLineHeight() * 0.75f + 4.0f;
-                statusDotSmall(botStateKind(snapshot.state), snapshot.name);
+                statusDotSmall(botStateKind(snapshot.state), botDisplayName(snapshot));
                 ImGui::SameLine(0.0f, 4.0f);
-                textEllipsized(snapshot.name.empty() ? snapshot.username : snapshot.name,
+                textEllipsized(botDisplayName(snapshot),
                                std::max(0.0f, botWidth - dotWidth),
                                botStateKind(snapshot.state));
 
                 // State: icon-as-dot and label on one line.
                 const float stateWidth = table.nextColumn(columnIndex[kColState]);
                 const float glyphWidth = ImGui::CalcTextSize(icon::Ok).x + 4.0f;
-                statusDotSmall(botStateKind(snapshot.state), sylphie::bot::toString(snapshot.state));
+                statusDotSmall(botStateKind(snapshot.state), zephyr::bot::toString(snapshot.state));
                 ImGui::SameLine(0.0f, 4.0f);
-                textEllipsized(sylphie::bot::toString(snapshot.state),
+                textEllipsized(zephyr::bot::toString(snapshot.state),
                                std::max(0.0f, stateWidth - glyphWidth),
                                botStateKind(snapshot.state));
 
                 table.textCell(columnIndex[kColWorld],
                                snapshot.worldName.empty() ? "-" : snapshot.worldName,
                                StatusKind::Idle);
+                if (snapshot.hasLevel) {
+                    table.textCell(columnIndex[kColLevel],
+                                   std::to_string(snapshot.level));
+                } else {
+                    table.emptyCell(columnIndex[kColLevel]);
+                }
+                if (snapshot.hasMalady) {
+                    table.textCell(columnIndex[kColMalady], "Yes", StatusKind::Warning);
+                } else if (snapshot.hasLevel || snapshot.level > 0) {
+                    table.textCell(columnIndex[kColMalady], "No", StatusKind::Idle);
+                } else {
+                    table.emptyCell(columnIndex[kColMalady]);
+                }
                 // "0 ms" is not a measurement, it is the absence of one: the
                 // same "-" the other columns use keeps a stopped bot from
                 // looking like a session with no latency.
@@ -337,8 +380,8 @@ void SwitchPanel::draw(PanelContext& context) {
                     const StatusKind kind = proxyKind(row.proxy.state);
                     const char* glyph = proxyGlyph(row.proxy.state);
                     const float proxyGlyphWidth = ImGui::CalcTextSize(glyph).x + 4.0f;
-                    std::string label = sylphie::bot::toString(row.proxy.state);
-                    if (row.proxy.state == sylphie::bot::ProxyLinkState::NotConnected) {
+                    std::string label = zephyr::bot::toString(row.proxy.state);
+                    if (row.proxy.state == zephyr::bot::ProxyLinkState::NotConnected) {
                         // The column is 108px: "Direct (not connected)" cut to
                         // "Direct (n..." and said nothing. The word says which
                         // path the next start will take; the tooltip carries
@@ -352,7 +395,7 @@ void SwitchPanel::draw(PanelContext& context) {
                     textEllipsized(label, std::max(0.0f, proxyWidth - proxyGlyphWidth), kind);
                     if (!row.proxy.host.empty()) {
                         const std::string tip =
-                            (row.proxy.state == sylphie::bot::ProxyLinkState::NotConnected
+                            (row.proxy.state == zephyr::bot::ProxyLinkState::NotConnected
                                  ? "Will connect through "
                                  : "All of this bot's traffic goes through ") +
                             row.proxy.host +
@@ -370,14 +413,14 @@ void SwitchPanel::draw(PanelContext& context) {
                     if (ImGui::SmallButton(icon::Stop)) {
                         setTooltip("Disconnect this bot");
                         const core::Status status = app.bots->stop(snapshot.id);
-                        status_ = status.isOk() ? "Disconnected " + snapshot.name
+                        status_ = status.isOk() ? "Disconnected " + botDisplayName(snapshot)
                                                 : status.error().toString();
                     }
                     ImGui::SameLine();
                     if (ImGui::SmallButton(icon::Refresh)) {
                         setTooltip("Reconnect this bot");
                         const core::Status status = reconnectBotAsync(app, snapshot.id);
-                        status_ = status.isOk() ? "Reconnecting " + snapshot.name
+                        status_ = status.isOk() ? "Reconnecting " + botDisplayName(snapshot)
                                                 : status.error().toString();
                     }
                 } else {
@@ -386,13 +429,13 @@ void SwitchPanel::draw(PanelContext& context) {
                     if (ImGui::SmallButton(icon::Run)) {
                         setTooltip("Connect this bot");
                         const core::Status status = startBotAsync(app, snapshot.id);
-                        status_ = status.isOk() ? "Connecting " + snapshot.name
+                        status_ = status.isOk() ? "Connecting " + botDisplayName(snapshot)
                                                 : status.error().toString();
                     }
                     ImGui::EndDisabled();
                     if (ImGui::IsItemHovered() && busy) {
                         setTooltip(std::string("The bot is ") +
-                                   sylphie::bot::toString(snapshot.state));
+                                   zephyr::bot::toString(snapshot.state));
                     } else {
                         setTooltip("Connect this bot");
                     }
@@ -401,12 +444,6 @@ void SwitchPanel::draw(PanelContext& context) {
             ImGui::PopID();
         }
         table.end();
-    }
-
-    if (tableVisible && visible.empty()) {
-        emptyState("no bots match the filter",
-                   proxyFilter_ == 1 ? "no bot is currently proxied"
-                                     : "no bot is currently direct");
     }
 
     if (!status_.empty()) {
@@ -470,7 +507,7 @@ void SwitchPanel::importAccounts(PanelContext& context, const std::string& text)
                 fail("a bot named " + name + " already exists");
                 continue;
             }
-            sylphie::bot::BotConfig config;
+            zephyr::bot::BotConfig config;
             config.name = name;
             const core::Result<uint32_t> id =
                 app.bots->createFromToken(name, account.ltoken, config);
@@ -486,7 +523,7 @@ void SwitchPanel::importAccounts(PanelContext& context, const std::string& text)
             fail("a bot named " + account.username + " already exists");
             continue;
         }
-        sylphie::bot::BotConfig config;
+        zephyr::bot::BotConfig config;
         config.name = account.username;
         config.username = account.username;
         config.credentialKey = "bot." + account.username;
@@ -522,4 +559,4 @@ void SwitchPanel::importAccounts(PanelContext& context, const std::string& text)
     }
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

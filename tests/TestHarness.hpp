@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-namespace sylphie::testing {
+namespace zephyr::testing {
 
 struct TestCase {
     std::string suite;
@@ -105,11 +105,11 @@ inline int run(int argc, char** argv) {
     return failures.empty() ? 0 : 1;
 }
 
-} // namespace sylphie::testing
+} // namespace zephyr::testing
 
 #define LUM_TEST(suite_name, test_name)                                                         \
     static void suite_name##_##test_name##_body();                                              \
-    static const ::sylphie::testing::Registrar suite_name##_##test_name##_registrar(           \
+    static const ::zephyr::testing::Registrar suite_name##_##test_name##_registrar(           \
         #suite_name, #test_name, &suite_name##_##test_name##_body);                             \
     static void suite_name##_##test_name##_body()
 
@@ -117,7 +117,7 @@ inline int run(int argc, char** argv) {
     do {                                                                                        \
         std::ostringstream lum_failure_stream;                                                   \
         lum_failure_stream << __FILE__ << ':' << __LINE__ << ": " << message;                   \
-        throw ::sylphie::testing::Failure(lum_failure_stream.str());                           \
+        throw ::zephyr::testing::Failure(lum_failure_stream.str());                           \
     } while (false)
 
 #define LUM_CHECK(condition)                                                                    \
@@ -144,9 +144,9 @@ inline int run(int argc, char** argv) {
         const auto lum_actual = (actual);                                                       \
         const auto lum_expected = (expected);                                                   \
         if (!(lum_actual == lum_expected)) {                                                    \
-            LUM_FAIL(#actual " == " #expected " (" << ::sylphie::testing::describe(lum_actual) \
+            LUM_FAIL(#actual " == " #expected " (" << ::zephyr::testing::describe(lum_actual) \
                                                    << " vs "                                    \
-                                                   << ::sylphie::testing::describe(lum_expected) \
+                                                   << ::zephyr::testing::describe(lum_expected) \
                                                    << ')');                                     \
         }                                                                                       \
     } while (false)
@@ -162,4 +162,4 @@ inline int run(int argc, char** argv) {
     } while (false)
 
 #define LUM_TEST_MAIN()                                                                         \
-    int main(int argc, char** argv) { return ::sylphie::testing::run(argc, argv); }
+    int main(int argc, char** argv) { return ::zephyr::testing::run(argc, argv); }

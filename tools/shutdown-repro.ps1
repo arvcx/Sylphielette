@@ -6,11 +6,11 @@ param(
     [int]$RunSeconds = 6
 )
 
-$exe = Join-Path $PSScriptRoot '..\build-vs\x64\Debug\Sylphie.exe'
+$exe = Join-Path $PSScriptRoot '..\build-vs\x64\Debug\Zephyr.exe'
 if (-not (Test-Path $exe)) { throw "no exe at $exe" }
 
-$env:SYLPHIE_DEV_BYPASS_GATE = '1'
-$env:SYLPHIE_HOME = $Root
+$env:ZEPHYR_DEV_BYPASS_GATE = '1'
+$env:ZEPHYR_HOME = $Root
 
 $proc = Start-Process -FilePath $exe -PassThru
 Start-Sleep -Seconds $RunSeconds

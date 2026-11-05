@@ -1,11 +1,14 @@
 #include "Bot/Farming/FarmingEngine.hpp"
 
 #include <algorithm>
+#include <cctype>
 
+#include "Bot/Automation/PlaceBreakTask.hpp"
+#include "Bot/Automation/Presets.hpp"
 #include "Bot/Bot.hpp"
 #include "Core/Logger.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 
@@ -272,6 +275,14 @@ TaskState FarmingTask::update(Bot& bot, uint64_t now) {
     if (isTerminal(state)) {
         ++passIndex_;
     }
+    // Completing one tile is a step in a farm, not the end of the task. A
+    // terminal result only ends the farm when there are no seeds or the bag is
+    // full; otherwise the next tick advances to the next target.
+    if (state == TaskState::Completed &&
+        !(planting_ && !bot.inventory().has(profile_.plantItem)) &&
+        !bot.inventory().isFull()) {
+        return TaskState::Waiting;
+    }
     return state;
 }
 
@@ -292,30 +303,23 @@ TaskState FarmingTask::collectOrHarvest(Bot& bot, const Target& target, uint64_t
         }
     }
 
-    // Standing on the tile collects the item; punch breaks non-item blocks.
-    const game::Player* player = bot.localPlayer();
-    if (player == nullptr) {
-        return TaskState::Waiting;
-    }
-    if (player->x == target.x && player->y == target.y) {
-        ++stats_.collected;
-        return TaskState::Completed;
-    }
-
+    // A crop is a foreground tile. Walking onto it neither harvests nor
+    // collects it; punch through the normal tile pacer and reach checks.
     bot.setActivity(ActivityState::Farming);
-    core::Status status = bot.walkTo(target.x, target.y);
+    core::Status status = bot.punch(target.x, target.y);
     if (pacedOut(status)) {
         // The pacer refused: nothing was sent and the target is still valid.
         return TaskState::Waiting;
     }
     if (!status.isOk()) {
         ++stats_.failed;
-        LUM_DEBUG(kSubsystem, "walk to %d,%d failed: %s", target.x, target.y,
+        LUM_DEBUG(kSubsystem, "punch at %d,%d failed: %s", target.x, target.y,
                   status.error().toString().c_str());
         return TaskState::Failed;
     }
+    ++stats_.collected;
     nextActionAtMs_ = now + profile_.actionDelayMs;
-    return TaskState::Waiting;
+    return TaskState::Completed;
 }
 
 TaskState FarmingTask::plant(Bot& bot, const Target& target, uint64_t now) {
@@ -339,7 +343,7 @@ TaskState FarmingTask::plant(Bot& bot, const Target& target, uint64_t now) {
     ++stats_.planted;
     growth_.markPlanted(target.x, target.y, now);
     nextActionAtMs_ = now + profile_.actionDelayMs;
-    return TaskState::Waiting;
+    return TaskState::Completed;
 }
 
 core::JsonValue FarmingTask::toJson() const {
@@ -408,7 +412,7 @@ TaskState WorldRotationTask::update(Bot& bot, uint64_t now) {
     // remember = false: the rotation owns this list, and writing the target into
     // the bot's saved config would make a later reconnect land on whichever
     // world happened to be visited last.
-    const core::Status status = bot.warp(worlds_[next], false);
+    const core::Status status = bot.warpForAutomation(worlds_[next]);
 
     // A paced-out warp is not a failure and the index must not move: nothing was
     // sent and the bot is still where it was, so the next tick asks for the same
@@ -424,6 +428,195 @@ TaskState WorldRotationTask::update(Bot& bot, uint64_t now) {
     index_ = next;
     joinedAtMs_ = 0;
     return TaskState::Waiting;
+}
+
+// ---------------------------------------------------------------------------
+// FarmRotationTask
+// ---------------------------------------------------------------------------
+
+RotationPlan rotationPlanFromConfig(const BotConfig& config) {
+    RotationPlan plan;
+    plan.farms = config.rotationWorlds;
+    plan.homeWorld = config.rotationHomeWorld;
+    plan.seedStorageWorld = config.rotationSeedStorageWorld;
+    plan.blockId = config.rotationBlockId;
+    plan.seedId = config.rotationSeedId;
+    plan.farmSeconds = config.rotationFarmSeconds;
+    plan.homeSeconds = config.rotationHomeSeconds;
+    plan.seedDropAmount = config.rotationSeedDropAmount;
+    return plan;
+}
+
+namespace {
+std::string worldPart(std::string_view name) {
+    const size_t door = name.find(':');
+    std::string world(name.substr(0, door));
+    std::transform(world.begin(), world.end(), world.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::toupper(ch));
+    });
+    return world;
+}
+} // namespace
+
+core::Status FarmRotationTask::start(Bot& bot) {
+    if (plan_.farms.empty()) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "rotation needs at least one farm world");
+    }
+    for (const std::string& world : plan_.farms) {
+        if (worldPart(world).empty()) {
+            return Error(ErrorCode::INVALID_ARGUMENT, "rotation contains an empty farm world");
+        }
+    }
+    const game::ItemDefinition* seed = bot.items() != nullptr ? bot.items()->find(plan_.seedId) : nullptr;
+    if (seed == nullptr || !seed->isSeedItem()) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "rotation needs a valid seed item ID");
+    }
+    plan_.farmSeconds = std::clamp(plan_.farmSeconds, 30u, 3600u);
+    plan_.homeSeconds = std::clamp(plan_.homeSeconds, 10u, 3600u);
+    plan_.seedDropAmount = std::clamp(plan_.seedDropAmount, 1u, 200u);
+    farmIndex_ = 0;
+    enter(Phase::Farm, 0);
+    LUM_INFO(kSubsystem, "%s started farm rotation across %llu world(s)", bot.name().c_str(),
+             static_cast<unsigned long long>(plan_.farms.size()));
+    return Status::ok();
+}
+
+void FarmRotationTask::enter(Phase phase, uint64_t) {
+    phase_ = phase;
+    phaseAtMs_ = 0;
+    warpRequestedAtMs_ = 0;
+    warpFailed_ = false;
+    dropRequested_ = false;
+    worker_.reset();
+    collector_.reset();
+}
+
+void FarmRotationTask::nextFarm(uint64_t now) {
+    farmIndex_ = (farmIndex_ + 1) % plan_.farms.size();
+    enter(Phase::Farm, now);
+}
+
+uint32_t FarmRotationTask::seedCount(const Bot& bot) const {
+    for (const game::Inventory::Entry& entry : bot.inventory().entries()) {
+        if (entry.id == plan_.seedId) return entry.count;
+    }
+    return 0;
+}
+
+bool FarmRotationTask::worldReady(Bot& bot, std::string_view target, uint64_t now) {
+    if (bot.hasWorld() && worldPart(bot.world().name()) == worldPart(target)) {
+        warpRequestedAtMs_ = 0;
+        return true;
+    }
+    if (warpRequestedAtMs_ != 0) {
+        if (now - warpRequestedAtMs_ > 45000) warpFailed_ = true;
+        return false;
+    }
+    if (bot.state() == BotState::EnteringWorld) return false;
+    const core::Status sent = bot.warpForAutomation(target);
+    if (pacedOut(sent)) return false;
+    if (!sent.isOk()) {
+        LUM_WARN(kSubsystem, "rotation warp to %s failed: %s", std::string(target).c_str(),
+                 sent.error().toString().c_str());
+        warpFailed_ = true;
+        return false;
+    }
+    warpRequestedAtMs_ = now;
+    return false;
+}
+
+TaskState FarmRotationTask::update(Bot& bot, uint64_t now) {
+    if (!isOnline(bot.state())) return TaskState::Waiting;
+    const std::string& target = phase_ == Phase::Farm ? plan_.farms[farmIndex_]
+        : phase_ == Phase::Home ? plan_.homeWorld : plan_.seedStorageWorld;
+    if (!worldReady(bot, target, now)) {
+        return warpFailed_ ? TaskState::Failed : TaskState::Waiting;
+    }
+    if (phaseAtMs_ == 0) phaseAtMs_ = now;
+
+    if (phase_ == Phase::SeedStorage) {
+        const uint32_t count = seedCount(bot);
+        if (count <= plan_.seedDropAmount ||
+            (dropRequested_ && (count < seedsBeforeDrop_ || now - phaseAtMs_ > 10000))) {
+            if (!plan_.homeWorld.empty() && plan_.blockId != 0 &&
+                bot.inventory().has(plan_.blockId)) enter(Phase::Home, now);
+            else nextFarm(now);
+            return TaskState::Waiting;
+        }
+        if (!dropRequested_) {
+            // Keep a reserve for planting in the next farm world.
+            const core::Status dropped = bot.drop(plan_.seedId, count - plan_.seedDropAmount);
+            if (pacedOut(dropped)) return TaskState::Waiting;
+            if (!dropped.isOk()) return TaskState::Failed;
+            seedsBeforeDrop_ = count;
+            dropRequested_ = true;
+        }
+        return TaskState::Waiting;
+    }
+
+    if (worker_ == nullptr) {
+        if (phase_ == Phase::Farm) {
+            FarmProfile profile;
+            profile.name = "rotation";
+            profile.world = worldPart(target);
+            profile.targetItem = plan_.seedId;
+            profile.plantItem = plan_.seedId;
+            profile.stopWhenFull = true;
+            worker_ = std::make_unique<FarmingTask>(std::move(profile));
+            if (bot.config().autoFarm.autoCollect) {
+                CollectProfile collect;
+                collect.range = bot.config().collectRangeTiles;
+                collect.collectGems = !bot.config().autoFarm.ignoreGems;
+                collect.collectEssences = !bot.config().autoFarm.ignoreEssences;
+                collector_ = std::make_unique<AutoCollectTask>(std::move(collect));
+                if (!collector_->start(bot).isOk()) collector_.reset();
+            }
+        } else {
+            const uint16_t mask = bot.config().placeBreakMask != 0 ? bot.config().placeBreakMask : 0x07;
+            worker_ = std::make_unique<PlaceBreakTask>(plan_.blockId, mask);
+        }
+        const core::Status started = worker_->start(bot);
+        if (!started.isOk()) {
+            LUM_WARN(kSubsystem, "rotation phase could not start: %s", started.error().toString().c_str());
+            return TaskState::Failed;
+        }
+    }
+
+    const TaskState step = worker_->update(bot, now);
+    if (collector_ != nullptr) static_cast<void>(collector_->update(bot, now));
+    if (step == TaskState::Failed) return TaskState::Failed;
+    const uint64_t duration = static_cast<uint64_t>(phase_ == Phase::Farm
+        ? plan_.farmSeconds : plan_.homeSeconds) * 1000u;
+    if (step != TaskState::Completed && now - phaseAtMs_ < duration) return TaskState::Waiting;
+
+    worker_->stop(bot);
+    if (collector_ != nullptr) collector_->stop(bot);
+    if (phase_ == Phase::Home) {
+        nextFarm(now);
+    } else if (!plan_.seedStorageWorld.empty() && seedCount(bot) >= plan_.seedDropAmount) {
+        enter(Phase::SeedStorage, now);
+    } else if (!plan_.homeWorld.empty() && plan_.blockId != 0 &&
+               bot.inventory().has(plan_.blockId)) {
+        enter(Phase::Home, now);
+    } else {
+        nextFarm(now);
+    }
+    return TaskState::Waiting;
+}
+
+void FarmRotationTask::stop(Bot& bot) {
+    if (worker_ != nullptr) worker_->stop(bot);
+    if (collector_ != nullptr) collector_->stop(bot);
+    worker_.reset();
+    collector_.reset();
+}
+
+core::JsonValue FarmRotationTask::toJson() const {
+    core::JsonValue state = core::JsonValue::object();
+    state.set("phase", phase_ == Phase::Farm ? "farm" : phase_ == Phase::Home ? "home" : "storage");
+    state.set("farm_index", static_cast<int64_t>(farmIndex_));
+    state.set("farm_count", static_cast<int64_t>(plan_.farms.size()));
+    return state;
 }
 
 // ---------------------------------------------------------------------------
@@ -532,4 +725,4 @@ TaskState WaitTask::update(Bot& bot, uint64_t now) {
     return (now - startedAtMs_ >= durationMs_) ? TaskState::Completed : TaskState::Waiting;
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

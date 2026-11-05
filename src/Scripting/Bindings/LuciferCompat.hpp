@@ -8,7 +8,7 @@
 // at all — everything below is a thin adapter over bindings that already exist.
 //
 // The rule this file follows is: **never add a second implementation of
-// something the engine already has.** Where Lucifer's name and Sylphie's differ,
+// something the engine already has.** Where Lucifer's name and Zephyr's differ,
 // this file aliases; where the engine has the capability under a different
 // shape, it adapts; only genuinely missing capabilities are implemented.
 //
@@ -28,7 +28,7 @@
 //   removeColor         -> already present, untouched
 //
 // Deliberately not ported: `runThread` (this runtime has one cooperative thread;
-// Sylphie's own runThread documents the same ceiling), `addUbiBot` (needs a
+// Zephyr's own runThread documents the same ceiling), `addUbiBot` (needs a
 // Google/Ubisoft password flow this build does not implement), and the whole
 // auto-farm/auto-fish/auto-cook automation namespace (bot-side behaviours, not
 // API surface — a script setting `bot.auto_farm.enabled` would be writing to a
@@ -38,7 +38,7 @@ extern "C" {
 #include <lua.h>
 }
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 /// Installs the Lucifer-compatible globals that are not already present.
 ///
@@ -48,4 +48,4 @@ namespace sylphie::scripting {
 /// shadowing the engine as it grows.
 void installLuciferCompat(::lua_State* lua);
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

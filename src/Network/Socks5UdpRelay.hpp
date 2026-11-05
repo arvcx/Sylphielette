@@ -1,6 +1,6 @@
 #pragma once
 
-// SOCKS5 UDP ASSOCIATE relay, so ENet can be pointed at a proxy.
+// SOCKS5 UDP ASSOCIATE control and optional local relay.
 //
 // The problem this solves: ENet speaks raw UDP, and a SOCKS5 proxy that only
 // speaks TCP cannot carry it. Most proxies that do carry it expose it through
@@ -8,15 +8,8 @@
 // asks the proxy for the address of a UDP relay, then wraps every datagram in a
 // small header naming the real destination.
 //
-// The relay here is local. A UDP socket is bound on loopback, ENet is pointed at
-// it, and a pump thread moves datagrams between ENet and the proxy's relay,
-// wrapping on the way out and unwrapping on the way in. ENet is unaware of any
-// of it: it still believes it is talking to the game server. That is what makes
-// this work with the existing EnetSocket rather than a rewrite.
-//
-// The alternative, which GTBot-JS also uses, is to hand the association to
-// gtenet/rusty_enet. Neither is available here, and the local relay has the
-// advantage that the whole SOCKS5 surface lives in one file.
+// For bot sessions ENet wraps datagrams itself, adapted from zKevz/enet-socks5.
+// The local loopback relay remains for standalone proxy diagnostics.
 //
 // The control TCP socket is held open for the life of the relay. Closing it
 // tears the association down at the proxy, and every ENet packet after that goes
@@ -42,7 +35,7 @@
 #include "Network/Socks5.hpp"
 #include "Network/TcpSocket.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 /// A raw UDP descriptor. Held in an optional rather than as a bare integer
 /// because descriptor 0 is valid: `NativeUdp = 0` cannot mean "no socket".
@@ -59,12 +52,9 @@ enum class ProxyCapability : uint8_t {
     /// The proxy answered but refused the association (REP != 0). It works for
     /// HTTP and cannot carry ENet.
     NoUdpAssociation,
-    /// The association was granted, but a probe datagram to a high port never
-    /// came back. Measured on a real proxy (2026-10-30): DNS (53) and NTP
-    /// (123) are relayed, a high port is silently dropped — so the game port
-    /// (170xx) is dropped too and ENet receives zero packets. Granting the
-    /// association alone proves nothing; this is the "bought a proxy and
-    /// Growtopia times out" class.
+    /// The association was granted, but the public high-port probe did not
+    /// answer. This may be a filtered proxy or a blocked probe endpoint; the
+    /// on-demand GT test decides whether Growtopia itself responds.
     UdpFiltered,
     /// Credentials rejected (RFC 1929 reply != 0). A credential problem, not a
     /// capability one, and worth saying so: it looks identical to a dead proxy
@@ -109,6 +99,11 @@ public:
     ///
     /// Returns false without throwing on any failure; read lastError().
     bool start(const Socks5Options& options, const Endpoint& destination);
+
+    /// Opens only the SOCKS5 UDP association. ENet owns the UDP socket and
+    /// encapsulates datagrams itself, as in zKevz/enet-socks5.
+    bool startAssociation(const Socks5Options& options);
+    [[nodiscard]] Endpoint proxyRelayEndpoint() const { return proxyRelay_; }
 
     /// Tears the relay down and joins the pump. Safe to call twice.
     void stop();
@@ -169,4 +164,4 @@ private:
     std::atomic<uint64_t> bytesFromProxy_{0};
 };
 
-} // namespace sylphie::net
+} // namespace zephyr::net

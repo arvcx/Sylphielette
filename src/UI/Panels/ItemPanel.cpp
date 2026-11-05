@@ -17,7 +17,7 @@
 #include "UI/Components/DataTable.hpp"
 #include "UI/Render/EmbeddedAtlases.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 void ItemPanel::drawAssets(PanelContext& context) {
     core::AppContext& app = *context.app;
@@ -37,8 +37,7 @@ void ItemPanel::drawAssets(PanelContext& context) {
                     "their item ID.",
                     StatusKind::Warning, true);
     } else if (onDisk == 0) {
-        coloredText(std::to_string(embedded) + " atlases built into the executable; none on disk.",
-                    StatusKind::Success);
+        // Embedded atlases exist; nothing to say — the renderer draws them.
     } else {
         coloredText(std::to_string(onDisk) + " atlases on disk, " + std::to_string(embedded) +
                         " built in.",
@@ -79,8 +78,8 @@ void ItemPanel::draw(PanelContext& context) {
     std::vector<std::string> categories;
     categories.reserve(categories_.size() + 1);
     categories.emplace_back("All");
-    for (const sylphie::game::ItemCategory category : categories_) {
-        categories.push_back(sylphie::game::toString(category));
+    for (const zephyr::game::ItemCategory category : categories_) {
+        categories.push_back(zephyr::game::toString(category));
     }
     std::string categoryText = categories[static_cast<size_t>(
         std::clamp(category_, 0, static_cast<int>(categories.size()) - 1))];
@@ -135,21 +134,26 @@ void ItemPanel::draw(PanelContext& context) {
         // on every frame made typing the expensive part of this page.
         refreshMatches(app.items, categories_);
         std::vector<uint32_t> matches = matches_;
+        // D-13: cap the visible list at 13 rows so a search that matches
+        // hundreds of items never grows a scrollable list past the page.
+        if (matches.size() > 13) {
+            matches.resize(13);
+        }
 
         // D-11: sorting by clicking the header, columns fixed. Sorted here on
         // the id sequence rather than inside search(), because the search order
         // is the database's relevance answer and reordering it inside search()
         // would throw that away for every column that is not the sort key.
         if (table.sortedColumn() >= 0) {
-            const sylphie::game::ItemDatabase& items = app.items;
+            const zephyr::game::ItemDatabase& items = app.items;
             const bool byName = table.sortedColumn() == 1;
             const bool ascending = table.ascending();
             std::stable_sort(matches.begin(), matches.end(), [&](uint32_t a, uint32_t b) {
                 if (!byName) {
                     return ascending ? a < b : a > b;
                 }
-                const sylphie::game::ItemDefinition* left = items.find(a);
-                const sylphie::game::ItemDefinition* right = items.find(b);
+                const zephyr::game::ItemDefinition* left = items.find(a);
+                const zephyr::game::ItemDefinition* right = items.find(b);
                 // A missing definition sorts last in either direction: an id the
                 // database does not resolve has no name to compare, and burying
                 // it is better than flipping the whole order around it.
@@ -163,7 +167,7 @@ void ItemPanel::draw(PanelContext& context) {
 
         if (table.begin()) {
             for (const uint32_t id : matches) {
-                const sylphie::game::ItemDefinition* definition = app.items.find(id);
+                const zephyr::game::ItemDefinition* definition = app.items.find(id);
                 ImGui::PushID(static_cast<int>(id));
                 if (table.nextRow()) {
                     table.textCell(0, std::to_string(id), StatusKind::Idle);
@@ -195,22 +199,29 @@ void ItemPanel::draw(PanelContext& context) {
         table.end();
 
         ImGui::TableNextColumn();
-        const sylphie::game::ItemDefinition* definition =
+        const zephyr::game::ItemDefinition* definition =
             app.items.find(static_cast<uint32_t>(std::max(0, selectedItem_)));
-        if (definition == nullptr) {
-            mutedText("Select an item");
-        } else {
+        // Keep the inspector compact. Letting propertyRow see the full table
+        // cell pushed every value to the far-right edge of a wide window and
+        // left a large, meaningless gap between each label and value.
+        const float detailWidth = std::min(480.0f, ImGui::GetContentRegionAvail().x);
+        const bool detailVisible = ImGui::BeginChild(
+            "##item_detail", ImVec2(detailWidth, 0.0f),
+            ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_AlwaysVerticalScrollbar);
+        if (detailVisible && definition == nullptr) {
+            emptyState("select an item", "its details will appear here");
+        } else if (detailVisible) {
             // Short and to the point: the few facts a user looks an item up for,
             // so nothing has to be scrolled for. The raw record fields (material,
             // sprite coordinates, block health, grow time, rarity, individual
             // flags) were noise on a page whose job is "can I wear this, is it a
             // block, is it a seed".
             const bool wearable =
-                definition->category == sylphie::game::ItemCategory::Clothing ||
-                definition->category == sylphie::game::ItemCategory::Tool;
-            const bool block = definition->category == sylphie::game::ItemCategory::Block ||
-                               definition->category == sylphie::game::ItemCategory::Platform ||
-                               definition->category == sylphie::game::ItemCategory::Ladder;
+                definition->category == zephyr::game::ItemCategory::Clothing ||
+                definition->category == zephyr::game::ItemCategory::Tool;
+            const bool block = definition->category == zephyr::game::ItemCategory::Block ||
+                               definition->category == zephyr::game::ItemCategory::Platform ||
+                               definition->category == zephyr::game::ItemCategory::Ladder;
 
             sectionHeader(definition->name, "#" + std::to_string(definition->id));
             if (ImGui::Button("Copy ID", ImVec2(90.0f, 0.0f))) {
@@ -219,20 +230,21 @@ void ItemPanel::draw(PanelContext& context) {
                 notify(definition->name + " (ID " + idText + ") copied", StatusKind::Success);
             }
             if (!definition->description.empty()) {
-                mutedText(definition->description);
+                mutedText(definition->description, true);
             }
             formSection("At a glance");
-            propertyRow("category", sylphie::game::toString(definition->category));
+            propertyRow("category", zephyr::game::toString(definition->category));
             propertyRow("type", definition->typeName());
             propertyRow("wearable", wearable ? "yes" : "no");
             propertyRow("block", block ? "yes" : "no");
             propertyRow("seed", definition->isSeedItem() ? "yes" : "no");
             propertyRow("tradeable",
-                        definition->hasFlag(sylphie::game::itemFlags::kUntradeable) ? "no" : "yes");
-            if (wearable && definition->clothingType != sylphie::game::clothingSlot::kNone) {
-                propertyRow("slot", sylphie::game::clothingSlot::name(definition->clothingType));
+                        definition->hasFlag(zephyr::game::itemFlags::kUntradeable) ? "no" : "yes");
+            if (wearable && definition->clothingType != zephyr::game::clothingSlot::kNone) {
+                propertyRow("slot", zephyr::game::clothingSlot::name(definition->clothingType));
             }
         }
+        ImGui::EndChild();
         // Only when BeginTable() returned true; a false return means no table was
         // pushed. See DataTable::begin().
         ImGui::EndTable();
@@ -241,7 +253,7 @@ void ItemPanel::draw(PanelContext& context) {
     endPanelPage();
 }
 
-void ItemPanel::refreshCategories(const sylphie::game::ItemDatabase& items) {
+void ItemPanel::refreshCategories(const zephyr::game::ItemDatabase& items) {
     if (categoriesForSize_ == items.size() && categoriesForSource_ == items.source()) {
         return;
     }
@@ -252,8 +264,8 @@ void ItemPanel::refreshCategories(const sylphie::game::ItemDatabase& items) {
     ++catalogueGeneration_;
 }
 
-void ItemPanel::refreshMatches(const sylphie::game::ItemDatabase& items,
-                               const std::vector<sylphie::game::ItemCategory>& categories) {
+void ItemPanel::refreshMatches(const zephyr::game::ItemDatabase& items,
+                               const std::vector<zephyr::game::ItemCategory>& categories) {
     if (matchesForGeneration_ == catalogueGeneration_ && matchesForQuery_ == query_ &&
         matchesForCategory_ == category_ && matchesForFlag_ == flag_) {
         return;
@@ -269,10 +281,10 @@ void ItemPanel::refreshMatches(const sylphie::game::ItemDatabase& items,
     // name matches and only then removed the ones without the flag, so a flag
     // filter usually returned an empty list while matches existed further down.
     constexpr size_t kItemListLimit = 15;
-    const sylphie::game::ItemCategory category =
+    const zephyr::game::ItemCategory category =
         (category_ > 0 && category_ <= static_cast<int>(categories.size()))
             ? categories[static_cast<size_t>(category_ - 1)]
-            : sylphie::game::ItemCategory::Unknown;
+            : zephyr::game::ItemCategory::Unknown;
     const auto lower = [](std::string text) {
         std::transform(text.begin(), text.end(), text.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -283,18 +295,18 @@ void ItemPanel::refreshMatches(const sylphie::game::ItemDatabase& items,
         std::all_of(query_.begin(), query_.end(),
                     [](unsigned char c) { return std::isdigit(c) != 0; });
     const std::string needle = lower(query_);
-    static const uint16_t kFlagValues[] = {sylphie::game::itemFlags::kReturnable,
-                                           sylphie::game::itemFlags::kPublic,
-                                           sylphie::game::itemFlags::kHoliday,
-                                           sylphie::game::itemFlags::kUntradeable};
+    static const uint16_t kFlagValues[] = {zephyr::game::itemFlags::kReturnable,
+                                           zephyr::game::itemFlags::kPublic,
+                                           zephyr::game::itemFlags::kHoliday,
+                                           zephyr::game::itemFlags::kUntradeable};
     std::vector<uint32_t> found;
     found.reserve(kItemListLimit);
     for (const uint32_t id : items.ids()) {
-        const sylphie::game::ItemDefinition* definition = items.find(id);
+        const zephyr::game::ItemDefinition* definition = items.find(id);
         if (definition == nullptr) {
             continue;
         }
-        if (category != sylphie::game::ItemCategory::Unknown &&
+        if (category != zephyr::game::ItemCategory::Unknown &&
             definition->category != category) {
             continue;
         }
@@ -320,4 +332,4 @@ void ItemPanel::refreshMatches(const sylphie::game::ItemDatabase& items,
     matches_ = std::move(found);
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

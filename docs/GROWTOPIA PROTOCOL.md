@@ -1,6 +1,6 @@
 # Growtopia Packet Protocol Reference
 
-**Purpose:** Reference context for an AI coding agent working on Sylphie's `Protocol Layer`
+**Purpose:** Reference context for an AI coding agent working on Zephyr's `Protocol Layer`
 and `Bot Manager` (packet structures, serialization, action helpers, dispatch). This is
 **not official Growtopia documentation.** It was compiled by cross-referencing multiple
 independent community reverse-engineering projects on GitHub/Scribd (full list in §9).
@@ -21,13 +21,13 @@ independent community reverse-engineering projects on GitHub/Scribd (full list i
 > - §9: movement is not the "instant move" pos-resend above; the `State` packet
 >   needs the walk **and** standing bits, and the server ignores one without the
 >   standing bit.
-> - §10 is obsolete for Sylphie: the live login is the four-step web handshake
+> - §10 is obsolete for Zephyr: the live login is the four-step web handshake
 >   that yields an `ltoken` (`Game/Net/GrowtopiaLogin.cpp`), not the
 >   `tankIDName`/`tankIDPass` block, and the "do not guess `fz`/`hash2`/`meta`"
 >   warning is already answered there.
 >
 > §5b's flag bits, in contrast, **agree** with the capture (its `ON_TILE_ACTION`,
-> `ON_PUNCHED`, `ON_SOLID` are Sylphie's `kTileChange`, `kPunch`, `kStanding`),
+> `ON_PUNCHED`, `ON_SOLID` are Zephyr's `kTileChange`, `kPunch`, `kStanding`),
 > and §6d's `action|input\n|text|<msg>` chat form is confirmed by two working
 > references — it is the form `Bot::say` now sends.
 
@@ -50,7 +50,7 @@ independent community reverse-engineering projects on GitHub/Scribd (full list i
 - UDP via **ENet**. Growtopia layers its own framing on top of raw ENet packets — don't
   assume "ENet packet" == "one Growtopia message" when designing the Networking layer.
 - `[LOW]` Channel assignment conventions were not confirmed from sources used here. Verify
-  against Sylphie's existing networking layer / a live capture before assuming channel 0.
+  against Zephyr's existing networking layer / a live capture before assuming channel 0.
 
 ## 2. Decode Pipeline `[HIGH]`
 
@@ -87,7 +87,7 @@ community sources use `NET_MESSAGE_GENERIC_TEXT` (2) and `NET_MESSAGE_GAME_MESSA
 *interchangeably* for what looks like the same command. GTProxy's own source docs this as
 "Direction: Bidirectional" for both. This doc notes which value each example source actually
 used, but don't treat that as proof the other value is wrong — verify against a capture of
-the specific server Sylphie targets.
+the specific server Zephyr targets.
 
 ## 4. `GameUpdatePacket` struct `[HIGH]`
 
@@ -409,12 +409,12 @@ void move_bot(float target_x, float target_y, bool facing_left) {
     pkt.flags.rotate_left = facing_left ? 1 : 0;
     send_game_packet(pkt);
     // [UNCONFIRMED] send once, or loop at some interval while "moving"? Both exist in the
-    // wild. Verify against a capture before picking one for Sylphie.
+    // wild. Verify against a capture before picking one for Zephyr.
 }
 ```
 
 **This section carries the most risk of getting flagged/desynced if wrong.** Before
-building bot movement into Sylphie's Protocol Layer, capture real client traffic while
+building bot movement into Zephyr's Protocol Layer, capture real client traffic while
 manually walking/jumping (GTProxy's packet logger is already part of this project's research
 trail) and diff it against §4's struct field-by-field, rather than trusting this section
 as-is.
@@ -453,7 +453,7 @@ source used to build this document. These look like integrity/anti-tamper finger
 values. **Do not fabricate or guess these** — sending malformed or inconsistent
 fingerprint data is a plausible way to get an account or HWID flagged, which directly
 conflicts with this project's own Security section (don't weaken security controls, treat
-client-side checks carefully). If Sylphie needs a real login flow, get these values from
+client-side checks carefully). If Zephyr needs a real login flow, get these values from
 observing the actual official client's handshake via capture, not by guessing a formula.
 
 ## 11. Confidence Summary
@@ -477,7 +477,7 @@ observing the actual official client's handshake via capture, not by guessing a 
 | Login/handshake field **names** | MEDIUM | One real bot's working login string |
 | Login/handshake **token generation** | UNCONFIRMED | Not found anywhere — do not guess |
 
-## 12. Implementation Notes for Sylphie
+## 12. Implementation Notes for Zephyr
 
 - Suggested primitives in the Protocol Layer: `send_game_packet(GameUpdatePacket)` and
   `send_text_action(NetMessageType, std::string body)` — everything in §6-§10 is built on
@@ -487,7 +487,7 @@ observing the actual official client's handshake via capture, not by guessing a 
   open-source proxies use — reuse that shape over a long `switch`.
 - Log any unrecognized `PacketType`, flag bit, or variant function name with raw bytes
   instead of silently discarding, so this document can be extended from real traffic
-  observed by Sylphie itself.
+  observed by Zephyr itself.
 - Treat §9 (movement) and §10 (login) as the two areas needing live verification before
   anything in them ships in a way that touches a real account — both intersect with this
   project's own security/anti-ban concerns more than the other sections do.

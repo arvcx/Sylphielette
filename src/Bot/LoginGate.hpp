@@ -36,7 +36,7 @@
 
 #include "Game/Net/GrowtopiaLogin.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 /// The real clock, and a wait that yields until the deadline or the predicate.
 /// Declared before the class so the defaults below can name them.
@@ -175,4 +175,4 @@ private:
     uint64_t totalWaitMs_ = 0;
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

@@ -11,7 +11,7 @@
 #include <optional>
 #include <string>
 
-namespace sylphie::ui::login {
+namespace zephyr::ui::login {
 
 /// Where a sign in is in its life cycle.
 enum class LoginPhase : uint8_t {
@@ -96,4 +96,4 @@ struct LoginState {
     [[nodiscard]] bool submitting() const { return phase == LoginPhase::Submitting; }
 };
 
-} // namespace sylphie::ui::login
+} // namespace zephyr::ui::login

@@ -2,7 +2,7 @@
 
 #include "Bot/Automation/FleetModule.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 /// Fleet-aware spread.
 ///
@@ -17,4 +17,4 @@ public:
     void tick(Bot& bot, FleetState& fleet) override;
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

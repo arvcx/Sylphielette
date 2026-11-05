@@ -1,4 +1,11 @@
-# Place / break / collect wire behaviour — live capture 2026-10-18
+# Place / break / collect wire behaviour - live capture 2026-10-18
+
+> **Superseded 2026-11-05c for *place*: the retail 5.61 capture of this server
+> era (`GrowTrace captures/trace-20261030-145534`) shows a placement is THREE
+> packets — the two below plus a closing standing State with val=0 and
+> ix=iy=-1 (flags 0x20/0x30, mirroring the facing). The punch stays two
+> packets, which is why break worked while place was ignored. See the
+> 2026-11-05c block in AGENTS.md.**
 
 Ground truth captured from the **retail Growtopia client** through GrowTrace
 (transparent MITM), one session on an official world. Every hex below is a real
@@ -17,7 +24,7 @@ jump_count, `field_7` = value, `field_8`/`field_9` = vectors, `field_11` = int_x
 
 ## 1. A tile action is two packets, and the second one carries the flags
 
-Verified. Sylphie already sends both halves; the capture confirmed the exact
+Verified. Zephyr already sends both halves; the capture confirmed the exact
 flag word, which the builder was missing one bit of.
 
 **Place** (dirt, id 2, at tile 76,22):
@@ -75,7 +82,7 @@ HEX 04000000 03000000 01000000 00000000 10000000 00000000 12000000 ...
 ```
 
 The echo has `net_id = 1` (the acting player's net id, not 0 as on the client's
-own request) and the same `value`/tile fields. `Sylphie ::applyTileChangeEcho`
+own request) and the same `value`/tile fields. `Zephyr ::applyTileChangeEcho`
 now applies a placement from it. A punch echo cannot be turned into a tile state
 — the break has no distinct packet, only damage counts — so punches are not.
 `kTileApplyDamage` and `kTileTreeState` both arrive with
@@ -124,7 +131,7 @@ C2S type=18 val=0 ix=2 iy=0   (SET_ICON_STATE — icon broadcast, net_id = own)
 
 Four `type=18` and eight `type=10` (two of each are the logger's duplicate
 echo). `int_x` on the icon state is the clothing slot, `value` 0 means the slot
-is cleared. Sylphie's `itemActivate(id)` (type 10, value = item id) matches the
+is cleared. Zephyr's `itemActivate(id)` (type 10, value = item id) matches the
 half that matters; the icon broadcast is cosmetic and not implemented.
 
 ## 6. Ping

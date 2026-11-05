@@ -4,6 +4,6 @@
 
 struct lua_State;
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 void installPlayerApi(::lua_State* lua);
 }

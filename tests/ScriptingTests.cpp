@@ -39,9 +39,9 @@ extern "C" {
 #define getpid _getpid
 #endif
 
-using namespace sylphie;
-using namespace sylphie::scripting;
-using sylphie::testing::WorldBuilder;
+using namespace zephyr;
+using namespace zephyr::scripting;
+using zephyr::testing::WorldBuilder;
 
 namespace {
 
@@ -55,7 +55,7 @@ class TempDir {
 public:
     explicit TempDir(const std::string& name) {
         path_ = std::filesystem::temp_directory_path() /
-                ("sylphie-scripting-" + name + '-' + std::to_string(::getpid()));
+                ("zephyr-scripting-" + name + '-' + std::to_string(::getpid()));
         std::filesystem::remove_all(path_);
         std::filesystem::create_directories(path_);
     }
@@ -333,7 +333,7 @@ LUM_TEST(LuaEvents, parseAndDispatch) {
 
 /// The SylphieJS-compatible surface: the names a copied script uses exist and
 /// behave, without a bound bot. Each is checked by evaluating it in the sandbox.
-LUM_TEST(LuaRuntime, sylphieJsCompatibleApiExists) {
+LUM_TEST(LuaRuntime, SylphieJSCompatibleApiExists) {
     const char* source = R"(
         assert(Platform.macos == "macos")
         assert(Event.game_message == "game_message")
@@ -373,7 +373,7 @@ LUM_TEST(LuaRuntime, sylphieJsCompatibleApiExists) {
         runThread(function() called = true end)
         assert(called == true)
     )";
-    LuaScript script("sylphiejs-compat", source, ScriptRuntimeConfig{});
+    LuaScript script("SylphieJS-compat", source, ScriptRuntimeConfig{});
     ScriptContext context;
     const core::Status loaded = script.load(context);
     LUM_CHECK(loaded.isOk());
@@ -451,7 +451,7 @@ LUM_TEST(Examples, allApiRunsWithoutABot) {
     // inside a nil guard, so the body reaching its end without a Lua error is
     // the check that no global or method it calls is missing.
     const std::filesystem::path path =
-        std::filesystem::path(SYLPHIE_SOURCE_DIR) / "examples" / "lua" / "all-api.lua";
+        std::filesystem::path(ZEPHYR_SOURCE_DIR) / "examples" / "lua" / "all-api.lua";
     LUM_CHECK(std::filesystem::is_regular_file(path));
     std::ifstream file(path);
     const std::string source((std::istreambuf_iterator<char>(file)),
@@ -473,7 +473,7 @@ LUM_TEST(Examples, newApiDemoLoadsAndStopsWithoutABot) {
     // every global it names at the top level exists; the API calls inside the
     // bot branch are covered by BotApi.statusSpeaksTheDocumentedVocabulary…
     const std::filesystem::path path =
-        std::filesystem::path(SYLPHIE_SOURCE_DIR) / "examples" / "lua" / "new-api-demo.lua";
+        std::filesystem::path(ZEPHYR_SOURCE_DIR) / "examples" / "lua" / "new-api-demo.lua";
     LUM_CHECK(std::filesystem::is_regular_file(path));
     std::ifstream file(path);
     const std::string source((std::istreambuf_iterator<char>(file)),
@@ -758,7 +758,7 @@ LUM_TEST(Examples, everyShippedScriptParses) {
     // The point of the examples directory is that someone can copy one and edit
     // it. A script with a typo in it teaches them nothing except that the
     // examples are broken, and nothing would otherwise notice.
-    const std::filesystem::path dir = std::filesystem::path(SYLPHIE_SOURCE_DIR) / "examples" / "lua";
+    const std::filesystem::path dir = std::filesystem::path(ZEPHYR_SOURCE_DIR) / "examples" / "lua";
     LUM_CHECK(std::filesystem::is_directory(dir));
     size_t checked = 0;
     for (const auto& entry : std::filesystem::directory_iterator(dir)) {
@@ -1124,9 +1124,9 @@ LUM_TEST(ProviderToken, parsesKeyedAndPositionalRecords) {
     const std::string keyed =
         "token:abc123|rid:000000000000000018DD01C91ED13830|mac:02:64:B9:9F:89:D6|"
         "wk:NONE0|platformID:1|name:neja|vid:V1";
-    sylphie::bot::BotCredentials creds;
-    LUM_CHECK(sylphie::bot::looksLikeProviderToken(keyed));
-    LUM_CHECK(sylphie::bot::parseProviderToken(keyed, creds));
+    zephyr::bot::BotCredentials creds;
+    LUM_CHECK(zephyr::bot::looksLikeProviderToken(keyed));
+    LUM_CHECK(zephyr::bot::parseProviderToken(keyed, creds));
     LUM_CHECK(creds.isProvider());
     LUM_CHECK_EQ(creds.provider.token, std::string("abc123"));
     LUM_CHECK_EQ(creds.provider.rid, std::string("000000000000000018DD01C91ED13830"));
@@ -1136,12 +1136,15 @@ LUM_TEST(ProviderToken, parsesKeyedAndPositionalRecords) {
     LUM_CHECK_EQ(creds.provider.name, std::string("neja"));
 
     // Positional four-field.
-    sylphie::bot::BotCredentials positional;
+    zephyr::bot::BotCredentials positional;
     const std::string four =
         "tok|000000000000000018DD01C91ED13830|02:64:B9:9F:89:D6|"
         "0123456789abcdef0123456789abcdef";
-    LUM_CHECK(sylphie::bot::looksLikeProviderToken(four));
-    LUM_CHECK(sylphie::bot::parseProviderToken(four, positional));
+    // Three pipes are also the standard ltoken|rid|mac|wk bundle. Keep the
+    // generic login classifier on the ordinary ltoken path; explicit provider
+    // imports can still use parseProviderToken directly.
+    LUM_CHECK(!zephyr::bot::looksLikeProviderToken(four));
+    LUM_CHECK(zephyr::bot::parseProviderToken(four, positional));
     LUM_CHECK_EQ(positional.provider.token, std::string("tok"));
     // Empty, not "1": a record with no platform field means "the caller's
     // default applies", and that default is the mobile triple. Pinning "1" here
@@ -1150,9 +1153,9 @@ LUM_TEST(ProviderToken, parsesKeyedAndPositionalRecords) {
     LUM_CHECK(positional.provider.platform.empty());
 
     // A bare ltoken is not a provider record, and a short rid is rejected.
-    sylphie::bot::BotCredentials bare;
-    LUM_CHECK(!sylphie::bot::looksLikeProviderToken("just-a-plain-ltoken-string"));
-    LUM_CHECK(!sylphie::bot::parseProviderToken(
+    zephyr::bot::BotCredentials bare;
+    LUM_CHECK(!zephyr::bot::looksLikeProviderToken("just-a-plain-ltoken-string"));
+    LUM_CHECK(!zephyr::bot::parseProviderToken(
         "token:x|rid:short|mac:m|wk:NONE0", bare));
 
     // The official export with a signed number in the platform slot and the
@@ -1160,18 +1163,18 @@ LUM_TEST(ProviderToken, parsesKeyedAndPositionalRecords) {
     // (2026-10-25). Reading the number as a platform put
     // `platformID|-1961471292` on the socket; leaving it empty falls back to
     // the mobile triple, which is the identity the export came from.
-    sylphie::bot::BotCredentials shifted;
+    zephyr::bot::BotCredentials shifted;
     const std::string exportLine =
         "@neja_i0j8hvkkdx34ril1e9kya|" + std::string(300, 'A') +
         "|02:64:B9:9F:89:D6|000000000000000018DD01C91ED13830|-1961471292|macos";
-    LUM_CHECK(sylphie::bot::parseProviderToken(exportLine, shifted));
+    LUM_CHECK(zephyr::bot::parseProviderToken(exportLine, shifted));
     LUM_CHECK(shifted.provider.platform.empty());
     LUM_CHECK_EQ(shifted.provider.rid, std::string("000000000000000018DD01C91ED13830"));
     LUM_CHECK_EQ(shifted.provider.wk, std::string("NONE0"));
 
     // A real platform id in that slot is still honoured.
-    sylphie::bot::BotCredentials pinned;
-    LUM_CHECK(sylphie::bot::parseProviderToken(
+    zephyr::bot::BotCredentials pinned;
+    LUM_CHECK(zephyr::bot::parseProviderToken(
         "code|" + std::string(300, 'A') + "|02:64:B9:9F:89:D6|" +
             "000000000000000018DD01C91ED13830|3,1,1",
         pinned));
@@ -1209,20 +1212,20 @@ LUM_TEST(SaveDat, findsTheRefreshTokenAndIgnoresFcmToken) {
     blob += saveDatField("FCMToken", fcm, 5);
     blob += saveDatField("Token", token, 6);
 
-    LUM_CHECK(sylphie::bot::looksLikeSaveDat(blob));
-    LUM_CHECK_EQ(sylphie::bot::refreshTokenFromSaveDat(blob), token);
+    LUM_CHECK(zephyr::bot::looksLikeSaveDat(blob));
+    LUM_CHECK_EQ(zephyr::bot::refreshTokenFromSaveDat(blob), token);
 
     // Every gap in the observed window parses, because the flag count is not
     // fixed across app versions.
     for (size_t gap = 5; gap <= 9; ++gap) {
         const std::string one = saveDatField("Token", token, gap);
-        LUM_CHECK_EQ(sylphie::bot::refreshTokenFromSaveDat(one), token);
+        LUM_CHECK_EQ(zephyr::bot::refreshTokenFromSaveDat(one), token);
     }
 
     // A file with only an FCM token has no credential in it.
     const std::string onlyFcm = saveDatField("FCMToken", fcm, 5);
-    LUM_CHECK(!sylphie::bot::looksLikeSaveDat(onlyFcm));
-    LUM_CHECK(sylphie::bot::refreshTokenFromSaveDat(onlyFcm).empty());
+    LUM_CHECK(!zephyr::bot::looksLikeSaveDat(onlyFcm));
+    LUM_CHECK(zephyr::bot::refreshTokenFromSaveDat(onlyFcm).empty());
 
     // A length that points past the end, and a length below the plausible floor,
     // are both rejected rather than returning garbage.
@@ -1230,21 +1233,21 @@ LUM_TEST(SaveDat, findsTheRefreshTokenAndIgnoresFcmToken) {
     truncated.append(5, '\x00');
     truncated.append(3, '\x00');
     truncated.push_back('\x10'); // 0x10000000 bytes, far past the end
-    LUM_CHECK(sylphie::bot::refreshTokenFromSaveDat(truncated).empty());
-    LUM_CHECK(sylphie::bot::refreshTokenFromSaveDat(saveDatField("Token", "short", 5)).empty());
-    LUM_CHECK(sylphie::bot::refreshTokenFromSaveDat("").empty());
+    LUM_CHECK(zephyr::bot::refreshTokenFromSaveDat(truncated).empty());
+    LUM_CHECK(zephyr::bot::refreshTokenFromSaveDat(saveDatField("Token", "short", 5)).empty());
+    LUM_CHECK(zephyr::bot::refreshTokenFromSaveDat("").empty());
 }
 
 LUM_TEST(SaveDat, theRecordItBuildsIsAProviderTokenWithNoPinnedPlatform) {
     const std::string token(472, 'C');
     const std::string blob = saveDatField("Token", token, 6);
 
-    const std::string record = sylphie::bot::providerRecordFromSaveDat(blob);
+    const std::string record = zephyr::bot::providerRecordFromSaveDat(blob);
     LUM_CHECK(!record.empty());
 
-    sylphie::bot::BotCredentials creds;
-    LUM_CHECK(sylphie::bot::looksLikeProviderToken(record));
-    LUM_CHECK(sylphie::bot::parseProviderToken(record, creds));
+    zephyr::bot::BotCredentials creds;
+    LUM_CHECK(zephyr::bot::looksLikeProviderToken(record));
+    LUM_CHECK(zephyr::bot::parseProviderToken(record, creds));
     LUM_CHECK(creds.isProvider());
     LUM_CHECK_EQ(creds.provider.token, token);
     // NONE0 is what the server keeps for an install that has no wk.
@@ -1257,8 +1260,8 @@ LUM_TEST(SaveDat, theRecordItBuildsIsAProviderTokenWithNoPinnedPlatform) {
     LUM_CHECK(creds.provider.platform.empty());
 
     // A blob with no token yields no record rather than a broken one.
-    LUM_CHECK(sylphie::bot::providerRecordFromSaveDat("").empty());
-    LUM_CHECK(sylphie::bot::providerRecordFromSaveDat("not a save.dat").empty());
+    LUM_CHECK(zephyr::bot::providerRecordFromSaveDat("").empty());
+    LUM_CHECK(zephyr::bot::providerRecordFromSaveDat("not a save.dat").empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1274,12 +1277,12 @@ namespace {
 /// `LuaScript::load` is what installs the bindings, so this is the only way to
 /// exercise them from a test.
 struct ScriptRun {
-    sylphie::scripting::LuaScript script;
-    sylphie::scripting::ScriptContext context;
+    zephyr::scripting::LuaScript script;
+    zephyr::scripting::ScriptContext context;
 
-    ScriptRun(const char* name, const std::string& source, const sylphie::game::ItemDatabase* items,
-              sylphie::bot::BotManager* bots = nullptr)
-        : script(name, source, sylphie::scripting::ScriptRuntimeConfig{}) {
+    ScriptRun(const char* name, const std::string& source, const zephyr::game::ItemDatabase* items,
+              zephyr::bot::BotManager* bots = nullptr)
+        : script(name, source, zephyr::scripting::ScriptRuntimeConfig{}) {
         context.scriptName = name;
         context.items = items;
         context.bots = bots;
@@ -1287,7 +1290,7 @@ struct ScriptRun {
     }
 
     bool loaded = false;
-    [[nodiscard]] sylphie::scripting::LuaRuntime* runtime() const { return script.runtime(); }
+    [[nodiscard]] zephyr::scripting::LuaRuntime* runtime() const { return script.runtime(); }
 };
 
 } // namespace
@@ -1295,7 +1298,7 @@ struct ScriptRun {
 LUM_TEST(LuciferCompat, getInfoReadsTheCatalogueByIdAndByName) {
     // A real catalogue is not needed: loadBuiltIn is the documented fallback and
     // has stable ids, so the test does not depend on items.dat being present.
-    sylphie::game::ItemDatabase items;
+    zephyr::game::ItemDatabase items;
     items.loadBuiltIn();
     LUM_CHECK(items.loaded());
 
@@ -1428,7 +1431,7 @@ LUM_TEST(LuciferCompat, aRealBindingIsNeverShadowedByACompatAlias) {
     // to forward to.
     ScriptRun run("compat-no-shadow", R"(
         colored = removeColor("`4R`2G")
-        nativeAddBot = type(__sylphie_addBot)
+        nativeAddBot = type(__zephyr_addBot)
         localType = type(getLocal)
     )", nullptr);
     LUM_CHECK(run.loaded);
@@ -1448,9 +1451,9 @@ LUM_TEST(LuciferCompat, aRealBindingIsNeverShadowedByACompatAlias) {
 }
 
 LUM_TEST(FleetState, publishesViewsClaimsAndScopesModules) {
-    auto fleet = std::make_shared<sylphie::bot::FleetState>();
+    auto fleet = std::make_shared<zephyr::bot::FleetState>();
 
-    sylphie::bot::FleetBotView a;
+    zephyr::bot::FleetBotView a;
     a.id = 1;
     a.name = "a";
     a.inWorld = true;
@@ -1458,7 +1461,7 @@ LUM_TEST(FleetState, publishesViewsClaimsAndScopesModules) {
     a.x = 10;
     a.y = 5;
     fleet->upsert(a);
-    sylphie::bot::FleetBotView b = a;
+    zephyr::bot::FleetBotView b = a;
     b.id = 2;
     b.name = "b";
     fleet->upsert(b);
@@ -1468,7 +1471,7 @@ LUM_TEST(FleetState, publishesViewsClaimsAndScopesModules) {
     LUM_CHECK_EQ(fleet->inWorld("OTHER").size(), size_t{0});
 
     // The first claim wins; the other bot is refused the same key.
-    const std::string key = sylphie::bot::objectClaimKey("FARM", 778);
+    const std::string key = zephyr::bot::objectClaimKey("FARM", 778);
     LUM_CHECK(fleet->claim(key, 1));
     LUM_CHECK(!fleet->claim(key, 2));
     LUM_CHECK(fleet->claim(key, 1)); // re-claim by the owner is true
@@ -1480,7 +1483,7 @@ LUM_TEST(FleetState, publishesViewsClaimsAndScopesModules) {
     LUM_CHECK_EQ(fleet->size(), size_t{1});
 
     // Module gating: fleet-wide by default, then scoped to one bot.
-    sylphie::bot::AutomationConfig config;
+    zephyr::bot::AutomationConfig config;
     config.setEnabled("collect", true);
     LUM_CHECK(config.isEnabledFor("collect", 2));
     config.setScope("collect", {7});
@@ -1491,7 +1494,7 @@ LUM_TEST(FleetState, publishesViewsClaimsAndScopesModules) {
 }
 
 LUM_TEST(LoginCooldown, classifiesGameServerRefusalsLikeMori) {
-    using sylphie::game::classifyGameServerRefusal;
+    using zephyr::game::classifyGameServerRefusal;
 
     // The categories and waits mirror Mori bot/core.rs::logon_fail. A test that
     // pins the numbers is what keeps a "wait longer" edit from silently making
@@ -1544,11 +1547,11 @@ LUM_TEST(BotApi, pacingSetterChangesTheBotAndPersists) {
     TempDir dir("botapi-pacing");
     core::Storage::setDefaultRoot(dir.path());
 
-    sylphie::game::ItemDatabase items;
+    zephyr::game::ItemDatabase items;
     items.loadBuiltIn();
-    sylphie::bot::BotManager manager(nullptr, nullptr, &items);
+    zephyr::bot::BotManager manager(nullptr, nullptr, &items);
     const auto created = manager.create([] {
-        sylphie::bot::BotConfig config;
+        zephyr::bot::BotConfig config;
         config.name = "pacer";
         config.username = "pacer";
         config.world = "FARM";
@@ -1597,7 +1600,7 @@ LUM_TEST(BotApi, pacingSetterChangesTheBotAndPersists) {
     LUM_CHECK_EQ(lua_tointeger(lua, -1), lua_Integer{500});
     lua_pop(lua, 1);
 
-    sylphie::bot::Bot* bot = manager.find(created.value());
+    zephyr::bot::Bot* bot = manager.find(created.value());
     LUM_CHECK(bot != nullptr);
     LUM_CHECK_EQ(bot->config().pacing.walkMs, uint32_t{500});
     LUM_CHECK_EQ(bot->config().pacing.inventoryMs, uint32_t{700});
@@ -1623,11 +1626,11 @@ LUM_TEST(BotApi, autofarmTogglesFilterAndRange) {
     TempDir dir("botapi-autofarm");
     core::Storage::setDefaultRoot(dir.path());
 
-    sylphie::game::ItemDatabase items;
+    zephyr::game::ItemDatabase items;
     items.loadBuiltIn();
-    sylphie::bot::BotManager manager(nullptr, nullptr, &items);
+    zephyr::bot::BotManager manager(nullptr, nullptr, &items);
     const auto created = manager.create([] {
-        sylphie::bot::BotConfig config;
+        zephyr::bot::BotConfig config;
         config.name = "farmer";
         config.username = "farmer";
         config.world = "FARM";
@@ -1663,7 +1666,7 @@ LUM_TEST(BotApi, autofarmTogglesFilterAndRange) {
 
     // The world arrives exactly the way world entry delivers it in the other
     // farm tests: a full 24x24 tile map through loadWorldData.
-    sylphie::bot::Bot* bot = manager.find(created.value());
+    zephyr::bot::Bot* bot = manager.find(created.value());
     LUM_CHECK(bot != nullptr);
     WorldBuilder builder;
     builder.begin("START", 24, 24, 24 * 24);
@@ -1752,11 +1755,11 @@ LUM_TEST(BotApi, statusSpeaksTheDocumentedVocabularyAndReconnectIsReal) {
     TempDir dir("botapi-status");
     core::Storage::setDefaultRoot(dir.path());
 
-    sylphie::game::ItemDatabase items;
+    zephyr::game::ItemDatabase items;
     items.loadBuiltIn();
-    sylphie::bot::BotManager manager(nullptr, nullptr, &items);
+    zephyr::bot::BotManager manager(nullptr, nullptr, &items);
     const auto created = manager.create([] {
-        sylphie::bot::BotConfig config;
+        zephyr::bot::BotConfig config;
         config.name = "status";
         config.username = "status";
         return config;
@@ -1801,9 +1804,53 @@ LUM_TEST(BotApi, statusSpeaksTheDocumentedVocabularyAndReconnectIsReal) {
 
     LUM_CHECK(boolGlobal("reconnectBefore"));
     LUM_CHECK(!boolGlobal("reconnectAfter"));
-    sylphie::bot::Bot* bot = manager.find(created.value());
+    zephyr::bot::Bot* bot = manager.find(created.value());
     LUM_CHECK(bot != nullptr);
     LUM_CHECK(!bot->config().autoReconnect);
+}
+
+LUM_TEST(RotationAPI, zephyrPlanAndLuciferWorldManagerShareOneConfig) {
+    TempDir dir("rotation-api");
+    core::Storage::setDefaultRoot(dir.path());
+    zephyr::game::ItemDatabase items;
+    items.loadBuiltIn();
+    zephyr::bot::BotManager manager(nullptr, nullptr, &items);
+    zephyr::bot::BotConfig config;
+    config.name = "rotator";
+    config.username = "rotator";
+    const auto created = manager.create(config);
+    LUM_CHECK_MSG(!created.hasError(), created.error().toString().c_str());
+
+    ScriptRun run("rotation-api", R"(
+        local b = getBots()[1]
+        configured, configureError = zephyr.rotation.configure(b, {
+            farms = {"FARM1"}, seedId = 3, farmSeconds = 90
+        })
+        local worldManager = getWorldManager()
+        worldManager:addFarm("FARM2:DOOR:2", 2)
+        worldManager:addStorage("STORE:SEED", StorageType.seed, 3)
+        worldManager:selectAll()
+        worldCount = #worldManager.worlds
+        rotationEnabled = b.rotation.enabled
+        rotationStatus = b.rotation.status
+        started, startError = zephyr.rotation.start(b)
+    )", &items, &manager);
+    LUM_CHECK(run.loaded);
+    lua_State* lua = run.runtime()->state();
+    lua_getglobal(lua, "configured");
+    LUM_CHECK(lua_toboolean(lua, -1) != 0);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "started");
+    LUM_CHECK(lua_toboolean(lua, -1) == 0);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "worldCount");
+    LUM_CHECK_EQ(lua_tointeger(lua, -1), lua_Integer{1});
+    lua_pop(lua, 1);
+    const zephyr::bot::Bot* bot = manager.find(created.value());
+    LUM_CHECK(bot != nullptr);
+    LUM_CHECK_EQ(bot->config().rotationWorlds.size(), size_t{2});
+    LUM_CHECK_EQ(bot->config().rotationWorlds[1], std::string("FARM2:DOOR"));
+    LUM_CHECK_EQ(bot->config().rotationSeedStorageWorld, std::string("STORE:SEED"));
 }
 
 LUM_TEST_MAIN()

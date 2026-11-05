@@ -10,11 +10,11 @@ extern "C" {
 #include <lualib.h>
 }
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 namespace {
 
-constexpr const char* kMetatable = "sylphie.Player";
+constexpr const char* kMetatable = "zephyr.Player";
 
 bot::Bot* playerBot(lua_State* lua) {
     ScriptContext* context = fetchContext(lua);
@@ -166,4 +166,4 @@ void installPlayerApi(lua_State* lua) {
     lua_setglobal(lua, "itemName");
 }
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

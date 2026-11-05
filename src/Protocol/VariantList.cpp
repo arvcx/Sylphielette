@@ -4,7 +4,7 @@
 
 #include "Protocol/Serialization.hpp"
 
-namespace sylphie::protocol {
+namespace zephyr::protocol {
 
 namespace {
 const Variant kEmptyVariant{};
@@ -164,4 +164,4 @@ Result<VariantList> VariantList::parse(ByteReader& reader, int depth) {
     return list;
 }
 
-} // namespace sylphie::protocol
+} // namespace zephyr::protocol

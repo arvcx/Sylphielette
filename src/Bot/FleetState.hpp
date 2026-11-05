@@ -23,7 +23,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 /// A compact, copyable snapshot of one bot: what every other bot can see.
 struct FleetBotView {
@@ -115,4 +115,4 @@ using FleetHandle = std::shared_ptr<FleetState>;
 /// Builds a claim key for a dropped object, keyed by its uid.
 [[nodiscard]] std::string objectClaimKey(std::string_view world, uint32_t uid);
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

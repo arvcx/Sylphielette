@@ -14,7 +14,7 @@
 
 #include "UI/Login/LoginState.hpp"
 
-namespace sylphie::ui::login {
+namespace zephyr::ui::login {
 
 class LoginController;
 
@@ -94,4 +94,4 @@ private:
     ImVec4 loginButtonRect_{0.0f, 0.0f, 0.0f, 0.0f};
 };
 
-} // namespace sylphie::ui::login
+} // namespace zephyr::ui::login

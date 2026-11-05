@@ -9,19 +9,23 @@
 
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "Bot/Automation/AutomationManager.hpp"
 #include "Core/Json.hpp"
 
-namespace sylphie::game {
+namespace zephyr::game {
 class ItemDatabase;
 struct Tile;
-} // namespace sylphie::game
+} // namespace zephyr::game
 
-namespace sylphie::bot {
+namespace zephyr::bot {
+
+struct BotConfig;
 
 /// Remembers when each crop started growing, so a harvest can wait for it.
 ///
@@ -144,6 +148,50 @@ private:
     uint64_t joinedAtMs_ = 0;
 };
 
+/// A native farm rotation. World names may include a door suffix (`WORLD:DOOR`)
+/// for warp; matching uses the world portion reported by the server.
+struct RotationPlan {
+    std::vector<std::string> farms;
+    std::string homeWorld;
+    std::string seedStorageWorld;
+    uint16_t blockId = 0;
+    uint16_t seedId = 0;
+    uint32_t farmSeconds = 120;
+    uint32_t homeSeconds = 30;
+    uint32_t seedDropAmount = 100;
+};
+
+[[nodiscard]] RotationPlan rotationPlanFromConfig(const BotConfig& config);
+
+class FarmRotationTask final : public AutomationTask {
+public:
+    explicit FarmRotationTask(RotationPlan plan) : plan_(std::move(plan)) {}
+    const char* name() const override { return "farm rotation"; }
+    core::Status start(Bot& bot) override;
+    TaskState update(Bot& bot, uint64_t nowMs) override;
+    void stop(Bot& bot) override;
+    bool restartable() const override { return false; }
+    core::JsonValue toJson() const override;
+
+private:
+    enum class Phase : uint8_t { Farm, SeedStorage, Home };
+    void enter(Phase phase, uint64_t nowMs);
+    void nextFarm(uint64_t nowMs);
+    bool worldReady(Bot& bot, std::string_view target, uint64_t nowMs);
+    uint32_t seedCount(const Bot& bot) const;
+
+    RotationPlan plan_;
+    Phase phase_ = Phase::Farm;
+    size_t farmIndex_ = 0;
+    uint64_t phaseAtMs_ = 0;
+    uint64_t warpRequestedAtMs_ = 0;
+    bool warpFailed_ = false;
+    bool dropRequested_ = false;
+    uint32_t seedsBeforeDrop_ = 0;
+    std::unique_ptr<AutomationTask> worker_;
+    std::unique_ptr<AutomationTask> collector_;
+};
+
 /// Replants every empty tile that has a farmable background.
 class ReplantTask final : public AutomationTask {
 public:
@@ -179,4 +227,4 @@ private:
     uint64_t startedAtMs_ = 0;
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

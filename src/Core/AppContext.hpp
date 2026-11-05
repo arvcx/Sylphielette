@@ -29,15 +29,15 @@
 #include "Game/Render/AssetLocator.hpp"
 #include "Network/HttpClient.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 class BotManager;
 class ProxyHealth;
 }
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 class LuaManager;
 }
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 struct AppContext {
     // Owned core services.
@@ -76,8 +76,8 @@ struct AppContext {
     void setStorageRoot(std::string root);
 
     /// The config file: `<exeDir>/config.json` when such a file exists beside the
-    /// executable (the portable `sylphielette` layout), otherwise
-    /// `<root>/config/sylphie.json`. Read and written through this one accessor,
+    /// executable (the portable `zephyrlette` layout), otherwise
+    /// `<root>/config/zephyr.json`. Read and written through this one accessor,
     /// so an edit in the exe-side file is the one the app saves back.
     [[nodiscard]] std::string configPath() const;
     [[nodiscard]] std::string logPath() const;
@@ -156,4 +156,4 @@ private:
     void loadItems();
 };
 
-} // namespace sylphie::core
+} // namespace zephyr::core

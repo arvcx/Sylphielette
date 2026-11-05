@@ -12,7 +12,7 @@
 #include "Core/Error.hpp"
 #include "Game/Items/ClothingSlot.hpp"
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 using core::Error;
 using core::ErrorCode;
@@ -118,4 +118,4 @@ private:
     int32_t localNetId_ = 0;
 };
 
-} // namespace sylphie::game
+} // namespace zephyr::game

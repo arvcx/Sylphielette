@@ -32,7 +32,7 @@
 
 #include "Network/Socket.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 class Reactor {
 public:
@@ -121,4 +121,4 @@ private:
     void* wakeEvent_ = nullptr;   // HANDLE
 };
 
-} // namespace sylphie::net
+} // namespace zephyr::net

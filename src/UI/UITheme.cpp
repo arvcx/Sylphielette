@@ -9,7 +9,7 @@
 
 #include "UI/UIFonts.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -78,7 +78,10 @@ TextStyleScope::~TextStyleScope() { ImGui::PopFont(); }
 float space(int steps) { return 4.0f * static_cast<float>(steps) * effectiveScale(); }
 float rowHeightToken() { return 30.0f * effectiveScale(); }
 float toolbarRowHeight() {
-    return std::max(34.0f * effectiveScale(), baseFontSize() + 14.0f * effectiveScale());
+    // Dense command rows should clear the current frame without becoming a
+    // second header. At 150% DPI the old 34px token became 51px around a ~30px
+    // control, leaving more empty space than control in stacked toolbars.
+    return std::max(30.0f * effectiveScale(), baseFontSize() + 12.0f * effectiveScale());
 }
 float headerHeight() {
     // Sized for the H1 it actually holds. It was 38 logical px while the title
@@ -111,6 +114,7 @@ Palette palette() {
         p.surface[i] = theme.surface[i];
         p.accent[i] = theme.accent[i];
         p.success[i] = theme.success[i];
+        p.checkOk[i] = theme.checkOk[i];
         p.warning[i] = theme.warning[i];
         p.error[i] = theme.error[i];
         p.info[i] = theme.info[i];
@@ -193,7 +197,7 @@ void applyTheme(const Theme& theme) {
     set(ImGuiCol_ScrollbarGrabActive, theme.accent, 0.55f);
 
     // Accent
-    set(ImGuiCol_CheckMark, theme.accent);
+    set(ImGuiCol_CheckMark, theme.checkOk);
     set(ImGuiCol_SliderGrab, theme.accent);
     set(ImGuiCol_SliderGrabActive, theme.accentHover);
     set(ImGuiCol_Separator, theme.border);
@@ -325,4 +329,4 @@ void applyTheme(const Theme& theme) {
     ImGui::GetIO().ConfigWindowsMoveFromTitleBarOnly = true;
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

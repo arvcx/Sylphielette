@@ -13,7 +13,7 @@
 #define LUM_ISATTY _isatty
 #define LUM_FILENO _fileno
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 const char* toString(LogLevel level) noexcept {
     switch (level) {
@@ -384,4 +384,4 @@ std::string formatMessage(const char* fmt, ...) {
 
 } // namespace detail
 
-} // namespace sylphie::core
+} // namespace zephyr::core

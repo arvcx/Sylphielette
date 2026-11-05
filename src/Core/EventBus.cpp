@@ -5,7 +5,7 @@
 
 #include "Core/Logger.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 namespace {
 constexpr const char* kSubsystem = "core.events";
@@ -224,4 +224,4 @@ void EventBus::clearDeferred() {
     deferred_.clear();
 }
 
-} // namespace sylphie::core
+} // namespace zephyr::core

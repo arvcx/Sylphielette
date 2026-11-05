@@ -18,7 +18,7 @@
 
 #include <imgui.h>
 
-namespace sylphie::ui::icon {
+namespace zephyr::ui::icon {
 
 inline constexpr char Bots[] = "\xEF\x86\xB2";  // cube U+F1B2
 inline constexpr char User[] = "\xEF\x8A\xBD";  // circle-user U+F2BD
@@ -71,4 +71,4 @@ const char* label(const char* glyph, const char* text);
 void text(const char* glyph, const char* text);
 
 /// Same as text() but centres the pair on the current cursor line.
-} // namespace sylphie::ui::icon
+} // namespace zephyr::ui::icon

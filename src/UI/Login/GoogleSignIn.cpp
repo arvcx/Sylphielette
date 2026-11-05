@@ -3,7 +3,7 @@
 // WebView2 is a Windows-only COM component. The whole file is guarded so a
 // non-Windows build (or a build without the vendored SDK) still compiles and
 // simply reports that the feature is unavailable, rather than failing to link.
-#if defined(_WIN32) && defined(SYLPHIE_HAVE_WEBVIEW2)
+#if defined(_WIN32) && defined(ZEPHYR_HAVE_WEBVIEW2)
 
 // windows.h must come before imgui.h is nowhere near this file: there is no
 // ImGui here at all. NOMINMAX / WIN32_LEAN_AND_MEAN are already defined by the
@@ -24,7 +24,7 @@
 #include "WebView2.h"
 #include "WebView2EnvironmentOptions.h"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -559,7 +559,7 @@ struct GoogleSignIn::Impl {
         const std::wstring userData = [] {
             wchar_t buffer[MAX_PATH] = {};
             GetTempPathW(MAX_PATH, buffer);
-            std::wstring path = std::wstring(buffer) + L"sylphie_webview2";
+            std::wstring path = std::wstring(buffer) + L"zephyr_webview2";
             std::error_code ignored;
             std::filesystem::remove_all(path, ignored);
             return path;
@@ -687,7 +687,7 @@ struct GoogleSignIn::Impl {
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = &Impl::WndProc;
         wc.hInstance = GetModuleHandleW(nullptr);
-        wc.lpszClassName = L"SylphieGoogleSignIn";
+        wc.lpszClassName = L"ZephyrGoogleSignIn";
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         RegisterClassExW(&wc);
 
@@ -778,11 +778,11 @@ void GoogleSignIn::cancel() {
     }
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui
 
 #else // no WebView2
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 struct GoogleSignIn::Impl {
     std::mutex resultMutex;
@@ -806,6 +806,6 @@ GoogleSignInResult GoogleSignIn::result() const {
 
 void GoogleSignIn::cancel() {}
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui
 
 #endif

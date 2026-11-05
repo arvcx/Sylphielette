@@ -14,7 +14,7 @@
 #include "Core/AppContext.hpp"
 #include "Core/Error.hpp"
 
-namespace sylphie::commands {
+namespace zephyr::commands {
 
 struct CommandResult {
     bool ok = true;
@@ -58,4 +58,4 @@ private:
     std::map<std::string, Command> commands_;
 };
 
-} // namespace sylphie::commands
+} // namespace zephyr::commands

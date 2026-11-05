@@ -17,7 +17,7 @@
 #include "Protocol/PacketTypes.hpp"
 #include "Protocol/Serialization.hpp"
 
-namespace sylphie::protocol {
+namespace zephyr::protocol {
 
 class VariantList;
 
@@ -130,4 +130,4 @@ private:
     Value value_;
 };
 
-} // namespace sylphie::protocol
+} // namespace zephyr::protocol

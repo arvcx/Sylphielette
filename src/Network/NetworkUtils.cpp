@@ -19,7 +19,7 @@ using socklen_type = int;
 #define LUM_CLOSE_SOCKET closesocket
 #define LUM_SOCKET_ERROR SOCKET_ERROR
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 namespace {
 
@@ -299,10 +299,10 @@ std::vector<std::string> splitList(std::string_view text) {
     return out;
 }
 
-} // namespace sylphie::net
+} // namespace zephyr::net
 
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 struct ResolveOperation {
     std::vector<ResolvedAddress> addresses;
@@ -331,5 +331,5 @@ Result<std::vector<ResolvedAddress>> resolvePoll(ResolveOperation* operation) {
 
 bool resolveFinished(const ResolveOperation*) { return true; }
 
-} // namespace sylphie::net
+} // namespace zephyr::net
 

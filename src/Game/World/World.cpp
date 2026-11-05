@@ -7,7 +7,7 @@
 
 #include "Protocol/Serialization.hpp"
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 using protocol::ByteReader;
 
@@ -1293,4 +1293,4 @@ core::Status World::fromJson(const core::JsonValue& value) {
     return core::Status::ok();
 }
 
-} // namespace sylphie::game
+} // namespace zephyr::game

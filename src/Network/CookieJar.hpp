@@ -28,7 +28,7 @@
 #include <string_view>
 #include <vector>
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 class CookieJar {
 public:
@@ -73,4 +73,4 @@ private:
     DomainCookies cookies_;
 };
 
-} // namespace sylphie::net
+} // namespace zephyr::net

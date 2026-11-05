@@ -29,7 +29,7 @@
 // Forward-declared so a panel including this header does not pull in d3d11.h.
 struct ID3D11Device;
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 /// One resident texture: the identifier ImGui draws with, plus the decoded
 /// pixels for entries that had to be composited rather than loaded.
@@ -156,4 +156,4 @@ private:
     size_t capacity_ = 512;
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

@@ -7,7 +7,7 @@
 
 #include "Core/Logger.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 using core::Error;
 using core::ErrorCode;
@@ -89,6 +89,7 @@ Result<size_t> ProxyPool::importText(std::string_view text,
     std::istringstream stream{std::string(text)};
     std::string line;
     size_t added = 0;
+    size_t parsed = 0;
     size_t lineNumber = 0;
     std::vector<std::string> rejected;
 
@@ -105,6 +106,22 @@ Result<size_t> ProxyPool::importText(std::string_view text,
         }
         const size_t last = line.find_last_not_of(" \t");
         line = line.substr(first, last - first + 1);
+
+        // Accept common SOCKS5 URLs as well as pool-file host:port lines.
+        if (line.rfind("socks5://", 0) == 0) {
+            line.erase(0, 9);
+            const size_t at = line.rfind('@');
+            if (at != std::string::npos) {
+                const std::string credentials = line.substr(0, at);
+                const size_t separator = credentials.find(':');
+                if (separator == std::string::npos) {
+                    rejected.push_back(std::to_string(lineNumber));
+                    continue;
+                }
+                line = line.substr(at + 1) + ':' + credentials.substr(0, separator) +
+                       ':' + credentials.substr(separator + 1);
+            }
+        }
 
         // host:port[:user[:password]] - the last field is optional because most
         // pool files carry only what a proxy with no auth needs.
@@ -130,11 +147,13 @@ Result<size_t> ProxyPool::importText(std::string_view text,
             rejected.push_back(std::to_string(lineNumber));
             continue;
         }
-        const long port = std::strtol(fields[1].c_str(), nullptr, 10);
-        if (port <= 0 || port > 65535) {
+        char* portEnd = nullptr;
+        const long port = std::strtol(fields[1].c_str(), &portEnd, 10);
+        if (port <= 0 || port > 65535 || portEnd == fields[1].c_str() || *portEnd != '\0') {
             rejected.push_back(std::to_string(lineNumber));
             continue;
         }
+        ++parsed;
 
         ProxyEntry entry;
         entry.host = fields[0];
@@ -164,6 +183,9 @@ Result<size_t> ProxyPool::importText(std::string_view text,
         // are useful and the caller needs to know which did not.
         LUM_WARN(kSubsystem, "proxy pool: skipped malformed line(s) %s of %s", where.c_str(),
                  std::to_string(lineNumber).c_str());
+    }
+    if (parsed == 0 && !rejected.empty()) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "Invalid proxy format; use host:port:user:password or socks5://user:password@host:port");
     }
     LUM_INFO(kSubsystem, "proxy pool: imported %zu entr%s", added,
              added == 1 ? "y" : "ies");
@@ -329,11 +351,12 @@ void ProxyPool::noteFailure(const std::string& host, uint16_t port) {
     }
 }
 
-void ProxyPool::recordCheck(const std::string& host, uint16_t port, bool tcpOk, bool udpOk,
+void ProxyPool::recordCheck(const std::string& host, uint16_t port, const std::string& user,
+                            bool tcpOk, bool udpOk,
                             uint32_t latencyMs, int64_t unixSeconds, bool httpOk, bool gtOk) {
     std::lock_guard lock(mutex_);
     for (ProxyEntry& entry : entries_) {
-        if (entry.host == host && entry.port == port) {
+        if (entry.host == host && entry.port == port && entry.user == user) {
             entry.probed = true;
             entry.tcpOk = tcpOk;
             entry.udpCapable = udpOk;
@@ -464,4 +487,4 @@ core::Status ProxyPool::loadFromJson(const core::JsonValue& value) {
     return Status::ok();
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

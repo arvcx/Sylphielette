@@ -14,7 +14,7 @@
 
 #include "Core/Version.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 struct PlatformInfo {
     std::string os = "unknown";
@@ -40,8 +40,8 @@ public:
     void recordFrame(double milliseconds) { lastFrameMs_.store(milliseconds); }
 
     [[nodiscard]] const PlatformInfo& platform() const noexcept { return platform_; }
-    [[nodiscard]] std::string versionString() const { return SYLPHIE_VERSION_STRING; }
-    [[nodiscard]] std::string userAgent() const { return SYLPHIE_USER_AGENT; }
+    [[nodiscard]] std::string versionString() const { return ZEPHYR_VERSION_STRING; }
+    [[nodiscard]] std::string userAgent() const { return ZEPHYR_USER_AGENT; }
 
     [[nodiscard]] bool running() const noexcept { return running_.load(); }
     void requestExit() { exitRequested_.store(true); }
@@ -62,4 +62,4 @@ private:
     std::vector<std::pair<std::string, std::string>> statuses_;
 };
 
-} // namespace sylphie::core
+} // namespace zephyr::core

@@ -24,8 +24,8 @@
 *.user
 *.suo
 
-# Runtime output. The profile lives in %LOCALAPPDATA%\Sylphie normally, but
-# SYLPHIE_HOME (or a run from the repo root) drops logs, saved bots and the
+# Runtime output. The profile lives in %LOCALAPPDATA%\Zephyr normally, but
+# ZEPHYR_HOME (or a run from the repo root) drops logs, saved bots and the
 # secure store here.
 /logs/
 *.log

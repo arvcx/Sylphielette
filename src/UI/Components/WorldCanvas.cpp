@@ -9,10 +9,11 @@
 #include "Core/Logger.hpp"
 #include "Game/Items/ItemDatabase.hpp"
 #include "Game/Render/SpriteAtlas.hpp"
+#include "Game/World/WeatherType.hpp"
 #include "UI/UITheme.hpp"
 #include "UI/UIWidgets.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -245,11 +246,11 @@ void WorldCanvas::addPlaceholder(ImDrawList* drawList, uint16_t itemId, const Im
     }
 }
 
-void WorldCanvas::draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTextures& atlas) {
+void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasTextures& atlas) {
     draw(bot, state, atlas, 2);
 }
 
-void WorldCanvas::draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTextures& atlas,
+void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasTextures& atlas,
                        size_t budget) {
     // Decode a couple of queued atlases before drawing, so a world fills in
     // over a handful of frames instead of all at once.
@@ -258,6 +259,16 @@ void WorldCanvas::draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTex
     if (!bot.hasWorld()) {
         drawEmpty("the selected bot is not in a world");
         return;
+    }
+
+    // Game look: the client's own backdrop is pure black behind empty tiles,
+    // with no panel chrome around the map. The child background and border are
+    // pushed before the child opens and popped after it closes, so the frame
+    // that the canvas draws is the map and nothing else.
+    if (state.gameLook) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(0, 0, 0, 255));
+        ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
     }
 
     ImGui::BeginChild("##worldcanvas", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders);
@@ -344,6 +355,25 @@ void WorldCanvas::draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTex
     const ImVec2 worldOrigin(originX, originY);
     static_cast<void>(local);
 
+    // Game look: the client paints its backdrop behind the world and fills the
+    // whole canvas with it, not the world's own rectangle -- an empty tile is
+    // transparent, and what shows through it is this. The weather ids come from
+    // the world blob's trailer (`baseWeather`, `currentWeather`); a weather this
+    // build has no tint for leaves the canvas black, which is also what a plain
+    // world looks like. Drawn first so the tile pass covers it, and skipped in
+    // block mode, whose category colours are the point of that view.
+    if (state.gameLook) {
+        const ImVec2 farCorner(origin.x + size.x, origin.y + size.y);
+        drawList->AddRectFilled(origin, farCorner, IM_COL32(0, 0, 0, 255));
+        const game::WeatherTint tint =
+            game::weatherTint(world.baseWeather(), world.currentWeather());
+        if (tint.valid && !state.flatBlocks) {
+            const ImU32 top = toU32(tint.top, 1.0f);
+            const ImU32 horizon = toU32(tint.horizon, 1.0f);
+            drawList->AddRectFilledMultiColor(origin, farCorner, top, top, horizon, horizon);
+        }
+    }
+
     // Only the tiles that can land on screen are drawn. The range is measured from
     // the canvas's own screen origin, not from screen zero, or a child window that
     // does not start at the top left clips the right and bottom of the world away.
@@ -370,7 +400,7 @@ void WorldCanvas::draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTex
 
     drawTileGrid(bot, state, atlas, worldOrigin, tile, firstX, firstY, lastX, lastY);
 
-    if (state.showGrid && tile >= 8.0f) {
+    if (state.showGrid && !state.gameLook && tile >= 8.0f) {
         const ImU32 gridColor = toU32(palette().border, 0.28f);
         for (int32_t x = firstX; x <= lastX + 1; ++x) {
             const float px = originX + static_cast<float>(x) * tile;
@@ -388,7 +418,7 @@ void WorldCanvas::draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTex
         drawList->AddCallback(platform.DrawCallback_SetSamplerLinear);
     }
 
-    if (state.selectedX >= 0) {
+    if (!state.gameLook && state.selectedX >= 0) {
         const ImVec2 a(originX + static_cast<float>(state.selectedX) * tile,
                        originY + static_cast<float>(state.selectedY) * tile);
         drawList->AddRect(a, ImVec2(a.x + tile, a.y + tile), toU32(palette().accent, 1.0f), 0, 0, 1.5f);
@@ -458,38 +488,48 @@ void WorldCanvas::draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTex
         state.clickedY = state.hoverY;
     }
 
-    // Coordinates readout, bottom left of the map.
-    const Palette p = palette();
-    char zoom[32] = {};
-    if (state.allowZoom && std::fabs(state.zoomFactor - 1.0f) > 0.005f) {
-        std::snprintf(zoom, sizeof(zoom), "   zoom %d%%",
-                      static_cast<int>(std::lround(state.zoomFactor * 100.0f)));
-    }
-    char readout[144];
-    std::snprintf(readout, sizeof(readout), "x %d  y %d   tile %dpx   world %dx%d%s%s%s%s",
-                  state.hoverX, state.hoverY, static_cast<int>(tile), world.width(),
-                  world.height(), scrolls ? "   wheel scrolls" : "", zoom,
-                  state.allowClick ? "   click to walk" : "",
-                  state.allowPan ? "   drag to pan" : "");
-    drawList->AddText(ImVec2(origin.x + 8.0f, origin.y + size.y - 22.0f), toU32(p.textMuted, 1.0f),
-                      readout);
+    // Coordinates readout, bottom left of the map. Part of the engineering
+    // overlay, so game look does not draw it.
+    if (!state.gameLook) {
+        const Palette p = palette();
+        char zoom[32] = {};
+        if (state.allowZoom && std::fabs(state.zoomFactor - 1.0f) > 0.005f) {
+            std::snprintf(zoom, sizeof(zoom), "   zoom %d%%",
+                          static_cast<int>(std::lround(state.zoomFactor * 100.0f)));
+        }
+        char readout[144];
+        std::snprintf(readout, sizeof(readout), "x %d  y %d   tile %dpx   world %dx%d%s%s%s%s",
+                      state.hoverX, state.hoverY, static_cast<int>(tile), world.width(),
+                      world.height(), scrolls ? "   wheel scrolls" : "", zoom,
+                      state.allowClick ? "   click to walk" : "",
+                      state.allowPan ? "   drag to pan" : "");
+        drawList->AddText(ImVec2(origin.x + 8.0f, origin.y + size.y - 22.0f),
+                          toU32(p.textMuted, 1.0f), readout);
 
-    // Hover tooltip, only while the pointer is actually over the map.
-    if (hovered && world.inBounds(state.hoverX, state.hoverY)) {
-        const std::string text = tooltipFor(bot, state.hoverX, state.hoverY);
-        if (!text.empty()) {
-            ImGui::BeginTooltip();
-            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.0f);
-            ImGui::TextUnformatted(text.c_str());
-            ImGui::PopTextWrapPos();
-            ImGui::EndTooltip();
+        // Hover tooltip, only while the pointer is actually over the map.
+        if (hovered && world.inBounds(state.hoverX, state.hoverY)) {
+            const std::string text = tooltipFor(bot, state.hoverX, state.hoverY);
+            if (!text.empty()) {
+                ImGui::BeginTooltip();
+                ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24.0f);
+                ImGui::TextUnformatted(text.c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::EndTooltip();
+            }
         }
     }
 
     ImGui::EndChild();
+
+    // The child background and border pushed before the child opened. Popped
+    // after it closes, in the reverse order they were pushed.
+    if (state.gameLook) {
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor(2);
+    }
 }
 
-void WorldCanvas::drawTileGrid(sylphie::bot::Bot& bot, const WorldCanvasState& state,
+void WorldCanvas::drawTileGrid(zephyr::bot::Bot& bot, const WorldCanvasState& state,
                                AtlasTextures& atlas, const ImVec2& origin, float tile, int32_t firstX,
                                int32_t firstY, int32_t lastX, int32_t lastY) const {
     ImDrawList* drawList = ImGui::GetWindowDrawList();
@@ -510,7 +550,7 @@ void WorldCanvas::drawTileGrid(sylphie::bot::Bot& bot, const WorldCanvasState& s
             const ImVec2 topLeft(origin.x + static_cast<float>(x) * tile,
                                  origin.y + static_cast<float>(y) * tile);
 
-            if (state.blocksOnly) {
+            if (state.flatBlocks) {
                 // World-only block mode. No atlas, no items.dat lookup beyond
                 // the category, no trees, no cosmetics: the world is drawn as a
                 // grid of category-coloured blocks, which is the whole point for
@@ -609,7 +649,7 @@ void WorldCanvas::drawTileGrid(sylphie::bot::Bot& bot, const WorldCanvasState& s
     }
 }
 
-void WorldCanvas::drawEntities(sylphie::bot::Bot& bot, const WorldCanvasState& state,
+void WorldCanvas::drawEntities(zephyr::bot::Bot& bot, const WorldCanvasState& state,
                                AtlasTextures& atlas, const ImVec2& origin, float tile, int32_t firstX,
                                int32_t firstY, int32_t lastX, int32_t lastY) const {
     ImDrawList* drawList = ImGui::GetWindowDrawList();
@@ -631,7 +671,7 @@ void WorldCanvas::drawEntities(sylphie::bot::Bot& bot, const WorldCanvasState& s
             }
             const ImVec2 topLeft(origin.x + static_cast<float>(drop.tileX()) * tile,
                                  origin.y + static_cast<float>(drop.tileY()) * tile);
-            if (state.blocksOnly) {
+            if (state.flatBlocks) {
                 // Drops are always shown as a bright id block; a white outline
                 // makes them stand out from the terrain blocks.
                 addCategoryBlock(drawList, drop.itemId, 0, topLeft, tile, tile >= 18.0f);
@@ -682,14 +722,14 @@ void WorldCanvas::drawEntities(sylphie::bot::Bot& bot, const WorldCanvasState& s
                 continue;
             }
             drawCharacter(*player, atlas, bot.items(), origin, tile, player->isLocal,
-                          state.blocksOnly);
+                          state.flatBlocks);
         }
     }
 }
 
-void WorldCanvas::drawCharacter(const sylphie::game::Player& player, AtlasTextures& atlas,
-                                const sylphie::game::ItemDatabase* items, const ImVec2& origin,
-                                float tile, bool isLocal, bool blocksOnly) const {
+void WorldCanvas::drawCharacter(const zephyr::game::Player& player, AtlasTextures& atlas,
+                                const zephyr::game::ItemDatabase* items, const ImVec2& origin,
+                                float tile, bool isLocal, bool flatBlocks) const {
     ImDrawList* drawList = ImGui::GetWindowDrawList();
     // A player is drawn at least `kMinCharacterPixels` across, centred on their
     // own tile, so they stay findable while the rest of the world is fitted down
@@ -698,7 +738,7 @@ void WorldCanvas::drawCharacter(const sylphie::game::Player& player, AtlasTextur
     const ImVec2 topLeft(origin.x + (static_cast<float>(player.x) + 0.5f) * tile - body * 0.5f,
                          origin.y + (static_cast<float>(player.y) + 0.5f) * tile - body * 0.5f);
 
-    if (!blocksOnly && items != nullptr) {
+    if (!flatBlocks && items != nullptr) {
         // The character is the sum of the items in each clothing slot, drawn back
         // to front. Every sprite is the item's own, so a hat is the hat the item
         // database names, not a stand-in.
@@ -765,7 +805,7 @@ void WorldCanvas::drawCharacter(const sylphie::game::Player& player, AtlasTextur
     }
 }
 
-std::string WorldCanvas::tooltipFor(const sylphie::bot::Bot& bot, int32_t x, int32_t y) const {
+std::string WorldCanvas::tooltipFor(const zephyr::bot::Bot& bot, int32_t x, int32_t y) const {
     const game::World& world = bot.world().world();
     const game::Tile* tile = world.tile(x, y);
     if (tile == nullptr) {
@@ -810,4 +850,4 @@ std::string WorldCanvas::tooltipFor(const sylphie::bot::Bot& bot, int32_t x, int
     return text;
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

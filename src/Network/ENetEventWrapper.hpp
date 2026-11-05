@@ -15,15 +15,17 @@
 //   wrapper.connect(...);
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Network/ENetEventDispatcher.hpp"
 #include "Network/EnetSocket.hpp"
 #include "Protocol/GamePacket.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 class ENetEventWrapper {
 public:
@@ -51,6 +53,9 @@ public:
 
     // Lifecycle - delegates to wrapped socket.
     Status connect(const Endpoint& endpoint, const SocketOptions& options = {});
+    void setSocks5Proxy(std::optional<Socks5Options> proxy) {
+        socket_.setSocks5Proxy(std::move(proxy));
+    }
     void close();
 
     /// Crash-path only: see EnetSocket::disconnectNow. No events are emitted.
@@ -107,4 +112,4 @@ private:
     void emitExtendedEvent(std::vector<uint8_t> data);
 };
 
-} // namespace sylphie::net
+} // namespace zephyr::net

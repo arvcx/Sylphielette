@@ -22,7 +22,7 @@
 #include "Core/DiscordPresence.hpp"
 #include "Core/Error.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 struct StartupOptions {
     std::string configPath;
@@ -131,4 +131,4 @@ private:
     mutable std::chrono::steady_clock::time_point lastCpuSample_{};
 };
 
-} // namespace sylphie::core
+} // namespace zephyr::core

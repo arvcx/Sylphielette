@@ -18,7 +18,7 @@
 // it" from "the file is where the texture cache looks". A block tile then comes
 // with a stated cause instead of a shrug.
 //
-// Assets: `%LOCALAPPDATA%\Sylphie` by default. Override with the
+// Assets: `%LOCALAPPDATA%\Zephyr` by default. Override with the
 // `WORLDVIEW_ASSET_ROOT` environment variable to point at any other install.
 // `items.dat` is read from beside the exe, else `%LOCALAPPDATA%\Growtopia\cache`.
 // `WORLDVIEW_FORCE_WARP=1` skips the hardware device request: it is the only way
@@ -67,15 +67,15 @@
 
 namespace {
 
-using sylphie::bot::Bot;
-using sylphie::core::EventBus;
-using sylphie::game::AssetProbe;
-using sylphie::game::ItemDatabase;
-using sylphie::game::ItemDefinition;
-using sylphie::ui::AtlasRef;
-using sylphie::ui::AtlasTextures;
-using sylphie::ui::WorldCanvas;
-using sylphie::ui::WorldCanvasState;
+using zephyr::bot::Bot;
+using zephyr::core::EventBus;
+using zephyr::game::AssetProbe;
+using zephyr::game::ItemDatabase;
+using zephyr::game::ItemDefinition;
+using zephyr::ui::AtlasRef;
+using zephyr::ui::AtlasTextures;
+using zephyr::ui::WorldCanvas;
+using zephyr::ui::WorldCanvasState;
 
 namespace fs = std::filesystem;
 
@@ -123,7 +123,7 @@ std::string describeItem(const ItemDefinition* definition) {
     // sprite branch is guarded on `rect.x != 0 || rect.y != 0`: a real item whose
     // art happens to sit in the atlas's top-left cell would be skipped there, and
     // that is invisible without these two numbers side by side.
-    const sylphie::game::SpriteRect rect = sylphie::game::spriteRect(*definition);
+    const zephyr::game::SpriteRect rect = zephyr::game::spriteRect(*definition);
     char buffer[256];
     std::snprintf(buffer, sizeof(buffer), "#%u %s [%s] tex=%u,%u rect=%d,%d,%d valid1024=%d",
                   definition->id, definition->name.c_str(),
@@ -173,7 +173,7 @@ WorldIds resolveIds(const ItemDatabase& items, std::vector<std::string>& notes) 
 /// Builds a real world blob. `Game/World/World.cpp:parse` is the only thing that
 /// can set a world's dimensions, so the world has to arrive as bytes.
 std::vector<uint8_t> buildWorldBlob(const WorldIds& ids, std::vector<std::string>& notes) {
-    sylphie::protocol::ByteWriter writer;
+    zephyr::protocol::ByteWriter writer;
     writer.writeU16(0x19); // version, >= kMinMapVersion
     writer.writeU32(0);    // world flags
 
@@ -265,10 +265,10 @@ struct LayerStats {
 };
 
 void countLayers(const Bot& bot, const ItemDatabase& items, AtlasTextures& atlas, LayerStats& out) {
-    const sylphie::game::World& world = bot.world().world();
+    const zephyr::game::World& world = bot.world().world();
     for (int32_t y = 0; y < world.height(); ++y) {
         for (int32_t x = 0; x < world.width(); ++x) {
-            const sylphie::game::Tile* tile = world.tile(x, y);
+            const zephyr::game::Tile* tile = world.tile(x, y);
             if (tile == nullptr) {
                 continue;
             }
@@ -283,7 +283,7 @@ void countLayers(const Bot& bot, const ItemDatabase& items, AtlasTextures& atlas
 
             if (tile->background != 0) {
                 const ItemDefinition* item = items.find(tile->background);
-                const sylphie::game::SpriteRect rect = sylphie::game::tileSpriteRect(world, x, y, true);
+                const zephyr::game::SpriteRect rect = zephyr::game::tileSpriteRect(world, x, y, true);
                 if (item != nullptr && resolves(atlas.acquireSprite(*item, rect, state))) {
                     ++out.sprite;
                 } else {
@@ -295,16 +295,16 @@ void countLayers(const Bot& bot, const ItemDatabase& items, AtlasTextures& atlas
                 continue;
             }
             const ItemDefinition* item = items.find(tile->foreground);
-            sylphie::game::SpriteRect trunk;
-            sylphie::game::SpriteRect leaves;
+            zephyr::game::SpriteRect trunk;
+            zephyr::game::SpriteRect leaves;
             const bool isTree =
-                item != nullptr && item->isSeedItem() && sylphie::game::treeSpriteRects(*item, trunk, leaves);
+                item != nullptr && item->isSeedItem() && zephyr::game::treeSpriteRects(*item, trunk, leaves);
             if (isTree) {
                 if (atlas.acquireTree(*item, trunk, leaves, state).ready()) {
                     ++out.sprite;
                     continue;
                 }
-                const sylphie::game::SpriteRect plain = sylphie::game::tileSpriteRect(world, x, y, false);
+                const zephyr::game::SpriteRect plain = zephyr::game::tileSpriteRect(world, x, y, false);
                 if (resolves(atlas.acquireSprite(*item, plain, state))) {
                     ++out.sprite;
                 } else {
@@ -313,7 +313,7 @@ void countLayers(const Bot& bot, const ItemDatabase& items, AtlasTextures& atlas
                 continue;
             }
             if (item != nullptr) {
-                const sylphie::game::SpriteRect rect = sylphie::game::tileSpriteRect(world, x, y, false);
+                const zephyr::game::SpriteRect rect = zephyr::game::tileSpriteRect(world, x, y, false);
                 if ((rect.x != 0 || rect.y != 0) &&
                     resolves(atlas.acquireSprite(*item, rect, state))) {
                     ++out.sprite;
@@ -355,7 +355,7 @@ std::vector<std::string> distinctTextureFiles(const ItemDatabase& items, const W
         }
     }
     if (ids.seedFg != 0) {
-        add(sylphie::game::kTreeAtlas);
+        add(zephyr::game::kTreeAtlas);
     }
     return files;
 }
@@ -401,13 +401,13 @@ std::vector<AtlasReport> reportAtlases(const std::vector<std::string>& files, At
     return reports;
 }
 
-void drawDiagnostics(const std::string& itemsPath, const sylphie::core::Status& itemsStatus,
+void drawDiagnostics(const std::string& itemsPath, const zephyr::core::Status& itemsStatus,
                      const ItemDatabase& items, const std::string& configuredRoot,
                      const AssetProbe& assets, const std::vector<std::string>& worldNotes,
                      const std::vector<AtlasReport>& atlasReports, const LayerStats& stats, size_t budget,
-                     AtlasTextures& renderAtlas, const sylphie::core::Status& worldStatus,
+                     AtlasTextures& renderAtlas, const zephyr::core::Status& worldStatus,
                      std::string* textOut) {
-    sylphie::ui::pushMono();
+    zephyr::ui::pushMono();
     ImGui::PushTextWrapPos(0.0f);
 
     // Every line goes to the panel and, when a sink is given, to the same text as
@@ -441,7 +441,7 @@ void drawDiagnostics(const std::string& itemsPath, const sylphie::core::Status& 
     line("asset probe root:      %s", assets.root.empty() ? "<unusable>" : assets.root.c_str());
     line("asset probe atlas dir: %s", assets.atlasDir.empty() ? "<none>" : assets.atlasDir.c_str());
     line("  %zu .rttex file(s) where the probe looked", assets.atlasCount);
-    line("  %zu atlas(es) embedded in this executable", sylphie::ui::embeddedAtlasCount());
+    line("  %zu atlas(es) embedded in this executable", zephyr::ui::embeddedAtlasCount());
     line("texture cache root:    %s",
          renderAtlas.assetRoot().empty() ? "<unset>" : renderAtlas.assetRoot().c_str());
     line("texture cache state:   %zu resident, %zu queued, %zu failed",
@@ -458,7 +458,7 @@ void drawDiagnostics(const std::string& itemsPath, const sylphie::core::Status& 
     for (const AtlasReport& report : atlasReports) {
         line("%s", report.file.c_str());
         if (report.resolvedPath.empty()) {
-            if (sylphie::ui::isEmbeddedAtlas(report.file)) {
+            if (zephyr::ui::isEmbeddedAtlas(report.file)) {
                 line("   resolvePath: NOT ON DISK (carried in the executable)");
             } else {
                 line("   resolvePath: NOT FOUND (looked in cache/game/ and the root)");
@@ -489,7 +489,7 @@ void drawDiagnostics(const std::string& itemsPath, const sylphie::core::Status& 
     }
 
     ImGui::PopTextWrapPos();
-    sylphie::ui::popFont();
+    zephyr::ui::popFont();
 }
 
 /// The window's D3D11 presenter.
@@ -690,7 +690,7 @@ struct Renderer {
 
 int main() {
     // -- items.dat -----------------------------------------------------------
-    const std::string exeDir = sylphie::game::executableDirectory();
+    const std::string exeDir = zephyr::game::executableDirectory();
     std::string itemsPath;
     for (const std::string& candidate :
          {exeDir + "\\items.dat", envOr("LOCALAPPDATA") + "\\Growtopia\\cache\\items.dat"}) {
@@ -702,8 +702,8 @@ int main() {
     }
 
     ItemDatabase items;
-    sylphie::core::Status itemsStatus = sylphie::core::Error(
-        sylphie::core::ErrorCode::ITEM_DATABASE_FAILED,
+    zephyr::core::Status itemsStatus = zephyr::core::Error(
+        zephyr::core::ErrorCode::ITEM_DATABASE_FAILED,
         "no items.dat found next to the exe or in the install");
     if (!itemsPath.empty()) {
         itemsStatus = items.loadFromFile(itemsPath);
@@ -718,7 +718,7 @@ int main() {
     if (!explicitRoot) {
         const std::string localAppData = envOr("LOCALAPPDATA");
         if (!localAppData.empty()) {
-            configuredRoot = localAppData + "\\Sylphie";
+            configuredRoot = localAppData + "\\Zephyr";
         }
     }
     // What the app's World tab does: the probe's *root* is handed to the texture
@@ -727,8 +727,8 @@ int main() {
     // the app -- because otherwise an empty directory would silently fall through
     // to a real Growtopia install and the embedded-atlas path could never be
     // isolated.
-    const AssetProbe assets = explicitRoot ? sylphie::game::probeAssetRoot(configuredRoot)
-                                           : sylphie::game::resolveAssetRoot(configuredRoot);
+    const AssetProbe assets = explicitRoot ? zephyr::game::probeAssetRoot(configuredRoot)
+                                           : zephyr::game::resolveAssetRoot(configuredRoot);
 
     // -- window / D3D11 / ImGui ----------------------------------------------
     if (glfwInit() == 0) {
@@ -784,8 +784,8 @@ int main() {
     ImGui_ImplGlfw_InitForOther(window, true);
     ImGui_ImplDX11_Init(renderer.device, renderer.context);
 
-    sylphie::ui::loadFonts({}, 1.0f);
-    sylphie::ui::applyTheme(sylphie::ui::activeTheme());
+    zephyr::ui::loadFonts({}, 1.0f);
+    zephyr::ui::applyTheme(zephyr::ui::activeTheme());
 
     // -- the two atlas caches ------------------------------------------------
     // The render cache gets exactly the app's root. The probe cache exists only
@@ -800,7 +800,7 @@ int main() {
 
     // -- a standalone bot holding a hand-built world -------------------------
     EventBus bus;
-    sylphie::bot::BotConfig config;
+    zephyr::bot::BotConfig config;
     config.name = "worldview";
     Bot bot(1, config, &bus, &items);
 
@@ -814,12 +814,12 @@ int main() {
     }
     const WorldIds ids = resolveIds(items, worldNotes);
     const std::vector<uint8_t> blob = buildWorldBlob(ids, worldNotes);
-    const sylphie::core::Status worldStatus = bot.loadWorldData(blob);
+    const zephyr::core::Status worldStatus = bot.loadWorldData(blob);
 
     {
-        sylphie::game::Player local;
+        zephyr::game::Player local;
         local.netId = 1;
-        local.name = "Sylphie (local)";
+        local.name = "Zephyr (local)";
         local.x = 15;
         local.y = 12;
         local.worldX = 15.0f * 32.0f;
@@ -827,7 +827,7 @@ int main() {
         bot.players().setLocalPlayer(1);
         bot.players().add(local);
 
-        sylphie::game::Player guest;
+        zephyr::game::Player guest;
         guest.netId = 2;
         guest.name = "Guest";
         guest.x = 18;

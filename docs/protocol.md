@@ -1,6 +1,6 @@
 # Protocol
 
-Sylphie speaks the Growtopia `GEncoding` variant format. This page documents
+Zephyr speaks the Growtopia `GEncoding` variant format. This page documents
 the wire format as implemented in `src/Protocol/`, not a promise that every
 server version behaves identically.
 
@@ -106,7 +106,7 @@ otherwise cost the session.
 ```
 
 `netIdName(id)` renders an unknown id as `NETID_<n>` so the packet inspector can
-still display traffic Sylphie does not model. From Lua, `packetNames()` gives
+still display traffic Zephyr does not model. From Lua, `packetNames()` gives
 the same mapping.
 
 ## Inventory packets

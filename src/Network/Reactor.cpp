@@ -8,7 +8,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 namespace {
 
@@ -331,4 +331,4 @@ size_t Reactor::timerCount() const {
     return timers_.size();
 }
 
-} // namespace sylphie::net
+} // namespace zephyr::net

@@ -14,7 +14,7 @@
 #include "Network/Socket.hpp"
 #include "Network/TcpSocket.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 struct TlsOptions {
     bool verifyPeer = true;
@@ -54,8 +54,10 @@ public:
 
     [[nodiscard]] bool readable() const override;
     [[nodiscard]] bool writable() const override;
-    [[nodiscard]] SocketState state() const override { return tcp_ ? tcp_->state() : state_; }
-    [[nodiscard]] bool connected() const override { return tcp_ && tcp_->connected(); }
+    [[nodiscard]] SocketState state() const override { return state_; }
+    [[nodiscard]] bool connected() const override {
+        return state_ == SocketState::Connected && tcp_ && tcp_->connected();
+    }
     [[nodiscard]] NativeSocket nativeHandle() const override {
         return tcp_ ? tcp_->nativeHandle() : kInvalidSocket;
     }
@@ -109,4 +111,4 @@ private:
     std::vector<uint8_t> plaintext_;
 };
 
-} // namespace sylphie::net
+} // namespace zephyr::net

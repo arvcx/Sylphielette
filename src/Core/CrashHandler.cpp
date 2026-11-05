@@ -18,7 +18,7 @@
 #include <dbghelp.h>
 #include <TlHelp32.h>
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 namespace {
 
@@ -318,7 +318,7 @@ LONG WINAPI handleUnhandledException(EXCEPTION_POINTERS* info) {
 
     char reportPath[kPathLimit];
     const int reportLen = std::snprintf(
-        reportPath, sizeof(reportPath), "%s\\sylphie-crash-%d.txt",
+        reportPath, sizeof(reportPath), "%s\\zephyr-crash-%d.txt",
         g_directory.empty() ? "." : g_directory.c_str(),
         static_cast<int>(::GetCurrentProcessId()));
 
@@ -335,8 +335,8 @@ LONG WINAPI handleUnhandledException(EXCEPTION_POINTERS* info) {
     char timeBuf[64];
     std::strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%d %H:%M:%S UTC", std::gmtime(&now));
 
-    std::fprintf(file, "%s fatal exception\n", SYLPHIE_DISPLAY_NAME);
-    std::fprintf(file, "version %s\n", SYLPHIE_VERSION_STRING);
+    std::fprintf(file, "%s fatal exception\n", ZEPHYR_DISPLAY_NAME);
+    std::fprintf(file, "version %s\n", ZEPHYR_VERSION_STRING);
     std::fprintf(file, "time %s\n", timeBuf);
     std::fprintf(file, "pid %d\n", static_cast<int>(::GetCurrentProcessId()));
 
@@ -377,7 +377,7 @@ LONG WINAPI handleUnhandledException(EXCEPTION_POINTERS* info) {
 
     char dumpPath[kPathLimit];
     const int dumpLen = std::snprintf(
-        dumpPath, sizeof(dumpPath), "%s\\sylphie-crash-%d.dmp",
+        dumpPath, sizeof(dumpPath), "%s\\zephyr-crash-%d.dmp",
         g_directory.empty() ? "." : g_directory.c_str(),
         static_cast<int>(::GetCurrentProcessId()));
     if (dumpLen > 0 && static_cast<size_t>(dumpLen) < sizeof(dumpPath)) {
@@ -407,7 +407,7 @@ void handleTerminate() {
     // Logger::flush() is void; if the file sink fails the report on disk is
     // already gone, so fall back to stderr rather than exiting silently.
     Logger::instance().flush();
-    static_cast<void>(std::fputs("sylphie: terminating after an unhandled exception\n",
+    static_cast<void>(std::fputs("zephyr: terminating after an unhandled exception\n",
                                  stderr));
     std::abort();
 }
@@ -448,4 +448,4 @@ std::string CrashHandler::lastMinidumpPath() {
     return g_minidumpPath;
 }
 
-} // namespace sylphie::core
+} // namespace zephyr::core

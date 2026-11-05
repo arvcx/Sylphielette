@@ -17,7 +17,17 @@
 #include "UI/UIIcons.hpp"
 #include "UI/UIWidgets.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
+
+/// Display name is privacy-aware; the stored account name remains untouched.
+[[nodiscard]] inline const std::string& botDisplayName(const bot::BotSnapshot& snapshot) {
+    static const std::string hidden = "HIDDEN";
+    return snapshot.hiddenBySignalJammer ? hidden : snapshot.name;
+}
+
+[[nodiscard]] inline bool botIsBanned(const bot::BotSnapshot& snapshot) {
+    return snapshot.state == bot::BotState::Banned || snapshot.loginHoldKind == "banned";
+}
 
 /// The colour a bot state is drawn in. Distinct from the state name, which comes
 /// from `bot::toString`; this is only about emphasis.
@@ -27,18 +37,18 @@ namespace sylphie::ui {
     case BotState::InWorld:
     case BotState::Connected:
         return StatusKind::Running;
+    case BotState::Created:
+    case BotState::Disconnected:
+        return StatusKind::Idle;
+    case BotState::Error:
+    case BotState::Banned:
+        return StatusKind::Error;
     case BotState::Connecting:
     case BotState::Authenticating:
     case BotState::JoiningServer:
     case BotState::EnteringWorld:
     case BotState::Reconnecting:
         return StatusKind::Warning;
-    case BotState::Error:
-    case BotState::Banned:
-        return StatusKind::Error;
-    case BotState::Created:
-    case BotState::Disconnected:
-        return StatusKind::Idle;
     default:
         return StatusKind::Neutral;
     }
@@ -48,7 +58,9 @@ namespace sylphie::ui {
 /// wait -- no retry will bring it back until the sentence ends -- so it is red
 /// where every other hold is yellow.
 [[nodiscard]] inline StatusKind loginHoldKind(const bot::BotSnapshot& snapshot) {
-    return snapshot.loginHoldKind == "banned" ? StatusKind::Error : StatusKind::Warning;
+    // A ban is a stop, not a wait: no retry brings the account back until the
+    // sentence ends, so it is red where every other hold is yellow.
+    return botIsBanned(snapshot) ? StatusKind::Error : StatusKind::Warning;
 }
 
 /// Status kind for the proxy-link indicator. Proxied reads as good, Direct is
@@ -59,13 +71,13 @@ namespace sylphie::ui {
     using bot::ProxyLinkState;
     switch (state) {
     case ProxyLinkState::Proxied:
-        return StatusKind::Running;
+        return StatusKind::Success;
     case ProxyLinkState::Direct:
         return StatusKind::Neutral;
     case ProxyLinkState::ProxyDown:
-        return StatusKind::Error;
+        return StatusKind::Warning;
     case ProxyLinkState::NotConnected:
-        return StatusKind::Idle;
+        return StatusKind::Error;
     }
     return StatusKind::Neutral;
 }
@@ -150,4 +162,4 @@ namespace sylphie::ui {
     return kind;
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

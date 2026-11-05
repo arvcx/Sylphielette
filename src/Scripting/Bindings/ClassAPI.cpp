@@ -14,7 +14,7 @@ extern "C" {
 #include <lualib.h>
 }
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 namespace {
 
@@ -518,4 +518,4 @@ void installClassApi(lua_State* lua) {
     lua_setglobal(lua, "RTVAR");
 }
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

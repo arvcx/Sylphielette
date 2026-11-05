@@ -12,7 +12,7 @@
 
 #include "Core/Error.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 using core::Error;
 using core::ErrorCode;
@@ -70,4 +70,4 @@ Result<uint16_t> findFreePort(std::string_view bindAddress = "127.0.0.1");
 /// Splits a comma or space separated list, trimming each entry.
 std::vector<std::string> splitList(std::string_view text);
 
-} // namespace sylphie::net
+} // namespace zephyr::net

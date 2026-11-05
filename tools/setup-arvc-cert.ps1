@@ -47,4 +47,4 @@ Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\Root | O
 Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
 
 Write-Host "Arvc certificate trusted on this machine (LocalMachine Root + TrustedPublisher)."
-Write-Host "Sign a build with: powershell -ExecutionPolicy Bypass -File tools\sign-sylphie.ps1"
+Write-Host "Sign a build with: powershell -ExecutionPolicy Bypass -File tools\sign-zephyr.ps1"

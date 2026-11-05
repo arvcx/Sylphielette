@@ -1,6 +1,6 @@
 #include "Core/Error.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 const char* toString(ErrorCode code) noexcept {
     switch (code) {
@@ -189,4 +189,4 @@ std::string Error::toString() const {
     return out;
 }
 
-} // namespace sylphie::core
+} // namespace zephyr::core

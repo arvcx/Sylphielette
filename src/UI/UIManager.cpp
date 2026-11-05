@@ -55,6 +55,7 @@
 #include "UI/Panels/ProxyPanel.hpp"
 #include "UI/Panels/ScriptPanel.hpp"
 #include "UI/Panels/SwitchPanel.hpp"
+#include "UI/Panels/BotStatusText.hpp"
 #include "UI/Panels/GrowScanPanel.hpp"
 #include "UI/Panels/WorldPage.hpp"
 #include "UI/LicenseDialog.hpp"
@@ -66,11 +67,11 @@
 #include "UI/UITheme.hpp"
 #include "UI/UIWidgets.hpp"
 
-using sylphie::core::Error;
-using sylphie::core::ErrorCode;
-using sylphie::core::Status;
+using zephyr::core::Error;
+using zephyr::core::ErrorCode;
+using zephyr::core::Status;
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -81,11 +82,6 @@ constexpr const char* kSubsystem = "ui";
 ImVec4 rgba(const float* color, float alpha = 1.0f) {
     return ImVec4(color[0], color[1], color[2], alpha);
 }
-
-/// Pages reachable from Ctrl+digit, in navigation order. There are eight and the
-/// number row has eight digits, so every page is a shortcut and the mapping is
-/// just the navigation order (PRD v0.1 §5).
-constexpr int kShortcutPages = 9;
 
 /// The window opens at this size in logical points, and is centred in the
 /// monitor's work area.
@@ -154,7 +150,7 @@ HeaderBot headerBotFor(const PanelContext& context) {
     }
     const bot::BotSnapshot snapshot = selected->snapshot();
     info.valid = true;
-    info.name = selected->name();
+    info.name = botDisplayName(snapshot);
     info.state = bot::toString(snapshot.state);
     info.world = snapshot.worldName;
     info.online = bot::isOnline(snapshot.state);
@@ -175,14 +171,12 @@ StatusKind statusKindFor(const bot::BotState state) {
     return StatusKind::Idle;
 }
 
-WorkspaceStatus workspaceStatusFor(const PanelContext& context,
-                                   const NavFooter& footer) {
+WorkspaceStatus workspaceStatusFor(const PanelContext& context) {
     WorkspaceStatus status;
     if (context.app != nullptr && context.app->bots != nullptr) {
         const bot::BotManager& bots = *context.app->bots;
         size_t online = 0;
         size_t inWorld = 0;
-        uint64_t logins = 0;
         for (const bot::Bot* each : bots.all()) {
             const bot::BotSnapshot snapshot = each->snapshot();
             if (bot::isOnline(snapshot.state)) {
@@ -191,7 +185,6 @@ WorkspaceStatus workspaceStatusFor(const PanelContext& context,
             if (snapshot.state == bot::BotState::InWorld) {
                 ++inWorld;
             }
-            logins += each->loginsLastHour();
         }
         // "1 bot(s)" is the kind of jagged text that makes a status bar read as
         // debug output; the count is the first number a user looks at, so it
@@ -199,13 +192,12 @@ WorkspaceStatus workspaceStatusFor(const PanelContext& context,
         const std::string botCount = bots.count() == 1
                                          ? "1 bot"
                                          : std::to_string(bots.count()) + " bots";
-        status.fleet = botCount + ", " + std::to_string(online) + " online, " +
-                       std::to_string(inWorld) + " in world, " + std::to_string(logins) +
-                       " logins/h";
+        status.fleet = botCount + " · " + std::to_string(online) + " online · " +
+                       std::to_string(inWorld) + " in world";
         if (const bot::Bot* selected = bots.find(context.selectedBotId); selected != nullptr) {
             const bot::BotSnapshot snapshot = selected->snapshot();
             status.botKind = statusKindFor(snapshot.state);
-            status.botName = selected->name();
+            status.botName = botDisplayName(snapshot);
             status.botState = bot::toString(snapshot.state);
             status.world = snapshot.worldName;
         }
@@ -216,10 +208,10 @@ WorkspaceStatus workspaceStatusFor(const PanelContext& context,
             status.proxy = "proxy " + routing;
         }
     }
-    if (!footer.licenseText.empty()) {
-        status.license = footer.licenseText;
-    }
-    status.version = footer.version;
+    // The footer popup owns build/channel details. Repeating the full version,
+    // channel and license allowance along the bottom consumed the workspace and
+    // looked like diagnostic output rather than useful live status.
+    status.version.clear();
     return status;
 }
 
@@ -237,7 +229,7 @@ PingReadout pingReadout(const PanelContext& context) {
         if (const bot::Bot* selected = bots->find(context.selectedBotId);
             selected != nullptr && selected->snapshot().pingMs > 0) {
             readout.milliseconds = selected->snapshot().pingMs;
-            readout.label = selected->name();
+            readout.label = botDisplayName(selected->snapshot());
             return readout;
         }
     }
@@ -387,6 +379,9 @@ Status UIManager::initialize(core::Application& application) {
     if (!renderer.isOk()) {
         return renderer;
     }
+    // The product mark is uploaded into the freshly created device. A missing or
+    // undecodable logo is not fatal: the brand falls back to the glyph.
+    brandLogo_.init(d3dDevice_, L"LOGO_ZEPHYR_PNG");
 
     IMGUI_CHECKVERSION();
     imguiContext_ = ImGui::CreateContext();
@@ -516,8 +511,15 @@ void UIManager::syncAssetRoot() {
 }
 
 void UIManager::buildTitle() {
-    title_ = std::string(SYLPHIE_DISPLAY_NAME) + " v" SYLPHIE_VERSION_STRING + " [" +
-             SYLPHIE_CHANNEL + "]";
+#ifdef NDEBUG
+    // Release builds carry the real version number; the owner bumps it at each
+    // release (0.1.0, 1.0.1, 1.0.2, …) and ships only this build.
+    title_ = std::string(ZEPHYR_DISPLAY_NAME) + " by Arvy v " ZEPHYR_VERSION_STRING;
+#else
+    // Debug builds are never distributed; they label themselves as debug so a
+    // debug window can never be mistaken for a release artifact.
+    title_ = std::string(ZEPHYR_DISPLAY_NAME) + " by Arvy DEBUG VERSION";
+#endif
 }
 
 void UIManager::centerOnWorkArea(int width, int height, int& x, int& y) const {
@@ -811,13 +813,17 @@ void UIManager::drawTitleBar() {
         toggleMaximize();
     }
 
-    // The product name, left aligned and vertically centred. On the gate the card
-    // already carries the brand, so the bar just drags and stays clean.
+    // The product name, centred in the title bar. On the gate the card already
+    // carries the brand, so the bar just drags and stays clean.
     if (!gatedLayout_) {
-        const float textY = barPos.y + (barSize.y - ImGui::GetFontSize()) * 0.5f;
-        draw->AddText(ImVec2(barPos.x + 2.0f, textY),
+        const float textSize = ImGui::GetFontSize();
+        const float textY = barPos.y + (barSize.y - textSize) * 0.5f;
+        const float textWidth = ImGui::CalcTextSize(title_.c_str()).x;
+        const float titleAreaWidth = std::max(1.0f, barSize.x - buttonsWidth);
+        const float textX = barPos.x + (titleAreaWidth - textWidth) * 0.5f;
+        draw->AddText(ImVec2(textX, textY),
                       ImGui::ColorConvertFloat4ToU32(ImVec4(p.text[0], p.text[1], p.text[2], 0.92f)),
-                      SYLPHIE_DISPLAY_NAME);
+                      title_.c_str());
     }
 
     float x = barPos.x + barSize.x - buttonsWidth;
@@ -1107,7 +1113,10 @@ bool UIManager::resizeBackBuffer() {
 
 void UIManager::releaseRenderer() {
     // Reverse of creation, and only ever after the atlas cache has handed its
-    // views back.
+    // views back. The brand mark is released here too, before the device.
+    brandLogo_.release();
+    atlas_.clear();
+    context_.atlas = nullptr;
     if (renderTarget_ != nullptr) {
         renderTarget_->Release();
         renderTarget_ = nullptr;
@@ -1171,7 +1180,7 @@ void UIManager::shutdown() {
 
 const char* UIManager::windowTitle() const {
     if (title_.empty()) {
-        return SYLPHIE_DISPLAY_NAME;
+        return ZEPHYR_DISPLAY_NAME;
     }
     return title_.c_str();
 }
@@ -1186,8 +1195,8 @@ NavFooter UIManager::buildNavFooter() const {
     NavFooter footer;
     // The version row always reads from the compiled constants, so it is right
     // before any config has been read and cannot drift from the binary.
-    footer.version = std::string("v") + SYLPHIE_VERSION_STRING + " · " + SYLPHIE_CHANNEL;
-    footer.channelKind = std::string_view(SYLPHIE_CHANNEL) == "development"
+    footer.version = std::string("v") + ZEPHYR_VERSION_STRING + " · " + ZEPHYR_CHANNEL;
+    footer.channelKind = std::string_view(ZEPHYR_CHANNEL) == "development"
                              ? StatusKind::Warning
                              : StatusKind::Success;
 
@@ -1354,12 +1363,6 @@ bool UIManager::processInput() {
         // the only way to get the wide rail back on a small window.
         navigationCompact_ = navigationIsCompact() ? 0 : 1;
     }
-    for (int i = 0; i < kShortcutPages; ++i) {
-        if (ImGui::GetIO().KeyCtrl &&
-            ImGui::IsKeyPressed(static_cast<ImGuiKey>(ImGuiKey_1 + i), false)) {
-            focusPage(pageFromIndex(i));
-        }
-    }
     return true;
 }
 
@@ -1442,11 +1445,11 @@ bool UIManager::renderFrame() {
     // Grows the window out of the gate once, on the frame the state flips. The
     // gate is a small dialog and the working layout is not, so this is where the
     // app stops looking like a login box.
-    // DEV: a Debug build can skip the license gate with SYLPHIE_DEV_BYPASS_GATE
+    // DEV: a Debug build can skip the license gate with ZEPHYR_DEV_BYPASS_GATE
     // so the working layout can be inspected without a live license. Release is
     // unaffected -- the flag is compiled out and the gate always runs there.
 #ifndef NDEBUG
-    static const bool kDevBypassGate = std::getenv("SYLPHIE_DEV_BYPASS_GATE") != nullptr;
+    static const bool kDevBypassGate = std::getenv("ZEPHYR_DEV_BYPASS_GATE") != nullptr;
 #else
     static const bool kDevBypassGate = false;
 #endif
@@ -1461,7 +1464,7 @@ bool UIManager::renderFrame() {
         loginView_.setScale(dpiScale_);
         drawLicenseGate();
         ImGui::Render();
-        const Palette gateColors = ::sylphie::ui::palette();
+        const Palette gateColors = ::zephyr::ui::palette();
         presentFrame(gateColors.background[0], gateColors.background[1],
                      gateColors.background[2]);
         // After present, never inside the ImGui frame: a resize delivered
@@ -1476,26 +1479,16 @@ bool UIManager::renderFrame() {
 
     beginHost();
     drawTitleBar();
-    // The status line ("sylphie | bots 0/1 | proxy stopped | ...") is deliberately
+    // Global navigation chooses the workspace; page-local tabs start directly
+    // underneath it, without a second page-title strip.
+    const NavFooter footer = buildNavFooter();
+    const NavResult nav = drawTopNavigation(page_, footer, brandLogo_.texture(),
+                                            brandLogo_.size());
+    page_ = nav.page;
+    // The status line ("zephyr | bots 0/1 | proxy stopped | ...") is deliberately
     // not shown. Repeating the product name, the bot count and the proxy state on
     // every page is noise: the count lives on the Bots page and the proxy state
     // on the Proxy page, where they can actually be acted on.
-    bool botPillClicked = false;
-    drawHeader(page_, std::string(), pingReadout(context_), headerBotFor(context_),
-               &botPillClicked);
-    if (botPillClicked) {
-        // The header pill is the context switcher: it takes the user to the
-        // fleet table, which is where a different bot is selected.
-        page_ = Page::Bots;
-        context_.botsSection = 0;
-    }
-    // The rail is a sibling of the page area, not a row above it: eight equal
-    // width tabs across the top spent a full row of every page on navigation and
-    // took width away from the tables underneath. A rail costs the same height
-    // once and nothing per page.
-    const NavFooter footer = buildNavFooter();
-    const NavResult nav = drawNavigation(page_, navigationIsCompact(), footer);
-    page_ = nav.page;
     if (nav.openCommunity) {
         openExternalUrl(core::discord::kInviteUrl);
     }
@@ -1521,7 +1514,7 @@ bool UIManager::renderFrame() {
         loginState_.error.reset();
         page_ = Page::Bots;
     }
-    setWorkspaceStatus(workspaceStatusFor(context_, footer));
+    setWorkspaceStatus(workspaceStatusFor(context_));
     // A .txt dropped on the window belongs to the page that knows how to read
     // it. Anywhere else it is a mistake worth naming rather than a file that
     // silently goes nowhere.
@@ -1573,7 +1566,7 @@ bool UIManager::renderFrame() {
             context_.openBotLogsFor = 0;
             context_.openBotLogsTab = 1;
             context_.selectedBotId = botId;
-            context_.botsSection = 1;
+            context_.botsSection = 0;
             page_ = Page::Bots;
             if (botDetail_ != nullptr) {
                 botDetail_->focusLogs(logTab);
@@ -1602,7 +1595,7 @@ bool UIManager::renderFrame() {
     }
 
     ImGui::Render();
-    const Palette colors = ::sylphie::ui::palette();
+    const Palette colors = ::zephyr::ui::palette();
     presentFrame(colors.background[0], colors.background[1], colors.background[2]);
     return !windowShouldClose_;
 }
@@ -1657,21 +1650,14 @@ void UIManager::drawLicenseGate() {
 void UIManager::drawPage(Page page) {
     switch (page) {
     case Page::Bots: {
-        const char* sections[] = {"Bots", "Bot detail", "Players"};
-        const int pressed = sectionTabs("bots_sections", context_.botsSection, sections, 3);
+        const char* sections[] = {"Bots", "Players"};
+        const int pressed = sectionTabs("bots_sections", context_.botsSection, sections, 2);
         if (pressed >= 0) {
             context_.botsSection = pressed;
         }
         if (context_.botsSection == 0) {
-            if (dashboard_ != nullptr) {
-                dashboard_->drawTiles(context_);
-            }
             if (bots_ != nullptr) {
-                bots_->draw(context_);
-            }
-        } else if (context_.botsSection == 1) {
-            if (botDetail_ != nullptr) {
-                botDetail_->draw(context_);
+                bots_->draw(context_, botDetail_.get());
             }
         } else if (players_ != nullptr) {
             // Players moved here when List became the fleet table: this is the
@@ -1824,4 +1810,4 @@ void UIManager::drawCommandPalette() {
     ImGui::PopStyleVar();
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

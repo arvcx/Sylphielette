@@ -23,7 +23,7 @@
 #include "Network/HttpClient.hpp"
 #include "Network/Socks5.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 /// Runs the handshake.
 ///
@@ -128,15 +128,19 @@ public:
     ///
     /// A provider token is a refresh token, not a session token: sending it to
     /// ENet directly draws "Fail to login. Please try again in 30 seconds." It has
-    /// to be exchanged through `/player/growid/checktoken` with a clientData that
-    /// carries the device (rid/mac/vid) and the real server_data `meta`, with
-    /// `platformID|1` and `hash2 == hash` (the provider shape). On success the
-    /// session ltoken is returned and the identity fields are set so the ENet
-    /// redirect echoes them.
+    /// to be exchanged through `/player/growid/checktoken` first. Two shapes
+    /// exist (see 2026-11-05c in AGENTS.md): the seller/KaepStore flow claims the
+    /// macOS client (platformID|2,1,1, MACOS64 UA, the md5-chain KLV over
+    /// protocol 217) and answers a redirect whose JSON carries the 472-class
+    /// game ltoken; the legacy shape posts the provider clientData and reads the
+    /// JSON reply. On success the session ltoken is returned, the identity
+    /// fields are set so the ENet redirect echoes them, and -- for the seller
+    /// flow -- the record's `platform` is stamped `2,1,1` so the greeting and
+    /// the door claim the client the token validated under.
     ///
     /// The `meta` must come from a live server_data fetch; a blank meta is
-    /// refused by the endpoint.
-    core::Result<std::string> validateProviderToken(const BotCredentials::ProviderToken& token,
+    /// refused by the endpoint (the seller flow fetches its own).
+    core::Result<std::string> validateProviderToken(BotCredentials::ProviderToken& token,
                                                      const std::string& meta,
                                                      std::string& outAid);
 
@@ -193,4 +197,4 @@ private:
     int32_t hash2_ = 0;
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

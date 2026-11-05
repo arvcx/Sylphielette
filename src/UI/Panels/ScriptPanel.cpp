@@ -18,7 +18,7 @@
 #include "UI/Components/ScriptEditor.hpp"
 #include "UI/UIIcons.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -163,37 +163,64 @@ void ScriptPanel::draw(PanelContext& context) {
         } else {
             ensureSelectedScript(context, app);
             scripting::LuaScript* current = app.scripts->find(context.selectedScript);
-            ImGui::AlignTextToFramePadding();
-            if (context.selectedScript.empty()) {
-                mutedText("No scripts");
-            } else {
-                // The name is user data and can be long; an unellipsised string
-                // pushed Files, Scan and the bot binding off the row.
-                const float nameWidth =
-                    std::max(90.0f, ImGui::GetContentRegionAvail().x - 430.0f);
-                textEllipsized(context.selectedScript, nameWidth);
-                if (current != nullptr) {
-                    ImGui::SameLine();
-                    badge(scriptStateLabel(current->info().state),
-                          scriptStateKind(current->info().state));
+            const ImGuiStyle& style = ImGui::GetStyle();
+            constexpr float kFilesWidth = 96.0f;
+            constexpr float kScanWidth = 72.0f;
+            const float botLabelWidth = ImGui::CalcTextSize("Bot").x;
+            const float comboWidth = std::clamp(ImGui::GetContentRegionAvail().x * 0.16f,
+                                                120.0f, 180.0f);
+            const float controlsWidth = kFilesWidth + kScanWidth + botLabelWidth + comboWidth +
+                                        style.ItemSpacing.x * 5.0f;
+
+            if (ImGui::BeginTable("##executor_toolbar_layout", 2,
+                                  ImGuiTableFlags_SizingStretchProp)) {
+                ImGui::TableSetupColumn("##script_identity", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("##script_controls", ImGuiTableColumnFlags_WidthFixed,
+                                        controlsWidth);
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                if (context.selectedScript.empty()) {
+                    mutedText("No scripts");
+                } else {
+                    float adornmentWidth = 0.0f;
+                    if (current != nullptr) {
+                        adornmentWidth += ImGui::CalcTextSize(
+                            scriptStateLabel(current->info().state)).x +
+                            style.FramePadding.x * 2.0f + style.ItemSpacing.x;
+                    }
+                    if (editor_.dirty()) {
+                        adornmentWidth += ImGui::CalcTextSize("*unsaved").x + style.ItemSpacing.x;
+                    }
+                    const float nameWidth =
+                        std::max(40.0f, ImGui::GetContentRegionAvail().x - adornmentWidth);
+                    textEllipsized(context.selectedScript, nameWidth);
+                    if (current != nullptr) {
+                        ImGui::SameLine(0.0f, style.ItemSpacing.x);
+                        badge(scriptStateLabel(current->info().state),
+                              scriptStateKind(current->info().state));
+                    }
+                    if (editor_.dirty()) {
+                        ImGui::SameLine(0.0f, style.ItemSpacing.x);
+                        coloredText("*unsaved", StatusKind::Warning);
+                    }
                 }
-                if (editor_.dirty()) {
-                    ImGui::SameLine();
-                    coloredText("*unsaved", StatusKind::Warning);
+
+                ImGui::TableSetColumnIndex(1);
+                if (ImGui::Button(showList_ ? "Hide files" : "Files",
+                                  ImVec2(kFilesWidth, 0.0f))) {
+                    showList_ = !showList_;
                 }
+                setTooltip("Show or hide the script list so the editor can use the whole width");
+                ImGui::SameLine(0.0f, style.ItemSpacing.x);
+                if (ImGui::Button("Scan", ImVec2(kScanWidth, 0.0f))) {
+                    static_cast<void>(app.scripts->scanScriptsDirectory());
+                }
+                setTooltip("Re-read scripts/ from disk");
+                ImGui::SameLine(0.0f, style.ItemSpacing.x);
+                drawBotBinding(context, comboWidth);
+                ImGui::EndTable();
             }
-            ImGui::SameLine();
-            if (ImGui::Button(showList_ ? "Hide files" : "Files", ImVec2(96.0f, 0.0f))) {
-                showList_ = !showList_;
-            }
-            setTooltip("Show or hide the script list so the editor can use the whole width");
-            ImGui::SameLine();
-            if (ImGui::Button("Scan", ImVec2(72.0f, 0.0f))) {
-                static_cast<void>(app.scripts->scanScriptsDirectory());
-            }
-            setTooltip("Re-read scripts/ from disk");
-            ImGui::SameLine();
-            drawBotBinding(context);
         }
     }
     endToolbarRow();
@@ -253,7 +280,7 @@ void ScriptPanel::draw(PanelContext& context) {
                     "##scriptsplit", 2, ImGuiTableFlags_SizingStretchProp,
                     ImVec2(0.0f, ImGui::GetContentRegionAvail().y));
                 if (splitVisible) {
-                    ImGui::TableSetupColumn("##list", ImGuiTableColumnFlags_WidthFixed, 270.0f);
+                    ImGui::TableSetupColumn("##list", ImGuiTableColumnFlags_WidthFixed, 238.0f);
                     ImGui::TableSetupColumn("##editor", ImGuiTableColumnFlags_WidthStretch);
                     ImGui::TableNextColumn();
                     drawList(context);
@@ -615,7 +642,7 @@ void ScriptPanel::drawEditor(PanelContext& context) {
     }
 }
 
-void ScriptPanel::drawBotBinding(PanelContext& context) {
+void ScriptPanel::drawBotBinding(PanelContext& context, float comboWidth) {
     core::AppContext& app = *context.app;
     scripting::LuaScript* script = app.scripts->find(context.selectedScript);
     if (script == nullptr) {
@@ -625,7 +652,7 @@ void ScriptPanel::drawBotBinding(PanelContext& context) {
     std::vector<std::string> names;
     std::vector<uint32_t> ids;
     if (app.bots != nullptr) {
-        for (sylphie::bot::Bot* bot : app.bots->all()) {
+        for (zephyr::bot::Bot* bot : app.bots->all()) {
             names.push_back(bot->name());
             ids.push_back(bot->id());
         }
@@ -643,7 +670,7 @@ void ScriptPanel::drawBotBinding(PanelContext& context) {
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Bot");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(150.0f);
+    ImGui::SetNextItemWidth(std::max(120.0f, comboWidth));
     if (ImGui::BeginCombo("##bindbot", boundName.c_str())) {
         if (ImGui::Selectable("None", script->botId() == 0)) {
             static_cast<void>(app.scripts->bindBot(context.selectedScript, 0));
@@ -660,4 +687,4 @@ void ScriptPanel::drawBotBinding(PanelContext& context) {
     }
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

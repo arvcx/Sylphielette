@@ -29,7 +29,7 @@
 #include "Core/Error.hpp"
 #include "Core/Json.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 using core::Result;
 
@@ -168,7 +168,8 @@ public:
     /// is alive) while leaving `udpCapable` false, so a TCP-only proxy is not
     /// marked down -- it is marked incapable, which is a different thing and has
     /// a different column.
-    void recordCheck(const std::string& host, uint16_t port, bool tcpOk, bool udpOk,
+    void recordCheck(const std::string& host, uint16_t port, const std::string& user,
+                     bool tcpOk, bool udpOk,
                      uint32_t latencyMs, int64_t unixSeconds, bool httpOk = false,
                      bool gtOk = false);
     /// Records the on-demand GT reachability result.
@@ -208,4 +209,4 @@ private:
     uint32_t cursor_ = 0;
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

@@ -4,7 +4,7 @@
 //
 // One lua_State per script keeps error isolation tight: a script that throws
 // cannot corrupt another script or the engine. The environment is pruned to the
-// libraries Sylphie explicitly re-exposes (see installSandbox), and a debug
+// libraries Zephyr explicitly re-exposes (see installSandbox), and a debug
 // hook enforces an instruction budget so a runaway loop cannot hang a thread.
 
 #include <atomic>
@@ -20,7 +20,7 @@
 
 struct lua_State;
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 using core::Error;
 using core::ErrorCode;
@@ -116,7 +116,7 @@ private:
     void installStdlib();
     /// The instruction hook is per thread, so every coroutine needs its own.
     void applyHook(lua_State* target);
-    /// Mirrors the suspension state into __sylphie_waiting for the dispatcher.
+    /// Mirrors the suspension state into __zephyr_waiting for the dispatcher.
     void publishWaitingFlag();
     /// Drops the cooperative thread and clears the suspension bookkeeping.
     void releaseCooperative();
@@ -135,4 +135,4 @@ private:
     std::mutex mutex_;
 };
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

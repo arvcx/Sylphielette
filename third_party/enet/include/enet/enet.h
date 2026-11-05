@@ -396,6 +396,9 @@ typedef struct _ENetHost
    size_t               maximumWaitingData;          /**< the maximum aggregate amount of buffer space a peer may use waiting for packets to be delivered */
    enet_uint8           usingNewPacket;              /**< the New and Improved! */
    enet_uint8           usingNewPacketForServer;     /**< the New and Improved! */
+   enet_uint8           usingSocks5Udp;              /**< SOCKS5 UDP transport, adapted from zKevz/enet-socks5 */
+   ENetAddress          socks5RelayAddress;
+   ENetAddress          socks5TargetAddress;
 } ENetHost;
 
 /**
@@ -566,6 +569,7 @@ ENET_API int          enet_packet_resize  (ENetPacket *, size_t);
 ENET_API enet_uint32  enet_crc32 (const ENetBuffer *, size_t);
                 
 ENET_API ENetHost * enet_host_create (const ENetAddress *, size_t, size_t, enet_uint32, enet_uint32);
+ENET_API void       enet_host_set_socks5_udp (ENetHost *, const ENetAddress *, const ENetAddress *);
 ENET_API void       enet_host_destroy (ENetHost *);
 ENET_API ENetPeer * enet_host_connect (ENetHost *, const ENetAddress *, size_t, enet_uint32);
 ENET_API int        enet_host_check_events (ENetHost *, ENetEvent *);

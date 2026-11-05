@@ -12,7 +12,7 @@
 #include "Scripting/Bindings/UtilAPI.hpp"
 #include "Scripting/Bindings/WorldAPI.hpp"
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 namespace {
 constexpr const char* kSubsystem = "scripting.script";
@@ -246,4 +246,4 @@ ScriptInfo LuaScript::info() const {
     return copy;
 }
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

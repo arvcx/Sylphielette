@@ -3,7 +3,7 @@
 #include <array>
 #include <cctype>
 
-namespace sylphie::core {
+namespace zephyr::core {
 namespace {
 
 constexpr char kHexDigits[] = "0123456789ABCDEF";
@@ -124,4 +124,4 @@ std::vector<uint8_t> base64Decode(std::string_view text) {
     return out;
 }
 
-} // namespace sylphie::core
+} // namespace zephyr::core

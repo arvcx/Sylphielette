@@ -1,6 +1,6 @@
 #include "UI/UIIcons.hpp"
 
-namespace sylphie::ui::icon {
+namespace zephyr::ui::icon {
 
 namespace {
 
@@ -93,4 +93,4 @@ void text(const char* glyphChar, const char* text_) {
 
 
 
-} // namespace sylphie::ui::icon
+} // namespace zephyr::ui::icon

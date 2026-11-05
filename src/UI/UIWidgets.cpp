@@ -37,7 +37,7 @@
 #include "UI/UIFonts.hpp"
 #include "UI/UIIcons.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -47,8 +47,10 @@ std::array<float, 4> colorFor(StatusKind kind) {
     const Palette p = palette();
     const float* color = p.text;
     switch (kind) {
-    case StatusKind::Running:
     case StatusKind::Success:
+        color = p.checkOk;
+        break;
+    case StatusKind::Running:
         color = p.success;
         break;
     case StatusKind::Warning:
@@ -181,12 +183,12 @@ void statusDotSmall(StatusKind kind, const std::string& tooltip) {
         const ImVec2 pos = ImGui::GetCursorScreenPos();
         ImDrawList* draw = ImGui::GetWindowDrawList();
         const float centreY = pos.y + ImGui::GetTextLineHeight() * 0.5f;
-        const float radius = 2.5f * pulse;
+        const float radius = 3.5f * pulse;
         draw->AddCircleFilled(ImVec2(pos.x + radius, centreY), radius,
                               ImGui::ColorConvertFloat4ToU32(
                                   ImVec4(colour[0], colour[1], colour[2], 0.35f + 0.5f * pulse)),
                               12);
-        ImGui::Dummy(ImVec2(radius * 2.0f, ImGui::GetTextLineHeight()));
+        ImGui::Dummy(ImVec2(radius * 2.0f + 2.0f, ImGui::GetTextLineHeight()));
     } else {
         // A Font Awesome 7 mark rather than the Unicode bullet: the bullet is a
         // text glyph from whichever face the atlas resolved, so it changed shape
@@ -201,11 +203,11 @@ void statusDotSmall(StatusKind kind, const std::string& tooltip) {
         case StatusKind::Idle: mark = icon::CircleDot; break;
         case StatusKind::Neutral: mark = icon::CircleDot; break;
         }
-        // Small, like a real status LED next to its label. The glyph is drawn at
-        // 0.62em in the status colour so the text beside it stays the loudest
+        // Larger, like a real status LED next to its label. The glyph is drawn
+        // at 0.85em in the status colour so the text beside it stays the loudest
         // thing on the row.
         ImFont* font = ImGui::GetFont();
-        const float size = ImGui::GetFontSize() * 0.62f;
+        const float size = ImGui::GetFontSize() * 0.85f;
         const ImVec2 pos = ImGui::GetCursorScreenPos();
         const float y = pos.y + (ImGui::GetTextLineHeight() - size) * 0.5f;
         ImGui::GetWindowDrawList()->AddText(
@@ -213,7 +215,7 @@ void statusDotSmall(StatusKind kind, const std::string& tooltip) {
             ImGui::ColorConvertFloat4ToU32(
                 ImVec4(colorFor(kind)[0], colorFor(kind)[1], colorFor(kind)[2], 1.0f)),
             mark);
-        ImGui::Dummy(ImVec2(ImGui::CalcTextSize(mark).x, ImGui::GetTextLineHeight()));
+        ImGui::Dummy(ImVec2(ImGui::CalcTextSize(mark).x + 2.0f, ImGui::GetTextLineHeight()));
     }
     if (!tooltip.empty()) {
         setTooltip(tooltip);
@@ -272,20 +274,22 @@ void propertyRow(const std::string& key, const std::string& value) {
 
 void propertyRow(const std::string& key, const std::string& value, StatusKind kind) {
     const std::string label = sentenceCase(key);
+    const float rowStart = ImGui::GetCursorPosX();
     const float width = ImGui::GetContentRegionAvail().x;
     const ImVec4 valueColour = statusColor(kind);
     const Palette p = palette();
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f));
     ImGui::TextUnformatted(label.c_str());
     ImGui::PopStyleColor();
+    const float gap = ImGui::GetStyle().ItemSpacing.x;
+    const float labelWidth = std::clamp(ImGui::CalcTextSize(label.c_str()).x + space(3),
+                                        96.0f, std::max(96.0f, width * 0.46f));
+    const float valueBudget = std::max(1.0f, width - labelWidth - gap);
     const float textWidth = ImGui::CalcTextSize(value.c_str()).x;
-    const float labelWidth = std::clamp(ImGui::CalcTextSize(label.c_str()).x + 24.0f, 96.0f, 160.0f);
-    if (textWidth < width - labelWidth) {
-        ImGui::SameLine(width - textWidth);
-    } else {
-        ImGui::SameLine(labelWidth);
-    }
-    ImGui::TextColored(valueColour, "%s", value.c_str());
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(rowStart + labelWidth + gap +
+                         std::max(0.0f, valueBudget - std::min(valueBudget, textWidth)));
+    textEllipsized(value, valueBudget, kind);
 }
 
 bool confirmAction(const char* id, bool& open, const std::string& title,
@@ -345,13 +349,13 @@ void badge(const std::string& text, StatusKind kind) {
     // which on a two-pixel-tall chip reads as a lozenge. It derives from the one
     // theme value rather than a second hardcoded number, so a theme change still
     // moves every badge with it (PRD §6.1: rounding lives in one place).
-    const float badgeRounding = std::max(2.0f, activeTheme().rounding * 0.5f);
+    const float badgeRounding = std::max(4.0f, activeTheme().rounding * 0.55f);
     // Height follows the font so a scaled or DPI-changed font cannot clip the
     // glyphs out of the pill (PRD §6.2).
-    const float padY = std::max(2.0f, ImGui::GetFontSize() * 0.18f);
-    const float padX = std::max(6.0f, ImGui::GetFontSize() * 0.45f);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(color[0], color[1], color[2], 0.18f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(color[0], color[1], color[2], 0.28f));
+    const float padY = std::max(2.0f, ImGui::GetFontSize() * 0.14f);
+    const float padX = std::max(7.0f, ImGui::GetFontSize() * 0.50f);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(color[0], color[1], color[2], 0.14f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(color[0], color[1], color[2], 0.22f));
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(color[0], color[1], color[2], 1.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padX, padY));
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, badgeRounding);
@@ -1169,4 +1173,4 @@ bool readTextFile(const std::string& utf8Path, std::string& text, std::string& e
     return true;
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

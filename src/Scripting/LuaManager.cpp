@@ -25,7 +25,7 @@ extern "C" {
 #include <lualib.h>
 }
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 namespace {
 
@@ -49,7 +49,7 @@ LuaManager::LuaManager(core::EventBus* bus, core::Config* config, core::TaskMana
                        net::HttpClient* http, bot::BotManager* bots, core::Storage* storage)
     : bus_(bus), config_(config), tasks_(tasks), http_(http), bots_(bots) {
     // Scripts live next to the executable, not in the platform profile. A user
-    // who drops Sylphie in a folder expects a scripts/ folder beside it, the way
+    // who drops Zephyr in a folder expects a scripts/ folder beside it, the way
     // every portable tool works, rather than one buried in AppData. The exe
     // directory is only unavailable in the pathological case (a bare binary name
     // with no path); then the storage root is the fallback.
@@ -177,7 +177,7 @@ Result<LuaScriptPtr> LuaManager::registerScript(std::string name, std::string so
 
 Result<LuaScriptPtr> LuaManager::loadScript(const std::string& fileName) {
     // E-5: validated before it is joined to scripts/. Without this a file name of
-    // "../../config/sylphie" reads a file outside the scripts directory, which is
+    // "../../config/zephyr" reads a file outside the scripts directory, which is
     // the whole point of the requirement.
     const Status valid = validateScriptName(fileName);
     if (!valid.isOk()) {
@@ -253,7 +253,7 @@ Status LuaManager::saveScript(const std::string& name, const std::string& source
         return Error(ErrorCode::LUA_SCRIPT_NOT_FOUND, "no such script").with("name", name);
     }
     // E-5, and the reason it matters most here: this is the one function that
-    // *writes*. A name of "../../config/sylphie" would otherwise create a file
+    // *writes*. A name of "../../config/zephyr" would otherwise create a file
     // outside scripts/, which is both a traversal and a way to overwrite the
     // app's own configuration.
     const Status valid = validateScriptName(name);
@@ -771,4 +771,4 @@ void LuaManager::tick(uint64_t now) {
     }
 }
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

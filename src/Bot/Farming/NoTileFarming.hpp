@@ -22,7 +22,7 @@
 #include "Bot/Farming/FarmingEngine.hpp"
 #include "Core/Json.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 struct NoTileProfile {
     std::string name = "no-tile";
@@ -97,4 +97,4 @@ private:
     bool warnedFull_ = false;
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

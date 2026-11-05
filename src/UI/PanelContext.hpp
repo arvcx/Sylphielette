@@ -12,16 +12,16 @@
 #include "UI/Render/AtlasTextures.hpp"
 #include "UI/Components/WorldCanvas.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 struct AppContext;
 class Application;
-} // namespace sylphie::core
+} // namespace zephyr::core
 
-namespace sylphie::commands {
+namespace zephyr::commands {
 class CommandRegistry;
-} // namespace sylphie::commands
+} // namespace zephyr::commands
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 /// Everything a panel is allowed to touch.
 struct PanelContext {
@@ -82,4 +82,4 @@ struct PanelContext {
     void runCommand(const std::string& line);
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

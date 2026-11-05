@@ -35,11 +35,11 @@
 #include "Core/Error.hpp"
 #include "Core/Json.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 class HttpClient;
-} // namespace sylphie::net
+} // namespace zephyr::net
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 class EventBus;
 class TaskManager;
@@ -133,4 +133,4 @@ private:
     bool inFlight_ = false;
 };
 
-} // namespace sylphie::core
+} // namespace zephyr::core

@@ -15,7 +15,7 @@
 #include "Core/Encoding.hpp"
 #include "Core/Error.hpp"
 
-namespace sylphie::crypto {
+namespace zephyr::crypto {
 
 using core::Error;
 using core::ErrorCode;
@@ -63,4 +63,4 @@ bool verifyRsaSha1(std::string_view data, std::span<const uint8_t> signature,
 /// Generates a key pair. Only used by the development tooling and tests.
 Result<std::pair<std::string, std::string>> generateRsaKeyPair(int bits = 2048);
 
-} // namespace sylphie::crypto
+} // namespace zephyr::crypto

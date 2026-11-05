@@ -26,7 +26,7 @@
 #include "Core/Storage.hpp"
 #include "Network/HttpClient.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 /// Everything the login screen needs to draw itself, for one outcome.
 struct LicenseState {
@@ -162,4 +162,4 @@ private:
     std::atomic<uint32_t> nextHeartbeatSeconds_{0};
 };
 
-} // namespace sylphie::net
+} // namespace zephyr::net

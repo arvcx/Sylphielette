@@ -3,7 +3,7 @@
 #include <array>
 #include <cstddef>
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -45,4 +45,4 @@ std::string generateGrowId() {
     return generateGrowId(rng);
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

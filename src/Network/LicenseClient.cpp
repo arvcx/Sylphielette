@@ -3,7 +3,7 @@
 #include "Core/Json.hpp"
 #include "Core/Logger.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 namespace {
 
@@ -219,4 +219,4 @@ Result<std::string> LicenseClient::health(uint32_t timeoutMs) {
     return parsed.value().getString("service", "luminous-license-server");
 }
 
-} // namespace sylphie::net
+} // namespace zephyr::net

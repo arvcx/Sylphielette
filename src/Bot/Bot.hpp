@@ -35,7 +35,7 @@
 #include "Protocol/PacketTypes.hpp"
 #include "Protocol/VariantList.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 using core::Error;
 using core::ErrorCode;
@@ -56,6 +56,8 @@ struct BotConfig {
     std::string scriptName;
     std::string serverOverride;
     bool autoReconnect = true;
+    /// Delay after an unexpected session loss before one automatic login retry.
+    uint32_t autoReconnectDelaySeconds = 10;
     bool startPaused = false;
     /// Leave the world as soon as a moderator spawns in it. Off by default:
     /// leaving is visible behaviour, and a false positive (a hidden player who
@@ -197,6 +199,13 @@ struct BotConfig {
     /// worlds nobody configured. At least two are required: a rotation of one
     /// world asks to join the world the bot is already in.
     std::vector<std::string> rotationWorlds;
+    std::string rotationHomeWorld;
+    std::string rotationSeedStorageWorld;
+    uint16_t rotationBlockId = 0;
+    uint16_t rotationSeedId = 0;
+    uint32_t rotationFarmSeconds = 120;
+    uint32_t rotationHomeSeconds = 30;
+    uint32_t rotationSeedDropAmount = 100;
 
     [[nodiscard]] bool hasProxy() const noexcept { return !proxyHost.empty() && proxyPort != 0; }
 };
@@ -250,6 +259,8 @@ struct BotSnapshot {
     ActivityState activity = ActivityState::Idle;
     DisconnectReason disconnectReason = DisconnectReason::None;
     std::string worldName;
+    /// True when the loaded world contains an activated Signal Jammer.
+    bool hiddenBySignalJammer = false;
     int32_t worldWidth = 0;
     int32_t worldHeight = 0;
     int32_t x = 0;
@@ -264,6 +275,10 @@ struct BotSnapshot {
     std::string lastError;
     size_t playersInWorld = 0;
     size_t inventoryUsed = 0;
+    /// Account level / malady flag from OnSetBux. Zero = not reported yet.
+    uint32_t level = 0;
+    bool hasLevel = false;
+    bool hasMalady = false;
     /// The upstream proxy this bot uses, host:port or empty. Shown so a user can
     /// confirm at a glance that two bots really do have different addresses,
     /// which is the whole reason the setting exists.
@@ -338,6 +353,11 @@ public:
     [[nodiscard]] uint64_t coins() const noexcept { return coins_.load(); }
     [[nodiscard]] uint64_t gems() const noexcept { return gems_.load(); }
     [[nodiscard]] bool hasBalance() const noexcept { return balanceKnown_.load(); }
+
+    /// Account level / malady from OnSetBux. Zero = not reported yet.
+    [[nodiscard]] uint32_t level() const noexcept { return level_.load(); }
+    [[nodiscard]] bool hasLevel() const noexcept { return levelKnown_.load(); }
+    [[nodiscard]] bool hasMalady() const noexcept { return malady_.load(); }
 
     [[nodiscard]] game::Inventory& inventory() { return inventory_; }
     [[nodiscard]] const game::Inventory& inventory() const { return inventory_; }
@@ -486,7 +506,7 @@ public:
     static bool tileInReach(float worldX, float worldY, int32_t fromX, int32_t fromY, int32_t tileX,
                             int32_t tileY, int32_t reach);
     core::Status place(int32_t x, int32_t y, uint16_t itemId);
-    core::Status drop(uint16_t itemId);
+    core::Status drop(uint16_t itemId, uint32_t count = 0);
     /// Asks the server to resend the item data, which is what makes it send the
     /// bag on the sessions where it did not send one at login. An explicit user
     /// action (the Inventory tab's button), never part of the login flow: a
@@ -610,6 +630,9 @@ public:
     /// retry_after_ms and sends nothing — see pacedOut(), which is how a caller
     /// tells that apart from a real failure.
     core::Status warp(std::string_view worldName, bool remember = true);
+    /// Rotation tasks use the same guarded, paced warp without cancelling the
+    /// automation queue that is currently executing the task.
+    core::Status warpForAutomation(std::string_view worldName);
 
     /// Everything warp would refuse, and nothing else. Sends no packets, takes
     /// no pacing slot and cancels nothing, so it is safe to call from a draw
@@ -691,7 +714,7 @@ private:
     /// Parses an OnDialogRequest pipe map into `lastDialog_` and publishes it.
     void recordDialog(const protocol::PipeMap& payload);
     /// Remembers which drop/trash dialog to answer, before the request goes out.
-    void armItemDialog(const char* name, uint16_t itemId);
+    void armItemDialog(const char* name, uint16_t itemId, uint32_t count = 0);
     /// Sends the answer `recordDialog` built for that request. Runs on the tick
     /// thread, because answering from the reactor would put a paced send on a
     /// thread that owns no pacer state.
@@ -717,6 +740,7 @@ private:
     /// add and neither may invent a slot.
     void addInventoryItem(uint16_t itemId, uint32_t amount);
     void applyConfiguration();
+    core::Status warpImpl(std::string_view worldName, bool remember, bool cancelAutomation);
     void publishState(BotState from, BotState to);
 
     uint32_t id_ = 0;
@@ -759,6 +783,9 @@ private:
     std::atomic<uint64_t> gems_{0};
     /// Distinguishes a real zero balance from one the server has not sent yet.
     std::atomic<bool> balanceKnown_{false};
+    std::atomic<uint32_t> level_{0};
+    std::atomic<bool> levelKnown_{false};
+    std::atomic<bool> malady_{false};
     std::atomic<BotState> state_{BotState::Created};
     std::atomic<ActivityState> activity_{ActivityState::Idle};
     std::atomic<DisconnectReason> disconnectReason_{DisconnectReason::None};
@@ -898,6 +925,9 @@ private:
 
     BotConnection connection_;
     BotWorld world_;
+    mutable std::mutex jammerCacheMutex_;
+    mutable uint64_t jammerCacheRevision_ = UINT64_MAX;
+    mutable bool jammerCacheActive_ = false;
     game::PlayerManager players_;
     game::Inventory inventory_;
     /// Set by the first SendInventoryState of a session, cleared on stop. The
@@ -919,4 +949,4 @@ private:
 
 using BotPtr = std::shared_ptr<Bot>;
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

@@ -23,7 +23,7 @@
 
 #include "Core/Error.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 enum class EventType : uint16_t {
     None = 0,
@@ -229,4 +229,4 @@ private:
     std::atomic<size_t> dropped_{0};
 };
 
-} // namespace sylphie::core
+} // namespace zephyr::core

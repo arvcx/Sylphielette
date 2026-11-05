@@ -19,30 +19,35 @@
 #include "UI/PanelContext.hpp"
 #include "UI/UIWidgets.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 class Bot;
 }
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 class WorldPage {
 public:
     void draw(PanelContext& context);
 
 private:
-    void drawToolbar(PanelContext& context, sylphie::bot::Bot& bot);
-    void drawInspector(sylphie::bot::Bot& bot);
+    void drawToolbar(PanelContext& context, zephyr::bot::Bot& bot);
+    void drawInspector(zephyr::bot::Bot& bot);
     void drawAssetStatus(PanelContext& context);
 
     WorldCanvasState state_{};
+    /// Draw the map the way the game client does: black backdrop, the world's
+    /// weather behind the tiles, and none of the engineering overlays. On by
+    /// default, since this page exists to show the world; the View menu can turn
+    /// it off for the grid and the coordinate readout.
+    bool gameLook_ = true;
     bool showGrid_ = true;
     bool showDrops_ = true;
     bool showPlayers_ = true;
     bool showWalkable_ = false;
-    /// User toggle for world-only block rendering. Forced on when no asset root
-    /// is usable, so a machine with no Growtopia files still gets a readable
-    /// map instead of a wall of id blocks.
-    bool blocksOnly_ = false;
+    /// User toggle for flat-block rendering: no rttex atlas is decoded or
+    /// uploaded, so a low-spec box or an RDP session can still read the whole
+    /// world as coloured squares instead of sprites.
+    bool flatBlocks_ = false;
     /// The outcome of the last click-to-walk request, drawn in the toolbar. It
     /// is reported one frame late on purpose: the click is handled after the
     /// toolbar has been laid out for that frame.
@@ -57,4 +62,4 @@ private:
     bool showInspector_ = true;
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

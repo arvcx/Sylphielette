@@ -1,6 +1,7 @@
 #include "UI/UIChrome.hpp"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -14,20 +15,20 @@
 #include "UI/UIIcons.hpp"
 #include "UI/UITheme.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
 const PageDescriptor kPages[] = {
-    {Page::Bots, "Bots", icon::Bots, "Ctrl+1", "Fleet and accounts"},
-    {Page::List, "List", icon::List, "Ctrl+2", "Fleet overview"},
-    {Page::Executor, "Executor", icon::Executor, "Ctrl+3", "Lua script editor"},
-    {Page::Console, "Console", icon::Console, "Ctrl+4", "Every bot's log"},
-    {Page::World, "World", icon::World, "Ctrl+5", "Loaded map"},
-    {Page::Proxy, "Proxy", icon::Proxy, "Ctrl+6", "SOCKS5 proxy pool"},
-    {Page::Switch, "Switch", icon::Switch, "Ctrl+7", "Quick bot switching"},
-    {Page::Database, "Database", icon::Database, "Ctrl+8", "Item catalogue"},
-    {Page::GrowScan, "GrowScan", icon::ViewError, "Ctrl+9", "World contents"},
+    {Page::Bots, "Bots", icon::Bots, "", "Fleet and accounts"},
+    {Page::List, "Overview", icon::List, "", "Fleet health and selected bot"},
+    {Page::Executor, "Executor", icon::Executor, "", "Lua script editor"},
+    {Page::Console, "Console", icon::Console, "", "Every bot's log"},
+    {Page::World, "World", icon::World, "", "Loaded map"},
+    {Page::Proxy, "Proxy", icon::Proxy, "", "SOCKS5 proxy pool"},
+    {Page::Switch, "Switch", icon::Switch, "", "Quick bot switching"},
+    {Page::Database, "Database", icon::Database, "", "Item catalogue"},
+    {Page::GrowScan, "GrowScan", icon::ViewError, "", "World contents"},
 };
 
 constexpr int kPageCount = static_cast<int>(sizeof(kPages) / sizeof(kPages[0]));
@@ -258,7 +259,7 @@ bool beginHost() {
     // NoDecoration drops the title bar; NoMove/NoResize/NoCollapse pin the host
     // to the viewport, so nothing can be dragged out into a floating window.
     const bool open =
-        ImGui::Begin("##sylphie_host", nullptr,
+        ImGui::Begin("##zephyr_host", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                          ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
                          ImGuiWindowFlags_NoSavedSettings |
@@ -322,8 +323,24 @@ void drawHeader(Page page, const std::string& status, const PingReadout& ping,
     ImVec2 titleMax;
     {
         TextStyleScope title(TextStyle::H1);
-        ImGui::TextUnformatted(descriptor.glyph);
-        ImGui::SameLine(0.0f, 8.0f);
+        const float tile = std::max(ImGui::GetFontSize() + space(2), height - space(2));
+        const ImVec2 tilePos = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(tile, tile));
+        const ImVec2 tileMin = ImGui::GetItemRectMin();
+        const ImVec2 tileMax = ImGui::GetItemRectMax();
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(tileMin, tileMax,
+                            ImGui::ColorConvertFloat4ToU32(rgba(p.surfaceOverlay, 0.86f)),
+                            activeTheme().rounding - 2.0f);
+        draw->AddRect(tileMin, tileMax,
+                      ImGui::ColorConvertFloat4ToU32(rgba(p.border, 0.85f)),
+                      activeTheme().rounding - 2.0f);
+        const ImVec2 glyphSize = ImGui::CalcTextSize(descriptor.glyph);
+        draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+                      ImVec2(tilePos.x + (tile - glyphSize.x) * 0.5f,
+                             tilePos.y + (tile - glyphSize.y) * 0.5f),
+                      ImGui::ColorConvertFloat4ToU32(rgba(p.text)), descriptor.glyph);
+        ImGui::SameLine(0.0f, space(2));
         ImGui::TextUnformatted(descriptor.label);
         titleAscent = ImGui::GetFontBaked()->Ascent;
         titleMin = ImGui::GetItemRectMin();
@@ -475,6 +492,156 @@ void drawHeader(Page page, const std::string& status, const PingReadout& ping,
 
 float navigationWidth(bool compact) { return compact ? kNavCompactWidth : kNavWidth; }
 
+NavResult drawTopNavigation(Page current, const NavFooter& footer,
+                            ImTextureID logoTexture, ImVec2 logoSize) {
+    const Palette p = palette();
+    NavResult result;
+    result.page = current;
+
+    ImGui::PushID("top_navigation");
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, rgba(p.surface));
+    const float availableWidth = ImGui::GetContentRegionAvail().x;
+    const float brandTextWidth = rowFont(true)->CalcTextSizeA(
+        ImGui::GetFontSize(), FLT_MAX, 0.0f, "ZEPHYR").x;
+    const float brandWidth = availableWidth < 800.0f ? 44.0f
+        : std::max(116.0f, 50.0f + brandTextWidth + 12.0f);
+    const float navWidth = std::max(1.0f, availableWidth - brandWidth - 54.0f);
+    float neededWidth = 0.0f;
+    for (const PageDescriptor& page : kPages) {
+        const std::string label = std::string(page.glyph) + "  " + page.label;
+        neededWidth += ImGui::CalcTextSize(label.c_str()).x + 28.0f;
+    }
+    const bool wrapped = neededWidth > navWidth;
+    const float kBarHeight = wrapped ? 68.0f : 40.0f;
+    const float kItemHeight = wrapped ? 33.0f : 39.0f;
+    ImGui::BeginChild("##topbar", ImVec2(0.0f, kBarHeight), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleColor();
+
+    const ImVec2 min = ImGui::GetWindowPos();
+    const ImVec2 max = ImVec2(min.x + ImGui::GetWindowSize().x,
+                              min.y + ImGui::GetWindowSize().y);
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    draw->AddLine(ImVec2(min.x, max.y - 1.0f), ImVec2(max.x, max.y - 1.0f),
+                  ImGui::ColorConvertFloat4ToU32(rgba(p.border)));
+
+    const float accountWidth = 42.0f;
+    const ImVec2 brandPos(min.x + 12.0f, min.y + (kBarHeight - 30.0f) * 0.5f);
+    const bool logoReady = logoTexture != ImTextureID_Invalid && logoSize.x > 0.0f
+        && logoSize.y > 0.0f;
+    draw->AddRectFilled(brandPos, ImVec2(brandPos.x + 30.0f, brandPos.y + 30.0f),
+                        ImGui::ColorConvertFloat4ToU32(rgba(p.surfaceRaised)),
+                        activeTheme().rounding);
+    if (logoReady) {
+        // Pad the mark so it does not touch the rounded rect's edge; UVs cover
+        // the whole image, drawn unscaled into the box.
+        const float pad = 2.0f;
+        draw->AddImage(ImTextureRef(logoTexture),
+                       ImVec2(brandPos.x + pad, brandPos.y + pad),
+                       ImVec2(brandPos.x + 30.0f - pad, brandPos.y + 30.0f - pad));
+    } else {
+        draw->AddText(rowFont(true), ImGui::GetFontSize(),
+                      ImVec2(brandPos.x + 7.0f, brandPos.y + 7.0f),
+                      ImGui::ColorConvertFloat4ToU32(rgba(p.accent)), icon::Bots);
+    }
+    if (brandWidth > 44.0f) {
+        draw->AddText(rowFont(true), ImGui::GetFontSize(),
+                      ImVec2(brandPos.x + 38.0f, min.y + (kBarHeight - ImGui::GetFontSize()) * 0.5f),
+                      ImGui::ColorConvertFloat4ToU32(rgba(p.text)), "Zephyr");
+    }
+    ImGui::SetCursorPos(ImVec2(brandWidth, 0.0f));
+    ImGui::BeginChild("##toplinks", ImVec2(navWidth, kBarHeight - 1.0f), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    const float gap = 4.0f;
+    const auto drawLink = [&](const char* id, const char* label, bool selected,
+                              float itemWidth) {
+        ImGui::PushID(id);
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        ImGui::InvisibleButton("##page", ImVec2(itemWidth, kItemHeight));
+        const bool hovered = ImGui::IsItemHovered();
+        if (hovered || selected) {
+            const ImVec4 fill = selected ? rgba(p.surfaceRaised, 0.92f)
+                                         : rgba(p.surfaceOverlay, 0.55f);
+            draw->AddRectFilled(pos, ImVec2(pos.x + itemWidth, pos.y + kItemHeight),
+                                ImGui::ColorConvertFloat4ToU32(fill), activeTheme().rounding);
+        }
+        const ImU32 text = ImGui::ColorConvertFloat4ToU32(
+            mix(p.textMuted, p.text, selected ? 1.0f : (hovered ? 0.78f : 0.0f)));
+        const float textY = pos.y + (kItemHeight - ImGui::GetFontSize()) * 0.5f;
+        const float textWidth = ImGui::CalcTextSize(label).x;
+        draw->AddText(rowFont(selected), ImGui::GetFontSize(),
+                      ImVec2(pos.x + std::max(8.0f, (itemWidth - textWidth) * 0.5f), textY),
+                      text, label);
+        if (selected) {
+            draw->AddRectFilled(ImVec2(pos.x + 8.0f, pos.y + kItemHeight - 3.0f),
+                                ImVec2(pos.x + itemWidth - 8.0f, pos.y + kItemHeight - 1.0f),
+                                ImGui::ColorConvertFloat4ToU32(rgba(p.accent)), 1.0f);
+        }
+        const bool clicked = ImGui::IsItemClicked();
+        ImGui::PopID();
+        return clicked;
+    };
+
+    const int firstRowCount = wrapped ? (navWidth < 650.0f ? 4 : 5) : kPageCount;
+    float nextX = wrapped ? 0.0f : std::max(0.0f, (navWidth - neededWidth) * 0.5f);
+    int row = 0;
+    for (int i = 0; i < kPageCount; ++i) {
+        const PageDescriptor& descriptor = kPages[i];
+        const std::string navLabel = std::string(descriptor.glyph) + "  " + descriptor.label;
+        const int rowCount = i < firstRowCount ? firstRowCount : kPageCount - firstRowCount;
+        const float itemWidth = wrapped
+            ? (navWidth - gap * static_cast<float>(rowCount - 1)) / static_cast<float>(rowCount)
+            : ImGui::CalcTextSize(navLabel.c_str()).x + 24.0f;
+        if (wrapped && i == firstRowCount) {
+            nextX = 0.0f;
+            ++row;
+        }
+        ImGui::SetCursorPos(ImVec2(nextX, row * kItemHeight));
+        if (drawLink(descriptor.label, navLabel.c_str(), descriptor.page == current, itemWidth)) {
+            result.page = descriptor.page;
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal |
+                                 ImGuiHoveredFlags_NoSharedDelay)) {
+            setTooltip(descriptor.subtitle);
+        }
+        nextX += itemWidth + gap;
+    }
+    ImGui::EndChild();
+
+    ImGui::SameLine(0.0f, 0.0f);
+    ImGui::SetCursorPosY((kBarHeight - 39.0f) * 0.5f);
+    ImGui::BeginChild("##topaccount", ImVec2(accountWidth, 39.0f), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::SetCursorPos(ImVec2(4.0f, 4.0f));
+    if (ImGui::Button(icon::User, ImVec2(34.0f, 30.0f))) {
+        ImGui::OpenPopup("##top_account_popup");
+    }
+    setTooltip("Account, license and links");
+    if (ImGui::BeginPopup("##top_account_popup")) {
+        ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textMuted));
+        ImGui::TextUnformatted(footer.version.c_str());
+        ImGui::PopStyleColor();
+        if (!footer.updateText.empty() && ImGui::MenuItem(footer.updateText.c_str())) {
+            result.openUpdate = true;
+        }
+        if (!footer.licenseText.empty() && ImGui::MenuItem(footer.licenseText.c_str())) {
+            result.openLicense = true;
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Community")) result.openCommunity = true;
+        if (ImGui::MenuItem("Hub")) result.openHub = true;
+        if (footer.showSignOut) {
+            ImGui::Separator();
+            if (ImGui::MenuItem("Sign out")) result.signOut = true;
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::EndChild();
+    ImGui::EndChild();
+    ImGui::PopID();
+    return result;
+}
+
 NavResult drawNavigation(Page current, bool compact, const NavFooter& footer) {
     const Palette p = palette();
     const ImGuiStyle& style = ImGui::GetStyle();
@@ -563,20 +730,22 @@ NavResult drawNavigation(Page current, bool compact, const NavFooter& footer) {
                                     spread * 0.6f);
             }
         }
+        // The accent bar carries the location signal; keep the row fill quiet
+        // so the rail does not become a stack of bright blocks.
         draw->AddRectFilled(ImVec2(left, pillY), ImVec2(right, pillY + pillHeight),
-                            ImGui::ColorConvertFloat4ToU32(rgba(p.surfaceActive)),
+                            ImGui::ColorConvertFloat4ToU32(rgba(p.surfaceRaised, 0.78f)),
                             activeTheme().rounding - 2.0f);
         // The accent bar is the unambiguous "you are here": colour alone fails
         // for anyone who cannot separate the two shades. Rounded like the pill.
-        draw->AddRectFilled(ImVec2(left, pillY + 3.0f),
-                            ImVec2(left + kNavAccentWidth, pillY + pillHeight - 3.0f),
+        draw->AddRectFilled(ImVec2(left, pillY + 4.0f),
+                            ImVec2(left + 2.0f, pillY + pillHeight - 4.0f),
                             ImGui::ColorConvertFloat4ToU32(rgba(p.accent)), kNavAccentWidth * 0.5f);
     }
 
 
     // Brand block above the rows: the name, and under it the author credit in
     // small muted type. The credit is a byline, not part of the product name, so
-    // it is a second line rather than a suffix -- "Sylphie by Arv" on one line
+    // it is a second line rather than a suffix -- "Zephyr by Arv" on one line
     // read as one long title and competed with the page names below it.
     const float brandHeight = rowHeight;
     {
@@ -584,7 +753,7 @@ NavResult drawNavigation(Page current, bool compact, const NavFooter& footer) {
         ImFont* font = boldFont() != nullptr ? boldFont() : ImGui::GetFont();
         const ImU32 textU32 = ImGui::ColorConvertFloat4ToU32(rgba(p.text));
         const ImU32 dimU32 = ImGui::ColorConvertFloat4ToU32(rgba(p.textMuted));
-        const char* name = "Sylphie";
+        const char* name = "Zephyr";
         const char* byline = "by Arv";
         // The byline is deliberately below the name's own size: at the same
         // weight it read as a second product name.
@@ -644,7 +813,7 @@ NavResult drawNavigation(Page current, bool compact, const NavFooter& footer) {
             // The name is the whole tooltip in the icons-only rail; in the wide
             // rail it would just repeat the row under the pointer.
             if (compact) {
-                setTooltip(std::string(descriptor.label) + "   " + descriptor.shortcut);
+                setTooltip(descriptor.label);
             }
         }
         ImGui::PopID();
@@ -883,16 +1052,16 @@ NavResult drawNavigation(Page current, bool compact, const NavFooter& footer) {
     {
         const ImVec2 pos = ImGui::GetCursorScreenPos();
         const auto [clicked, hovered] =
-            footerHit("##hub", sylphie::core::kHubUrl);
+            footerHit("##hub", zephyr::core::kHubUrl);
         result.openHub = result.openHub || clicked;
         draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(left + kNavIndent, pos.y),
                       ImGui::ColorConvertFloat4ToU32(hovered ? rgba(p.accentHover) : rgba(p.accent)),
-                      sylphie::core::kHubLabel);
+                      zephyr::core::kHubLabel);
     }
     {
         const ImVec2 pos = ImGui::GetCursorScreenPos();
         const auto [clicked, hovered] =
-            footerHit("##community", sylphie::core::discord::kInviteUrl);
+            footerHit("##community", zephyr::core::discord::kInviteUrl);
         result.openCommunity = result.openCommunity || clicked;
         draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(left + kNavIndent, pos.y),
                       ImGui::ColorConvertFloat4ToU32(hovered ? rgba(p.accentHover) : rgba(p.accent)),
@@ -1102,11 +1271,9 @@ bool beginToolbarRow(const char* id) {
 void endToolbarRow() {
     ImGui::EndChild();
     ImGui::PopID();
-    // No separator here: pages that stack two toolbar rows drew two rules, which
-    // is what made a screen read as a form. A group ends with an explicit
-    // Separator() where the design wants one; the small gap keeps the rhythm
-    // without a line.
-    ImGui::Dummy(ImVec2(0.0f, 2.0f));
+    // EndChild already participates in ItemSpacing. A Dummy here created one
+    // spacing before itself and another before the next row, so a nominal 2px
+    // gap became a large empty band at high DPI. One standard gap is enough.
 }
 
 bool beginActionBar(const char* id) {
@@ -1235,7 +1402,7 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
         const float x = anim::value(key + ".x", selectedX, 18.0f);
         const float w = anim::value(key + ".w", selectedWidth, 18.0f);
         draw->AddRectFilled(ImVec2(x, origin.y), ImVec2(x + w, origin.y + rowHeight),
-                            ImGui::ColorConvertFloat4ToU32(rgba(p.accentSoft, 0.9f)), rounding);
+                            ImGui::ColorConvertFloat4ToU32(rgba(p.surfaceOverlay, 0.72f)), rounding);
         draw->AddRectFilled(ImVec2(x, origin.y + rowHeight),
                             ImVec2(x + w, origin.y + rowHeight + underline),
                             ImGui::ColorConvertFloat4ToU32(rgba(p.accent)), 0.0f);
@@ -1354,4 +1521,4 @@ void formValue(const char* label, const std::string& value, StatusKind kind) {
     coloredText(value, kind);
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

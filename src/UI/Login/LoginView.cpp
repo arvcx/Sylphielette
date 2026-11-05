@@ -9,7 +9,7 @@
 #include "UI/UIFonts.hpp"
 #include "UI/UIIcons.hpp"
 
-namespace sylphie::ui::login {
+namespace zephyr::ui::login {
 
 namespace {
 
@@ -230,9 +230,9 @@ float LoginView::drawBrand(const Layout& L) const {
     // more confident version of it.
     ImGui::PushFont(titleFont(), style.FontSizeBase * brandRatio);
     const float titleLineH = ImGui::GetTextLineHeight();
-    const ImVec2 nameSize = ImGui::CalcTextSize(SYLPHIE_DISPLAY_NAME);
+    const ImVec2 nameSize = ImGui::CalcTextSize(ZEPHYR_DISPLAY_NAME);
     draw->AddText(ImVec2(L.x + (L.innerWidth - nameSize.x) * 0.5f, L.y),
-                  color(t.text, L.alpha), SYLPHIE_DISPLAY_NAME);
+                  color(t.text, L.alpha), ZEPHYR_DISPLAY_NAME);
     ImGui::PopFont();
 
     // Subtitle: one centred line when it fits, wrapped and centred when the
@@ -647,4 +647,4 @@ float LoginView::drawServerFooter(const LoginState& state, const Layout& L) cons
     return lineH;
 }
 
-} // namespace sylphie::ui::login
+} // namespace zephyr::ui::login

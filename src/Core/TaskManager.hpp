@@ -17,7 +17,7 @@
 
 #include "Core/Error.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 enum class TaskPriority : uint8_t {
     Low = 0,
@@ -79,4 +79,4 @@ private:
     std::atomic<uint64_t> completed_{0};
 };
 
-} // namespace sylphie::core
+} // namespace zephyr::core

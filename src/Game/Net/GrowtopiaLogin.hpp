@@ -31,7 +31,7 @@
 #include "Core/Error.hpp"
 #include "Core/Json.hpp"
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 using core::JsonValue;
 using core::Result;
@@ -345,4 +345,4 @@ struct GameCredentials {
     [[nodiscard]] bool valid() const noexcept { return !ltoken.empty() && !server.empty() && port != 0; }
 };
 
-} // namespace sylphie::game
+} // namespace zephyr::game

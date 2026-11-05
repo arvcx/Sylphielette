@@ -1,4 +1,4 @@
-# Captures Sylphie's own window and posts real input to it.
+# Captures Zephyr's own window and posts real input to it.
 #
 # Two traps from AGENTS.md, both handled here:
 #   * SetProcessDPIAware() first, or a 150% display reports a virtualised client
@@ -12,6 +12,10 @@ param(
     [string]$Out = "$env:TEMP\bots8.png",
     [int]$ClickX = -1,
     [int]$ClickY = -1,
+    [int]$Click2X = -1,
+    [int]$Click2Y = -1,
+    [int]$Click3X = -1,
+    [int]$Click3Y = -1,
     [int]$WheelX = -1,
     [int]$WheelY = -1,
     [int]$WheelNotches = 0,
@@ -42,9 +46,9 @@ public class W {
 
 [W]::SetProcessDPIAware() | Out-Null
 
-$env:SYLPHIE_HOME = $ProfileHome
-$env:SYLPHIE_DEV_BYPASS_GATE = "1"
-$p = Start-Process -FilePath ".\build-vs\x64\Debug\Sylphie.exe" -PassThru
+$env:ZEPHYR_HOME = $ProfileHome
+$env:ZEPHYR_DEV_BYPASS_GATE = "1"
+$p = Start-Process -FilePath ".\build-vs\x64\Debug\Zephyr.exe" -PassThru
 Start-Sleep -Seconds 9
 $p.Refresh()
 $hwnd = $p.MainWindowHandle
@@ -70,11 +74,11 @@ $pt = New-Object W+P
 $pt.X = 0; $pt.Y = 0
 [W]::ClientToScreen($hwnd, [ref]$pt) | Out-Null
 
-if ($ClickX -ge 0 -and $ClickY -ge 0) {
+function Invoke-LeftClick([int]$X, [int]$Y) {
     [W]::SetForegroundWindow($hwnd) | Out-Null
-    [W]::SetCursorPos(($pt.X + $ClickX), ($pt.Y + $ClickY)) | Out-Null
+    [W]::SetCursorPos(($pt.X + $X), ($pt.Y + $Y)) | Out-Null
     Start-Sleep -Milliseconds 250
-    $lp = (($ClickY -shl 16) -bor $ClickX)
+    $lp = (($Y -shl 16) -bor $X)
     [W]::PostMessage($hwnd, 0x0200, [IntPtr]::Zero, [IntPtr]$lp) | Out-Null
     Start-Sleep -Milliseconds 120
     [W]::PostMessage($hwnd, 0x0201, [IntPtr]1, [IntPtr]$lp) | Out-Null
@@ -82,6 +86,10 @@ if ($ClickX -ge 0 -and $ClickY -ge 0) {
     [W]::PostMessage($hwnd, 0x0202, [IntPtr]::Zero, [IntPtr]$lp) | Out-Null
     Start-Sleep -Milliseconds 700
 }
+
+if ($ClickX -ge 0 -and $ClickY -ge 0) { Invoke-LeftClick $ClickX $ClickY }
+if ($Click2X -ge 0 -and $Click2Y -ge 0) { Invoke-LeftClick $Click2X $Click2Y }
+if ($Click3X -ge 0 -and $Click3Y -ge 0) { Invoke-LeftClick $Click3X $Click3Y }
 
 if ($RightClickX -ge 0 -and $RightClickY -ge 0) {
     [W]::SetForegroundWindow($hwnd) | Out-Null

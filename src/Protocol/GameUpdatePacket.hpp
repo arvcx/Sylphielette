@@ -43,7 +43,7 @@
 #include "Protocol/GamePacket.hpp"
 #include "Protocol/VariantList.hpp"
 
-namespace sylphie::protocol {
+namespace zephyr::protocol {
 
 /// Inner `packet_type` values of a GameUpdatePacket.
 namespace packetType {
@@ -311,4 +311,4 @@ private:
     mutable std::optional<VariantList> objectData_;
 };
 
-} // namespace sylphie::protocol
+} // namespace zephyr::protocol

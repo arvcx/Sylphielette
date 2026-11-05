@@ -27,7 +27,7 @@
 
 #include <string>
 
-namespace sylphie::ui::anim {
+namespace zephyr::ui::anim {
 
 /// Advances the clock by one frame. `deltaSeconds` is clamped internally, so a
 /// debugger break or a blocked frame cannot fling a tween across the screen.
@@ -74,4 +74,4 @@ float value(const std::string& key, float target, float speed = 14.0f);
 /// dot never restarts because the frame rate changed.
 float pulse(const std::string& key, float periodSeconds, float low = 0.0f, float high = 1.0f);
 
-} // namespace sylphie::ui::anim
+} // namespace zephyr::ui::anim

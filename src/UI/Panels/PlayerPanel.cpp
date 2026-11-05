@@ -3,13 +3,15 @@
 #include "UI/UIWidgets.hpp"
 
 #include <algorithm>
+#include <vector>
 
 #include <imgui.h>
 
 #include "Bot/BotManager.hpp"
 #include "Core/Application.hpp"
+#include "UI/Components/DataTable.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 void PlayerPanel::draw(PanelContext& context) {
     core::AppContext& app = *context.app;
@@ -27,56 +29,53 @@ void PlayerPanel::draw(PanelContext& context) {
                                    toggleSwitchWidth("Local only")));
     ImGui::Separator();
 
-    const bool PlayersVisible = ImGui::BeginTable("##players", 7,
-                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY);
-    if (PlayersVisible) {
-        ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("Bot");
-        ImGui::TableSetupColumn("ID", ImGuiTableColumnFlags_WidthFixed, 60.0f);
-        ImGui::TableSetupColumn("Name");
-        ImGui::TableSetupColumn("X", ImGuiTableColumnFlags_WidthFixed, 50.0f);
-        ImGui::TableSetupColumn("Y", ImGuiTableColumnFlags_WidthFixed, 50.0f);
-        ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed, 100.0f);
-        ImGui::TableSetupColumn("Local", ImGuiTableColumnFlags_WidthFixed, 60.0f);
-        ImGui::TableHeadersRow();
-
-        for (sylphie::bot::Bot* bot : app.bots->all()) {
-            for (const sylphie::game::Player* player : bot->players().snapshot()) {
-                if (onlyLocal_ && !player->isLocal) {
-                    continue;
-                }
-                if (!filter_.empty() && player->name.find(filter_) == std::string::npos) {
-                    continue;
-                }
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                // Names can be arbitrarily long; a raw TextUnformatted in a table
-                // cell clips with no way to read it. textEllipsizedCurrent adds
-                // the "..." and the full value on hover (PRD §6.3).
-                textEllipsizedCurrent(bot->name(), StatusKind::Neutral);
-                ImGui::TableNextColumn();
-                ImGui::Text("%d", player->netId);
-                ImGui::TableNextColumn();
-                textEllipsizedCurrent(player->name, StatusKind::Neutral);
-                ImGui::TableNextColumn();
-                ImGui::Text("%d", player->x);
-                ImGui::TableNextColumn();
-                ImGui::Text("%d", player->y);
-                ImGui::TableNextColumn();
-                ImGui::TextUnformatted(sylphie::game::toString(player->state));
-                ImGui::TableNextColumn();
-                if (player->isLocal) {
-                    badge("local", StatusKind::Running);
-                }
-            }
+    struct PlayerRow {
+        zephyr::bot::Bot* bot = nullptr;
+        const zephyr::game::Player* player = nullptr;
+    };
+    std::vector<PlayerRow> rows;
+    for (zephyr::bot::Bot* bot : app.bots->all()) {
+        for (const zephyr::game::Player* player : bot->players().snapshot()) {
+            if (onlyLocal_ && !player->isLocal) continue;
+            if (!filter_.empty() && player->name.find(filter_) == std::string::npos) continue;
+            rows.push_back(PlayerRow{bot, player});
         }
-        // Inside the guard, deliberately: a false return from BeginTable() means
-        // no table was pushed, so EndTable() here would pop a table that does
-        // not exist. See DataTable::begin().
-        ImGui::EndTable();
     }
+
+    if (rows.empty()) {
+        emptyState(filter_.empty() ? "no players in a world" : "no players match the filter",
+                   filter_.empty() ? "players appear after a bot enters a world"
+                                   : "clear the filter to see everyone");
+        endPanelPage();
+        return;
+    }
+
+    DataTable table("##players",
+                    {{"Bot", 140.0f, false, false, false, false},
+                     {"ID", 64.0f, false, false, true, false},
+                     {"Name", 0.0f, true, false, false, false},
+                     {"X", 52.0f, false, false, true, false},
+                     {"Y", 52.0f, false, false, true, false},
+                     {"State", 112.0f, false, false, false, false},
+                     {"Local", 68.0f, false, false, false, false}},
+                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                        ImGuiTableFlags_ScrollY);
+    if (table.begin(ImVec2(0.0f, ImGui::GetContentRegionAvail().y))) {
+        for (const PlayerRow& row : rows) {
+            if (!table.nextRow()) continue;
+            table.textCell(0, row.bot->name());
+            table.numberCell(1, std::to_string(row.player->netId));
+            table.textCell(2, row.player->name);
+            table.numberCell(3, std::to_string(row.player->x));
+            table.numberCell(4, std::to_string(row.player->y));
+            table.textCell(5, zephyr::game::toString(row.player->state));
+            static_cast<void>(table.nextColumn(6));
+            if (row.player->isLocal) badge("local", StatusKind::Running);
+        }
+    }
+    table.end();
 
     endPanelPage();
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

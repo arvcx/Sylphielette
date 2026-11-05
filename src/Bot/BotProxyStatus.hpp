@@ -28,7 +28,7 @@
 #include "Bot/Bot.hpp"
 #include "Bot/ProxyPool.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 /// Which of the four states a bot's proxy link is in. The four are distinct on
 /// purpose, and two of them are the ones a careless implementation merges:
@@ -71,4 +71,4 @@ struct BotProxyStatus {
 ///  4. Anything else is `NotConnected`, showing the proxy that would be used.
 BotProxyStatus resolveProxyStatus(const BotSnapshot& snapshot, const ProxyPool& pool);
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

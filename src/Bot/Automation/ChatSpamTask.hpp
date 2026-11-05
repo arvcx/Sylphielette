@@ -3,7 +3,7 @@
 // Chat spammer: repeat a list of lines on an interval.
 //
 // Owner request (2026-10-19). Neither Mori nor GTBot-JS has one — both expose
-// only `say(text)` and `sleep(ms)` — so this is a Sylphie feature, and the shape
+// only `say(text)` and `sleep(ms)` — so this is a Zephyr feature, and the shape
 // is the smallest safe one: a long-running task that sends through `Bot::say`,
 // which already rides the per-bot Chat pacer. The pacer is the real rate limit;
 // `intervalMs` is an extra floor the user sets.
@@ -11,13 +11,14 @@
 // Chat is world-scoped, so a task with no world waits rather than failing: since
 // logins stop at `Connected`, a bot between worlds is a normal state.
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "Bot/Automation/AutomationManager.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 class Bot;
 
@@ -32,20 +33,20 @@ public:
     /// Ask the task to stop; it returns Cancelled on its next update. The UI holds
     /// the handle and uses this rather than `AutomationManager::cancelAll()`: a
     /// user spamming chat while farming should not lose the farm to Stop.
-    void requestStop() noexcept { stopRequested_ = true; }
-    [[nodiscard]] bool stopRequested() const noexcept { return stopRequested_; }
+    void requestStop() noexcept { stopRequested_.store(true, std::memory_order_release); }
+    [[nodiscard]] bool stopRequested() const noexcept { return stopRequested_.load(std::memory_order_acquire); }
     [[nodiscard]] uint32_t intervalMs() const noexcept { return intervalMs_; }
     /// Lines actually sent. Counted on send, so a pacer refusal is not mistaken
     /// for an attempt.
-    [[nodiscard]] uint64_t sentCount() const noexcept { return sent_; }
+    [[nodiscard]] uint64_t sentCount() const noexcept { return sent_.load(std::memory_order_relaxed); }
 
 private:
     std::vector<std::string> messages_;
     uint32_t intervalMs_;
-    size_t index_ = 0;
-    uint64_t nextSendAtMs_ = 0;
-    uint64_t sent_ = 0;
-    bool stopRequested_ = false;
+    std::atomic<size_t> index_{0};
+    std::atomic<uint64_t> nextSendAtMs_{0};
+    std::atomic<uint64_t> sent_{0};
+    std::atomic<bool> stopRequested_{false};
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

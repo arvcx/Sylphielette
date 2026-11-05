@@ -18,7 +18,7 @@
 #include "UI/PanelContext.hpp"
 #include "Core/Logger.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 class ConsolePanel {
 public:
@@ -106,4 +106,4 @@ private:
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

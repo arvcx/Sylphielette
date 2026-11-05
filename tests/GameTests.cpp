@@ -8,6 +8,7 @@
 #include "Bot/GrowtopiaAuthenticator.hpp"
 #include "Bot/LoginGate.hpp"
 #include "Core/EventBus.hpp"
+#include "Core/Storage.hpp"
 #include "Scripting/LuaEvents.hpp"
 #include "Scripting/LuaManager.hpp"
 #include "Bot/Automation/Presets.hpp"
@@ -36,18 +37,20 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <span>
 
 #include <zlib.h>
 #include <string>
 
-using namespace sylphie;
-using namespace sylphie::game;
-using namespace sylphie::protocol;
-using sylphie::testing::WorldBuilder;
+using namespace zephyr;
+using namespace zephyr::game;
+using namespace zephyr::protocol;
+using zephyr::testing::WorldBuilder;
 
 namespace {
 
@@ -799,13 +802,13 @@ LUM_TEST(PlayerManager, addUpdateRemove) {
 
     Player player;
     player.netId = 42;
-    player.name = "sylphie";
+    player.name = "zephyr";
     players.add(player);
     players.setLocalPlayer(42);
 
     LUM_CHECK_EQ(players.size(), size_t{1});
     LUM_CHECK(players.find(42) != nullptr);
-    LUM_CHECK(players.find("sylphie") != nullptr);
+    LUM_CHECK(players.find("zephyr") != nullptr);
     LUM_CHECK_EQ(players.localNetId(), 42);
     LUM_CHECK(players.local()->isLocal);
 
@@ -2402,7 +2405,7 @@ struct TempTree {
     explicit TempTree(const char* tag) {
         std::error_code error;
         const fs::path base = fs::temp_directory_path(error) /
-                              ("sylphie-assetlocator-" + std::string(tag));
+                              ("zephyr-assetlocator-" + std::string(tag));
         fs::remove_all(base, error);
         path = base;
         fs::create_directories(path, error);
@@ -2506,7 +2509,7 @@ LUM_TEST(AssetLocator, aConfiguredRootWinsOverDetection) {
 LUM_TEST(AssetLocator, candidateRootsAreRealPlatformPaths) {
     const std::vector<std::string> candidates = candidateAssetRoots();
     // Nothing here is speculative: the first entry is the executable's own
-    // directory -- the portable `Sylphie.exe` + `items.dat` layout, which is why
+    // directory -- the portable `Zephyr.exe` + `items.dat` layout, which is why
     // it does not name Growtopia -- and every other entry is a directory a client
     // actually installs into. A path that names neither would be a guess.
     LUM_CHECK(!candidates.empty());
@@ -2719,6 +2722,34 @@ LUM_TEST(AutoPlant, farmRefusesToReplantABlock) {
     bot::FarmingTask plain(profile);
     LUM_CHECK_EQ(static_cast<int>(plain.start(fixture.bot).error().code()),
                  static_cast<int>(ErrorCode::BOT_NO_WORLD));
+}
+
+LUM_TEST(Rotation, validatesThePlanBeforeAnyWarp) {
+    OfflineBot fixture;
+    bot::RotationPlan plan;
+    bot::FarmRotationTask empty(plan);
+    LUM_CHECK_EQ(static_cast<int>(empty.start(fixture.bot).error().code()),
+                 static_cast<int>(ErrorCode::INVALID_ARGUMENT));
+
+    plan.farms = {"FARM1:DOOR", "FARM2"};
+    plan.seedId = 16; // Grass is a block, not a seed.
+    bot::FarmRotationTask wrongSeed(plan);
+    LUM_CHECK_EQ(static_cast<int>(wrongSeed.start(fixture.bot).error().code()),
+                 static_cast<int>(ErrorCode::INVALID_ARGUMENT));
+
+    plan.seedId = 3; // Dirt Seed in the built-in catalogue.
+    bot::FarmRotationTask valid(plan);
+    LUM_CHECK(valid.start(fixture.bot).isOk());
+    LUM_CHECK(valid.update(fixture.bot, 1000) == bot::TaskState::Waiting);
+    LUM_CHECK_EQ(valid.toJson().getInt("farm_count", 0), int64_t{2});
+
+    bot::BotConfig config;
+    config.rotationWorlds = plan.farms;
+    config.rotationSeedId = plan.seedId;
+    config.rotationSeedStorageWorld = "STORE:SEED";
+    const bot::RotationPlan copied = bot::rotationPlanFromConfig(config);
+    LUM_CHECK_EQ(copied.farms.size(), size_t{2});
+    LUM_CHECK_EQ(copied.seedStorageWorld, std::string("STORE:SEED"));
 }
 
 LUM_TEST(GrowthClock, aGrowingCropIsLeftAloneUntilItsGrowTimeHasPassed) {
@@ -3002,7 +3033,7 @@ LUM_TEST(Bot, readsTheParticleThatSaysAFishBit) {
     // gtools' own docs leave it `(todo)`. What the server does send when a fish
     // takes the hook is a SendParticleEffect at the bobber's pixel position, which
     // is what gtools `extension/auto_fish.py` watches (vector_x/32, vector_y/32).
-    // Sylphie records it for the same reason, and this pins both halves: the
+    // Zephyr records it for the same reason, and this pins both halves: the
     // record and the rule that turns it into a bite.
     CollectingBot fixture;
     LUM_CHECK_EQ(fixture.bot.lastParticle().atMs, uint64_t{0});
@@ -3086,7 +3117,7 @@ LUM_TEST(Bot, takesItsReachFromTheServerAndMeasuresItFromThePixelPosition) {
 }
 
 LUM_TEST(Bot, endsTheSessionOnTheServersRefusalText) {
-    // Live evidence (sylphie.log 03:27:37.362): the server refuses with
+    // Live evidence (zephyr.log 03:27:37.362): the server refuses with
     // `action|log` carrying the reason and then `action|logon_fail`, in two
     // separate frames. Both were only written to the debug log, so the session
     // closed and the bot still looked healthy. The refusal now becomes the same
@@ -3116,7 +3147,7 @@ LUM_TEST(Bot, endsTheSessionOnTheServersRefusalText) {
 }
 
 LUM_TEST(Bot, endsTheSessionOnTheServersBanBroadcast) {
-    // Live evidence (sylphie.log 16:43:24, 2026-10-22): a 60-day ban arrived as
+    // Live evidence (zephyr.log 16:43:24, 2026-10-22): a 60-day ban arrived as
     // server console lines -- "Warning from System: You've been BANNED ...", then
     // "AUTO-BANNED BY SYSTEM" -- and NOT as `action|logon_fail`, so the text-frame
     // path above never fired. All four lines went to the log, the socket read
@@ -4085,14 +4116,68 @@ LUM_TEST(PlaceBreak, theLoopAimsAtTheSelectedRowInOrder) {
     }
 }
 
-LUM_TEST(WorldJoin, theRequestRidesTextAndCarriesTheUpperCasedName) {
-    // The live failure this pins: eight join_requests sent on GameMessage from
-    // the world-select screen drew no answer at all, while `enter_game` on Text
-    // one second earlier was answered. Both reference clients send every
-    // `action|` on Text, and the retail capture's only GameMessage verbs are
-    // quit_to_exit/quit.
+LUM_TEST(PlaceBreak, aForeignAboveBlockDoesNotStallTheLoopAndEachCyclePlacesAgain) {
+    // The reported live symptom was "place once, then only punching". Two rules
+    // guard the loop by construction: the foreign block above the bot is
+    // punched with a bounded budget and then left alone (the loop carries on
+    // to PnB instead of spending every tick on it), and once a placed block is
+    // broken the next pass places again on the freed tile.
+    CollectingBot fixture;
+    fixture.bot.inventory().applyUpdate(0, 2, 50); // a stack of Dirt
+
+    game::Tile stone;
+    stone.foreground = 12; // Stone above the bot at (5,4)
+    static_cast<void>(fixture.bot.world().world().applyTileUpdate(5, 4, stone));
+
+    bot::PlaceBreakTask task(2, 0b1); // one cell: (-1,-1), tile (4,4)
+    LUM_CHECK(task.start(fixture.bot).isOk());
+
+    // Four bounded punches on the stone above, then PnB places on (4,4) while
+    // the stone is still standing there: the above-first rule never stalls.
+    uint64_t now = 1000;
+    for (int i = 0; i < 4; ++i) {
+        static_cast<void>(task.update(fixture.bot, now));
+        LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Punch);
+        LUM_CHECK_EQ(task.lastTileX(), int32_t{5});
+        LUM_CHECK_EQ(task.lastTileY(), int32_t{4});
+        now += 200;
+    }
+    static_cast<void>(task.update(fixture.bot, now));
+    LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Place);
+    LUM_CHECK_EQ(task.lastTileX(), int32_t{4});
+    LUM_CHECK_EQ(task.lastTileY(), int32_t{4});
+    now += 200;
+
+    // The placement echoes back, the loop punches it, the server reports the
+    // tile cleared, and the next pass places again: never place-once-then-
+    // punch-forever.
+    game::Tile dirt;
+    dirt.foreground = 2;
+    static_cast<void>(fixture.bot.world().world().applyTileUpdate(4, 4, dirt));
+    static_cast<void>(task.update(fixture.bot, now));
+    LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Punch);
+    LUM_CHECK_EQ(task.lastTileX(), int32_t{4});
+    now += 200;
+
+    game::Tile empty;
+    static_cast<void>(fixture.bot.world().world().applyTileUpdate(4, 4, empty));
+    static_cast<void>(task.update(fixture.bot, now));
+    LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Place);
+    LUM_CHECK_EQ(task.lastTileX(), int32_t{4});
+    LUM_CHECK_EQ(task.lastTileY(), int32_t{4});
+}
+
+LUM_TEST(WorldJoin, theRequestRidesGameMessageAndCarriesTheUpperCasedName) {
+    // The channel this pins: the retail capture (trace-20261030-145534) sends
+    // the menu-join as `C2S msg=GAME_MESSAGE`, and Mori's warp() sends it via
+    // send_game_message -- netid 3 both times. The 2026-10-31j netid-2 switch
+    // rested on GTBot-JS's sendText and on eight netid-3 joins that drew
+    // silence -- but those were the sessions whose menu never arrived because
+    // the item-data refresh was still inside the login, so the channel evidence
+    // was contaminated. Measured again 2026-11-05c with a working seller-token
+    // session: four netid-2 joins from the menu drew the same silence.
     const protocol::GamePacket packet = bot::BotConnection::makeJoinRequest("anandakhanem");
-    LUM_CHECK(packet.netId() == protocol::netid::Text);
+    LUM_CHECK(packet.netId() == protocol::netid::GameMessage);
     LUM_CHECK_EQ(packet.asText(),
                  std::string("action|join_request\nname|ANANDAKHANEM\ninvitedWorld|0\n"));
 
@@ -4198,7 +4283,7 @@ LUM_TEST(LoginRedirect, readsTheTokenOutOfTheLocationHeader) {
     // successful login from a refused one.
     const std::string location =
         "https://login.growtopiagame.com/player/growid/login?token=%2B1zkwrz%2F3DD2%3D";
-    const std::string token = sylphie::game::tokenFromRedirectHeader(location);
+    const std::string token = zephyr::game::tokenFromRedirectHeader(location);
     // Percent-decoded: an undecoded token is the wrong string and the ENet login
     // refuses it later with nothing pointing back here.
     LUM_CHECK_EQ(token, std::string("+1zkwrz/3DD2="));
@@ -4208,11 +4293,11 @@ LUM_TEST(LoginRedirect, aRefusalCarriesNoToken) {
     // The refusal is a redirect to an error page with no token parameter. An
     // empty result is what makes it a refusal, so it must not pick up a token
     // from anywhere else in the URL.
-    LUM_CHECK_EQ(sylphie::game::tokenFromRedirectHeader(
+    LUM_CHECK_EQ(zephyr::game::tokenFromRedirectHeader(
                      "https://login.growtopiagame.com/login/error?reason=bad"),
                  std::string());
-    LUM_CHECK_EQ(sylphie::game::tokenFromRedirectHeader(""), std::string());
-    LUM_CHECK_EQ(sylphie::game::tokenFromRedirectHeader("https://x.test/"), std::string());
+    LUM_CHECK_EQ(zephyr::game::tokenFromRedirectHeader(""), std::string());
+    LUM_CHECK_EQ(zephyr::game::tokenFromRedirectHeader("https://x.test/"), std::string());
 }
 
 LUM_TEST(LoginRedirect, findsTheTokenInAMetaRefreshPageToo) {
@@ -4221,22 +4306,22 @@ LUM_TEST(LoginRedirect, findsTheTokenInAMetaRefreshPageToo) {
     const std::string body =
         "<meta http-equiv=\"refresh\" content=\"0;url='https://login.growtopiagame.com/"
         "player/growid/login?token=abc%2Bdef'\">";
-    LUM_CHECK_EQ(sylphie::game::tokenFromRedirect("", body), std::string("abc+def"));
+    LUM_CHECK_EQ(zephyr::game::tokenFromRedirect("", body), std::string("abc+def"));
 }
 
 LUM_TEST(LoginRedirect, theHeaderWinsOverTheBody) {
     // The header is the real redirect; the body may be stale or a support page.
-    LUM_CHECK_EQ(sylphie::game::tokenFromRedirect(
+    LUM_CHECK_EQ(zephyr::game::tokenFromRedirect(
                      "https://h.test/login?token=fromheader",
                      "<meta http-equiv=\"refresh\" content=\"0;url='https://b.test/?token=frombody'\">"),
                  std::string("fromheader"));
 }
 
 LUM_TEST(LoginRedirect, aTokenWithNoParameterIsNotInvented) {
-    LUM_CHECK_EQ(sylphie::game::tokenFromRedirect("", "<meta http-equiv=\"refresh\" content=\"0;url='https://x.test/page'\">"),
+    LUM_CHECK_EQ(zephyr::game::tokenFromRedirect("", "<meta http-equiv=\"refresh\" content=\"0;url='https://x.test/page'\">"),
                  std::string());
-    LUM_CHECK_EQ(sylphie::game::tokenFromRedirect("", "not a redirect at all"), std::string());
-    LUM_CHECK_EQ(sylphie::game::tokenFromRedirect("", ""), std::string());
+    LUM_CHECK_EQ(zephyr::game::tokenFromRedirect("", "not a redirect at all"), std::string());
+    LUM_CHECK_EQ(zephyr::game::tokenFromRedirect("", ""), std::string());
 }
 
 LUM_TEST(GrowtopiaLogin, hashMatchesTheClientAlgorithm) {
@@ -4286,7 +4371,7 @@ LUM_TEST(GrowtopiaLogin, klvIsStableAndDependsOnEveryInput) {
 }
 
 LUM_TEST(ClientIdentity, theTwoLoginPacketsDifferWhereTheyShouldAndAgreeWhereTheyShould) {
-    const auto& c = sylphie::game::growtopiaConstants();
+    const auto& c = zephyr::game::growtopiaConstants();
     // A live 5.61 capture on 2026-10-30 sent 227 at server_data, in the web
     // dashboard body, in every ENet login, and in the redirect, so the protocols
     // agree now. The one per-hop value that still differs is GDPR between the
@@ -4316,7 +4401,7 @@ LUM_TEST(ClientIdentity, aMobileTokenClaimsTheAndroidClient) {
     // sign-in is NOT that case: it runs in the desktop client and presents
     // `0,1,1` (2026-10-30 capture). The password path keeps the PC values it has
     // always sent, which is why these are separate fields rather than one.
-    const auto& c = sylphie::game::growtopiaConstants();
+    const auto& c = zephyr::game::growtopiaConstants();
     LUM_CHECK_EQ(c.mobilePlatformIds, std::string("3,1,1"));
     LUM_CHECK_EQ(c.mobileDeviceVersion, std::string("29"));
     LUM_CHECK_EQ(c.webPlatformIds, std::string("0,1,1"));
@@ -4324,11 +4409,11 @@ LUM_TEST(ClientIdentity, aMobileTokenClaimsTheAndroidClient) {
     LUM_CHECK(c.mobilePlatformIds != c.webPlatformIds);
 
     // Both are overridable, so a future platform change is a config edit.
-    sylphie::game::GrowtopiaConstants identity;
+    zephyr::game::GrowtopiaConstants identity;
     core::JsonValue overrides = core::JsonValue::object();
     overrides.set("mobile_platform_ids", std::string("2,1,1"));
     overrides.set("mobile_device_version", std::string("33"));
-    const auto applied = sylphie::game::applyIdentityOverrides(identity, overrides);
+    const auto applied = zephyr::game::applyIdentityOverrides(identity, overrides);
     LUM_CHECK(!applied.hasError());
     LUM_CHECK_EQ(applied.value().size(), static_cast<size_t>(2));
     LUM_CHECK_EQ(identity.mobilePlatformIds, std::string("2,1,1"));
@@ -4352,16 +4437,16 @@ LUM_TEST(ClientIdentity, aBrowserTokenPresentsTheDesktopClientAndAProviderTheMob
     // presented as `3,1,1` by this code was AUTO-BANNED one second after spawn
     // (live log 2026-10-30 20:01:01, SilentOtter38). The password path keeps
     // the historical `2`.
-    const auto& c = sylphie::game::growtopiaConstants();
-    sylphie::bot::BotCredentials credentials;
+    const auto& c = zephyr::game::growtopiaConstants();
+    zephyr::bot::BotCredentials credentials;
     LUM_CHECK_EQ(credentials.greetingPlatformId(c.mobilePlatformIds, c.webPlatformIds),
                  std::string("2"));
 
-    credentials.kind = sylphie::bot::BotCredentials::Kind::Ltoken;
+    credentials.kind = zephyr::bot::BotCredentials::Kind::Ltoken;
     LUM_CHECK_EQ(credentials.greetingPlatformId(c.mobilePlatformIds, c.webPlatformIds),
                  std::string("0,1,1"));
 
-    credentials.kind = sylphie::bot::BotCredentials::Kind::ProviderToken;
+    credentials.kind = zephyr::bot::BotCredentials::Kind::ProviderToken;
     LUM_CHECK_EQ(credentials.greetingPlatformId(c.mobilePlatformIds, c.webPlatformIds),
                  std::string("3,1,1"));
     // A record that names its own platform wins, so an exported token keeps the
@@ -4377,12 +4462,12 @@ LUM_TEST(ClientIdentity, aDesktopGreetingCarriesAdcAndAMobileOneAlsoNamesTheBuil
     // mobile `platformID` sent with the desktop shape with two cosmetic
     // CallFunctions and silence, so a mobile session also names the build
     // (lucifer-linux docs/growtopia-android.md:211) and carries `adc` last.
-    const std::string desktop = sylphie::bot::BotConnection::buildLoginGreeting(
+    const std::string desktop = zephyr::bot::BotConnection::buildLoginGreeting(
         "227", "ltoken-value", "0,1,1", "5.61", "0", false);
     LUM_CHECK_EQ(desktop,
                  std::string("protocol|227\nltoken|ltoken-value\nplatformID|0,1,1\nadc|1\n"));
 
-    const std::string mobile = sylphie::bot::BotConnection::buildLoginGreeting(
+    const std::string mobile = zephyr::bot::BotConnection::buildLoginGreeting(
         "227", "ltoken-value", "3,1,1", "5.61", "29", true);
     LUM_CHECK_EQ(mobile, std::string("protocol|227\nltoken|ltoken-value\nplatformID|3,1,1\n"
                                      "game_version|5.61\ndeviceVersion|29\nadc|1\n"));
@@ -4400,9 +4485,9 @@ LUM_TEST(ClientIdentity, theDoorHearsTheSameClientTheGreetingPresented) {
     // the retail 5.61 client with a fresh Google account sent `0,1,1` / `0` at
     // the door, and a bot claiming `3,1,1` was auto-banned a second after spawn
     // (2026-10-30).
-    const auto& c = sylphie::game::growtopiaConstants();
+    const auto& c = zephyr::game::growtopiaConstants();
 
-    sylphie::bot::BotCredentials password;
+    zephyr::bot::BotCredentials password;
     const auto desktop = password.doorIdentity(c.mobilePlatformIds, c.mobileDeviceVersion,
                                                c.redirectPlatformIds);
     // The password path keeps the door pair it has always sent; hop 0 is `2`.
@@ -4413,8 +4498,8 @@ LUM_TEST(ClientIdentity, theDoorHearsTheSameClientTheGreetingPresented) {
 
     // A browser ltoken is the desktop client: greeting `0,1,1` (no build fields),
     // door `0,1,1` / `0`. Both agree, which is the point.
-    sylphie::bot::BotCredentials browser;
-    browser.kind = sylphie::bot::BotCredentials::Kind::Ltoken;
+    zephyr::bot::BotCredentials browser;
+    browser.kind = zephyr::bot::BotCredentials::Kind::Ltoken;
     const auto browserDoor = browser.doorIdentity(c.mobilePlatformIds, c.mobileDeviceVersion,
                                                   c.redirectPlatformIds);
     LUM_CHECK_EQ(browserDoor.platformId, std::string("0,1,1"));
@@ -4423,8 +4508,8 @@ LUM_TEST(ClientIdentity, theDoorHearsTheSameClientTheGreetingPresented) {
                  browserDoor.platformId);
 
     // A provider record is mobile at both hops.
-    sylphie::bot::BotCredentials token;
-    token.kind = sylphie::bot::BotCredentials::Kind::ProviderToken;
+    zephyr::bot::BotCredentials token;
+    token.kind = zephyr::bot::BotCredentials::Kind::ProviderToken;
     const auto mobile =
         token.doorIdentity(c.mobilePlatformIds, c.mobileDeviceVersion, c.redirectPlatformIds);
     LUM_CHECK_EQ(mobile.platformId, std::string("3,1,1"));
@@ -4433,8 +4518,8 @@ LUM_TEST(ClientIdentity, theDoorHearsTheSameClientTheGreetingPresented) {
                  token.greetingPlatformId(c.mobilePlatformIds, c.webPlatformIds));
 
     // An exported token that named its own platform keeps it at the door too.
-    sylphie::bot::BotCredentials provider;
-    provider.kind = sylphie::bot::BotCredentials::Kind::ProviderToken;
+    zephyr::bot::BotCredentials provider;
+    provider.kind = zephyr::bot::BotCredentials::Kind::ProviderToken;
     provider.provider.platform = "15,1,0";
     LUM_CHECK_EQ(provider.doorIdentity(c.mobilePlatformIds, c.mobileDeviceVersion,
                                        c.redirectPlatformIds)
@@ -4448,7 +4533,7 @@ LUM_TEST(ClientIdentity, aRedirectEchoesTheIdentityTheHandshakePresented) {
     // door (what the code used to do for a bare ltoken) made the second hop of
     // one login arrive as a different machine, which is a refusal the user
     // cannot see the cause of.
-    using sylphie::bot::BotConnection;
+    using zephyr::bot::BotConnection;
     const std::string sessionRid = "0123456789ABCDEF0123456789ABCDEF";
     const std::string sessionMac = "02:11:22:33:44:55";
     const std::string sessionWk = "FEDCBA9876543210FEDCBA9876543210";
@@ -4462,7 +4547,7 @@ LUM_TEST(ClientIdentity, aRedirectEchoesTheIdentityTheHandshakePresented) {
     LUM_CHECK_EQ(piped.rid, std::string("AAAABBBBCCCCDDDDAAAABBBBCCCCDDDD"));
     LUM_CHECK_EQ(piped.mac, std::string("02:AA:BB:CC:DD:EE"));
     LUM_CHECK_EQ(piped.wk, std::string("00112233445566778899AABBCCDDEEFF"));
-    LUM_CHECK_EQ(piped.hash, sylphie::game::growtopiaHash(piped.mac + "RT"));
+    LUM_CHECK_EQ(piped.hash, zephyr::game::growtopiaHash(piped.mac + "RT"));
     LUM_CHECK_EQ(piped.hash2, sessionHash2);
 
     // A bare token carries no identity, so the handshake's is reused unchanged.
@@ -4471,7 +4556,7 @@ LUM_TEST(ClientIdentity, aRedirectEchoesTheIdentityTheHandshakePresented) {
     LUM_CHECK_EQ(bare.rid, sessionRid);
     LUM_CHECK_EQ(bare.mac, sessionMac);
     LUM_CHECK_EQ(bare.wk, sessionWk);
-    LUM_CHECK_EQ(bare.hash, sylphie::game::growtopiaHash(sessionMac + "RT"));
+    LUM_CHECK_EQ(bare.hash, zephyr::game::growtopiaHash(sessionMac + "RT"));
     LUM_CHECK_EQ(bare.hash2, sessionHash2);
 
     // Nothing behind it at all: generated once, so the packet stays well formed.
@@ -4479,7 +4564,7 @@ LUM_TEST(ClientIdentity, aRedirectEchoesTheIdentityTheHandshakePresented) {
     LUM_CHECK_EQ(generated.rid.size(), size_t(32));
     LUM_CHECK_EQ(generated.mac.size(), size_t(17));
     LUM_CHECK_EQ(generated.wk.size(), size_t(32));
-    LUM_CHECK_EQ(generated.hash, sylphie::game::growtopiaHash(generated.mac + "RT"));
+    LUM_CHECK_EQ(generated.hash, zephyr::game::growtopiaHash(generated.mac + "RT"));
     LUM_CHECK(generated.hash2 != 0);
     // A partial token (two fields, not three) is not half-echoed: the missing
     // field would go out as empty, so the whole identity falls back together.
@@ -4496,9 +4581,9 @@ LUM_TEST(LoginGate, aFailureIsClassifiedBeforeTheGateCountsIt) {
     // arrives unclassified must cost a backoff slot rather than read as success.
     // `None` resets the gate's counters by design, and a token login used to
     // report it for every failure -- wiping a password bot's soft-block streak.
-    using sylphie::bot::gateFailureFor;
-    using sylphie::game::LoginCooldown;
-    using sylphie::game::LoginFailure;
+    using zephyr::bot::gateFailureFor;
+    using zephyr::game::LoginCooldown;
+    using zephyr::game::LoginFailure;
 
     // A classification the page already made wins.
     LUM_CHECK(gateFailureFor(LoginFailure::RateLimited, LoginCooldown{}) == LoginFailure::RateLimited);
@@ -4544,14 +4629,14 @@ LUM_TEST(GrowtopiaLogin, aSetUrlBeforeLogonFailIsAnUpdateNotASlowdown) {
         "action|set_url\n"
         "url|https://ubistatic-a.akamaihd.net/0098/85483569/Growtopia.dmg\n"
         "label|Download Latest Version";
-    const auto pair = sylphie::game::classifyGameServerRefusal(setUrl + "\naction|logon_fail");
+    const auto pair = zephyr::game::classifyGameServerRefusal(setUrl + "\naction|logon_fail");
     LUM_CHECK_EQ(pair.kind, std::string("update_required"));
     LUM_CHECK(pair.stop);
     LUM_CHECK_EQ(pair.seconds, 0u);
 
     // A bare logon_fail keeps its short backoff: that is the ordinary case, and
     // turning every one of them into a permanent stop would strand a soft block.
-    const auto bare = sylphie::game::classifyGameServerRefusal("action|logon_fail");
+    const auto bare = zephyr::game::classifyGameServerRefusal("action|logon_fail");
     LUM_CHECK_EQ(bare.kind, std::string("rate_limited"));
     LUM_CHECK(!bare.stop);
 }
@@ -4633,7 +4718,7 @@ LUM_TEST(GrowtopiaLogin, serverDataFailureNamesBothHostsAndFlagsAShadowbannedPro
     // already failed. The sentence has to say which host failed and why -- and
     // only a proxy session gets the shadowban verdict: a direct session that
     // fails both hosts has this machine's route to blame, not an exit IP.
-    const std::string proxied = sylphie::bot::GrowtopiaAuthenticator::serverDataFailureReport(
+    const std::string proxied = zephyr::bot::GrowtopiaAuthenticator::serverDataFailureReport(
         "www.growtopia1.com server_data could not be reached: SOCKET_TIMEOUT",
         "www.growtopia2.com server_data returned HTTP 403", "104.207.42.209:1081");
     LUM_CHECK(proxied.find("growtopia1") != std::string::npos);
@@ -4644,7 +4729,7 @@ LUM_TEST(GrowtopiaLogin, serverDataFailureNamesBothHostsAndFlagsAShadowbannedPro
     LUM_CHECK(proxied.find("104.207.42.209:1081") != std::string::npos);
 
     const std::string direct =
-        sylphie::bot::GrowtopiaAuthenticator::serverDataFailureReport("a", "b", "");
+        zephyr::bot::GrowtopiaAuthenticator::serverDataFailureReport("a", "b", "");
     LUM_CHECK(direct.find("growtopia1") != std::string::npos);
     LUM_CHECK(direct.find("shadowbanned") == std::string::npos);
 }
@@ -4653,7 +4738,7 @@ LUM_TEST(GrowtopiaLogin, aRateLimitUsesTheServersOwnWait) {
     // The live 2026-10-25 refusal, verbatim. A fixed 15 s undercut the 30 s the
     // server asked for, so the next Start landed inside the window and spent a
     // real login on the same refusal.
-    const auto refused = sylphie::game::classifyGameServerRefusal(
+    const auto refused = zephyr::game::classifyGameServerRefusal(
         "action|log\nmsg|Fail to login. Please try again in 30 seconds.\n");
     LUM_CHECK_EQ(refused.kind, std::string("rate_limited"));
     LUM_CHECK_EQ(refused.seconds, 30u);
@@ -4661,15 +4746,15 @@ LUM_TEST(GrowtopiaLogin, aRateLimitUsesTheServersOwnWait) {
 
     // Minutes are the other unit the same sentence uses.
     LUM_CHECK_EQ(
-        sylphie::game::classifyGameServerRefusal("msg|try again in 2 minutes").seconds, 120u);
+        zephyr::game::classifyGameServerRefusal("msg|try again in 2 minutes").seconds, 120u);
     // The server's number wins over the category's own default.
     LUM_CHECK_EQ(
-        sylphie::game::classifyGameServerRefusal("msg|server overloaded, try again in 90 seconds")
+        zephyr::game::classifyGameServerRefusal("msg|server overloaded, try again in 90 seconds")
             .seconds,
         90u);
     // No number: the per-category default still applies, so a bare refusal is
     // never a "retry immediately".
-    LUM_CHECK_EQ(sylphie::game::classifyGameServerRefusal("action|logon_fail").seconds, 15u);
+    LUM_CHECK_EQ(zephyr::game::classifyGameServerRefusal("action|logon_fail").seconds, 15u);
 }
 
 LUM_TEST(GrowtopiaLogin, readsTheCurrentBuildOutOfAStoreListing) {
@@ -4679,29 +4764,29 @@ LUM_TEST(GrowtopiaLogin, readsTheCurrentBuildOutOfAStoreListing) {
         R"({"resultCount":1,"results":[{"wrapperType":"software",)"
         R"("bundleId":"com.rtsoft.growtopia","currentVersionReleaseDate":)"
         R"("2026-10-21T10:47:42Z","version":"5.61","trackName":"Growtopia"}]})";
-    const auto version = sylphie::game::parseLatestGameVersion(listing);
+    const auto version = zephyr::game::parseLatestGameVersion(listing);
     LUM_CHECK(version.hasValue());
     LUM_CHECK_EQ(version.value(), std::string("5.61"));
 
     // A response that describes no build is an error, not an empty version: an
     // empty string would be sent as `version|` and refused by the server, which
     // reads as a login bug rather than a parse one.
-    LUM_CHECK(sylphie::game::parseLatestGameVersion(R"({"resultCount":0,"results":[]})")
+    LUM_CHECK(zephyr::game::parseLatestGameVersion(R"({"resultCount":0,"results":[]})")
                   .hasError());
     // A version travels inside a `key|value` line, so anything that could add a
     // second field is refused rather than escaped.
-    LUM_CHECK(sylphie::game::parseLatestGameVersion(R"({"version":"5.61\naction|log"})")
+    LUM_CHECK(zephyr::game::parseLatestGameVersion(R"({"version":"5.61\naction|log"})")
                   .hasError());
-    LUM_CHECK(sylphie::game::parseLatestGameVersion(R"({"version":""})").hasError());
+    LUM_CHECK(zephyr::game::parseLatestGameVersion(R"({"version":""})").hasError());
 }
 
 LUM_TEST(ClientIdentity, overridesApplyOnlyTheKeysPresent) {
-    sylphie::game::GrowtopiaConstants identity;
+    zephyr::game::GrowtopiaConstants identity;
     core::JsonValue overrides = core::JsonValue::object();
     overrides.set("game_version", std::string("5.56"));
     overrides.set("redirect_protocol", static_cast<int64_t>(212));
 
-    const auto applied = sylphie::game::applyIdentityOverrides(identity, overrides);
+    const auto applied = zephyr::game::applyIdentityOverrides(identity, overrides);
     LUM_CHECK(!applied.hasError());
     LUM_CHECK_EQ(applied.value().size(), size_t{2});
     LUM_CHECK_EQ(identity.gameVersion, std::string("5.56"));
@@ -4709,17 +4794,17 @@ LUM_TEST(ClientIdentity, overridesApplyOnlyTheKeysPresent) {
     // Untouched: the protocol the login uses is a separate key, so overriding
     // the redirect cannot silently move the other one.
     LUM_CHECK_EQ(identity.protocol, 227u);
-    LUM_CHECK_EQ(identity.webFz, sylphie::game::growtopiaConstants().webFz);
+    LUM_CHECK_EQ(identity.webFz, zephyr::game::growtopiaConstants().webFz);
 }
 
 LUM_TEST(ClientIdentity, aTypoInAnOverrideKeyIsReportedRatherThanIgnored) {
-    sylphie::game::GrowtopiaConstants identity;
+    zephyr::game::GrowtopiaConstants identity;
     core::JsonValue overrides = core::JsonValue::object();
     overrides.set("gameversion", std::string("9.99"));   // missing the underscore
     overrides.set("web_fzz", static_cast<int64_t>(1));
     overrides.set("game_version", std::string("5.56"));
 
-    const auto applied = sylphie::game::applyIdentityOverrides(identity, overrides);
+    const auto applied = zephyr::game::applyIdentityOverrides(identity, overrides);
     LUM_CHECK(!applied.hasError());
     // Only the correctly spelled key landed. The applied list is what makes the
     // two typos visible: startup logs it, so the user sees the key was ignored
@@ -4730,21 +4815,21 @@ LUM_TEST(ClientIdentity, aTypoInAnOverrideKeyIsReportedRatherThanIgnored) {
 }
 
 LUM_TEST(ClientIdentity, refusesOverridesThatAreNotAnObject) {
-    sylphie::game::GrowtopiaConstants identity;
+    zephyr::game::GrowtopiaConstants identity;
     core::JsonValue notAnObject = core::JsonValue::array();
-    LUM_CHECK(sylphie::game::applyIdentityOverrides(identity, notAnObject).hasError());
+    LUM_CHECK(zephyr::game::applyIdentityOverrides(identity, notAnObject).hasError());
     // Nothing was touched.
     LUM_CHECK_EQ(identity.protocol, 227u);
 }
 
 LUM_TEST(ClientIdentity, constantsFromJsonStartsFromTheVerifiedDefaults) {
     core::JsonValue empty = core::JsonValue::object();
-    const sylphie::game::GrowtopiaConstants identity = sylphie::game::constantsFromJson(empty);
+    const zephyr::game::GrowtopiaConstants identity = zephyr::game::constantsFromJson(empty);
     // The point of F-14 is that a config edit can move one field without
     // requiring the other twenty to be restated.
-    LUM_CHECK_EQ(identity.protocol, sylphie::game::growtopiaConstants().protocol);
-    LUM_CHECK_EQ(identity.webZf, sylphie::game::growtopiaConstants().webZf);
-    LUM_CHECK_EQ(identity.redirectZf, sylphie::game::growtopiaConstants().redirectZf);
+    LUM_CHECK_EQ(identity.protocol, zephyr::game::growtopiaConstants().protocol);
+    LUM_CHECK_EQ(identity.webZf, zephyr::game::growtopiaConstants().webZf);
+    LUM_CHECK_EQ(identity.redirectZf, zephyr::game::growtopiaConstants().redirectZf);
 }
 
 LUM_TEST(GrowtopiaLogin, sessionIdentityHasTheShapeTheServerExpects) {
@@ -4770,8 +4855,8 @@ LUM_TEST(GrowtopiaLogin, sessionIdentityHasTheShapeTheServerExpects) {
 }
 
 LUM_TEST(GrowtopiaLogin, dashboardUsesTheSessionIdentityAndVerifiedConstants) {
-    const auto& constants = sylphie::game::growtopiaConstants();
-    const std::string body = sylphie::game::buildDashboardBody(
+    const auto& constants = zephyr::game::growtopiaConstants();
+    const std::string body = zephyr::game::buildDashboardBody(
         "0123456789ABCDEF0123456789ABCDEF", 123456, "meta-value", "id", "02:11:22:33:44:55",
         "WK-VALUE");
 
@@ -5630,6 +5715,141 @@ LUM_TEST(BotManager, refusesAFleetStartThatWouldUseOneAddress) {
     }
     LUM_CHECK(bots.preflightStartAll(false).isOk());
     LUM_CHECK(!bots.preflightStartAll(true).isOk());
+}
+
+// ---------------------------------------------------------------------------
+// Profile migration (the 2026-11-05 rename)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// Sets an environment variable for the duration of a test and puts the
+/// previous value back afterwards. The migration decides what to do by looking
+/// at LOCALAPPDATA and ZEPHYR_HOME, so a test that drives it has to own both.
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const std::string& value) : name_(name) {
+        const char* current = std::getenv(name);
+        had_ = current != nullptr;
+        if (had_) {
+            previous_ = current;
+        }
+        _putenv_s(name_.c_str(), value.c_str());
+    }
+    ~ScopedEnv() { _putenv_s(name_.c_str(), had_ ? previous_.c_str() : ""); }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    std::string name_;
+    std::string previous_;
+    bool had_ = false;
+};
+
+std::string readTextFile(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+void writeTextFile(const fs::path& path, const std::string& text) {
+    std::error_code error;
+    fs::create_directories(path.parent_path(), error);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << text;
+}
+
+/// The old profile, laid out the way the previous build left it.
+fs::path seedLegacyProfile(const fs::path& local) {
+    const fs::path legacy = local / "Sylphie";
+    writeTextFile(legacy / "config" / "sylphie.json", "{\"general\":{\"theme\":\"graphite\"}}\n");
+    writeTextFile(legacy / "config" / "secrets.json", "{\"bot.alice\":\"protected\"}\n");
+    writeTextFile(legacy / "bots" / "bots.json", "{\"bots\":[{\"name\":\"alice\"}]}\n");
+    writeTextFile(legacy / "logs" / "sylphie.log", "current session\n");
+    writeTextFile(legacy / "logs" / "sylphie.log.0", "previous session\n");
+    writeTextFile(legacy / "scripts" / "farm.lua", "print('farm')\n");
+    return legacy;
+}
+
+} // namespace
+
+LUM_TEST(ProfileMigration, adoptsTheOldFolderOnceAndLeavesItAsABackup) {
+    TempTree tree("profile-migration");
+    const fs::path local = tree.path / "LocalAppData";
+    std::error_code error;
+    fs::create_directories(local, error);
+    const fs::path legacy = seedLegacyProfile(local);
+    const fs::path current = local / "Zephyr";
+
+    const ScopedEnv redirect("LOCALAPPDATA", local.string());
+
+    const core::Storage::LegacyProfileMigration migration = core::Storage::migrateLegacyProfile();
+    LUM_CHECK(migration.attempted);
+    LUM_CHECK(migration.copied);
+    LUM_CHECK(migration.error.empty());
+    LUM_CHECK_EQ(fs::path(migration.from).string(), legacy.string());
+    LUM_CHECK_EQ(fs::path(migration.to).string(), current.string());
+
+    // Everything came across, including the credential store and the scripts.
+    LUM_CHECK_EQ(readTextFile(current / "bots" / "bots.json"), std::string("{\"bots\":[{\"name\":\"alice\"}]}\n"));
+    LUM_CHECK_EQ(readTextFile(current / "config" / "secrets.json"),
+                 std::string("{\"bot.alice\":\"protected\"}\n"));
+    LUM_CHECK_EQ(readTextFile(current / "scripts" / "farm.lua"), std::string("print('farm')\n"));
+
+    // The two names that changed are renamed inside the copy: the app reads
+    // config/zephyr.json and writes logs/zephyr.log, so a plain copy would look
+    // like a fresh profile with no settings and no history.
+    LUM_CHECK_EQ(readTextFile(current / "config" / "zephyr.json"),
+                 std::string("{\"general\":{\"theme\":\"graphite\"}}\n"));
+    LUM_CHECK(!fs::exists(current / "config" / "sylphie.json"));
+    LUM_CHECK_EQ(readTextFile(current / "logs" / "zephyr.log"), std::string("current session\n"));
+    LUM_CHECK_EQ(readTextFile(current / "logs" / "zephyr.log.0"), std::string("previous session\n"));
+    LUM_CHECK(!fs::exists(current / "logs" / "sylphie.log"));
+    LUM_CHECK(!fs::exists(current / "logs" / "sylphie.log.0"));
+
+    // The old folder stays behind, untouched, so a user can go back to the
+    // previous build (or copy something out) after an upgrade.
+    LUM_CHECK_EQ(readTextFile(legacy / "config" / "sylphie.json"),
+                 std::string("{\"general\":{\"theme\":\"graphite\"}}\n"));
+    LUM_CHECK_EQ(readTextFile(legacy / "logs" / "sylphie.log"), std::string("current session\n"));
+
+    // Second run: the new root exists, so nothing is copied or merged again.
+    const core::Storage::LegacyProfileMigration again = core::Storage::migrateLegacyProfile();
+    LUM_CHECK(!again.attempted);
+    LUM_CHECK(!again.copied);
+}
+
+LUM_TEST(ProfileMigration, neverTouchesAnExplicitRootOrOverwritesALiveProfile) {
+    TempTree tree("profile-migration-guard");
+    const fs::path local = tree.path / "LocalAppData";
+    std::error_code error;
+    fs::create_directories(local, error);
+    const fs::path legacy = seedLegacyProfile(local);
+
+    const ScopedEnv redirect("LOCALAPPDATA", local.string());
+
+    // An existing profile wins: the old folder may be stale, and merging two
+    // fleets would produce bots nobody configured.
+    writeTextFile(local / "Zephyr" / "bots" / "bots.json", "{\"bots\":[]}\n");
+    const core::Storage::LegacyProfileMigration existing = core::Storage::migrateLegacyProfile();
+    LUM_CHECK(!existing.attempted);
+    LUM_CHECK(!existing.copied);
+    LUM_CHECK_EQ(readTextFile(local / "Zephyr" / "bots" / "bots.json"), std::string("{\"bots\":[]}\n"));
+    LUM_CHECK(!fs::exists(local / "Zephyr" / "config" / "zephyr.json"));
+
+    // An explicit root is a deliberate choice (a test copy, a portable install),
+    // so it is never seeded from the user's profile.
+    {
+        std::error_code removeError;
+        fs::remove_all(local / "Zephyr", removeError);
+        const fs::path custom = tree.path / "custom-root";
+        const ScopedEnv home("ZEPHYR_HOME", custom.string());
+        const core::Storage::LegacyProfileMigration explicitRoot = core::Storage::migrateLegacyProfile();
+        LUM_CHECK(!explicitRoot.attempted);
+        LUM_CHECK(!explicitRoot.copied);
+        LUM_CHECK(!fs::exists(custom / "bots" / "bots.json"));
+    }
+
+    LUM_CHECK(fs::is_directory(legacy, error));
 }
 
 LUM_TEST_MAIN()

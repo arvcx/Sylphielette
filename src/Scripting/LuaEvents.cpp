@@ -10,11 +10,11 @@ extern "C" {
 #include <lualib.h>
 }
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 namespace {
 constexpr const char* kSubsystem = "scripting.events";
-constexpr const char* kListenersKey = "sylphie.listeners";
+constexpr const char* kListenersKey = "zephyr.listeners";
 }
 
 const char* toString(LuaEvent event) noexcept {
@@ -360,10 +360,10 @@ size_t LuaEventDispatcher::waitingCount() const {
         return 0;
     }
     ExecGuard exec(exec_);
-    lua_getglobal(lua_, "__sylphie_waiting");
+    lua_getglobal(lua_, "__zephyr_waiting");
     const bool waiting = lua_toboolean(lua_, -1) != 0;
     lua_pop(lua_, 1);
     return waiting ? 1 : 0;
 }
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

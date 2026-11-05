@@ -13,7 +13,7 @@
 #include "Network/HttpClient.hpp"
 #include "Protocol/Crypto.hpp"
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 using core::Error;
 using core::ErrorCode;
@@ -706,4 +706,4 @@ LoginCooldown classifyGameServerRefusal(const std::string& message) {
     return withDetail(LoginCooldown{});
 }
 
-} // namespace sylphie::game
+} // namespace zephyr::game

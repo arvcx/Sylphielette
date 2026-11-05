@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-namespace sylphie::testing {
+namespace zephyr::testing {
 
 /// Builds a world payload by hand so the parser is exercised against the real
 /// wire format instead of against its own serialiser.
@@ -108,4 +108,4 @@ struct WorldBuilder {
     }
 };
 
-} // namespace sylphie::testing
+} // namespace zephyr::testing

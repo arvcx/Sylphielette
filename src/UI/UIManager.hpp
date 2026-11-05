@@ -24,6 +24,7 @@
 #include "UI/Login/LoginView.hpp"
 #include "UI/PanelContext.hpp"
 #include "UI/Render/AtlasTextures.hpp"
+#include "UI/Render/BrandLogo.hpp"
 #include "UI/UIChrome.hpp"
 
 struct ImGuiContext;
@@ -35,15 +36,15 @@ struct ID3D11DeviceContext;
 struct ID3D11RenderTargetView;
 struct IDXGISwapChain;
 
-namespace sylphie::core {
+namespace zephyr::core {
 class Application;
-} // namespace sylphie::core
+} // namespace zephyr::core
 
-namespace sylphie::commands {
+namespace zephyr::commands {
 class CommandRegistry;
-} // namespace sylphie::commands
+} // namespace zephyr::commands
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 using core::Status;
 
@@ -248,6 +249,10 @@ private:
     /// alive.
     AtlasTextures atlas_;
 
+    /// The product mark in the top navigation bar. Uploaded into the same device
+    /// as the atlas cache and released before it goes down.
+    BrandLogo brandLogo_;
+
     std::unique_ptr<DashboardPanel> dashboard_;
     std::unique_ptr<BotsPanel> bots_;
     std::unique_ptr<BotDetailPanel> botDetail_;
@@ -302,4 +307,4 @@ private:
     double deltaSeconds_ = 0.0;
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

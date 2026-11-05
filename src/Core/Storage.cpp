@@ -17,7 +17,7 @@
 #include <dpapi.h>
 #include <shlobj.h>
 
-namespace sylphie::core {
+namespace zephyr::core {
 namespace fs = std::filesystem;
 
 namespace {
@@ -45,10 +45,27 @@ void restrictPermissions(const std::string&) {
 // ---------------------------------------------------------------------------
 
 namespace {
-/// Empty unless --root (or an explicit override) was given. Deliberately a
-/// namespace-scope global rather than a static member so it is visible to every
-/// Storage instance without a header dependency.
+/// Empty unless an explicit override was given. Deliberately a namespace-scope
+/// global rather than a static member so it is visible to every Storage
+/// instance without a header dependency.
 std::string g_defaultRootOverride;
+
+/// Current name of the per-user profile folder, and the name it carried before
+/// the project was renamed. Kept next to each other so the migration and the
+/// default path cannot drift apart.
+constexpr const char* kProfileFolderName = "Zephyr";
+constexpr const char* kLegacyFolderName = "Sylphie";
+
+/// `<platform user data>/<leaf>`, without consulting any override.
+std::string platformProfileRoot(const char* leaf) {
+    if (const char* appData = std::getenv("LOCALAPPDATA"); appData != nullptr && *appData != '\0') {
+        return (fs::path(appData) / leaf).string();
+    }
+    if (const char* userProfile = std::getenv("USERPROFILE"); userProfile != nullptr && *userProfile != '\0') {
+        return (fs::path(userProfile) / "AppData" / "Local" / leaf).string();
+    }
+    return {};
+}
 } // namespace
 
 void Storage::setDefaultRoot(std::string root) { g_defaultRootOverride = std::move(root); }
@@ -69,21 +86,97 @@ std::string Storage::executableDirectory() {
 }
 
 std::string Storage::defaultRoot() {
-    // Set by --root / SYLPHIE_HOME plumbing in Application::startup. Highest
-    // priority, because a caller that asked for a specific root must get it.
+    // Set by an explicit override / ZEPHYR_HOME plumbing in
+    // Application::startup. Highest priority, because a caller that asked for a
+    // specific root must get it.
     if (!g_defaultRootOverride.empty()) {
         return g_defaultRootOverride;
     }
-    if (const char* override = std::getenv("SYLPHIE_HOME"); override != nullptr && *override != '\0') {
+    if (const char* override = std::getenv("ZEPHYR_HOME"); override != nullptr && *override != '\0') {
         return override;
     }
-    if (const char* appData = std::getenv("LOCALAPPDATA"); appData != nullptr && *appData != '\0') {
-        return (fs::path(appData) / "Sylphie").string();
+    std::string platform = platformProfileRoot(kProfileFolderName);
+    // Neither platform variable is set: keep a relative folder rather than an
+    // empty root, which several callers treat as "no storage at all".
+    return platform.empty() ? std::string(kProfileFolderName) : platform;
+}
+
+Storage::LegacyProfileMigration Storage::migrateLegacyProfile() {
+    LegacyProfileMigration result;
+
+    const std::string target = defaultRoot();
+    const std::string platform = platformProfileRoot(kProfileFolderName);
+    if (target.empty() || platform.empty()) {
+        return result;
     }
-    if (const char* userProfile = std::getenv("USERPROFILE"); userProfile != nullptr) {
-        return (fs::path(userProfile) / "AppData" / "Local" / "Sylphie").string();
+    // An explicit root is someone's deliberate directory (a test copy, a
+    // portable install). Never seed it from the real profile.
+    if (fs::path(target) != fs::path(platform)) {
+        return result;
     }
-    return "Sylphie";
+
+    const std::string legacy = platformProfileRoot(kLegacyFolderName);
+    if (legacy.empty()) {
+        return result;
+    }
+
+    std::error_code ec;
+    if (!fs::is_directory(legacy, ec)) {
+        return result;
+    }
+    ec.clear();
+    // Never merge into a profile that already exists. A half-migrated or
+    // re-created root wins over the old folder, because the old folder may be
+    // stale and merging the two would produce a fleet nobody configured.
+    if (fs::exists(target, ec)) {
+        return result;
+    }
+
+    result.attempted = true;
+    result.from = legacy;
+    result.to = target;
+
+    ec.clear();
+    fs::copy(legacy, target, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        result.error = ec.message();
+        // A partially copied profile is worse than none: the next launch would
+        // see the directory, skip the migration and run with missing files.
+        std::error_code ignored;
+        fs::remove_all(target, ignored);
+        return result;
+    }
+
+    // Two names changed with the rename, and a straight copy would leave the
+    // app looking at neither: it reads `config/zephyr.json` and writes
+    // `logs/zephyr.log`.
+    const auto renameIfPresent = [](const fs::path& from, const fs::path& to) {
+        std::error_code error;
+        if (fs::is_regular_file(from, error)) {
+            error.clear();
+            fs::rename(from, to, error);
+        }
+    };
+    const fs::path copied(target);
+    renameIfPresent(copied / "config" / "sylphie.json", copied / "config" / "zephyr.json");
+
+    // The log sink rotates by appending `.0`, `.1`, ... to the same base name,
+    // so every file that starts with the old name moves with it.
+    std::error_code scanError;
+    const fs::path logs = copied / "logs";
+    if (fs::is_directory(logs, scanError)) {
+        for (const auto& entry : fs::directory_iterator(logs, scanError)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("sylphie.log", 0) != 0) {
+                continue;
+            }
+            std::error_code renameError;
+            fs::rename(entry.path(), logs / ("zephyr.log" + name.substr(11)), renameError);
+        }
+    }
+
+    result.copied = true;
+    return result;
 }
 
 Storage::Storage(std::string root) : root_(std::move(root)) {
@@ -135,7 +228,7 @@ bool Storage::isInsideRoot(std::string_view candidate) const {
         return false;
     }
     // A relative candidate is interpreted the way path() would interpret it,
-    // otherwise "config/sylphie.json" would be resolved against the current
+    // otherwise "config/zephyr.json" would be resolved against the current
     // working directory and always look like an escape attempt.
     const fs::path raw(candidate);
     const fs::path target = fs::weakly_canonical(raw.is_absolute() ? raw : fs::path(root_) / raw, ec);
@@ -251,7 +344,7 @@ Status SecureStorage::store(std::string_view key, std::string_view secret) {
     input.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(secret.data()));
     input.cbData = static_cast<DWORD>(secret.size());
     DATA_BLOB output{};
-    if (!CryptProtectData(&input, L"Sylphie", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output)) {
+    if (!CryptProtectData(&input, L"Zephyr", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output)) {
         return Error(ErrorCode::PERMISSION_DENIED, "CryptProtectData failed")
             .with("key", std::string(key))
             .with("win32", std::to_string(GetLastError()));
@@ -326,4 +419,4 @@ Status SecureStorage::erase(std::string_view key) {
     return Status::ok();
 }
 
-} // namespace sylphie::core
+} // namespace zephyr::core

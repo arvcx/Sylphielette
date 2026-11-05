@@ -3,7 +3,7 @@
 #include <cctype>
 #include <string>
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -99,4 +99,4 @@ AccountFile parseAccountFile(std::string_view text) {
     return out;
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

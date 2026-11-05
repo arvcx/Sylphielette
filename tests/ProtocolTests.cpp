@@ -9,7 +9,7 @@
 
 #include <array>
 
-using namespace sylphie::protocol;
+using namespace zephyr::protocol;
 
 LUM_TEST(Variant, scalarRoundTrip) {
     const VariantList list{Variant(int32_t{-7}), Variant("hello"), Variant::makeDouble(2.5),
@@ -44,7 +44,7 @@ LUM_TEST(Variant, refusesNestingDeepEnoughToOverflowTheStack) {
     const Result<Variant> parsed = Variant::parse(reader);
     LUM_CHECK(parsed.hasError());
     LUM_CHECK_EQ(static_cast<int>(parsed.error().code()),
-                 static_cast<int>(sylphie::core::ErrorCode::PACKET_INVALID_TYPE));
+                 static_cast<int>(zephyr::core::ErrorCode::PACKET_INVALID_TYPE));
 
     // One level inside the limit is still an ordinary nested list.
     ByteWriter writer;
@@ -368,7 +368,7 @@ LUM_TEST(GameUpdate, rejectsTruncatedPayloads) {
     // Less than a header.
     Result<GameUpdatePacket> tiny = GameUpdatePacket::parse(std::span<const uint8_t>{});
     LUM_CHECK(tiny.hasError());
-    LUM_CHECK_EQ(tiny.error().code(), sylphie::core::ErrorCode::PACKET_TRUNCATED);
+    LUM_CHECK_EQ(tiny.error().code(), zephyr::core::ErrorCode::PACKET_TRUNCATED);
 
     // A header that promises more extra data than the frame carries.
     ByteWriter writer;
@@ -378,7 +378,7 @@ LUM_TEST(GameUpdate, rejectsTruncatedPayloads) {
     writer.writeU32(64);   // extra data size
     Result<GameUpdatePacket> lying = GameUpdatePacket::parse(writer.buffer());
     LUM_CHECK(lying.hasError());
-    LUM_CHECK_EQ(lying.error().code(), sylphie::core::ErrorCode::PACKET_TRUNCATED);
+    LUM_CHECK_EQ(lying.error().code(), zephyr::core::ErrorCode::PACKET_TRUNCATED);
 }
 
 LUM_TEST(GameUpdate, buildersRoundTripThroughPacket) {
@@ -473,6 +473,37 @@ LUM_TEST(GameUpdate, tileActionIsTwoPacketsInOrder) {
     const std::vector<GameUpdatePacket> right =
         GameUpdatePacket::tileAction(320.0f, 640.0f, 15, 20, 18, true);
     LUM_CHECK(!right[1].has(updateFlags::kFacingLeft));
+}
+
+LUM_TEST(GameUpdate, placeClosesWithTheStandingResetPacket) {
+    // The retail 5.61 capture (trace-20261030-145534) closes every placement
+    // with a third State: val=0, ix=iy=-1, flags 0x20 facing right / 0x30
+    // facing left. The punch carries no reset (and a two-packet punch is
+    // accepted -- live 2026-11-05: break works), while the two-packet place is
+    // ignored by the server (live 2026-11-05c: break works, place does not).
+    const std::vector<GameUpdatePacket> packets =
+        GameUpdatePacket::tileAction(320.0f, 640.0f, 12, 20, 2, false);
+    LUM_CHECK_EQ(packets.size(), size_t(3));
+    LUM_CHECK_EQ(packets[0].value(), 2u);
+    LUM_CHECK(packets[1].has(updateFlags::kPlace));
+    const GameUpdatePacket& reset = packets[2];
+    LUM_CHECK_EQ(reset.packetType(), packetType::kState);
+    LUM_CHECK_EQ(reset.value(), 0u);
+    LUM_CHECK_EQ(reset.intX(), -1);
+    LUM_CHECK_EQ(reset.intY(), -1);
+    LUM_CHECK(reset.has(updateFlags::kStanding));
+    LUM_CHECK(!reset.has(updateFlags::kPlace));
+    LUM_CHECK(!reset.has(updateFlags::kTileChange));
+
+    // Facing left mirrors into the reset (0x30 in the capture).
+    const std::vector<GameUpdatePacket> left =
+        GameUpdatePacket::tileAction(320.0f, 640.0f, 5, 20, 2, false);
+    LUM_CHECK(left[2].has(updateFlags::kFacingLeft));
+
+    // The punch stays two packets.
+    const std::vector<GameUpdatePacket> punch =
+        GameUpdatePacket::tileAction(320.0f, 640.0f, 12, 20, 18, true);
+    LUM_CHECK_EQ(punch.size(), size_t(2));
 }
 
 LUM_TEST(GameUpdate, itemActivateIsAPacketNotATextAction) {

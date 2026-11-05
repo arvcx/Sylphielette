@@ -12,7 +12,7 @@
 #include "Network/NetworkUtils.hpp"
 #include "Network/Socket.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 class TcpSocket final : public Socket {
 public:
@@ -96,4 +96,4 @@ private:
 
 using TcpSocketPtr = std::unique_ptr<TcpSocket>;
 
-} // namespace sylphie::net
+} // namespace zephyr::net

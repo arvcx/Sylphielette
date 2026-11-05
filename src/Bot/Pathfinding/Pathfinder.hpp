@@ -9,7 +9,7 @@
 #include "Core/Error.hpp"
 #include "Game/World/World.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 using core::Error;
 using core::ErrorCode;
@@ -81,4 +81,4 @@ public:
                                            int32_t radius);
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

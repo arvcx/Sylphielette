@@ -11,7 +11,7 @@
 #include "Game/Inventory/Inventory.hpp"
 #include "Game/World/World.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 using core::Error;
 using core::ErrorCode;
@@ -591,4 +591,4 @@ std::vector<std::string> PresetLibrary::names() {
     return result;
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

@@ -14,7 +14,7 @@
 #include "Core/Logger.hpp"
 #include "Scripting/LuaManager.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 void DashboardPanel::drawTiles(PanelContext& context) {
     if (context.application == nullptr) {
@@ -82,4 +82,4 @@ void DashboardPanel::drawTiles(PanelContext& context) {
     ImGui::Separator();
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

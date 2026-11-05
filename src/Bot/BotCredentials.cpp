@@ -1,6 +1,6 @@
 #include "Bot/BotCredentials.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 std::string Session::describe() const {
     std::string text = username;
@@ -12,4 +12,4 @@ std::string Session::describe() const {
     return text;
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

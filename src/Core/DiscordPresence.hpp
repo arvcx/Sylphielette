@@ -7,7 +7,7 @@
 #include <string>
 #include <thread>
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 /// One activity payload, as the user sees it on their Discord profile.
 ///
@@ -114,4 +114,4 @@ private:
     std::thread worker_;
 };
 
-} // namespace sylphie::core
+} // namespace zephyr::core

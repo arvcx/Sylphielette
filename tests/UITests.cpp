@@ -53,7 +53,7 @@
 // characters go nowhere. That is what made the first version of this file pass
 // nothing.
 
-using namespace sylphie::ui;
+using namespace zephyr::ui;
 
 namespace {
 
@@ -265,17 +265,17 @@ LUM_TEST(LoginView, aClickOnTheLoginButtonStartsASignIn) {
     ImGuiFixture imgui;
 
     const std::string root =
-        std::filesystem::temp_directory_path().string() + "/sylphie-uitests-login";
+        std::filesystem::temp_directory_path().string() + "/zephyr-uitests-login";
     std::filesystem::remove_all(root);
 
-    sylphie::core::SecureStorage storage(root + "/secrets.json");
-    sylphie::net::HttpClient http;
-    sylphie::core::LicenseManager manager;
+    zephyr::core::SecureStorage storage(root + "/secrets.json");
+    zephyr::net::HttpClient http;
+    zephyr::core::LicenseManager manager;
     // Port 9 is the discard service: the sign in the click queues fails fast and
     // never reaches the network or the machine's real license server.
-    auto service = std::make_shared<sylphie::net::LicenseService>(manager, storage, http,
+    auto service = std::make_shared<zephyr::net::LicenseService>(manager, storage, http,
                                                                  "http://127.0.0.1:9");
-    sylphie::core::TaskManager tasks(1);
+    zephyr::core::TaskManager tasks(1);
     tasks.start();
 
     login::LoginState state;
@@ -490,7 +490,7 @@ LUM_TEST(DelayReadout, switchesToSecondsAtOneThousandMilliseconds) {
 // names one) on the tooltip -- the broadcast is a whole line and was cut to
 // "** sylp..." in a table column.
 LUM_TEST(BotStatusText, aHoldTokenBecomesAReadableLabel) {
-    sylphie::bot::BotSnapshot snapshot;
+    zephyr::bot::BotSnapshot snapshot;
     LUM_CHECK_MSG(loginHoldLabel(snapshot).empty(), "a bot with no hold claimed one");
 
     snapshot.loginHoldKind = "rate_limited";
@@ -504,16 +504,20 @@ LUM_TEST(BotStatusText, aHoldTokenBecomesAReadableLabel) {
     snapshot.loginHoldReason = "You are banned for 3 days";
     LUM_CHECK_EQ(loginHoldLabel(snapshot), std::string("Banned"));
     LUM_CHECK_EQ(loginHoldKind(snapshot), StatusKind::Error);
+    // The list must use the hold even if the connection still reports Error.
+    snapshot.state = zephyr::bot::BotState::Error;
+    LUM_CHECK(botIsBanned(snapshot));
     snapshot.loginHoldKind = "rate_limited";
     LUM_CHECK_EQ(loginHoldKind(snapshot), StatusKind::Warning);
+    LUM_CHECK(!botIsBanned(snapshot));
 
     // An unrecognised token is still more useful than an empty chip.
     snapshot.loginHoldKind = "some_new_hold";
     snapshot.loginHoldReason.clear();
     LUM_CHECK_EQ(loginHoldLabel(snapshot), std::string("some_new_hold"));
 
-    LUM_CHECK_EQ(botStateKind(sylphie::bot::BotState::Error), StatusKind::Error);
-    LUM_CHECK_EQ(botStateKind(sylphie::bot::BotState::InWorld), StatusKind::Running);
+    LUM_CHECK_EQ(botStateKind(zephyr::bot::BotState::Error), StatusKind::Error);
+    LUM_CHECK_EQ(botStateKind(zephyr::bot::BotState::InWorld), StatusKind::Running);
 }
 
 // The wire view of a bot's own log. Its two contracts: a frame is recorded only
@@ -522,22 +526,22 @@ LUM_TEST(BotStatusText, aHoldTokenBecomesAReadableLabel) {
 // asserted through a real Bot because the gates are an atomic the network thread
 // reads, not a field the caller can poke.
 LUM_TEST(WireLog, aFrameIsRecordedOnlyWhenItsGateIsOn) {
-    sylphie::core::EventBus bus;
-    sylphie::game::ItemDatabase items;
-    sylphie::bot::Bot bot(1, sylphie::bot::BotConfig{}, &bus, &items);
+    zephyr::core::EventBus bus;
+    zephyr::game::ItemDatabase items;
+    zephyr::bot::Bot bot(1, zephyr::bot::BotConfig{}, &bus, &items);
 
-    const sylphie::protocol::GamePacket packet = sylphie::protocol::GamePacket::makeText(
-        sylphie::protocol::netid::GameMessage, "action|hello");
+    const zephyr::protocol::GamePacket packet = zephyr::protocol::GamePacket::makeText(
+        zephyr::protocol::netid::GameMessage, "action|hello");
 
     bot.logPacket(false, packet);
-    std::vector<sylphie::bot::BotLogRecord> records = bot.packetRecords();
+    std::vector<zephyr::bot::BotLogRecord> records = bot.packetRecords();
     LUM_CHECK_EQ(records.size(), std::size_t{1});
     LUM_CHECK_MSG(records[0].message.rfind("<< ", 0) == 0, "an incoming frame was not marked as such");
     LUM_CHECK_MSG(records[0].message.find("action|hello") != std::string::npos,
                   "a text frame lost its text");
 
     // Same frame, its gate off.
-    sylphie::bot::BotConfig::PacketLogSettings gates = bot.config().packetLog;
+    zephyr::bot::BotConfig::PacketLogSettings gates = bot.config().packetLog;
     gates.gameMessage = false;
     bot.setPacketLog(gates);
     bot.logPacket(false, packet);
@@ -552,7 +556,7 @@ LUM_TEST(WireLog, aFrameIsRecordedOnlyWhenItsGateIsOn) {
     LUM_CHECK_MSG(records[1].message.rfind(">> ", 0) == 0, "a sent frame was not marked as such");
 
     // A frame with no gate at all never reaches the ring whatever the settings.
-    const sylphie::protocol::GamePacket unknown(99, std::vector<uint8_t>{1, 2, 3});
+    const zephyr::protocol::GamePacket unknown(99, std::vector<uint8_t>{1, 2, 3});
     bot.logPacket(false, unknown);
     LUM_CHECK_EQ(bot.packetRecords().size(), std::size_t{2});
 
@@ -561,18 +565,18 @@ LUM_TEST(WireLog, aFrameIsRecordedOnlyWhenItsGateIsOn) {
 }
 
 LUM_TEST(WireLog, aCallFunctionShowsItsArgumentsNumbered) {
-    sylphie::core::EventBus bus;
-    sylphie::game::ItemDatabase items;
-    sylphie::bot::Bot bot(1, sylphie::bot::BotConfig{}, &bus, &items);
+    zephyr::core::EventBus bus;
+    zephyr::game::ItemDatabase items;
+    zephyr::bot::Bot bot(1, zephyr::bot::BotConfig{}, &bus, &items);
 
-    sylphie::protocol::VariantList arguments;
-    arguments.push_back(sylphie::protocol::Variant("OnTalkBubble"));
-    arguments.push_back(sylphie::protocol::Variant(static_cast<int32_t>(51)));
-    const sylphie::protocol::GameUpdatePacket update =
-        sylphie::protocol::GameUpdatePacket::callFunction("OnTalkBubble", arguments);
+    zephyr::protocol::VariantList arguments;
+    arguments.push_back(zephyr::protocol::Variant("OnTalkBubble"));
+    arguments.push_back(zephyr::protocol::Variant(static_cast<int32_t>(51)));
+    const zephyr::protocol::GameUpdatePacket update =
+        zephyr::protocol::GameUpdatePacket::callFunction("OnTalkBubble", arguments);
 
     bot.logPacket(false, update.toPacket());
-    const std::vector<sylphie::bot::BotLogRecord> records = bot.packetRecords();
+    const std::vector<zephyr::bot::BotLogRecord> records = bot.packetRecords();
     LUM_CHECK_EQ(records.size(), std::size_t{1});
     LUM_CHECK_MSG(records[0].message.find("OnTalkBubble") != std::string::npos,
                   "the CallFunction line did not name the function");
@@ -583,12 +587,12 @@ LUM_TEST(WireLog, aCallFunctionShowsItsArgumentsNumbered) {
 
     // The arguments ride the variant list gate, not the frame's: a reader who
     // turned the list off still gets the header line.
-    sylphie::bot::BotConfig::PacketLogSettings gates = bot.config().packetLog;
+    zephyr::bot::BotConfig::PacketLogSettings gates = bot.config().packetLog;
     gates.variantList = false;
     bot.setPacketLog(gates);
     bot.clearLog();
     bot.logPacket(false, update.toPacket());
-    const std::vector<sylphie::bot::BotLogRecord> headerOnly = bot.packetRecords();
+    const std::vector<zephyr::bot::BotLogRecord> headerOnly = bot.packetRecords();
     LUM_CHECK_EQ(headerOnly.size(), std::size_t{1});
     LUM_CHECK_MSG(headerOnly[0].message.find("\n   0: ") == std::string::npos,
                   "the argument dump ignored the variant list gate");
@@ -755,17 +759,17 @@ LUM_TEST(Theme, theTypeScaleIsOrderedAndTheRadiusIsEight) {
     // The whole hierarchy rests on these five sizes being distinct and ordered;
     // they were all 13.5 before the 2026-10-31n pass. The radius is the one
     // token every badge, control and card derives from.
-    using sylphie::ui::TextStyle;
-    const float caption = sylphie::ui::textSize(TextStyle::Caption);
-    const float body = sylphie::ui::textSize(TextStyle::Body);
-    const float h2 = sylphie::ui::textSize(TextStyle::H2);
-    const float h1 = sylphie::ui::textSize(TextStyle::H1);
-    const float display = sylphie::ui::textSize(TextStyle::Display);
+    using zephyr::ui::TextStyle;
+    const float caption = zephyr::ui::textSize(TextStyle::Caption);
+    const float body = zephyr::ui::textSize(TextStyle::Body);
+    const float h2 = zephyr::ui::textSize(TextStyle::H2);
+    const float h1 = zephyr::ui::textSize(TextStyle::H1);
+    const float display = zephyr::ui::textSize(TextStyle::Display);
     LUM_CHECK(caption < body);
     LUM_CHECK(body < h2);
     LUM_CHECK(h2 < h1);
     LUM_CHECK(h1 < display);
-    LUM_CHECK(sylphie::ui::activeTheme().rounding == 8.0f);
+    LUM_CHECK(zephyr::ui::activeTheme().rounding == 8.0f);
 }
 
 LUM_TEST(Icons, everyGlyphIsOneCodepointAndIsLoaded) {
@@ -774,47 +778,47 @@ LUM_TEST(Icons, everyGlyphIsOneCodepointAndIsLoaded) {
         const char* name;
     };
     const Entry entries[] = {
-#define SYLPHIE_ICON(name) {icon::name, #name},
-        SYLPHIE_ICON(Bots)
-        SYLPHIE_ICON(User)
-        SYLPHIE_ICON(UserGroup)
-        SYLPHIE_ICON(List)
-        SYLPHIE_ICON(ListCheck)
-        SYLPHIE_ICON(Console)
-        SYLPHIE_ICON(Executor)
-        SYLPHIE_ICON(Proxy)
-        SYLPHIE_ICON(Switch)
-        SYLPHIE_ICON(Database)
-        SYLPHIE_ICON(World)
-        SYLPHIE_ICON(Settings)
-        SYLPHIE_ICON(Run)
-        SYLPHIE_ICON(RunCircle)
-        SYLPHIE_ICON(Stop)
-        SYLPHIE_ICON(StopCircle)
-        SYLPHIE_ICON(Save)
-        SYLPHIE_ICON(New)
-        SYLPHIE_ICON(Delete)
-        SYLPHIE_ICON(Warning)
-        SYLPHIE_ICON(Info)
-        SYLPHIE_ICON(Error)
-        SYLPHIE_ICON(Ok)
-        SYLPHIE_ICON(Shield)
-        SYLPHIE_ICON(ViewError)
-        SYLPHIE_ICON(Refresh)
-        SYLPHIE_ICON(Chart)
-        SYLPHIE_ICON(Wrench)
-        SYLPHIE_ICON(Copy)
-        SYLPHIE_ICON(Clock)
-        SYLPHIE_ICON(CaretDown)
-        SYLPHIE_ICON(CaretUp)
-        SYLPHIE_ICON(Spinner)
-        SYLPHIE_ICON(Layers)
-        SYLPHIE_ICON(SignOut)
-        SYLPHIE_ICON(WindowMinimize)
-        SYLPHIE_ICON(WindowMaximize)
-        SYLPHIE_ICON(WindowRestore)
-        SYLPHIE_ICON(CircleDot)
-#undef SYLPHIE_ICON
+#define ZEPHYR_ICON(name) {icon::name, #name},
+        ZEPHYR_ICON(Bots)
+        ZEPHYR_ICON(User)
+        ZEPHYR_ICON(UserGroup)
+        ZEPHYR_ICON(List)
+        ZEPHYR_ICON(ListCheck)
+        ZEPHYR_ICON(Console)
+        ZEPHYR_ICON(Executor)
+        ZEPHYR_ICON(Proxy)
+        ZEPHYR_ICON(Switch)
+        ZEPHYR_ICON(Database)
+        ZEPHYR_ICON(World)
+        ZEPHYR_ICON(Settings)
+        ZEPHYR_ICON(Run)
+        ZEPHYR_ICON(RunCircle)
+        ZEPHYR_ICON(Stop)
+        ZEPHYR_ICON(StopCircle)
+        ZEPHYR_ICON(Save)
+        ZEPHYR_ICON(New)
+        ZEPHYR_ICON(Delete)
+        ZEPHYR_ICON(Warning)
+        ZEPHYR_ICON(Info)
+        ZEPHYR_ICON(Error)
+        ZEPHYR_ICON(Ok)
+        ZEPHYR_ICON(Shield)
+        ZEPHYR_ICON(ViewError)
+        ZEPHYR_ICON(Refresh)
+        ZEPHYR_ICON(Chart)
+        ZEPHYR_ICON(Wrench)
+        ZEPHYR_ICON(Copy)
+        ZEPHYR_ICON(Clock)
+        ZEPHYR_ICON(CaretDown)
+        ZEPHYR_ICON(CaretUp)
+        ZEPHYR_ICON(Spinner)
+        ZEPHYR_ICON(Layers)
+        ZEPHYR_ICON(SignOut)
+        ZEPHYR_ICON(WindowMinimize)
+        ZEPHYR_ICON(WindowMaximize)
+        ZEPHYR_ICON(WindowRestore)
+        ZEPHYR_ICON(CircleDot)
+#undef ZEPHYR_ICON
     };
 
     const ImWchar* ranges = icon::glyphRanges();
@@ -902,7 +906,7 @@ LUM_TEST(GrowId, aGeneratedNameLooksLikeAPlayersName) {
         }
         LUM_CHECK_MSG(lower.find("bot") == std::string::npos, name.c_str());
         LUM_CHECK_MSG(lower.find("token") == std::string::npos, name.c_str());
-        LUM_CHECK_MSG(lower.find("sylphie") == std::string::npos, name.c_str());
+        LUM_CHECK_MSG(lower.find("zephyr") == std::string::npos, name.c_str());
         names.push_back(name);
     }
 
@@ -933,7 +937,7 @@ LUM_TEST(AccountFile, separatesTokensFromPasswordsAndReportsBadLines) {
     file += "broken\n";
     file += "|passwordonly\n";
     file += "empty|\n";
-    const sylphie::ui::AccountFile parsed = sylphie::ui::parseAccountFile(file);
+    const zephyr::ui::AccountFile parsed = zephyr::ui::parseAccountFile(file);
     LUM_CHECK(parsed.accounts.size() == 5);
     LUM_CHECK(parsed.rejectedLines.size() == 3);
     if (parsed.rejectedLines.size() == 3) {
@@ -942,28 +946,28 @@ LUM_TEST(AccountFile, separatesTokensFromPasswordsAndReportsBadLines) {
         LUM_CHECK(parsed.rejectedLines[2] == 11);
     }
     if (parsed.accounts.size() == 5) {
-        const sylphie::ui::FileAccount& alice = parsed.accounts[0];
+        const zephyr::ui::FileAccount& alice = parsed.accounts[0];
         LUM_CHECK(!alice.isToken());
         LUM_CHECK(alice.name == "alice");
         LUM_CHECK(alice.username == "alice");
         LUM_CHECK(alice.password == "dirtpass");
 
-        const sylphie::ui::FileAccount& bob = parsed.accounts[1];
+        const zephyr::ui::FileAccount& bob = parsed.accounts[1];
         LUM_CHECK(bob.isToken());
         LUM_CHECK(bob.name == "bob");
         LUM_CHECK(bob.ltoken == token);
 
-        const sylphie::ui::FileAccount& carol = parsed.accounts[2];
+        const zephyr::ui::FileAccount& carol = parsed.accounts[2];
         LUM_CHECK(carol.isToken());
         LUM_CHECK(carol.name == "carol");
         LUM_CHECK(carol.ltoken == pipeToken);
 
-        const sylphie::ui::FileAccount& bare = parsed.accounts[3];
+        const zephyr::ui::FileAccount& bare = parsed.accounts[3];
         LUM_CHECK(bare.isToken());
         LUM_CHECK(bare.name.empty());
         LUM_CHECK(bare.ltoken == token);
 
-        const sylphie::ui::FileAccount& dave = parsed.accounts[4];
+        const zephyr::ui::FileAccount& dave = parsed.accounts[4];
         LUM_CHECK(!dave.isToken());
         LUM_CHECK(dave.username == "dave");
         LUM_CHECK(dave.password == "spaced pass");
@@ -971,15 +975,15 @@ LUM_TEST(AccountFile, separatesTokensFromPasswordsAndReportsBadLines) {
 
     // The token/password decision is the length rule, not a guess about the
     // characters: Growtopia's password cap is far below the 32px floor.
-    const sylphie::ui::AccountFile shortSecret =
-        sylphie::ui::parseAccountFile("x|" + std::string(31, 'a'));
+    const zephyr::ui::AccountFile shortSecret =
+        zephyr::ui::parseAccountFile("x|" + std::string(31, 'a'));
     LUM_CHECK(shortSecret.accounts.size() == 1);
     if (shortSecret.accounts.size() == 1) {
         LUM_CHECK(!shortSecret.accounts[0].isToken());
         LUM_CHECK(shortSecret.accounts[0].password == std::string(31, 'a'));
     }
-    const sylphie::ui::AccountFile longSecret =
-        sylphie::ui::parseAccountFile("x|" + std::string(32, 'a'));
+    const zephyr::ui::AccountFile longSecret =
+        zephyr::ui::parseAccountFile("x|" + std::string(32, 'a'));
     LUM_CHECK(longSecret.accounts.size() == 1);
     if (longSecret.accounts.size() == 1) {
         LUM_CHECK(longSecret.accounts[0].isToken());

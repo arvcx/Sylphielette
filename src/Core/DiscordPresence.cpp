@@ -13,7 +13,7 @@
 #include <windows.h>
 #endif
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 namespace {
 
@@ -218,7 +218,7 @@ std::string buildActivityPayload(const PresenceActivity& activity, uint32_t pid)
     }
     // Discord ignores party size unless party_id is present.
     if (activity.partyMax > 0) {
-        presence.set("party_id", "sylphie");
+        presence.set("party_id", "zephyr");
         presence.set("party_size", std::to_string(activity.partyCurrent) + "/" +
                                        std::to_string(activity.partyMax));
     }
@@ -509,5 +509,5 @@ void DiscordPresence::run(std::string appId) {
 #endif
 }
 
-} // namespace sylphie::core
+} // namespace zephyr::core
 

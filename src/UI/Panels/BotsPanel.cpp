@@ -1,5 +1,6 @@
 #include "UI/Panels/BotsPanel.hpp"
 #include "UI/Panels/BotStatusText.hpp"
+#include "UI/Panels/BotDetailPanel.hpp"
 #include "UI/Login/GrowIdGenerator.hpp"
 #include "UI/UIAsync.hpp"
 #include "UI/UITheme.hpp"
@@ -27,7 +28,7 @@
 #include "UI/Components/DataTable.hpp"
 #include "UI/UIIcons.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -80,8 +81,8 @@ constexpr float kBotTableFullCost = (36.0f + 170.0f + 48.0f + 92.0f + 84.0f + 70
 /// An unsorted column (`-1`) leaves the order alone. That matters: the snapshot
 /// order is id order, which is what a user expects to see by default, and
 /// re-sorting it by name just because a column is clickable would be noise.
-void sortBots(std::vector<sylphie::bot::BotSnapshot>& rows, int column, bool ascending,
-              const sylphie::bot::ProxyPool& pool) {
+void sortBots(std::vector<zephyr::bot::BotSnapshot>& rows, int column, bool ascending,
+              const zephyr::bot::ProxyPool& pool) {
     if (column < 0 || column == kColActions || column == kColSpacer) {
         return;
     }
@@ -112,10 +113,10 @@ void sortBots(std::vector<sylphie::bot::BotSnapshot>& rows, int column, bool asc
         case kColScript:
             return byText(a.scriptName, b.scriptName);
         case kColProxy:
-            return byText(sylphie::bot::toString(
-                              sylphie::bot::resolveProxyStatus(a, pool).state),
-                          sylphie::bot::toString(
-                              sylphie::bot::resolveProxyStatus(b, pool).state));
+            return byText(zephyr::bot::toString(
+                              zephyr::bot::resolveProxyStatus(a, pool).state),
+                          zephyr::bot::toString(
+                              zephyr::bot::resolveProxyStatus(b, pool).state));
         case kColTask:
             return byText(a.taskName, b.taskName);
         default:
@@ -126,564 +127,204 @@ void sortBots(std::vector<sylphie::bot::BotSnapshot>& rows, int column, bool asc
 
 } // namespace
 
-void BotsPanel::draw(PanelContext& context) {
-    // The page child is sized to exactly the space left under the section tabs
-    // and the stat tiles, and it does not scroll. A 0-height scrolling child
-    // would grow to its content (the toolbar plus the whole create form) and
-    // push a scrollbar onto the tab; sized and non-scrolling, only the bot table
-    // scrolls, and only when it has more rows than fit. The height is read from
-    // GetContentRegionAvail(), so it follows the window size and DPI instead of
-    // a hardcoded number.
-    beginPanelPage("bots");
+void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
+    beginPanelPage("bots_workspace");
     core::AppContext& app = *context.app;
     if (app.bots == nullptr) {
-        emptyState("bot manager unavailable");
+        emptyState("Bot manager unavailable");
         endPanelPage();
         return;
     }
-
-    // The toolbar is one row at a comfortable width and two at 720x480. It used
-    // to be a fixed-height child with every control on one line, so at the
-    // documented minimum size the last button and the whole search field were
-    // clipped away -- `Save` read "Sav" and the filter could not be reached.
-    const sylphie::bot::ManagerStats toolbarStats = app.bots->stats();
-    // Start all is refused before it spends a login when every bot would leave
-    // through this machine's own address. The same call decides whether the
-    // button is enabled, so the rule lives in one place and the button cannot
-    // disagree with it. `true` because this button starts every bot, including a
-    // `start_paused` one, so those count as logins here.
-    const core::Status fleetStart = app.bots->preflightStartAll(true);
-    // One row of verbs, then the filter. Fit-content widths keep the Primary from
-    // becoming a half-page slab, and the fleet counts moved to the status bar --
-    // the page no longer prints the same sentence the footer already does. Only
-    // logins/h stays, beside the button that is about to spend it.
-    const std::string startAllHint = fleetStart.isOk()
-                                         ? "Start every bot in the fleet"
-                                         : std::string(fleetStart.error().message());
-    const float addWidth = ImGui::CalcTextSize("Add bot").x + 46.0f;
-    if (actionButton(icon::Bots, "Add bot", true, "Create a new bot", 0, addWidth,
-                     ButtonVariant::Primary)) {
-        ImGui::OpenPopup("Add bot##add_bot_modal");
+    const auto all = app.bots->snapshots();
+    std::erase_if(batchSelection_, [&](uint32_t id) {
+        return std::none_of(all.begin(), all.end(),
+                            [id](const auto& row) { return row.id == id; });
+    });
+    if (!all.empty() && app.bots->find(context.selectedBotId) == nullptr) {
+        context.selectedBotId = all.front().id;
     }
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!fleetStart.isOk());
-    if (actionButton(icon::Run, "Start all", fleetStart.isOk(), startAllHint.c_str())) {
-        static_cast<void>(startAllBotsAsync(app));
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (actionButton(icon::Stop, "Stop all", true, "Disconnect every bot")) {
-        static_cast<void>(app.bots->stopAll());
-    }
-    ImGui::SameLine();
-    if (actionButton(icon::Save, "Save", true, "Write bots.json")) {
-        const core::Status status = app.bots->save();
-        if (!status.isOk()) {
-            context.runCommand("status");
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float height = std::max(320.0f, ImGui::GetContentRegionAvail().y - 2.0f);
+    const bool stacked = width < 650.0f;
+    bool openAddBot = false;
+    const auto sidebar = [&] {
+        sectionLabel("Bot list", std::to_string(all.size()), SectionLevel::Card);
+        searchInput("bots_filter", filter_, "Search bots");
+        if (ImGui::SmallButton(!all.empty() && batchSelection_.size() == all.size()
+                                   ? "Clear selection" : "Select all")) {
+            const bool clear = !all.empty() && batchSelection_.size() == all.size();
+            batchSelection_.clear();
+            if (!clear) for (const auto& row : all) batchSelection_.insert(row.id);
         }
-    }
-    searchInput("bots_filter", filter_, "Filter bots by name or world");
-    ImGui::SameLine();
-    mutedText("· " + std::to_string(toolbarStats.loginsLastHour) + " logins/h");
-    setTooltip("Every login attempt in the last hour, all bots summed. The server counts logins "
-               "per account, so this is the budget a Start press is about to spend.");
-
-    // The create form is the same function the sidebar used to host; here it
-    // gets a modal with a scrollable body so every field and the Create button
-    // stay reachable at 720x480.
-    ImGui::SetNextWindowSizeConstraints(ImVec2(400.0f, 0.0f),
-                                        ImVec2(560.0f, ImGui::GetIO().DisplaySize.y * 0.9f));
-    if (ImGui::BeginPopupModal("Add bot##add_bot_modal", nullptr,
-                               ImGuiWindowFlags_AlwaysAutoResize)) {
-        const float formHeight =
-            std::max(240.0f, std::min(420.0f, ImGui::GetIO().DisplaySize.y * 0.62f));
-        if (ImGui::BeginChild("##add_bot_form", ImVec2(0.0f, formHeight))) {
-            drawCreateForm(context);
+        ImGui::SameLine();
+        mutedText(std::to_string(batchSelection_.size()) + " selected");
+        bool running = false;
+        size_t completed = 0, total = 0, failed = 0;
+        std::string current;
+        {
+            const std::lock_guard lock(reconnectBatch_->mutex);
+            running = reconnectBatch_->running;
+            completed = reconnectBatch_->completed;
+            total = reconnectBatch_->total;
+            failed = reconnectBatch_->failed;
+            current = reconnectBatch_->current;
+        }
+        ImGui::BeginDisabled(running || batchSelection_.empty());
+        if (ImGui::Button("Reconnect selected", ImVec2(-1, 0))) {
+            std::vector<uint32_t> ids;
+            for (const auto& row : all) if (batchSelection_.contains(row.id)) ids.push_back(row.id);
+            auto progress = reconnectBatch_;
+            {
+                const std::lock_guard lock(progress->mutex);
+                progress->running = true;
+                progress->completed = progress->failed = 0;
+                progress->total = ids.size();
+            }
+            const core::Status posted = app.tasks.submit([progress, bots = app.bots, ids, &app] {
+                for (uint32_t id : ids) {
+                    if (app.shuttingDown.load()) break;
+                    {
+                        const std::lock_guard lock(progress->mutex);
+                        progress->current = std::to_string(id);
+                    }
+                    const core::Status result = bots->reconnect(id);
+                    const std::lock_guard lock(progress->mutex);
+                    ++progress->completed;
+                    if (!result.isOk()) ++progress->failed;
+                }
+                const std::lock_guard lock(progress->mutex);
+                progress->running = false;
+                progress->current.clear();
+            });
+            if (!posted.isOk()) {
+                const std::lock_guard lock(progress->mutex);
+                progress->running = false;
+            }
+        }
+        ImGui::EndDisabled();
+        if (running) mutedText("Reconnecting " + std::to_string(completed) + "/" + std::to_string(total));
+        else if (total > 0) mutedText("Finished " + std::to_string(completed) + "/" +
+                                      std::to_string(total) + (failed ? " - " + std::to_string(failed) + " failed" : ""));
+        ImGui::Separator();
+        if (ImGui::BeginChild("##bot_rows", ImVec2(0, -132.0f))) {
+            for (const auto& row : all) {
+                if (!filter_.empty() &&
+                    (botDisplayName(row) + " " + row.worldName).find(filter_) == std::string::npos) continue;
+                ImGui::PushID(static_cast<int>(row.id));
+                bool checked = batchSelection_.contains(row.id);
+                // Smaller checkbox for this dense sidebar. ImGui has no
+                // SmallCheckbox member, so it comes from the theme's style var
+                // (GrabPadding) like the other small controls.
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 2.0f));
+                const bool edited = ImGui::Checkbox("##batch", &checked);
+                ImGui::PopStyleVar();
+                if (edited) {
+                    if (checked) batchSelection_.insert(row.id);
+                    else batchSelection_.erase(row.id);
+                }
+                ImGui::SameLine();
+                std::string name = botDisplayName(row);
+                const bool banned = botIsBanned(row);
+                if (banned) name += " (BANNED)";
+                const bool online = bot::isOnline(row.state);
+                if (online || banned) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, statusColor(
+                        online ? StatusKind::Success : StatusKind::Error));
+                }
+                if (ImGui::Selectable(name.c_str(), context.selectedBotId == row.id,
+                                      0, ImVec2(0, 28.0f))) context.selectedBotId = row.id;
+                if (online || banned) ImGui::PopStyleColor();
+                ImGui::PopID();
+            }
+            if (all.empty()) emptyState("No bots yet", "Add a bot to get started");
         }
         ImGui::EndChild();
-        ImGui::Dummy(ImVec2(0.0f, 2.0f));
-        if (ImGui::Button("Close", ImVec2(-1.0f, 0.0f))) {
-            ImGui::CloseCurrentPopup();
+        if (ImGui::Button("Add bot", ImVec2(-1, 0))) openAddBot = true;
+        const size_t deleteCount = batchSelection_.empty() ? (app.bots->find(context.selectedBotId) ? 1u : 0u)
+                                                           : batchSelection_.size();
+        ImGui::BeginDisabled(deleteCount == 0 || running);
+        if (ImGui::Button(deleteCount > 1 ? "Delete selected bots" : "Delete bot", ImVec2(-1, 0))) {
+            pendingDeleteIds_.clear();
+            if (batchSelection_.empty()) pendingDeleteIds_.push_back(context.selectedBotId);
+            else pendingDeleteIds_.assign(batchSelection_.begin(), batchSelection_.end());
+            confirmDeleteOpen_ = true;
         }
-        ImGui::EndPopup();
-    }
-    if (!fleetStart.isOk()) {
-        // A disabled button with no reason reads as a broken app, so the refusal
-        // is drawn where the button is. Wrapped: the sentence says what to do
-        // next, and a tooltip on a cut-off line is not where a user looks.
-        coloredText(std::string(fleetStart.error().message()), StatusKind::Warning, true);
-    }
-
-
-    sectionHeader("Your bots", "· Select a bot to view details, or use its row actions");
-
-    // Split: list on the left, the selected bot and the create form on the
-    // right. The create form has to be reachable or there is no way to make a
-    // bot from the UI at all.
-    //
-    // The split is sized to the remaining page height, and NoHostExtendY keeps
-    // it from growing past that. Without the explicit size the table sized to
-    // its content, the sidebar (create form + selected bot) pushed it taller
-    // than the window, and the whole page grew a scrollbar — so scrolling down
-    // scrolled the sidebar away and the task list lost its header. Fixed here,
-    // the page never scrolls; only the sidebar's own child scrolls, and only
-    // when the window is genuinely too short for the form.
-    // The split always gets a usable minimum height. The stat tiles and toolbar
-    // above are charged for their real space, but at a short window their sum
-    // once left the split with almost nothing, and the whole right column —
-    // including Add bot — collapsed to a sliver that read as "missing". A
-    // minimum keeps the form visible; the page child scrolls if the window is
-    // genuinely too small to hold everything, which is the escape hatch instead
-    // of an invisible layout.
-    // The split gets a usable height and the page child scrolls if the window
-    // cannot hold it. The page child used to be sized to the exact remainder,
-    // which shrank the split to nothing and clipped the table and the sidebar
-    // away; an auto-filling, scrollable page keeps both reachable at any window
-    // size.
-    // 8px, not 4: the section header and the toolbar's own 2px gap still added
-    // up past the page's bottom and left a scrollbar on a page that fit.
-    const float splitHeight =
-        std::max(ImGui::GetContentRegionAvail().y - 8.0f, ImGui::GetTextLineHeightWithSpacing() * 16.0f);
-    const ImGuiStyle& style = ImGui::GetStyle();
-    const float totalWidth = ImGui::GetContentRegionAvail().x;
-
-    // The bot table needs kBotTableFullCost to show every column. A split that
-    // leaves the list narrower than that clips the table's last columns behind
-    // the form, which is the one thing this layout must never do: the columns are
-    // not reachable by scrolling either, because DataTable strips ScrollX on
-    // purpose (G-4/G-11). So below that width the form moves under the list and
-    // the table gets the whole page.
-    const float sidebarWidth = std::min(totalWidth * 0.45f, 300.0f);
-    const bool sideBySide =
-        totalWidth - sidebarWidth - style.ItemSpacing.x >= kBotTableFullCost;
-    const float minPaneHeight = ImGui::GetTextLineHeightWithSpacing() * 8.0f;
-
-    if (sideBySide) {
-        // The split is a single-row table, not two stacked children. Two
-        // full-height children in the page child do not work: the first consumes
-        // the whole height, and after EndChild the cursor sits at the bottom, so
-        // the second child of full height is off-screen and ImGui clips it away
-        // -- which is what made the sidebar, Add bot and all, invisible. A
-        // single-row table owns the height itself and each cell gets a child
-        // sized to the table, so neither can clip the other.
-        //
-        // The widths leave room for the gap between the two columns. Without it
-        // the right child starts a few pixels past the region and ImGui clips it
-        // away entirely -- BeginChild returns false and its whole body, Add bot
-        // included, is skipped.
-        const float listWidth = std::max(totalWidth - sidebarWidth - style.ItemSpacing.x, 100.0f);
-        const bool splitVisible = ImGui::BeginTable(
-            "##botssplit", 2, ImGuiTableFlags_SizingStretchProp, ImVec2(totalWidth, splitHeight));
-        if (splitVisible) {
-            ImGui::TableSetupColumn("##list", ImGuiTableColumnFlags_WidthFixed, listWidth);
-            ImGui::TableSetupColumn("##side", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::EndDisabled();
+        const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        if (ImGui::Button("Start all", ImVec2(half, 0))) static_cast<void>(startAllBotsAsync(app));
+        ImGui::SameLine();
+        if (ImGui::Button("Stop all", ImVec2(half, 0))) static_cast<void>(app.bots->stopAll());
+    };
+    const auto details = [&] { if (detail != nullptr) detail->draw(context, true); };
+    if (!stacked) {
+        if (ImGui::BeginTable("##bots_workspace_split", 2, ImGuiTableFlags_SizingStretchProp,
+                              ImVec2(width, height))) {
+            ImGui::TableSetupColumn("##list", ImGuiTableColumnFlags_WidthFixed,
+                                    std::clamp(width * 0.20f, 192.0f, 240.0f));
+            ImGui::TableSetupColumn("##details", ImGuiTableColumnFlags_WidthStretch);
             ImGui::TableNextRow();
-
             ImGui::TableNextColumn();
-            if (ImGui::BeginChild("##botlist_pane", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None)) {
-                drawTable(context);
-            }
+            if (ImGui::BeginChild("##bots_sidebar", ImVec2(0, 0), ImGuiChildFlags_Borders)) sidebar();
             ImGui::EndChild();
-
             ImGui::TableNextColumn();
-            if (ImGui::BeginChild("##botside", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None)) {
-                drawSelectedBot(context);
-            }
+            if (ImGui::BeginChild("##bots_details", ImVec2(0, 0), ImGuiChildFlags_Borders)) details();
             ImGui::EndChild();
             ImGui::EndTable();
         }
     } else {
-        // Narrow: the list on top, the form under it. Both heights are explicit
-        // so the pair adds up to the same total as the split above and the page
-        // height does not change with the breakpoint.
-        //
-        // The list gets the smaller share on purpose: it is the thing that can
-        // scroll, and a form the user cannot see is worse than a table showing
-        // eight rows instead of twelve.
-        const float listHeight = std::max(splitHeight * 0.4f, minPaneHeight);
-        const float sideHeight =
-            std::max(splitHeight - listHeight - style.ItemSpacing.y, minPaneHeight);
-        if (ImGui::BeginChild("##botlist_pane", ImVec2(0.0f, listHeight), ImGuiChildFlags_None)) {
-            drawTable(context);
-        }
+        if (ImGui::BeginChild("##bots_sidebar", ImVec2(0, 260), ImGuiChildFlags_Borders)) sidebar();
         ImGui::EndChild();
-        if (ImGui::BeginChild("##botside", ImVec2(0.0f, sideHeight), ImGuiChildFlags_None)) {
-            drawSelectedBot(context);
-        }
+        if (ImGui::BeginChild("##bots_details", ImVec2(0, std::max(360.0f, height - 270.0f)),
+                              ImGuiChildFlags_Borders)) details();
         ImGui::EndChild();
+    }
+    if (openAddBot) ImGui::OpenPopup("Add bot##add_bot_modal");
+    ImGui::SetNextWindowSizeConstraints(ImVec2(400, 0), ImVec2(560, ImGui::GetIO().DisplaySize.y * 0.9f));
+    if (ImGui::BeginPopupModal("Add bot##add_bot_modal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::BeginChild("##add_bot_form", ImVec2(0, std::max(240.0f, ImGui::GetIO().DisplaySize.y * 0.62f)))) drawCreateForm(context);
+        ImGui::EndChild();
+        if (ImGui::Button("Close", ImVec2(-1, 0))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // Batch-delete confirmation, same two-press shape as proxy removal.
+    if (confirmAction("bots_delete", confirmDeleteOpen_,
+                     pendingDeleteIds_.size() == 1
+                         ? std::string("Delete 1 bot?")
+                         : std::string("Delete ") + std::to_string(pendingDeleteIds_.size()) + " bots?",
+                     "Selected bot(s) will be removed and their stored credentials cleared. "
+                     "This cannot be undone.",
+                     "Delete")) {
+        std::vector<uint32_t> ids = pendingDeleteIds_;
+        bool anyFailed = false;
+        for (uint32_t id : ids) {
+            const core::Status status = app.bots->remove(id);
+            if (!status.isOk()) {
+                anyFailed = true;
+                notify(std::string("Delete bot #") + std::to_string(id) + " failed: " +
+                       std::string(status.error().message()),
+                       StatusKind::Error);
+            }
+        }
+        batchSelection_.clear();
+        pendingDeleteIds_.clear();
+        if (std::find(ids.begin(), ids.end(), context.selectedBotId) != ids.end()) context.selectedBotId = 0;
+        if (!anyFailed) {
+            notify(ids.size() == 1
+                       ? std::string("Bot deleted.")
+                       : std::string("Deleted ") + std::to_string(ids.size()) + " bots.",
+                   StatusKind::Success);
+        }
+        // Persist so removals survive a restart.
+        static_cast<void>(app.bots->save());
+        static_cast<void>(app.saveAll());
     }
 
     endPanelPage();
 }
 
-void BotsPanel::drawTable(PanelContext& context) {
-    core::AppContext& app = *context.app;
-
-    // The shared table (PRD G-4). Every list in the app goes through this, so
-    // the fixed-column rules and the ellipsising are the same everywhere
-    // instead of being re-remembered per panel.
-    //
-    // Only the actions column stretches, and it is the last one: ImGui's own
-    // documentation calls trailing stretch the layout that behaves predictably,
-    // where a stretch column in the middle has side effects on how the fixed ones
-    // react. The widths are deliberately tight, on top of the ~11px per column
-    // ImGui adds by itself (kColumnOverhead); the actions column is the widest of
-    // them because three small buttons ("Start", "Stop", "Log") are its content
-    // and a column too narrow for them reads as a button that is missing.
-    //
-    // Long bot names ellipsise at 170px with the full name in the tooltip, which
-    // is what the table component does for every cell.
-    // The column *set* is fixed: removing a column changes the IDs at every
-    // following index, which sends this ImGui branch through its column
-    // reconcile path and reorders the tail of the table. Only the widths adapt,
-    // so every column keeps its identity and the row actions stay inside the
-    // table at 860px.
-    const float tableWidth = ImGui::GetContentRegionAvail().x;
-    float idW = 36.0f;
-    float nameW = 170.0f;
-    float pingW = 48.0f;
-    float statusW = 80.0f;
-    float proxyW = 72.0f;
-    float worldW = 64.0f;
-    float scriptW = 60.0f;
-    float taskW = 72.0f;
-    if (tableWidth < 880.0f) {
-        // Medium: name and the detail columns give way so the actions column
-        // keeps room for all four icons.
-        idW = 28.0f;
-        nameW = 104.0f;
-        pingW = 44.0f;
-        statusW = 64.0f;
-        proxyW = 56.0f;
-        worldW = 50.0f;
-        scriptW = 44.0f;
-        taskW = 48.0f;
-        // These are the widths that fit a ~698px table. Anything wider used to
-        // leave the difference to the stretch spacer, so a compact rail at
-        // 860px handed the table 80px it never spent and names still ellipsised
-        // to "Demo...". The columns a reader scans get the surplus instead.
-        constexpr float kMediumBudget = 698.0f;
-        const float extra = std::max(0.0f, tableWidth - kMediumBudget);
-        // Name, status and world are what a fleet row is read for; the rest
-        // already fit their placeholders at the base widths. This is what turns
-        // "creat..." back into "created" and "W..." back into "World".
-        nameW += extra * 0.35f;
-        statusW += extra * 0.28f;
-        worldW += extra * 0.37f;
-    }
-    if (tableWidth < 700.0f) {
-        // Narrow: still every column, but the least-informative ones are only
-        // readable on hover rather than clipped off the edge.
-        idW = 26.0f;
-        nameW = 84.0f;
-        pingW = 40.0f;
-        statusW = 58.0f;
-        proxyW = 50.0f;
-        worldW = 44.0f;
-        scriptW = 40.0f;
-        taskW = 42.0f;
-    }
-
-    // The actions column is fixed, not the stretch column: the four buttons
-    // need their measured width, and letting the stretch column absorb the
-    // leftover squeezed the data columns and the Remove button. A trailing
-    // spacer takes the remaining width instead.
-    DataTable table("##botlist",
-                    {{"ID", idW, false, true, true, false},
-                     {"Name", nameW, false, true, false, false},
-                     {"Ping", pingW, false, true, true, false},
-                     {"Status", statusW, false, true, false, false},
-                     {"Proxy", proxyW, false, true, false, false},
-                     {"World", worldW, false, true, false, false},
-                     {"Script", scriptW, false, true, false, false},
-                     {"Task", taskW, false, true, false, false},
-                     {"", 0.0f, true, false, false, true},
-                     {"", kActionsWidth, false, false, false, true}},
-                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY);
-    // Sort before begin(): the header click that changed the order happened last
-    // frame, so reading sortedColumn() now is what makes this frame's rows come
-    // out in the order the user just asked for.
-    std::vector<sylphie::bot::BotSnapshot> rows = app.bots->snapshots();
-    const std::size_t totalBots = rows.size();
-    if (!filter_.empty()) {
-        std::erase_if(rows, [&](const sylphie::bot::BotSnapshot& snapshot) {
-            const std::string haystack =
-                snapshot.name + ' ' + snapshot.username + ' ' + snapshot.worldName;
-            return haystack.find(filter_) == std::string::npos;
-        });
-    }
-    sortBots(rows, table.sortedColumn(), table.ascending(), app.bots->proxyPool());
-
-    // With nothing to list the columns say nothing, and a table with ScrollY
-    // takes every pixel of height it is handed: an empty state drawn *after*
-    // it lands past this pane's bottom edge and is clipped away completely, so
-    // the list appeared to have no empty state at all. An empty list therefore
-    // shows the empty state alone, in the space the table would have used.
-    // The two reasons for an empty list are different events and are said
-    // differently -- a filter that matches nothing is not an empty fleet.
-    if (rows.empty()) {
-        if (totalBots == 0) {
-            emptyState("no bots yet", "create one to get started");
-            // The first-run page should carry the action, not just describe it.
-            // The modal itself is drawn by draw(), which has already run this
-            // frame; OpenPopup takes effect on the next one.
-            const float width = ImGui::CalcTextSize("Add bot").x + 60.0f;
-            const float x = ImGui::GetCursorPosX() +
-                            std::max(0.0f, (ImGui::GetContentRegionAvail().x - width) * 0.5f);
-            ImGui::SetCursorPosX(x);
-            if (actionButton(icon::Bots, "Add bot", true, "Create the first bot", 0, width,
-                             ButtonVariant::Primary)) {
-                ImGui::OpenPopup("Add bot##add_bot_modal");
-            }
-        } else {
-            emptyState("no bots match the filter",
-                       "clear the search box to see all " + std::to_string(totalBots) + " bots");
-        }
-        return;
-    }
-
-    const bool tableVisible = table.begin(ImVec2(0.0f, ImGui::GetContentRegionAvail().y));
-    if (tableVisible) {
-        // Resolved once per frame for the whole list, not per cell: the pool
-        // lookup behind resolveProxyStatus walks assignments and health state,
-        // and the sort above already asked the same question once per comparison.
-        const sylphie::bot::ProxyPool& pool = app.bots->proxyPool();
-        for (const sylphie::bot::BotSnapshot& snapshot : rows) {
-            ImGui::PushID(static_cast<int>(snapshot.id));
-            if (table.nextRow()) {
-                table.textCell(kColId, "#" + std::to_string(snapshot.id), StatusKind::Idle);
-
-                const float nameWidth = table.nextColumn(kColName);
-                const bool isSelected = context.selectedBotId == snapshot.id;
-                // Ellipsize a long name and surface the full one on hover: a
-                // Selectable clips silently, so a bot whose name overflows the
-                // column would otherwise be unreadable with no way to see it
-                // (PRD §6.3).
-                const std::string shownName = ellipsize(snapshot.name, nameWidth);
-                if (ImGui::Selectable(shownName.c_str(), isSelected,
-                                      ImGuiSelectableFlags_SpanAllColumns,
-                                      ImVec2(nameWidth, 0.0f))) {
-                    context.selectedBotId = snapshot.id;
-                }
-                // Hovering a bot answers "how long has it been up": the state
-                // cell says "in world", not since when, and the duration is the
-                // one fact a fleet watcher asks for next.
-                if (ImGui::IsItemHovered()) {
-                    const std::string uptime =
-                        sylphie::bot::isOnline(snapshot.state)
-                            ? "online for " + formatClock(snapshot.uptimeMs)
-                            : std::string();
-                    setTooltip(uptime.empty() ? snapshot.name : snapshot.name + " · " + uptime);
-                }
-
-                if (snapshot.pingMs == 0) {
-                    table.emptyCell(kColPing);
-                } else {
-                    table.numberCell(kColPing, std::to_string(snapshot.pingMs) + " ms");
-                }
-
-                static_cast<void>(table.nextColumn(kColStatus));
-                // A login hold (banned, 2FA, rate limited, …) is what the user
-                // actually needs to see: a bare "error" hides why the bot will
-                // not come up. The hold's own label wins over the state name.
-                const std::string hold = loginHoldLabel(snapshot);
-                const bool held = !hold.empty();
-                const StatusKind statusKind =
-                    held ? loginHoldKind(snapshot) : botStateKind(snapshot.state);
-                statusDotSmall(statusKind, held ? hold : sylphie::bot::toString(snapshot.state));
-                ImGui::SameLine(0.0f, 4.0f);
-                textEllipsized(held ? hold : sylphie::bot::toString(snapshot.state),
-                               ImGui::GetContentRegionAvail().x, statusKind);
-                if (held && ImGui::IsItemHovered()) {
-                    setTooltip(snapshot.loginHoldReason.empty() ? hold : snapshot.loginHoldReason);
-                }
-
-                // Proxy: the resolved link state, the same one the Switch page
-                // shows. An icon plus a word, because colour alone is not a
-                // signal a colour-blind user can read. The words are the short
-                // forms: "Not connected" is 13 characters into a column that
-                // holds about five, so the whole cell rendered as "No..." and
-                // read as a bug. An absent link is the same "-" the other empty
-                // cells use, and the hover says what is known.
-                const float proxyWidth = table.nextColumn(kColProxy);
-                const sylphie::bot::BotProxyStatus proxy =
-                    sylphie::bot::resolveProxyStatus(snapshot, pool);
-                const StatusKind proxyState = proxyKind(proxy.state);
-                if (proxy.state == sylphie::bot::ProxyLinkState::NotConnected) {
-                    textEllipsized("-", proxyWidth, StatusKind::Idle);
-                    if (ImGui::IsItemHovered()) {
-                        setTooltip(proxy.host.empty()
-                                       ? std::string("Not connected")
-                                       : "Not connected · will use " + proxy.host);
-                    }
-                } else {
-                    const char* proxyIcon = proxyGlyph(proxy.state);
-                    const float proxyIconWidth = ImGui::CalcTextSize(proxyIcon).x + 4.0f;
-                    const std::string proxyLabel =
-                        proxy.state == sylphie::bot::ProxyLinkState::ProxyDown
-                            ? "Down"
-                            : sylphie::bot::toString(proxy.state);
-                    ImGui::PushStyleColor(ImGuiCol_Text, statusColor(proxyState));
-                    ImGui::TextUnformatted(proxyIcon);
-                    ImGui::PopStyleColor();
-                    ImGui::SameLine(0.0f, 4.0f);
-                    textEllipsized(proxyLabel, std::max(0.0f, proxyWidth - proxyIconWidth),
-                                   proxyState);
-                    if (!proxy.host.empty() && ImGui::IsItemHovered()) {
-                        setTooltip(proxy.detail.empty() ? proxy.host
-                                                        : proxy.host + " — " + proxy.detail);
-                    }
-                }
-
-                if (snapshot.worldName.empty()) {
-                    table.emptyCell(kColWorld);
-                } else {
-                    table.textCell(kColWorld, snapshot.worldName);
-                }
-
-                if (snapshot.scriptName.empty()) {
-                    table.emptyCell(kColScript);
-                } else {
-                    table.textCell(kColScript, snapshot.scriptName);
-                }
-
-                if (snapshot.taskName.empty()) {
-                    table.emptyCell(kColTask, "idle");
-                } else {
-                    table.textCell(kColTask, snapshot.taskName + " (" +
-                                             sylphie::bot::toString(snapshot.taskState) + ")");
-                }
-
-                // The stretch spacer sits before the actions, so the icon group
-                // stays at the table's right edge instead of floating mid-row.
-                static_cast<void>(table.nextColumn(kColSpacer));
-                static_cast<void>(table.nextColumn(kColActions));
-                // The login (web handshake + ENet, and any login-gate wait) runs
-                // on the task pool, not here: this thread owns the frame, and a
-                // bot connect can take tens of seconds and would freeze the GUI.
-                // The button is disabled while a transition is in flight so a
-                // second click cannot queue a second login for the same bot.
-                const bool busy = botIsBusy(snapshot.state);
-                // Icons, not labels: four labelled buttons need ~270px, which
-                // pushed Remove past the table edge at 860. The label of each
-                // action is on its tooltip, and the destructive one still asks
-                // for a second press.
-                ImGui::BeginDisabled(busy);
-                if (ImGui::SmallButton(icon::Run)) {
-                    static_cast<void>(startBotAsync(app, snapshot.id));
-                }
-                if (ImGui::IsItemHovered()) {
-                    setTooltip(busy
-                                   ? std::string("the bot is ") +
-                                         sylphie::bot::toString(snapshot.state)
-                                   : std::string("Start this bot"));
-                }
-                ImGui::EndDisabled();
-                ImGui::SameLine(0.0f, 4.0f);
-                if (ImGui::SmallButton(icon::Stop)) {
-                    static_cast<void>(app.bots->stop(snapshot.id));
-                }
-                setTooltip("Stop this bot");
-                ImGui::SameLine(0.0f, 4.0f);
-                // The bot's own Logs tab, World view: the login/console stream
-                // this row action is about. The global Console keeps its own
-                // filter for reading a whole fleet in one place.
-                if (ImGui::SmallButton(icon::Console)) {
-                    context.openBotLogsFor = snapshot.id;
-                    context.openBotLogsTab = 1;
-                }
-                setTooltip("Open this bot's Logs, world view");
-                ImGui::SameLine(0.0f, 4.0f);
-                // Remove deletes the bot *and* the credential SecureStorage holds
-                // under its key, which is not something a single stray click
-                // should do. The first press arms this row and the second
-                // confirms; the arm state is per row (keyed by bot id) so moving
-                // to another row cannot confirm a delete the user forgot about.
-                if (removalArmed_ == snapshot.id) {
-                    const Palette armPalette = palette();
-                    ImGui::PushStyleColor(
-                        ImGuiCol_Button,
-                        ImGui::ColorConvertFloat4ToU32(
-                            ImVec4(armPalette.error[0], armPalette.error[1], armPalette.error[2],
-                                   0.22f)));
-                    ImGui::PushStyleColor(
-                        ImGuiCol_Text,
-                        ImVec4(armPalette.error[0], armPalette.error[1], armPalette.error[2],
-                               1.0f));
-                    if (ImGui::SmallButton("Sure?")) {
-                        static_cast<void>(app.bots->remove(snapshot.id));
-                        if (context.selectedBotId == snapshot.id) {
-                            context.selectedBotId = 0;
-                        }
-                        removalArmed_ = 0;
-                    }
-                    ImGui::PopStyleColor(2);
-                    setTooltip("Click again to remove this bot for good");
-                } else {
-                    if (ImGui::SmallButton(icon::Delete)) {
-                        removalArmed_ = snapshot.id;
-                    }
-                    setTooltip("Remove this bot (asks for a second click)");
-                }
-            }
-            ImGui::PopID();
-        }
-    }
-    // End the table before anything else is drawn. When begin() returned false
-    // the table is clipped away and ImGui requires EndTable() immediately —
-    // drawing a widget in between corrupts the table's internal cursor state,
-    // which is a crash rather than a layout glitch.
-    table.end();
-}
-void BotsPanel::drawSelectedBot(PanelContext& context) {
-    core::AppContext& app = *context.app;
-    sylphie::bot::Bot* bot = app.bots->find(context.selectedBotId);
-    if (bot == nullptr) {
-        // The page's own empty state already says what to do; a stray "select a
-        // bot" floating in the sidebar was noise, and with no bots at all there
-        // is nothing to select.
-        if (app.bots->count() > 0) {
-            mutedText("Select a bot to see its summary");
-        }
-        return;
-    }
-    const sylphie::bot::BotSnapshot snapshot = bot->snapshot();
-
-    sectionHeader(snapshot.name, "ID " + std::to_string(snapshot.id));
-    propertyRow("state", sylphie::bot::toString(snapshot.state));
-    propertyRow("activity", sylphie::bot::toString(snapshot.activity));
-    propertyRow("world", snapshot.worldName.empty() ? "-" : snapshot.worldName);
-    propertyRow("position", std::to_string(snapshot.x) + ", " + std::to_string(snapshot.y));
-    propertyRow("ping", std::to_string(snapshot.pingMs) + " ms");
-    propertyRow("uptime", formatDuration(snapshot.uptimeMs));
-    propertyRow("players", std::to_string(snapshot.playersInWorld));
-    propertyRow("inventory", std::to_string(snapshot.inventoryUsed) + " / 200");
-    propertyRow("packets", formatCount(snapshot.packetsSent) + " up / " +
-                              formatCount(snapshot.packetsReceived) + " down");
-    if (!snapshot.lastError.empty()) {
-        propertyRow("last error", snapshot.lastError);
-        coloredText(snapshot.lastError, StatusKind::Error);
-    }
-
-    ImGui::Separator();
-    if (beginToolbarRow("bot_actions")) {
-        if (ImGui::Button("Reconnect")) {
-            static_cast<void>(reconnectBotAsync(app, snapshot.id));
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("World")) {
-            // The World page follows selectedBotId, so selecting the bot and
-            // asking for the tab is the whole of "show me this bot's world".
-            context.selectedBotId = snapshot.id;
-            context.requestWorldPage = true;
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Remove")) {
-            static_cast<void>(app.bots->remove(snapshot.id));
-            context.selectedBotId = 0;
-        }
-    }
-    endToolbarRow();
+void BotsPanel::draw(PanelContext& context, BotDetailPanel* detail) {
+    drawWorkspace(context, detail);
 }
 
 void BotsPanel::drawCreateForm(PanelContext& context) {
@@ -756,7 +397,7 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
         // Google: the email is typed into the pane's Google form for you
         // (character by character with a randomised pause), so it has to be
         // right here. The password is yours alone — it is typed in the pane and
-        // never reaches Sylphie. The Grow ID doubles as the fallback bot name
+        // never reaches Zephyr. The Grow ID doubles as the fallback bot name
         // and, for an email with no Growtopia account, the name submitted to the
         // creation form.
         textField("google_email", googleEmail_, "Google email", 0, formFieldWidth);
@@ -1051,7 +692,7 @@ core::Status BotsPanel::performCreate(core::AppContext& app, PanelContext& conte
         }
     }
 
-    sylphie::bot::BotConfig config;
+    zephyr::bot::BotConfig config;
     config.name = name_.empty() ? effectiveUser : name_;
     config.username = effectiveUser;
     config.password = password_;
@@ -1304,4 +945,4 @@ void BotsPanel::startGoogleSignIn(core::AppContext& app) {
     }
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

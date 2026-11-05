@@ -50,9 +50,9 @@ One JSON object describing a release.
   "notes": "https://example.invalid/notes/0.2.0",
   "published_at": 1750000000,
   "assets": [
-    { "platform": "linux",   "url": "https://example.invalid/sylphie-0.2.0-linux.tar.gz",
+    { "platform": "linux",   "url": "https://example.invalid/zephyr-0.2.0-linux.tar.gz",
       "sha256": "6f1c..." },
-    { "platform": "windows", "url": "https://example.invalid/sylphie-0.2.0-win64.zip",
+    { "platform": "windows", "url": "https://example.invalid/zephyr-0.2.0-win64.zip",
       "sha256": "a92b..." }
   ]
 }

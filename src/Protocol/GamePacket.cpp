@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace sylphie::protocol {
+namespace zephyr::protocol {
 
 namespace {
 constexpr size_t kTypeSize = sizeof(uint32_t);
@@ -201,4 +201,4 @@ std::string GamePacket::describe() const {
     return text;
 }
 
-} // namespace sylphie::protocol
+} // namespace zephyr::protocol

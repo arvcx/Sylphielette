@@ -3,7 +3,7 @@
 #include <cmath>
 #include <algorithm>
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 const char* toString(PlayerState state) noexcept {
     switch (state) {
@@ -165,4 +165,4 @@ size_t PlayerManager::size() const {
     return players_.size();
 }
 
-} // namespace sylphie::game
+} // namespace zephyr::game

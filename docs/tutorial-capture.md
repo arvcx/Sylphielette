@@ -114,7 +114,7 @@ which is how the LockEdit dialog opens — not an `action|wrench` text frame.
   accepts that verb on its own is unverified.
 - The track frames (`305_ftueworld step|N`, `301_LOCK_WORLD`,
   `af_tutorial_completion`) are client analytics. Nothing requires a bot to
-  send them, and Sylphie does not.
+  send them, and Zephyr does not.
 
 The implementation built from this capture is `Bot/Automation/TutorialTask`,
 behind the per-bot **Auto Tutorial** switch; see the `AGENTS.md` block "Finished

@@ -1,4 +1,4 @@
-# Signs a Sylphie build so Windows shows the publisher as "Arvc".
+# Signs a Zephyr build so Windows shows the publisher as "Arvc".
 #
 # A self-signed certificate only shows "Arvc" on a machine where the matching
 # public certificate is installed in Trusted Root + Trusted Publishers. On any
@@ -8,8 +8,8 @@
 #
 # Usage:
 #   $env:ARVC_PFX_PASSWORD = "..."        # the pfx password, never stored here
-#   powershell -ExecutionPolicy Bypass -File tools\sign-sylphie.ps1 [path\to\Sylphie.exe]
-# Defaults to build-vs\x64\Release\Sylphie.exe.
+#   powershell -ExecutionPolicy Bypass -File tools\sign-zephyr.ps1 [path\to\Zephyr.exe]
+# Defaults to build-vs\x64\Release\Zephyr.exe.
 
 param(
     [string]$Exe = "",
@@ -30,7 +30,7 @@ if ([string]::IsNullOrWhiteSpace($PfxPassword)) {
 }
 
 if ([string]::IsNullOrWhiteSpace($Exe)) {
-    $Exe = Join-Path $root "build-vs\x64\Release\Sylphie.exe"
+    $Exe = Join-Path $root "build-vs\x64\Release\Zephyr.exe"
 }
 if (-not (Test-Path -LiteralPath $Exe)) {
     throw "not found: $Exe (build Release first)"

@@ -51,7 +51,7 @@
 #include "Game/Items/ClothingSlot.hpp"
 #include "Protocol/Serialization.hpp"
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 using core::Error;
 using core::ErrorCode;
@@ -259,4 +259,4 @@ private:
     uint16_t version_ = 0;
 };
 
-} // namespace sylphie::game
+} // namespace zephyr::game

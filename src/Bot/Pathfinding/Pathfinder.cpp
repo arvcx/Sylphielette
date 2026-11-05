@@ -5,7 +5,7 @@
 #include <queue>
 #include <unordered_map>
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 
@@ -377,4 +377,4 @@ std::vector<PathNode> Pathfinder::reachable(const game::World& world, int32_t x,
     return out;
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

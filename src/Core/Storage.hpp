@@ -14,9 +14,9 @@
 #include "Core/Error.hpp"
 #include "Core/Json.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
-/// Resolves and creates the Sylphie storage tree:
+/// Resolves and creates the Zephyr storage tree:
 ///
 ///   <root>/config   <root>/bots   <root>/scripts   <root>/logs
 ///   <root>/cache    <root>/data
@@ -54,6 +54,32 @@ public:
 
     /// Default storage root for the current platform and user.
     static std::string defaultRoot();
+
+    /// Outcome of migrateLegacyProfile().
+    struct LegacyProfileMigration {
+        /// The old folder exists and the new one did not, so a copy was tried.
+        bool attempted = false;
+        /// The copy and the renames inside it completed.
+        bool copied = false;
+        std::string from;
+        std::string to;
+        std::string error;
+    };
+
+    /// One-time adoption of the pre-rename profile.
+    ///
+    /// The storage root used to be called `Sylphie`, so an upgrade would start
+    /// on an empty profile: no bots, no credentials, no settings, and no way to
+    /// tell that apart from a fresh install. When the new root does not exist
+    /// and the old one does, its contents are **copied** once (the old folder is
+    /// left alone as a backup) and the two files whose names carried the old
+    /// prefix are renamed inside the copy.
+    ///
+    /// Only the platform profile is migrated. An explicit root — ZEPHYR_HOME or
+    /// setDefaultRoot — is a deliberate choice by whoever set it, and seeding it
+    /// from the real profile would make every test run a copy of the user's
+    /// fleet.
+    static LegacyProfileMigration migrateLegacyProfile();
 
     /// The directory the running executable sits in, without a trailing slash.
     /// Empty when it cannot be determined. Used to keep user-facing folders next
@@ -105,4 +131,4 @@ private:
     bool available_ = true;
 };
 
-} // namespace sylphie::core
+} // namespace zephyr::core

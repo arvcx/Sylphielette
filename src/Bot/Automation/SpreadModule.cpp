@@ -4,7 +4,7 @@
 #include "Bot/BotActions.hpp"
 #include "Bot/World/BotWorld.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 
@@ -60,4 +60,4 @@ void SpreadModule::tick(Bot& bot, FleetState& fleet) {
     }
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

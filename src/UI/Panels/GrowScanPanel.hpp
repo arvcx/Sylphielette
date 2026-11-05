@@ -13,11 +13,11 @@
 #include "Game/World/WorldScan.hpp"
 #include "UI/PanelContext.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 class Bot;
 }
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 class GrowScanPanel {
 public:
@@ -26,16 +26,16 @@ public:
 private:
     /// Rescans when the bot/world changed, Refresh was pressed, or the
     /// auto-refresh interval elapsed.
-    void refreshIfDue(sylphie::bot::Bot& bot);
-    void drawToolbar(sylphie::bot::Bot& bot);
-    void drawSummary(sylphie::bot::Bot& bot);
-    void drawBlocks(sylphie::bot::Bot& bot);
-    void drawFloating(sylphie::bot::Bot& bot);
+    void refreshIfDue(zephyr::bot::Bot& bot);
+    void drawToolbar(zephyr::bot::Bot& bot);
+    void drawSummary(zephyr::bot::Bot& bot);
+    void drawBlocks(zephyr::bot::Bot& bot);
+    void drawFloating(zephyr::bot::Bot& bot);
 
-    [[nodiscard]] const sylphie::game::ScanBlock* selectedBlock() const;
+    [[nodiscard]] const zephyr::game::ScanBlock* selectedBlock() const;
     void rebuildView(int sortColumn, bool ascending);
 
-    sylphie::game::WorldScanResult scan_;
+    zephyr::game::WorldScanResult scan_;
     bool hasScan_ = false;
     uint32_t scannedBotId_ = 0;
     std::string scannedWorld_;
@@ -60,7 +60,7 @@ private:
 
     /// Filtered block rows and the inputs the list was built from: a scan or a
     /// filter/sort change rebuilds it, a plain frame reuses it.
-    std::vector<const sylphie::game::ScanBlock*> view_;
+    std::vector<const zephyr::game::ScanBlock*> view_;
     size_t scanGeneration_ = 0;
     size_t viewForGeneration_ = static_cast<size_t>(-1);
     std::string viewQuery_;
@@ -69,4 +69,4 @@ private:
     bool viewAscending_ = true;
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

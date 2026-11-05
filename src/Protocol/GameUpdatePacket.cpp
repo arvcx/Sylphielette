@@ -5,7 +5,7 @@
 #include <cstdlib>
 #include <sstream>
 
-namespace sylphie::protocol {
+namespace zephyr::protocol {
 
 namespace {
 
@@ -302,12 +302,32 @@ std::vector<GameUpdatePacket> GameUpdatePacket::tileAction(float playerX, float 
                                                          int32_t tileX, int32_t tileY,
                                                          int32_t itemId, bool punch) {
     std::vector<GameUpdatePacket> packets;
-    packets.reserve(2);
+    packets.reserve(3);
     packets.push_back(tileChangeRequest(playerX, playerY, tileX, tileY, itemId));
     // The facing is derived by comparing the target tile against the player's
     // own tile, which is why this needs both and not just the world position.
     const int32_t baseX = static_cast<int32_t>(std::floor(playerX / 32.0f));
-    packets.push_back(tileActionState(playerX, playerY, tileX, tileY, itemId, punch, baseX > tileX));
+    const bool facingLeft = baseX > tileX;
+    packets.push_back(tileActionState(playerX, playerY, tileX, tileY, itemId, punch, facingLeft));
+    if (!punch) {
+        // The retail 5.61 client (trace-20261030-145534, this server era) closes
+        // every *placement* with a third packet: a bare standing State with
+        // val=0 and ix=iy=-1, flags 0x20 facing right / 0x30 facing left. The
+        // punch carries no such packet -- a two-packet punch is accepted (live
+        // 2026-11-05: break works) while the two-packet place is ignored by the
+        // server (live 2026-11-05c: break works, place does not). The reset is
+        // what finishes the placement.
+        GameUpdatePacket reset;
+        reset.setPacketType(packetType::kState);
+        reset.setVectorX(playerX);
+        reset.setVectorY(playerY);
+        reset.setIntX(-1);
+        reset.setIntY(-1);
+        reset.setValue(0);
+        reset.setFlags(updateFlags::kStanding |
+                       (facingLeft ? updateFlags::kFacingLeft : updateFlags::kNone));
+        packets.push_back(reset);
+    }
     return packets;
 }
 
@@ -480,4 +500,4 @@ Result<GameUpdatePacket> GameUpdatePacket::parse(std::span<const uint8_t> payloa
     return packet;
 }
 
-} // namespace sylphie::protocol
+} // namespace zephyr::protocol

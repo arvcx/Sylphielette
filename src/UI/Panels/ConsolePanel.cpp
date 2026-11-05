@@ -24,7 +24,7 @@
 #include "UI/UINotify.hpp"
 #include "UI/UITheme.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -99,6 +99,9 @@ void ConsolePanel::focusBot(uint32_t botId, std::string name) {
 }
 
 void ConsolePanel::append(const core::LogRecord& record) {
+    // Discord presence is background activity, not a bot or app event the
+    // operator needs in the Console. Keep it in the normal file logger.
+    if (record.subsystem == "discord") return;
     std::lock_guard lock(mutex_);
     // The panel holds every record ever seen unless the user clears it, so a
     // chatty subsystem cannot grow the buffer without bound. When the ring is
@@ -181,7 +184,7 @@ void ConsolePanel::draw(PanelContext& context) {
         ImGui::SetNextItemWidth(150.0f);
         if (botFilter_ == 0) {
             if (ImGui::BeginCombo("##bot_filter", "All bots")) {
-                for (const sylphie::bot::BotSnapshot& candidate : app.bots->snapshots()) {
+                for (const zephyr::bot::BotSnapshot& candidate : app.bots->snapshots()) {
                     const std::string label =
                         "#" + std::to_string(candidate.id) + " " + candidate.name;
                     if (ImGui::Selectable(label.c_str(), false)) {
@@ -197,7 +200,7 @@ void ConsolePanel::draw(PanelContext& context) {
                 if (ImGui::Selectable("All bots", false)) {
                     focusBot(0, {});
                 }
-                for (const sylphie::bot::BotSnapshot& candidate : app.bots->snapshots()) {
+                for (const zephyr::bot::BotSnapshot& candidate : app.bots->snapshots()) {
                     const std::string option =
                         "#" + std::to_string(candidate.id) + " " + candidate.name;
                     if (ImGui::Selectable(option.c_str(), candidate.id == botFilter_)) {
@@ -594,4 +597,4 @@ void ConsolePanel::copyVisible() {
     ImGui::SetClipboardText(text.c_str());
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

@@ -19,7 +19,7 @@
 
 #include "Bot/FleetState.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 class Bot;
 
@@ -38,4 +38,4 @@ public:
 
 using FleetModulePtr = std::unique_ptr<FleetModule>;
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

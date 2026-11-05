@@ -14,7 +14,7 @@
 #include "Core/EventBus.hpp"
 #include "Game/World/World.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 using core::Status;
 
@@ -76,4 +76,4 @@ private:
     std::atomic<uint64_t> updateCount_{0};
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

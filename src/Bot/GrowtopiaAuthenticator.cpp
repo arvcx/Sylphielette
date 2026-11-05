@@ -11,7 +11,7 @@
 #include "Core/Logger.hpp"
 #include "Protocol/Crypto.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 
@@ -38,6 +38,33 @@ bool isDashboardSoftLimit(const std::string& message) {
            lower.find("login again") != std::string::npos ||
            lower.find("try again") != std::string::npos ||
            lower.find("too many") != std::string::npos;
+}
+
+/// The md5-chain KLV the seller/KaepStore login regime uses (their klv.py
+/// `klv_md5`, brain regime version 5.61 / protocol 217): five fixed keys around
+/// md5-uppercase folds of the version, the protocol, the rid and the fixed
+/// hash constant. Verified live 2026-11-05c: this shape's checktoken 302 leads
+/// to /player/growid/validate/checktoken/<token>, whose JSON carries the
+/// 472-char game ltoken the door accepts.
+std::string sellerKlv(const std::string& rid, const std::string& version) {
+    static const char* kKeys[5] = {
+        "832aac071ffbcfc15bfe1d0a7ad15221",
+        "709296ddd04fc4074a7b443ecc0799aa",
+        "623de1e8fff22a2b3e0d7e01593e7c22",
+        "bb835e5a57e6c88e2449499ca487ced2",
+        "ea76e4d6009282186063fe9465f2d9ab",
+    };
+    auto md5u = [](const std::string& s) {
+        std::string hex = crypto::md5Hex(s);
+        for (char& ch : hex) {
+            if (ch >= 'a' && ch <= 'f') ch = static_cast<char>(ch - 'a' + 'A');
+        }
+        return hex;
+    };
+    const std::string protocol = "217";
+    const std::string hashVal = "-506341481";
+    return md5u(md5u(md5u(version)) + kKeys[0] + md5u(md5u(md5u(protocol))) + kKeys[1] +
+                kKeys[2] + md5u(md5u(rid)) + kKeys[3] + md5u(md5u(hashVal)) + kKeys[4]);
 }
 
 } // namespace
@@ -551,11 +578,136 @@ core::Result<std::string> GrowtopiaAuthenticator::refreshToken(const std::string
 }
 
 core::Result<std::string> GrowtopiaAuthenticator::validateProviderToken(
-    const BotCredentials::ProviderToken& token, const std::string& meta, std::string& outAid) {
+    BotCredentials::ProviderToken& token, const std::string& meta, std::string& outAid) {
     const auto& c = growtopiaConstants();
     if (token.token.empty()) {
         return core::Error(core::ErrorCode::INVALID_ARGUMENT, "no provider token to validate");
     }
+
+    // --- The seller/KaepStore flow (their own KaepStore.exe unpacked; the
+    // chain verified live 2026-11-05c with a harness that reproduced it byte
+    // for byte) ---
+    //
+    // The records sellers ship as `email|token|mac|rid|wk` are neither session
+    // ltokens nor save.dat refresh tokens: the 512-char field is the seller's
+    // authorization token, and the exchange that turns it into a game ltoken
+    // only answers when checktoken claims the **macOS** client --
+    // platformID|2,1,1 plus the UbiServices MACOS64 user-agent. The same call
+    // with a desktop (0,1,1) or mobile (3,1,1) claim answers the login-choice
+    // redirect instead, which is why every earlier attempt failed before this.
+    // The working chain:
+    //   1. server_data (version, platform=2, protocol=217) -> meta
+    //   2. checktoken (refreshToken=<record token>, clientData=<the seller
+    //      shape: tankIDName|laqelit, no FCMToken/aid/vid lines, fixed
+    //      fz/hash2/zf/hash constants, the md5-chain KLV over protocol 217>,
+    //      MACOS64 UA) -> 302 -> /player/growid/validate/checktoken/<token>
+    //   3. GET that URL -> {"status":"success","token":"<472-char game ltoken>"}
+    // The 472-class token is exactly what the retail capture's door-accepted
+    // greeting carried. Stamping the record's platform is what points the
+    // greeting and the door at the same claim (greetingPlatformId prefers the
+    // record's platform over the mobile default).
+    {
+        const char* kSellerUa = "UbiServices_SDK_2022.Release.9_MACOS64";
+        net::HttpClient client = makeClient();
+
+        std::string sellerMeta;
+        {
+            net::HttpRequest request;
+            request.method = net::HttpRequest::Method::Post;
+            request.url = "https://www.growtopia1.com/growtopia/server_data.php";
+            request.timeoutMs = kHttpTimeoutMs;
+            request.userAgent = kSellerUa;
+            request.formFields = {{"version", c.gameVersion},
+                                  {"platform", "2"},
+                                  {"protocol", "217"}};
+            core::Result<net::HttpResponse> response = client.perform(request);
+            if (response.hasValue() && response.value().ok()) {
+                const std::string& body = response.value().body;
+                const size_t at = body.find("meta|");
+                if (at != std::string::npos) {
+                    const size_t end = body.find('\n', at);
+                    sellerMeta = body.substr(
+                        at + 5, end == std::string::npos ? std::string::npos : end - at - 5);
+                }
+            }
+        }
+        if (sellerMeta.empty()) {
+            sellerMeta = meta;
+        }
+        if (!sellerMeta.empty()) {
+            const std::string klv = sellerKlv(token.rid, c.gameVersion);
+            std::string clientData;
+            clientData += "tankIDName|laqelit\n";
+            clientData += "tankIDPass|\n";
+            clientData += "requestedName|\n";
+            clientData += "f|1\n";
+            clientData += "protocol|217\n";
+            clientData += "game_version|" + c.gameVersion + "\n";
+            clientData += "fz|21568536\n";
+            clientData += "cbits|1024\n";
+            clientData += "player_age|25\n";
+            clientData += "GDPR|1\n";
+            clientData += "category|_-5100\n";
+            clientData += "totalPlaytime|0\n";
+            clientData += "klv|" + klv + "\n";
+            clientData += "hash2|-1705591661\n";
+            clientData += "meta|" + sellerMeta + "\n";
+            clientData += "fhash|" + std::to_string(c.fhash) + "\n";
+            clientData += "rid|" + token.rid + "\n";
+            clientData += "platformID|2,1,1\n";
+            clientData += "deviceVersion|0\n";
+            clientData += "country|us\n";
+            clientData += "hash|-506341481\n";
+            clientData += "mac|" + token.mac + "\n";
+            clientData += "wk|" + game::randomHex(32) + "\n";
+            clientData += "zf|-275205010";
+
+            net::HttpRequest request;
+            request.method = net::HttpRequest::Method::Post;
+            request.url =
+                "https://login.growtopiagame.com/player/growid/checktoken?valKey=" + c.valKey;
+            request.timeoutMs = kHttpTimeoutMs;
+            request.followRedirects = false;
+            request.userAgent = kSellerUa;
+            request.formFields = {{"refreshToken", token.token}, {"clientData", clientData}};
+            core::Result<net::HttpResponse> response = client.perform(request);
+            if (response.hasValue()) {
+                const std::string location = response.value().header("Location");
+                if (response.value().statusCode >= 300 && response.value().statusCode < 400 &&
+                    location.find("/player/growid/validate/checktoken/") != std::string::npos) {
+                    net::HttpRequest follow;
+                    follow.method = net::HttpRequest::Method::Get;
+                    follow.url = location;
+                    follow.timeoutMs = kHttpTimeoutMs;
+                    follow.followRedirects = false;
+                    follow.userAgent = kSellerUa;
+                    core::Result<net::HttpResponse> landing = client.perform(follow);
+                    if (landing.hasValue()) {
+                        core::Result<core::JsonValue> json =
+                            core::JsonValue::parse(landing.value().body);
+                        if (json.hasValue() &&
+                            json.value().getString("status", "") == "success") {
+                            const std::string fresh = json.value().getString("token", "");
+                            if (!fresh.empty()) {
+                                token.platform = "2,1,1";
+                                outAid = token.name;
+                                LUM_INFO(kSubsystem,
+                                         "provider token validated for '%s' (seller flow, "
+                                         "%zu-char session token)",
+                                         token.name.empty() ? "(unnamed)" : token.name.c_str(),
+                                         fresh.size());
+                                return fresh;
+                            }
+                        }
+                    }
+                }
+            }
+            LUM_WARN(kSubsystem,
+                     "seller token flow did not produce a session token; trying the legacy "
+                     "checktoken shape");
+        }
+    }
+
     if (meta.empty()) {
         // The endpoint returns "Token is invalid." for a real token with a blank
         // meta, which is indistinguishable from a dead token. Refuse early with
@@ -628,6 +780,7 @@ core::Result<std::string> GrowtopiaAuthenticator::validateProviderToken(
     request.method = net::HttpRequest::Method::Post;
     request.url = "https://login.growtopiagame.com/player/growid/checktoken?valKey=" + c.valKey;
     request.timeoutMs = kHttpTimeoutMs;
+    request.followRedirects = false;
     request.userAgent = c.servicesUserAgent;
     request.formFields = {
         {"refreshToken", token.token},
@@ -640,10 +793,33 @@ core::Result<std::string> GrowtopiaAuthenticator::validateProviderToken(
                            "the provider token could not be validated: " +
                                response.error().toString());
     }
+    // Measured 2026-11-05 against the live endpoint (four clientData variants,
+    // throwaway harness): checktoken answers a provider refreshToken with a 302
+    // to /player/login/dashboard?token=<600> -- the *login-choice* page, whose
+    // links carry the same token into google/redirect, apple/redirect and
+    // player/growid/login. That token is a pending web session, NOT a session
+    // ltoken: the door refuses it and a Start is spent. The silent exchange
+    // lucifer measured on 2026-09-29 no longer exists; even its one-line
+    // clientData now answers {"status":"redirect","message":"Token is
+    // invalid."}. The reply the historical contract expects is still read
+    // first, in case a deployment answers JSON again; a redirect is reported
+    // for what it is instead of being sent to the door.
     core::Result<core::JsonValue> json = core::JsonValue::parse(response.value().body);
     if (json.hasError()) {
+        const net::HttpResponse& reply = response.value();
+        const std::string contentType = reply.header("content-type");
+        LUM_WARN(kSubsystem,
+                 "provider token reply was not JSON (status %d, content-type '%s', %zu bytes)",
+                 reply.statusCode, contentType.c_str(), reply.body.size());
         return core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
-                           "the provider token reply could not be read");
+                           reply.statusCode >= 300 && reply.statusCode < 400
+                               ? "the provider refresh token opened a login-choice page "
+                                 "(Google/Apple/GrowID) instead of a session token; finish the "
+                                 "sign-in once with the Google sign-in method, or ask for a "
+                                 "fresh dashboard token"
+                               : "checktoken returned HTML instead of a session token; refresh the provider token")
+            .with("http_status", std::to_string(reply.statusCode))
+            .with("content_type", contentType.empty() ? "unknown" : contentType);
     }
     if (json.value().getString("status", "") != "success") {
         const std::string message = json.value().getString("message", "the provider token was refused");
@@ -659,4 +835,4 @@ core::Result<std::string> GrowtopiaAuthenticator::validateProviderToken(
     return fresh;
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

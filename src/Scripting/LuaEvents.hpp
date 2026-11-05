@@ -20,7 +20,7 @@
 
 struct lua_State;
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 enum class LuaEvent : uint16_t {
     Packet = 0,
@@ -150,4 +150,4 @@ private:
     std::string lastError_;
 };
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

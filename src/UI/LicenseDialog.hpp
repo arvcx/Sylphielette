@@ -22,11 +22,11 @@
 #include "Network/LicenseService.hpp"
 #include "UI/UIWidgets.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 class TaskManager;
-} // namespace sylphie::core
+} // namespace zephyr::core
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 class LicenseDialog {
 public:
@@ -76,4 +76,4 @@ private:
     std::shared_ptr<Slot> slot_;
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

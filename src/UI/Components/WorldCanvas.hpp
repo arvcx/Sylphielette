@@ -21,7 +21,7 @@
 #include "Bot/Bot.hpp"
 #include "UI/Render/AtlasTextures.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 /// Tile size limits, in screen pixels.
 inline constexpr float kMinTilePixels = 4.0f;
@@ -68,20 +68,29 @@ struct WorldCanvasState {
     /// World page owns the zoom; the bot detail picture is a fixed fit and pins
     /// this off, the same way it owns `allowClick`.
     bool allowZoom = false;
+    /// Draw the map the way the game client does: empty tiles are black, the
+    /// world's weather paints a sky behind the tiles, and the engineering
+    /// overlays (grid, coordinate readout, hover tooltip, selection rect) are
+    /// not drawn. The tiles themselves are unchanged -- this is a presentation
+    /// switch, not a different renderer.
+    ///
+    /// Defaults to false so a caller that never touches it keeps the old look;
+    /// both pages pin it every frame rather than inheriting it, the same rule as
+    /// `allowClick`, because the shared state outlives either page.
+    bool gameLook = false;
     bool showGrid = true;
     bool showDrops = true;
     bool showPlayers = true;
     bool showWalkable = false;
     /// Draw the item id on tiles that have no sprite.
     bool showMissingIds = true;
-    /// World-only "block" mode: ignore the sprite atlases entirely and draw each
-    /// tile as a flat block whose colour is its item *category*. This is the
-    /// layout for a machine with no Growtopia assets (an RDP box, a fresh
-    /// install): the world is still readable, every block type has a stable
-    /// colour, and no atlas, items.dat metadata beyond category, or cosmetics
-    /// are required. Players are drawn as coloured markers keyed on identity so
-    /// a multi-bot fleet is tellable apart at a glance.
-    bool blocksOnly = false;
+    /// Flat-block mode: ignore the sprite atlases entirely and draw each tile as
+    /// a flat coloured square whose colour is its item id (stable per block, not
+    /// per sprite). No rttex atlas is decoded or uploaded, so a machine on RDP or
+    /// a low-spec box can still read the whole world without the GPU cost of
+    /// dozens of atlases. Players fall back to coloured markers. 0 = off, true =
+    /// draw flat blocks everywhere sprites would normally be.
+    bool flatBlocks = false;
     int32_t selectedX = -1;
     int32_t selectedY = -1;
     int32_t hoverX = -1;
@@ -118,17 +127,17 @@ struct WorldCanvasState {
 class WorldCanvas {
 public:
     /// Draws the canvas for one bot. `atlas` supplies the sprite textures.
-    void draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTextures& atlas);
+    void draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasTextures& atlas);
     /// Same, but the load budget is not taken from the atlas cache default.
     /// `budget` is how many queued atlases may be decoded this frame.
-    void draw(sylphie::bot::Bot& bot, WorldCanvasState& state, AtlasTextures& atlas,
+    void draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasTextures& atlas,
               size_t budget);
 
     /// Draws an empty placeholder with a real explanation.
     void drawEmpty(const std::string& hint);
 
     /// Real names of the tile under the cursor, for the hover tooltip.
-    [[nodiscard]] std::string tooltipFor(const sylphie::bot::Bot& bot, int32_t x, int32_t y) const;
+    [[nodiscard]] std::string tooltipFor(const zephyr::bot::Bot& bot, int32_t x, int32_t y) const;
 
     /// The flat colour used for an item in block mode: a fixed hue per
     /// `ItemCategory`, darkened a touch by the id so two same-category blocks
@@ -168,10 +177,10 @@ public:
                                                                 int32_t worldExtent);
 
 private:
-    void drawTileGrid(sylphie::bot::Bot& bot, const WorldCanvasState& state, AtlasTextures& atlas,
+    void drawTileGrid(zephyr::bot::Bot& bot, const WorldCanvasState& state, AtlasTextures& atlas,
                       const ImVec2& origin, float tile, int32_t firstX, int32_t firstY, int32_t lastX,
                       int32_t lastY) const;
-    void drawEntities(sylphie::bot::Bot& bot, const WorldCanvasState& state, AtlasTextures& atlas,
+    void drawEntities(zephyr::bot::Bot& bot, const WorldCanvasState& state, AtlasTextures& atlas,
                       const ImVec2& origin, float tile, int32_t firstX, int32_t firstY, int32_t lastX,
                       int32_t lastY) const;
     /// Draws one player: the items they are wearing, composited slot by slot, or
@@ -185,9 +194,9 @@ private:
     /// tree recovers, and it needs a screenshot of a real player to check. If a
     /// character renders with the wrong layers overlapping, `kDrawOrder` is what
     /// to change, not the slot mapping.
-    void drawCharacter(const sylphie::game::Player& player, AtlasTextures& atlas,
-                       const sylphie::game::ItemDatabase* items, const ImVec2& origin, float tile,
-                       bool isLocal, bool blocksOnly) const;
+    void drawCharacter(const zephyr::game::Player& player, AtlasTextures& atlas,
+                       const zephyr::game::ItemDatabase* items, const ImVec2& origin, float tile,
+                       bool isLocal, bool flatBlocks) const;
 
     /// Adds one sprite from an atlas to the draw list. The ref is a crop of its
     /// atlas -- the request already cut it out -- so the quad is the whole
@@ -203,4 +212,4 @@ private:
                                  const ImVec2& topLeft, float size, bool showId);
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

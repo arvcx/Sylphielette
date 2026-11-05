@@ -9,7 +9,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -127,7 +127,7 @@ ImFont* addFaceWithIconsMemory(const void* baseData, int baseSize, const void* i
 }
 
 /// Builds the same four faces from resources compiled into the executable. This
-/// is what makes a lonely Sylphie.exe show the real UI; the disk search above it
+/// is what makes a lonely Zephyr.exe show the real UI; the disk search above it
 /// stays so a folder can still override the look during development.
 bool loadEmbedded(float scale) {
     const void* regularData = nullptr;
@@ -301,4 +301,4 @@ bool loadFonts(const std::vector<std::string>& searchRoots, float scale) {
     return true;
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

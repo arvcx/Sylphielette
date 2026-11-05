@@ -5,6 +5,7 @@
 //
 // One entry per line:
 //   name|ltoken          a token login; the name is the bot's label
+//   name|MAC:RID:WK:TOKEN a compact seller/provider token
 //   user|password        a legacy (or Google-labelled) password login
 //   <bare ltoken>        a token login the importer names token_bot / token_botN
 //
@@ -20,7 +21,7 @@
 #include <string_view>
 #include <vector>
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 struct FileAccount {
     /// The label the file gives the account. Empty only for a bare token.
@@ -47,4 +48,4 @@ constexpr std::size_t kLtokenMinLength = 32;
 
 AccountFile parseAccountFile(std::string_view text);
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

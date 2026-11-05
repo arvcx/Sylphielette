@@ -18,7 +18,7 @@
 #include "Game/Render/Rttex.hpp"
 #include "Game/World/World.hpp"
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 /// A rectangle inside an atlas, in pixels.
 struct SpriteRect {
@@ -72,4 +72,4 @@ void blendOver(AtlasImage& destination, const AtlasImage& source, int atX, int a
 /// which is what a dropped item or a clothing piece needs.
 [[nodiscard]] bool copySprite(const AtlasImage& atlas, const SpriteRect& rect, AtlasImage& out);
 
-} // namespace sylphie::game
+} // namespace zephyr::game

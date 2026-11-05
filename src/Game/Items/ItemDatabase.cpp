@@ -5,7 +5,7 @@
 #include <fstream>
 #include <sstream>
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 namespace {
 
@@ -550,4 +550,4 @@ std::vector<uint32_t> ItemDatabase::filterByFlag(uint16_t flag, size_t limit) co
     return out;
 }
 
-} // namespace sylphie::game
+} // namespace zephyr::game

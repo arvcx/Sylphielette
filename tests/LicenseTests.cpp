@@ -26,7 +26,7 @@
 #include "Protocol/Crypto.hpp"
 #include "TestHarness.hpp"
 
-using namespace sylphie;
+using namespace zephyr;
 
 namespace {
 
@@ -263,7 +263,7 @@ LUM_TEST(License, serviceReportsNoStoredLicenseOnAFreshMachine) {
     // SecureStorage needs a real root, so this uses a directory that belongs to
     // the test run. An empty store must report honestly rather than throw.
     const std::string root = std::filesystem::temp_directory_path().string() +
-                             "/sylphie-license-tests-empty";
+                             "/zephyr-license-tests-empty";
     std::filesystem::remove_all(root);
 
     core::SecureStorage storage(root + "/secrets.json");
@@ -281,7 +281,7 @@ LUM_TEST(License, serviceStoresWhatTheServerSignedAndSignsOutAgain) {
     // The whole point of the store: an envelope the server produced survives a
     // restart and verifies offline, with no server running at all.
     const std::string root = std::filesystem::temp_directory_path().string() +
-                             "/sylphie-license-tests-store";
+                             "/zephyr-license-tests-store";
     std::filesystem::remove_all(root);
 
     const std::string envelope = TestKeys::instance().envelope(makeLicense(4));
@@ -319,7 +319,7 @@ LUM_TEST(License, serviceStoresWhatTheServerSignedAndSignsOutAgain) {
 
 LUM_TEST(License, botManagerRefusesToCreateBeyondThePaidCap) {
     const std::string root = std::filesystem::temp_directory_path().string() +
-                             "/sylphie-license-tests-bots";
+                             "/zephyr-license-tests-bots";
     std::filesystem::remove_all(root);
 
     core::Config config;
@@ -425,7 +425,12 @@ LUM_TEST(License, machineIdIsStableAndOpaque) {
     // in the value that is sent to the server.
     LUM_CHECK(first.find("machine-id") == std::string::npos);
     LUM_CHECK(first.find("dmi") == std::string::npos);
-    LUM_CHECK(first.find("sylphie.machineid") == std::string::npos);
+    // Neither the salt nor the product name it predates: the salt is named
+    // after the product's old name on purpose (see kMachineIdSalt), so a check
+    // against one spelling would quietly stop testing anything.
+    LUM_CHECK(first.find("machineid") == std::string::npos);
+    LUM_CHECK(first.find("zephyr") == std::string::npos);
+    LUM_CHECK(first.find("sylphie") == std::string::npos);
 }
 
 LUM_TEST(License, aBoundLicenseOnlyVerifiesOnItsOwnMachine) {
@@ -631,7 +636,7 @@ LUM_TEST(License, heartbeatAdoptsTheServersBotAllowance) {
     // The point of re-issuing the envelope every heartbeat: a user who bought
     // more bots has to get them without signing in again.
     const std::string root = std::filesystem::temp_directory_path().string() +
-                             "/sylphie-license-hb-allowance";
+                             "/zephyr-license-hb-allowance";
     std::filesystem::remove_all(root);
 
     FakeLicenseServer server;
@@ -662,7 +667,7 @@ LUM_TEST(License, aRefusedHeartbeatStopsTheLicense) {
     // already holds would have expired, which is the whole gap the heartbeat
     // exists to close.
     const std::string root = std::filesystem::temp_directory_path().string() +
-                             "/sylphie-license-hb-refused";
+                             "/zephyr-license-hb-refused";
     std::filesystem::remove_all(root);
 
     FakeLicenseServer server;
@@ -694,7 +699,7 @@ LUM_TEST(License, anUnreachableServerKeepsTheLicenseForAWhile) {
     // blinked is worse than the revocation delay it would buy. The envelope was
     // verified locally and nothing has invalidated it.
     const std::string root = std::filesystem::temp_directory_path().string() +
-                             "/sylphie-license-hb-offline";
+                             "/zephyr-license-hb-offline";
     std::filesystem::remove_all(root);
 
     FakeLicenseServer server;
@@ -726,7 +731,7 @@ LUM_TEST(License, aLicenseWithNoStoredCodeCannotHeartbeat) {
     // A pasted envelope has no code to quote back, so there is nothing to ask
     // about. That is a limitation and is reported as such, not as a failure.
     const std::string root = std::filesystem::temp_directory_path().string() +
-                             "/sylphie-license-hb-nocode";
+                             "/zephyr-license-hb-nocode";
     std::filesystem::remove_all(root);
 
     FakeLicenseServer server;
@@ -750,7 +755,7 @@ LUM_TEST(License, theCodeIsRestoredSoARestartCanStillHeartbeat) {
     // cached envelope and then never ask the server anything again, which is
     // exactly the window in which a revoke would go unnoticed.
     const std::string root = std::filesystem::temp_directory_path().string() +
-                             "/sylphie-license-hb-restore";
+                             "/zephyr-license-hb-restore";
     std::filesystem::remove_all(root);
 
     FakeLicenseServer server;
@@ -787,7 +792,7 @@ LUM_TEST(License, aHeartbeatWithoutARestoreStillAsksTheServer) {
     // storage read here every beat after a relaunch silently sends nothing and
     // reports the license active -- the exact window a revocation exploits.
     const std::string root = std::filesystem::temp_directory_path().string() +
-                             "/sylphie-license-hb-fresh";
+                             "/zephyr-license-hb-fresh";
     std::filesystem::remove_all(root);
 
     FakeLicenseServer server;

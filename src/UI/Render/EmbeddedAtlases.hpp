@@ -2,10 +2,10 @@
 
 // The tile atlases compiled into the executable.
 //
-// The shipped artifact is a single Sylphie.exe with no `assets/` folder beside
+// The shipped artifact is a single Zephyr.exe with no `assets/` folder beside
 // it, so a machine with no Growtopia install and no network would otherwise draw
 // every tile as a flat id block. `tiles_page1.rttex` .. `tiles_page18.rttex` are
-// carried as RCDATA resources (see vs/SylphieAtlases.rc) and read here, which is
+// carried as RCDATA resources (see vs/ZephyrAtlases.rc) and read here, which is
 // what lets a lone exe render real sprites.
 //
 // The read is Win32 `FindResource`, so this lives in the UI layer beside the
@@ -20,7 +20,7 @@
 
 #include "Game/Render/Rttex.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 /// The page numbers that are compiled in. The official host publishes exactly
 /// these today; both ends of the range are part of the resource names.
@@ -42,4 +42,4 @@ inline constexpr int kEmbeddedTilePageLast = 18;
 /// this executable, so a caller can fall through to its own not-found path.
 [[nodiscard]] bool loadEmbeddedAtlas(const std::string& name, std::span<const uint8_t>& out);
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

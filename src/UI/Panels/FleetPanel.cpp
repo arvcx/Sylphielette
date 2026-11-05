@@ -19,7 +19,7 @@
 #include "UI/UITheme.hpp"
 #include "UI/UIWidgets.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -70,7 +70,7 @@ void FleetPanel::drawRowMenu(PanelContext& context, uint32_t botId) {
         static_cast<void>(startBotAsync(app, botId));
     }
     // Disconnect is the reference's "Remove" is *not* this; Lucifer's Remove
-    // deletes the bot. Sylphie keeps the two apart on purpose, so both are here
+    // deletes the bot. Zephyr keeps the two apart on purpose, so both are here
     // with names that say which is which.
     if (ImGui::MenuItem("Disconnect")) {
         static_cast<void>(app.bots->stop(botId));
@@ -123,6 +123,86 @@ void FleetPanel::draw(PanelContext& context) {
         }
     }
     const std::size_t total = rows.size();
+
+    // Overview starts with the one piece of context the fleet table cannot
+    // provide on its own: what the selected bot is doing right now. The card
+    // deliberately uses live Bot state for gems and configuration state for
+    // automation; level and malady are not decoded by this build, so they stay
+    // explicit instead of becoming invented dashboard numbers.
+    if (beginCard("overview_hero", "Selected bot")) {
+        bot::Bot* selectedBot = context.selectedBotId == 0
+                                    ? nullptr
+                                    : app.bots->find(context.selectedBotId);
+        if (selectedBot == nullptr) {
+            sectionLabel("Choose a bot to see its live overview", {}, SectionLevel::Inline);
+            mutedText("Select a row below to bring its session, gems and automation state here.",
+                      true);
+        } else {
+            const bot::BotSnapshot selected = selectedBot->snapshot();
+            const bool selectedOnline = countedOnline(selected);
+            const StatusKind stateKind = botStateKind(selected.state);
+            ImGui::PushStyleColor(ImGuiCol_Text, statusColor(stateKind));
+            ImGui::TextUnformatted(selected.name.c_str());
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
+            badge(selectedOnline ? "Online" : "Offline", selectedOnline ? StatusKind::Success
+                                                                            : StatusKind::Idle);
+            if (!selected.worldName.empty()) {
+                ImGui::SameLine();
+                mutedText("in " + selected.worldName);
+            }
+
+            ImGui::SameLine(ImGui::GetContentRegionAvail().x - 172.0f);
+            if (selectedOnline) {
+                if (actionButton(icon::Stop, "Stop", true, "Stop this bot",
+                                 0, 78.0f, ButtonVariant::Secondary)) {
+                    static_cast<void>(app.bots->stop(selected.id));
+                }
+            } else if (actionButton(icon::Run, "Start", true, "Start this bot",
+                                    0, 78.0f, ButtonVariant::Primary)) {
+                static_cast<void>(startBotAsync(app, selected.id));
+            }
+
+            ImGui::Separator();
+            const ImGuiStyle& style = ImGui::GetStyle();
+            const float gap = style.ItemSpacing.x;
+            const float cellWidth = std::max(
+                1.0f, (ImGui::GetContentRegionAvail().x - gap * 3.0f) / 4.0f);
+            const auto stat = [&](const char* id, const char* label, const std::string& value,
+                                  StatusKind kind, const char* hint) {
+                ImGui::PushID(id);
+                ImGui::BeginChild("##metric", ImVec2(cellWidth, 54.0f),
+                                  ImGuiChildFlags_AlwaysUseWindowPadding);
+                const float* muted = palette().textMuted;
+                ImGui::PushStyleColor(ImGuiCol_Text,
+                                      ImVec4(muted[0], muted[1], muted[2], 1.0f));
+                ImGui::TextUnformatted(label);
+                ImGui::PopStyleColor();
+                ImGui::PushStyleColor(ImGuiCol_Text, statusColor(kind));
+                ImGui::TextUnformatted(value.c_str());
+                ImGui::PopStyleColor();
+                if (ImGui::IsItemHovered() && hint != nullptr) setTooltip(hint);
+                ImGui::EndChild();
+                ImGui::PopID();
+            };
+            stat("overview_gems", "Gems",
+                 selectedBot->hasBalance() ? std::to_string(selectedBot->gems()) : "Not reported",
+                 selectedBot->hasBalance() ? StatusKind::Success : StatusKind::Idle,
+                 "The last balance reported by the game server");
+            ImGui::SameLine(0.0f, gap);
+            stat("overview_level", "Level", "Not reported", StatusKind::Idle,
+                 "Level is not present in the packets decoded by this build");
+            ImGui::SameLine(0.0f, gap);
+            stat("overview_malady", "Malady", "Not tracked", StatusKind::Idle,
+                 "Malady state is not exposed by the current game model");
+            ImGui::SameLine(0.0f, gap);
+            stat("overview_automation", "Automation",
+                 selected.taskName.empty() ? "Idle" : selected.taskName,
+                 selected.taskName.empty() ? StatusKind::Idle : StatusKind::Running,
+                 "The active automation task, when one is running");
+        }
+        endCard();
+    }
 
     // --- bulk actions ---------------------------------------------------- //
     // Names follow the reference. Each one asks before acting, because all three
@@ -205,7 +285,8 @@ void FleetPanel::draw(PanelContext& context) {
             if (filter_.empty()) {
                 return false;
             }
-            const std::string haystack = snapshot.name + ' ' + snapshot.username + ' ' +
+            const std::string haystack = botDisplayName(snapshot) + ' ' +
+                                         (snapshot.hiddenBySignalJammer ? std::string() : snapshot.username) + ' ' +
                                          snapshot.worldName + ' ' + snapshot.proxy;
             return haystack.find(filter_) == std::string::npos;
         });
@@ -304,7 +385,7 @@ void FleetPanel::draw(PanelContext& context) {
                 // The name cell is the row's selector and its right-click target.
                 const float nameWidth = table.nextColumn(kColName);
                 const bool selected = context.selectedBotId == snapshot.id;
-                const std::string shownName = ellipsize(snapshot.name, nameWidth);
+                const std::string shownName = ellipsize(botDisplayName(snapshot), nameWidth);
                 if (ImGui::Selectable(shownName.c_str(), selected,
                                       ImGuiSelectableFlags_SpanAllColumns |
                                           ImGuiSelectableFlags_AllowOverlap,
@@ -335,9 +416,9 @@ void FleetPanel::draw(PanelContext& context) {
                         ImGui::OpenPopup("##fleet_row_menu");
                     }
                 }
-                if (shownName != snapshot.name && ImGui::IsItemHovered() &&
+                if (shownName != botDisplayName(snapshot) && ImGui::IsItemHovered() &&
                     !ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
-                    setTooltip(snapshot.name);
+                    setTooltip(botDisplayName(snapshot));
                 }
 
                 // Level: nothing on the wire carries it.
@@ -480,4 +561,4 @@ void FleetPanel::draw(PanelContext& context) {
     endPanelPage();
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

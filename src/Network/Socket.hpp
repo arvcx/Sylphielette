@@ -13,7 +13,7 @@
 #include "Core/Error.hpp"
 #include "Network/NetworkUtils.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 enum class SocketState : uint8_t {
     Closed = 0,
@@ -80,4 +80,4 @@ private:
     uint64_t bytesReceived_ = 0;
 };
 
-} // namespace sylphie::net
+} // namespace zephyr::net

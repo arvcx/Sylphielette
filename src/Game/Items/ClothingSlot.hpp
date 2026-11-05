@@ -14,7 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 namespace clothingSlot {
 inline constexpr size_t kHair = 0;
@@ -34,4 +34,4 @@ inline constexpr uint8_t kNone = 10;
 [[nodiscard]] const char* name(size_t slot) noexcept;
 } // namespace clothingSlot
 
-} // namespace sylphie::game
+} // namespace zephyr::game

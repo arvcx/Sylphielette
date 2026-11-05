@@ -1,6 +1,6 @@
 #include "Bot/BotProxyStatus.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 const char* toString(ProxyLinkState state) noexcept {
     switch (state) {
@@ -76,4 +76,4 @@ BotProxyStatus resolveProxyStatus(const BotSnapshot& snapshot, const ProxyPool& 
     return out;
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

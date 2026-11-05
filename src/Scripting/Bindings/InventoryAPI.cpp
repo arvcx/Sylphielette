@@ -10,11 +10,11 @@ extern "C" {
 #include <lualib.h>
 }
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 namespace {
 
-constexpr const char* kMetatable = "sylphie.Inventory";
+constexpr const char* kMetatable = "zephyr.Inventory";
 
 bot::Bot* inventoryBot(lua_State* lua) {
     ScriptContext* context = fetchContext(lua);
@@ -27,14 +27,14 @@ int getInventory(lua_State* lua) {
         lua_pushnil(lua);
         return 1;
     }
-    lua_getglobal(lua, "__sylphie_inventory");
+    lua_getglobal(lua, "__zephyr_inventory");
     if (lua_isuserdata(lua, -1)) {
         return 1;
     }
     lua_pop(lua, 1);
     pushObject(lua, kMetatable, 1);
     lua_pushvalue(lua, -1);
-    lua_setglobal(lua, "__sylphie_inventory");
+    lua_setglobal(lua, "__zephyr_inventory");
     return 1;
 }
 
@@ -328,4 +328,4 @@ void installInventoryApi(lua_State* lua) {
     lua_setglobal(lua, "getInfos");
 }
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

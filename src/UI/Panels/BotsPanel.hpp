@@ -7,21 +7,24 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <unordered_set>
+#include <vector>
 
 #include "Network/Socks5UdpRelay.hpp"
 #include "UI/Login/GoogleSignIn.hpp"
 #include "UI/PanelContext.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
+
+class BotDetailPanel;
 
 class BotsPanel {
 public:
-    void draw(PanelContext& context);
+    void draw(PanelContext& context, BotDetailPanel* detail);
 
 private:
+    void drawWorkspace(PanelContext& context, BotDetailPanel* detail);
     void drawCreateForm(PanelContext& context);
-    void drawTable(PanelContext& context);
-    void drawSelectedBot(PanelContext& context);
 
     /// Asks the task pool whether the configured proxy can carry ENet, and
     /// records the answer for the frame that follows.
@@ -130,6 +133,22 @@ private:
     /// field and the pool. The escape hatch for an IP that the proxies cannot fix
     /// and a proxy that the form cannot reach.
     bool googleUseDirect_ = false;
+
+    struct ReconnectBatchProgress {
+        std::mutex mutex;
+        bool running = false;
+        size_t completed = 0;
+        size_t total = 0;
+        size_t failed = 0;
+        std::string current;
+    };
+    std::unordered_set<uint32_t> batchSelection_;
+    std::shared_ptr<ReconnectBatchProgress> reconnectBatch_ =
+        std::make_shared<ReconnectBatchProgress>();
+
+    /// Armed while the batch-delete confirmation popup is showing.
+    bool confirmDeleteOpen_ = false;
+    std::vector<uint32_t> pendingDeleteIds_;
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

@@ -1,6 +1,8 @@
 #include "Network/Socks5UdpRelay.hpp"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 
 #include "Core/Logger.hpp"
@@ -10,7 +12,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 namespace {
 
@@ -119,7 +121,7 @@ const char* toString(ProxyCapability capability) noexcept {
     case ProxyCapability::Unknown: return "unknown";
     case ProxyCapability::UdpCapable: return "UDP capable";
     case ProxyCapability::NoUdpAssociation: return "no UDP association";
-    case ProxyCapability::UdpFiltered: return "UDP filtered to DNS/NTP";
+    case ProxyCapability::UdpFiltered: return "UDP round-trip unconfirmed";
     case ProxyCapability::AuthenticationFailed: return "authentication failed";
     case ProxyCapability::Unreachable: return "unreachable";
     }
@@ -181,14 +183,28 @@ ProxyProbeResult probeProxyUdp(const Socks5Options& options) {
     } else {
         result.capability = ProxyCapability::UdpFiltered;
         result.detail =
-            "granted a UDP association but a datagram to a high port did not round-trip -- "
-            "this proxy relays only DNS/NTP-style UDP, so the game session cannot use it";
+            "UDP ASSOCIATE was granted, but the public high-port probe did not answer. "
+            "Use Test to check the Growtopia server directly.";
     }
     relay.stop();
     return result;
 }
 
 Socks5UdpRelay::~Socks5UdpRelay() { stop(); }
+
+bool Socks5UdpRelay::startAssociation(const Socks5Options& options) {
+    stop();
+    options_ = options;
+    lastError_.clear();
+    probe_ = ProxyProbeResult{};
+    if (!handshakeControl()) {
+        closeAll();
+        return false;
+    }
+    running_.store(true);
+    probe_.capability = ProxyCapability::UdpCapable;
+    return true;
+}
 
 bool Socks5UdpRelay::start(const Socks5Options& options, const Endpoint& destination) {
     // stop(), not closeAll(): a previous session's pump thread is still joinable
@@ -239,6 +255,22 @@ bool Socks5UdpRelay::handshakeControl() {
         return false;
     }
 
+    const int timeoutMs = static_cast<int>(std::clamp(options_.timeoutMs, 1u, 30000u));
+    const auto readExact = [&](std::span<uint8_t> bytes) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        size_t received = 0;
+        while (received < bytes.size()) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (remaining <= 0) return false;
+            const Result<size_t> part = control->receiveBlocking(bytes.subspan(received),
+                                                                  static_cast<int>(remaining));
+            if (part.hasError() || part.value() == 0) return false;
+            received += part.value();
+        }
+        return true;
+    };
+
     // Greeting, then the association, on the same connection.
     //
     // `none` is offered alongside userpass, not replaced by it — the same
@@ -252,14 +284,13 @@ bool Socks5UdpRelay::handshakeControl() {
         0x05, static_cast<uint8_t>(needsAuth ? 0x02 : 0x01), 0x00,
         static_cast<uint8_t>(needsAuth ? 0x02 : 0x00)};
     Result<size_t> sent = control->sendBlocking(
-        std::span<const uint8_t>(greeting.data(), needsAuth ? 4u : 3u), 2000);
+        std::span<const uint8_t>(greeting.data(), needsAuth ? 4u : 3u), timeoutMs);
     if (sent.hasError()) {
         lastError_ = "the SOCKS5 greeting could not be sent: " + sent.error().toString();
         return false;
     }
     std::array<uint8_t, 2> methodReply{};
-    Result<size_t> got = control->receiveBlocking(methodReply, 2000);
-    if (got.hasError() || got.value() != 2) {
+    if (!readExact(methodReply)) {
         lastError_ = "the SOCKS5 proxy did not answer the greeting";
         return false;
     }
@@ -286,12 +317,12 @@ bool Socks5UdpRelay::handshakeControl() {
         auth.insert(auth.end(), options_.username.begin(), options_.username.end());
         auth.push_back(static_cast<uint8_t>(options_.password.size()));
         auth.insert(auth.end(), options_.password.begin(), options_.password.end());
-        if (control->sendBlocking(std::span<const uint8_t>(auth.data(), auth.size()), 2000).hasError()) {
+        if (control->sendBlocking(std::span<const uint8_t>(auth.data(), auth.size()), timeoutMs).hasError()) {
             lastError_ = "the SOCKS5 credentials could not be sent";
             return false;
         }
         std::array<uint8_t, 2> authReply{};
-        if (control->receiveBlocking(authReply, 2000).hasError() || authReply[1] != 0x00) {
+        if (!readExact(authReply) || authReply[0] != 0x01 || authReply[1] != 0x00) {
             probe_.capability = ProxyCapability::AuthenticationFailed;
             lastError_ = "the SOCKS5 proxy rejected the credentials";
             return false;
@@ -306,15 +337,19 @@ bool Socks5UdpRelay::handshakeControl() {
     // "association succeeded but nothing arrives" failure.
     const std::array<uint8_t, 10> associate{0x05, kCmdUdpAssociate, 0x00, kAtypIpv4,
                                             0, 0, 0, 0, 0, 0};
-    if (control->sendBlocking(std::span<const uint8_t>(associate.data(), associate.size()), 2000)
+    if (control->sendBlocking(std::span<const uint8_t>(associate.data(), associate.size()), timeoutMs)
             .hasError()) {
         lastError_ = "the UDP associate request could not be sent";
         return false;
     }
 
     std::array<uint8_t, 4> replyHeader{};
-    if (control->receiveBlocking(replyHeader, 2000).hasError()) {
+    if (!readExact(replyHeader)) {
         lastError_ = "the proxy did not answer the UDP associate request";
+        return false;
+    }
+    if (replyHeader[0] != 0x05 || replyHeader[2] != 0x00) {
+        lastError_ = "the proxy returned an invalid UDP associate reply";
         return false;
     }
     if (replyHeader[1] != 0x00) {
@@ -340,7 +375,7 @@ bool Socks5UdpRelay::handshakeControl() {
     switch (replyHeader[3]) {
     case kAtypIpv4: {
         std::array<uint8_t, 6> rest{};
-        if (control->receiveBlocking(rest, 2000).hasError()) {
+        if (!readExact(rest)) {
             lastError_ = "the associate reply was truncated";
             return false;
         }
@@ -360,7 +395,7 @@ bool Socks5UdpRelay::handshakeControl() {
     }
     case kAtypIpv6: {
         std::array<uint8_t, 18> rest{};
-        if (control->receiveBlocking(rest, 2000).hasError()) {
+        if (!readExact(rest)) {
             lastError_ = "the associate reply was truncated";
             return false;
         }
@@ -377,14 +412,13 @@ bool Socks5UdpRelay::handshakeControl() {
     }
     case kAtypDomain: {
         std::array<uint8_t, 1> length{};
-        if (control->receiveBlocking(length, 2000).hasError() || length[0] == 0) {
+        if (!readExact(length) || length[0] == 0) {
             lastError_ = "the associate reply was truncated";
             return false;
         }
         std::vector<uint8_t> name(length[0]);
         std::array<uint8_t, 2> port{};
-        if (control->receiveBlocking(name, 2000).hasError() ||
-            control->receiveBlocking(port, 2000).hasError()) {
+        if (!readExact(name) || !readExact(port)) {
             lastError_ = "the associate reply was truncated";
             return false;
         }
@@ -409,11 +443,17 @@ bool Socks5UdpRelay::handshakeControl() {
                      addresses.error().toString();
         return false;
     }
+    bool hasIpv4 = false;
     for (const ResolvedAddress& address : addresses.value()) {
         if (address.family == "ipv4") {
             proxyRelay_.host = address.address;
+            hasIpv4 = true;
             break;
         }
+    }
+    if (!hasIpv4) {
+        lastError_ = "the proxy's UDP relay has no IPv4 address";
+        return false;
     }
 
     // Ownership moves to the member so the pump keeps the association alive for
@@ -685,7 +725,7 @@ void Socks5UdpRelay::pump() {
                 outbound.insert(outbound.end(), inbound.begin(),
                                 inbound.begin() + static_cast<ptrdiff_t>(length));
                 const receive_length_type written =
-                    ::sendto(relaySocket, reinterpret_cast<const char*>(outbound.data()),
+                    ::sendto(replySocket, reinterpret_cast<const char*>(outbound.data()),
                              static_cast<int>(outbound.size()), 0,
                              reinterpret_cast<sockaddr*>(&proxyAddress), sizeof(proxyAddress));
                 if (written > 0) {
@@ -732,4 +772,4 @@ void Socks5UdpRelay::closeAll() noexcept {
     proxyRelay_ = Endpoint{};
 }
 
-} // namespace sylphie::net
+} // namespace zephyr::net

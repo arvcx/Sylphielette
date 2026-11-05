@@ -1,7 +1,7 @@
 #include "Bot/BotActions.hpp"
 
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 const char* toString(ActionType type) noexcept {
     switch (type) {
@@ -52,4 +52,4 @@ std::string ActionResult::describe() const {
 // queue's validate/submit/pending/paused machinery had no caller in `src/`, and
 // `Bot::toJson` (its only indirect entry point) was itself unreachable.
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

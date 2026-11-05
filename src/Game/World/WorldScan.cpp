@@ -7,7 +7,7 @@
 
 #include "Game/World/World.hpp"
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 namespace {
 
@@ -130,4 +130,4 @@ WorldScanResult scanWorld(const World& world, const ItemDatabase* items,
     return result;
 }
 
-} // namespace sylphie::game
+} // namespace zephyr::game

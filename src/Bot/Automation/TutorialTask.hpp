@@ -24,11 +24,11 @@
 
 #include "Bot/Automation/AutomationManager.hpp"
 
-namespace sylphie::game {
+namespace zephyr::game {
 class World;
-} // namespace sylphie::game
+} // namespace zephyr::game
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 class Bot;
 
@@ -125,4 +125,4 @@ private:
     uint64_t stageStartedAtMs_ = 0;
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

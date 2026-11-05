@@ -11,7 +11,7 @@
 #endif
 #include <windows.h>
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 namespace {
 
@@ -110,7 +110,7 @@ AssetProbe probeAssetRoot(const std::string& root) {
     // Atlases: the unpacked `game/` directory holds the full sprite set (863
     // files on a real install), while `cache/game/` only holds what the client
     // downloaded so far (often a dozen). The full set wants to win, so `game/`
-    // is probed first, then `cache/game/`, then a flat `cache/` (where Sylphie's
+    // is probed first, then `cache/game/`, then a flat `cache/` (where Zephyr's
     // own downloader drops the `.rttex` files), then the root itself.
     const fs::path gameAtlas = base / "game";
     const fs::path cachedGameAtlas = base / kCacheSubdir / "game";
@@ -135,7 +135,7 @@ std::vector<std::string> candidateAssetRoots() {
     };
 
     // The folder the executable lives in wins, so a portable layout of
-    // `Sylphie.exe` + `items.dat` in one directory is used with no
+    // `Zephyr.exe` + `items.dat` in one directory is used with no
     // configuration and is not overridden by a Growtopia install elsewhere on
     // the machine (PRD2 F-1: the exe's location is the root).
     add(executableDirectory());
@@ -219,4 +219,4 @@ AssetProbe resolveAssetRoot(const std::string& configured) {
     return AssetProbe{};
 }
 
-} // namespace sylphie::game
+} // namespace zephyr::game

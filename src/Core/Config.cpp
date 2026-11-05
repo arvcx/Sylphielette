@@ -4,7 +4,7 @@
 #include "Core/Storage.hpp"
 #include "Core/Version.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 namespace {
 
@@ -41,7 +41,7 @@ JsonValue makeAppearance() {
 /// puts `cache/items.dat` and `cache/game/*.rttex` in its install directory.
 /// `items.dat` is still never bundled or downloaded -- the running client's own
 /// copy is the only honest source for it. The common tile atlases are compiled
-/// into the executable (see vs/SylphieAtlases.rc), so a machine with no install
+/// into the executable (see vs/ZephyrAtlases.rc), so a machine with no install
 /// and no network still draws real sprites; nothing is fetched at run time.
 JsonValue makeAssets() {
     JsonValue assets = JsonValue::object();
@@ -121,7 +121,7 @@ JsonValue makeLogging() {
     JsonValue logging = JsonValue::object();
     logging.set("level", "info");
     logging.set("file_logging", true);
-    logging.set("file_name", "sylphie.log");
+    logging.set("file_name", "zephyr.log");
     logging.set("max_file_bytes", 4194304);
     logging.set("max_files", 5);
     logging.set("console_sink", true);
@@ -299,7 +299,7 @@ Config::Config() {
 
 void Config::applyDefaultsLocked() {
     root_ = JsonValue::object();
-    root_.set("version", SYLPHIE_VERSION_STRING);
+    root_.set("version", ZEPHYR_VERSION_STRING);
     root_.set("general", makeGeneral());
     root_.set("appearance", makeAppearance());
     root_.set("network", makeNetwork());
@@ -421,14 +421,14 @@ std::string Config::serialize() const {
 }
 
 std::string freshInstallConfigText() {
-    // Written beside the executable on a machine that has never run Sylphie
+    // Written beside the executable on a machine that has never run Zephyr
     // (AppContext::configPath). Everything is at its default value on purpose:
     // the knobs exist to be found and edited, and `Config::serialize` keeps
     // them (pinned) instead of emptying the file on the first save. Anything
     // not listed here -- Discord presence (compiled in via
     // Core/DiscordConstants.hpp), the version, protocol identity, internal
     // limits -- stays hardcoded and is deliberately absent.
-    return R"JSON(// Sylphie configuration.
+    return R"JSON(// Zephyr configuration.
 //
 // Only the knobs you are likely to change are listed. Every other value
 // (Discord presence, the version, protocol constants, internal limits) is a
@@ -610,4 +610,4 @@ void Config::markClean() {
     dirty_ = false;
 }
 
-} // namespace sylphie::core
+} // namespace zephyr::core

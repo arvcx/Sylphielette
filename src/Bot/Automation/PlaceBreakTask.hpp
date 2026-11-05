@@ -27,7 +27,7 @@
 #include "Bot/Automation/AutomationManager.hpp"
 #include "Core/Json.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 class PlaceBreakTask final : public AutomationTask {
 public:
@@ -107,6 +107,15 @@ private:
     int32_t lastTileX_ = 0;
     int32_t lastTileY_ = 0;
     uint64_t nextActionAtMs_ = 0;
+    // Break-above-first budget: foreign block sitting on the tile directly
+    // above the bot (dx==0, dy==-1) is punched before any place/punch cycle.
+    // -1 = not yet captured for the current foreground. Capped so a
+    // high-health foreign block (a lock) cannot hog every tick; once the
+    // budget is spent the loop carries on with PnB (the give-up is logged
+    // once per foreground via aboveGiveUpLogged_).
+    int32_t abovePunchesLeft_ = -1;
+    uint16_t aboveSeenForeground_ = 0;
+    bool aboveGiveUpLogged_ = false;
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

@@ -7,7 +7,7 @@
 
 #include "Protocol/Serialization.hpp"
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 namespace rttex {
 
@@ -171,4 +171,4 @@ Status loadFile(const std::string& path, AtlasImage& out) {
 
 } // namespace rttex
 
-} // namespace sylphie::game
+} // namespace zephyr::game

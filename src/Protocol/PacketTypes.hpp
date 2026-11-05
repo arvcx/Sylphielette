@@ -3,7 +3,7 @@
 // Protocol level enumerations and helpers.
 //
 // Everything in this header is shared by the proxy and the bot engine: there is
-// exactly one protocol implementation in Sylphie (architecture rule 3).
+// exactly one protocol implementation in Zephyr (architecture rule 3).
 
 #include <cstdint>
 #include <string>
@@ -13,7 +13,7 @@
 
 #include "Core/Error.hpp"
 
-namespace sylphie::protocol {
+namespace zephyr::protocol {
 
 // The protocol layer reports failures with the same typed values as the rest of
 // the engine; the aliases keep call sites short.
@@ -29,7 +29,7 @@ using NetId = uint32_t;
 
 /// The outer frame types the game actually uses.
 ///
-/// There is no long list of "net ids" at this level. The earlier Sylphie table
+/// There is no long list of "net ids" at this level. The earlier Zephyr table
 /// invented fifty of them, which is why nothing ever interoperated: the real
 /// protocol has exactly these six, and everything else is either a payload of
 /// one of them or lives inside a GameUpdatePacket. Read out of GrowNest
@@ -49,7 +49,7 @@ inline constexpr NetId ClientLogRequest = 7;  ///< NUL terminated text.
 /// spelled exactly as they arrive.
 ///
 /// This is where events like "a player joined" actually live. They are *not*
-/// outer frame types: the earlier Sylphie code treated them as such and would
+/// outer frame types: the earlier Zephyr code treated them as such and would
 /// never have matched a real packet.
 namespace callFunction {
 
@@ -118,4 +118,4 @@ inline constexpr uint32_t kMaxPacketSize = 32u * 1024u * 1024u;
 /// Upper bound for a single variant string.
 inline constexpr size_t kMaxStringLength = 64u * 1024u;
 
-} // namespace sylphie::protocol
+} // namespace zephyr::protocol

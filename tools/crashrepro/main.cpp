@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
     if (argc > 1 && std::string(argv[1]) == "--crash") {
-        sylphie::core::CrashHandler::install(sylphie::core::Storage::defaultRoot());
+        zephyr::core::CrashHandler::install(zephyr::core::Storage::defaultRoot());
         std::printf("installed; crashing on purpose\n");
         deliberateNullDereference();
     }
@@ -51,12 +51,12 @@ int main(int argc, char** argv) {
     // `--item <id>`: what the item catalogue says about one id. Used to check
     // what a given auto-plant target actually is.
     if (argc > 2 && std::string(argv[1]) == "--item") {
-        sylphie::game::ItemDatabase database;
+        zephyr::game::ItemDatabase database;
         const auto loaded = database.loadFromFile("items.dat");
         std::printf("load: %s\n", loaded.isOk() ? "ok" : loaded.error().toString().c_str());
         for (int i = 2; i < argc; ++i) {
             const auto id = static_cast<uint16_t>(std::atoi(argv[i]));
-            const sylphie::game::ItemDefinition* item = database.find(id);
+            const zephyr::game::ItemDefinition* item = database.find(id);
             if (item == nullptr) {
                 std::printf("%u: not in the catalogue\n", id);
                 continue;
@@ -68,15 +68,15 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    sylphie::bot::BotConfig config;
+    zephyr::bot::BotConfig config;
     config.name = "crashrepro";
-    config.username = "sylphie_crash_repro_no_such_account";
+    config.username = "zephyr_crash_repro_no_such_account";
     config.password = "no-such-password";
     config.world.clear();
     config.autoReconnect = false;
 
     std::printf("constructing bot\n");
-    sylphie::bot::Bot bot{1, config, nullptr, nullptr};
+    zephyr::bot::Bot bot{1, config, nullptr, nullptr};
     std::printf("bot constructed; calling start()\n");
 
     // The app runs the manager's tick loop on its own thread while the UI thread
@@ -90,13 +90,13 @@ int main(int argc, char** argv) {
         }
     });
 
-    const sylphie::core::Status status = bot.start();
+    const zephyr::core::Status status = bot.start();
     std::printf("start() returned: %s\n",
                 status.isOk() ? "ok" : status.error().toString().c_str());
 
     ticking.store(false);
     ticker.join();
-    bot.stop(sylphie::bot::DisconnectReason::UserRequest);
-    std::printf("stopped: %s\n", sylphie::bot::toString(bot.state()));
+    bot.stop(zephyr::bot::DisconnectReason::UserRequest);
+    std::printf("stopped: %s\n", zephyr::bot::toString(bot.state()));
     return 0;
 }

@@ -16,7 +16,7 @@
 // the remainder to a type specific parser, and GTPS writes the same u32 at
 // offset 0.
 //
-// The earlier Sylphie framing ("u32 length, u16 net id, u8 flags") was
+// The earlier Zephyr framing ("u32 length, u16 net id, u8 flags") was
 // invented. Nothing the game sends matches it, which is why no session ever
 // established.
 
@@ -30,7 +30,7 @@
 #include "Protocol/Serialization.hpp"
 #include "Protocol/VariantList.hpp"
 
-namespace sylphie::protocol {
+namespace zephyr::protocol {
 
 class GamePacket {
 public:
@@ -99,4 +99,4 @@ private:
     std::vector<uint8_t> payload_;
 };
 
-} // namespace sylphie::protocol
+} // namespace zephyr::protocol

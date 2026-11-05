@@ -25,7 +25,7 @@
 #include <string>
 #include <string_view>
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 /// True when `blob` contains a `Token` field whose length prefix falls in a
 /// plausible range for a refresh token.
@@ -38,4 +38,4 @@ namespace sylphie::bot {
 /// win the scan, and it is a notification registration, not a credential.
 [[nodiscard]] std::string refreshTokenFromSaveDat(std::string_view blob);
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

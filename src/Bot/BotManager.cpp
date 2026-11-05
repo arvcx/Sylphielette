@@ -14,7 +14,7 @@
 #include "Core/SecurityIntegrity.hpp"
 #include "Core/Storage.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 
@@ -596,6 +596,52 @@ void BotManager::tickOnce() {
     ticks_.fetch_add(1);
     for (Bot* bot : all()) {
         bot->tick(now);
+        const BotState state = bot->state();
+        if (isOnline(state) || state == BotState::Disconnected || state == BotState::Banned) {
+            reconnectAttempts_.erase(bot->id());
+            continue;
+        }
+        if (state != BotState::Error || !bot->config().autoReconnect || tasks_ == nullptr) {
+            continue;
+        }
+        const BotSnapshot snapshot = bot->snapshot();
+        const auto reason = snapshot.disconnectReason;
+        const bool lostSession = reason == DisconnectReason::NetworkError ||
+                                 reason == DisconnectReason::ServerClosed;
+        if (!lostSession && !reconnectAttempts_.contains(bot->id())) continue;
+        ReconnectAttempt& attempt = reconnectAttempts_[bot->id()];
+        if (attempt.dueMs == 0) {
+            const uint32_t seconds = std::clamp(bot->config().autoReconnectDelaySeconds, 5u, 300u);
+            attempt.dueMs = now + static_cast<uint64_t>(seconds) * 1000u;
+        }
+        if (attempt.submitted || now < attempt.dueMs) continue;
+        // Keep a shared owner while the task runs. A removed bot must not be
+        // revived by a retry that was queued just before the removal.
+        BotPtr retained;
+        {
+            const std::lock_guard lock(mutex_);
+            for (const BotPtr& candidate : bots_) {
+                if (candidate->id() == bot->id()) { retained = candidate; break; }
+            }
+        }
+        if (retained == nullptr) continue;
+        attempt.submitted = true;
+        const core::Status queued = tasks_->submit([this, retained] {
+            if (stopTicking_.load() || retained->state() != BotState::Error) return;
+            {
+                const std::lock_guard lock(mutex_);
+                if (std::find(bots_.begin(), bots_.end(), retained) == bots_.end()) return;
+            }
+            const core::Status result = retained->reconnect();
+            if (!result.isOk()) {
+                LUM_WARN(kSubsystem, "automatic reconnect stopped for bot %u: %s",
+                         retained->id(), result.error().toString().c_str());
+            }
+        });
+        if (!queued.isOk()) {
+            attempt.submitted = false;
+            attempt.dueMs = now + 60000;
+        }
     }
 }
 
@@ -639,6 +685,7 @@ core::Status BotManager::save() const {
         entry.set("script", config.scriptName);
         entry.set("server_override", config.serverOverride);
         entry.set("auto_reconnect", config.autoReconnect);
+        entry.set("auto_reconnect_delay_seconds", config.autoReconnectDelaySeconds);
         entry.set("start_paused", config.startPaused);
     entry.set("auto_leave_on_mod", config.autoLeaveOnMod);
         // Play the tutorial when the server puts a fresh session in one. A
@@ -715,6 +762,13 @@ core::Status BotManager::save() const {
             }
             entry.set("rotation_worlds", std::move(worlds));
         }
+        entry.set("rotation_home_world", config.rotationHomeWorld);
+        entry.set("rotation_seed_storage_world", config.rotationSeedStorageWorld);
+        entry.set("rotation_block_id", static_cast<int64_t>(config.rotationBlockId));
+        entry.set("rotation_seed_id", static_cast<int64_t>(config.rotationSeedId));
+        entry.set("rotation_farm_seconds", static_cast<int64_t>(config.rotationFarmSeconds));
+        entry.set("rotation_home_seconds", static_cast<int64_t>(config.rotationHomeSeconds));
+        entry.set("rotation_seed_drop_amount", static_cast<int64_t>(config.rotationSeedDropAmount));
         // Which frames the bot's own wire view keeps. One object so the five
         // gates travel together and a sixth is additive; a missing object means
         // every gate keeps its default.
@@ -788,6 +842,8 @@ core::Status BotManager::load() {
         config.proxyPort = static_cast<uint16_t>(entry.getInt("proxy_port", 0));
         config.proxyUser = entry.getString("proxy_user", "");
         config.autoReconnect = entry.getBool("auto_reconnect", true);
+        config.autoReconnectDelaySeconds = static_cast<uint32_t>(std::clamp<int64_t>(
+            entry.getInt("auto_reconnect_delay_seconds", 10), 5, 300));
         config.startPaused = entry.getBool("start_paused", false);
     config.autoLeaveOnMod = entry.getBool("auto_leave_on_mod", false);
         config.autoTutorial = entry.getBool("auto_tutorial", false);
@@ -837,6 +893,18 @@ core::Status BotManager::load() {
         // error: the preset then says how many worlds it needs instead of the bot
         // failing to load.
         config.rotationWorlds.clear();
+        config.rotationHomeWorld = entry.getString("rotation_home_world", "");
+        config.rotationSeedStorageWorld = entry.getString("rotation_seed_storage_world", "");
+        config.rotationBlockId = static_cast<uint16_t>(std::clamp<int64_t>(
+            entry.getInt("rotation_block_id", 0), 0, 65535));
+        config.rotationSeedId = static_cast<uint16_t>(std::clamp<int64_t>(
+            entry.getInt("rotation_seed_id", 0), 0, 65535));
+        config.rotationFarmSeconds = static_cast<uint32_t>(std::clamp<int64_t>(
+            entry.getInt("rotation_farm_seconds", 120), 30, 3600));
+        config.rotationHomeSeconds = static_cast<uint32_t>(std::clamp<int64_t>(
+            entry.getInt("rotation_home_seconds", 30), 10, 3600));
+        config.rotationSeedDropAmount = static_cast<uint32_t>(std::clamp<int64_t>(
+            entry.getInt("rotation_seed_drop_amount", 100), 1, 200));
         if (const core::JsonValue& worlds = entry["rotation_worlds"]; worlds.isArray()) {
             for (const core::JsonValue& name : worlds.asArray()) {
                 const std::string text = name.asString();
@@ -910,4 +978,4 @@ core::Status BotManager::load() {
     return Status::ok();
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

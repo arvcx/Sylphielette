@@ -3,7 +3,7 @@
 #include "Bot/BotEvents.hpp"
 #include "Core/Logger.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 constexpr const char* kSubsystem = "bot.world";
@@ -51,4 +51,4 @@ void BotWorld::applyTileUpdate(int32_t x, int32_t y, const game::Tile& tile) {
 
 
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

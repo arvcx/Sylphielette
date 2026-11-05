@@ -50,7 +50,7 @@
 #include "Core/Json.hpp"
 #include "Game/Items/ItemDatabase.hpp"
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 /// Per tile bit flags, as sent in the tile header.
 namespace tileFlags {
@@ -402,4 +402,4 @@ public:
 
 using WorldPtr = std::shared_ptr<World>;
 
-} // namespace sylphie::game
+} // namespace zephyr::game

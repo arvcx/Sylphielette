@@ -19,7 +19,7 @@
 #include <string_view>
 #include <vector>
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 /// One stretch of text in one colour.
 struct ColorRun {
@@ -60,4 +60,4 @@ struct ColorRun {
 /// — `` `4Sorry, `9this `` shows as `Sorry, this`, which `find` cannot see.
 [[nodiscard]] std::string colorStripped(std::string_view text);
 
-} // namespace sylphie::game
+} // namespace zephyr::game

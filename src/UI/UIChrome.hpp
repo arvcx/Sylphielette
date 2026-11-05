@@ -15,7 +15,7 @@
 
 #include "UI/UIWidgets.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 /// The nine top level pages, in navigation order. The value is the index into
 /// kPages in UIChrome.cpp, so the two have to stay in the same order.
@@ -148,6 +148,15 @@ float navigationWidth(bool compact);
 /// chose (defaulting to `current`) plus any footer action.
 NavResult drawNavigation(Page current, bool compact, const NavFooter& footer);
 
+/// The primary navigation for the wide workspace. Unlike the legacy rail this
+/// keeps the page content full-width and makes the app read like one coherent
+/// control surface. The account menu preserves the footer actions.
+/// `logoTexture` is the product mark (invalid when it could not be loaded, in
+/// which case the brand falls back to the glyph).
+NavResult drawTopNavigation(Page current, const NavFooter& footer,
+                            ImTextureID logoTexture = ImTextureID_Invalid,
+                            ImVec2 logoSize = ImVec2(0.0f, 0.0f));
+
 /// The page area to the right of the rail. Runs the page change transition: a
 /// short fade and lift, so switching pages reads as movement rather than a
 /// cut. Pair with endContentRegion().
@@ -227,4 +236,4 @@ void formSection(const char* title);
 void formValue(const char* label, const std::string& value,
                StatusKind kind = StatusKind::Neutral);
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

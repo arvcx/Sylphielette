@@ -26,7 +26,7 @@
 
 #include <imgui.h>
 
-namespace sylphie::ui::login {
+namespace zephyr::ui::login {
 
 struct Tokens {
     // Spacing scale.
@@ -121,4 +121,4 @@ inline ImU32 color(const float* c, float alpha = 1.0f) {
     return ImGui::ColorConvertFloat4ToU32(ImVec4(c[0], c[1], c[2], c[3] * alpha));
 }
 
-} // namespace sylphie::ui::login
+} // namespace zephyr::ui::login

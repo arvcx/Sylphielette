@@ -6,15 +6,15 @@
 
 #include "Core/Error.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 enum class BotState : uint8_t;
-} // namespace sylphie::bot
+} // namespace zephyr::bot
 
-namespace sylphie::core {
+namespace zephyr::core {
 struct AppContext;
-} // namespace sylphie::core
+} // namespace zephyr::core
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 /// True while the bot's lifecycle is in motion: connecting, authenticating,
 /// following a redirect, entering a world, reconnecting or disconnecting.
@@ -40,4 +40,4 @@ core::Status reconnectBotAsync(core::AppContext& app, uint32_t botId);
 /// happen.
 core::Status startAllBotsAsync(core::AppContext& app);
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

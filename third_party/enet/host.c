@@ -134,6 +134,22 @@ enet_host_create (const ENetAddress * address, size_t peerCount, size_t channelL
     return host;
 }
 
+/* SOCKS5 UDP packet routing adapted from zKevz/enet-socks5.  Authentication
+ * and the lifetime of the TCP UDP ASSOCIATE control connection are owned by
+ * the caller, so ENet only handles datagrams on its existing socket. */
+void
+enet_host_set_socks5_udp (ENetHost * host, const ENetAddress * relay, const ENetAddress * target)
+{
+    if (host == NULL)
+      return;
+    host -> usingSocks5Udp = relay != NULL && target != NULL;
+    if (host -> usingSocks5Udp)
+    {
+      host -> socks5RelayAddress = * relay;
+      host -> socks5TargetAddress = * target;
+    }
+}
+
 /** Destroys the host and all resources associated with it.
     @param host pointer to the host to destroy
 */

@@ -14,7 +14,7 @@
 
 #include "Core/Error.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 using core::Error;
 using core::ErrorCode;
@@ -89,4 +89,4 @@ struct ActionResult {
                               status.error().code() == ErrorCode::BOT_PATH_INVALIDATED);
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

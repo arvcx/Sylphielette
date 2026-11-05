@@ -13,7 +13,28 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-10-31s (Proxy and Switch now
+**Newest work is the block "Finished as of 2026-11-05d (seller-token login, three-packet placement, PnB hardening, AutoCollect standalone, Inventory buttons — read before touching `validateProviderToken`, `tileAction`, `PlaceBreakTask`, or `BotDetailPanel::drawReachGrids`)" below.**
+
+**The block below is "Finished as of 2026-11-05c (a placement is THREE
+packets — the standing reset closes it — read before touching `tileAction`,
+place, or the PnB task)" below.**
+
+**The block below is "Finished as of 2026-11-05b (the seller-token login
+is SOLVED: the exchange exists but only answers the macOS claim — read before
+touching `validateProviderToken`, the seller record format, or the Proxy
+page's GT column)" below.**
+
+**The block below is "Finished as of 2026-11-05 (the project is Zephyr
+now, and one string was deliberately left with the old name — read before
+renaming anything, touching `kMachineIdSalt`, `Storage::kLegacyFolderName`, or
+the ICO)" below.**
+
+**The block below is "Finished as of 2026-11-05 (same host:port can
+hold different proxy credentials, and a bundled ltoken is not automatically a
+provider token — read before touching `ProxyHealth`/`ProxyPool::recordCheck` or
+`looksLikeProviderToken`)" below.**
+
+**The block below is "Finished as of 2026-10-31s (Proxy and Switch now
 import .txt files: a drop from Explorer or the Import .txt picker — read before
 touching the GLFW drop callback, `PanelContext::droppedFiles`,
 `parseAccountFile`, or the Proxy table's fit check)" below.**
@@ -76,6 +97,481 @@ login, so the Inventory tab names which of three states it is in; place-and-brea
 takes a typed item id and runs until the bag is empty; GrowScan is a card page —
 read before touching `BotConnection::performLogin`, `acknowledgeLogon`,
 `Bot::applyInventoryState`, `PlaceBreakTask`, or `GrowScanPanel`)" below.**
+
+====================================================================
+=Finished as of 2026-11-05d (seller-token login, three-packet placement,
+PnB hardening, AutoCollect standalone, Inventory buttons — read before
+touching `validateProviderToken`, `tileAction`, `PlaceBreakTask`,
+`BotDetailPanel::drawReachGrids`, or the Inventory tab)
+====================================================================
+
+**The seller-token login is SOLVED, verified live.** KaepStore's exchange only
+answers the macOS claim: `platformID|2,1,1` + `UbiServices_SDK_2022.Release.
+9_MACOS64` User-Agent, KLV md5 regime at version 5.61 / protocol 217. That
+returns the 472-char game ltoken; the door answered `logon accepted after 1
+hop(s)` and the GrowID `KettieHarriett` reached the world-select menu.
+`GrowtopiaAuthenticator::validateProviderToken`
+(`src/Bot/GrowtopiaAuthenticator.cpp:580`, decl `:143`) runs the seller flow
+first (`sellerKlv` + the clientData block in that file) and falls back to the
+legacy shape only when the seller flow produces no session token. Do not
+revert to the desktop claim (`0,1,1` / `3,1,1`) for a seller record — every
+desktop/mobile variant drew the login-choice redirect.
+
+**World join rides `netid::GameMessage` (3), not Text (2).** The retail capture
+`trace-20261030-145534` shows `action|quit_to_exit` then `action|join_request`
+on netid 3, answered by `OnSendToServer`. This supersedes the 2026-10-31j Text
+switch, whose evidence was contaminated by the item-data refresh inside the
+login (2026-10-31k). `makeJoinRequest` rides GameMessage and carries the
+upper-cased name; `joinWorld` sends `quit_to_exit` first.
+
+**Placement is three packets; punch stays two.** `GameUpdatePacket::tileAction`
+now emits type-3 TILE_CHANGE_REQUEST, the type-0 State `0xC20`/`0xC30` with
+the item id in `value`, then the standing reset (val=0, ix=-1, iy=-1,
+flags `0x20`/`0x30` mirroring facing). Punches keep the two-packet form.
+Pinned by `ProtocolTests.placeClosesWithTheStandingResetPacket`.
+
+**World entry carries `cbits|1024` when `redirect.lmode == 3`** and the
+extended `enter_game` (`invitedWorld|` + `crossplaySetting|0`). The door keeps
+`cbits|0`; the capture's world-entry meta is identical to its door meta.
+
+**PnB UI: the AutoFarm tab is deleted.** The Automation sub-tabs are
+`["PnB", "AutoPlant", "AutoFishing", "Chat", "Rotation"]`; the farm +
+AutoCollect card is merged into the PnB tab and always drawn. Last press wins:
+starting one task cancels the other (the queue is one task at a time), and the
+status line says so.
+
+**AutoCollect is now independent on the PnB tab.** The switch derives from
+`automation()->hasTaskNamed("auto-collect")`
+(`src/UI/Panels/BotDetailPanel.cpp:1507`), enqueues
+`PresetLibrary::build("auto-collect")` (`:719`, `:1575`) or calls
+`cancelTaskNamed("auto-collect")` (`:1590`). The `BeginDisabled(!running)`
+gates are removed so the settings and the range ring are editable without the
+farm running. Same `BotConfig` source as the Overview (`autoFarm` +
+`collectRangeTiles` 1..5) — no tab-local divergence.
+
+**Inventory Wear/Drop/Trash are always drawn** (`BotDetailPanel.cpp` ~1154 /
+1168 / 1174), gated by `inventoryReceived()` + bag + selection, and disabled
+when nothing is selected (fix-5). A Drop stack >1 opens an amount popup
+calling `Bot::drop(id, count)`.
+
+**PnB loop hardening (fix-4).** Break-above-first is capped at
+`kMaxAbovePunches = 12` (`src/Bot/Automation/PlaceBreakTask.cpp:28`); the
+give-up is INFO-logged once per foreground, then PnB continues. The punch
+budget decrements only for sent punches via `punchWasSent` (`:36`, `:186`,
+`:326`) — paced/local pre-send refusals never decrement. Per-cell budget
+exhaustion logs INFO with the distinct end reason "every placed block would
+not break". New case: `GameTests PlaceBreak.
+aForeignAboveBlockDoesNotStallTheLoopAndEachCyclePlacesAgain`.
+
+**Spam chat crash fixed.** `ChatSpamTask` stop flag is atomic and
+`AutomationManager::start()` is called on Pending tasks, so a stopped spammer
+no longer crashes. `respawn` rides Text netid 2 per the capture, guarded by
+`hasWorld()`.
+
+Verified 2026-11-05d: **GameTests 213/213, UITests 27/27, ProtocolTests
+30/30**; Debug `Zephyr.sln` builds clean (only pre-existing warnings); smoke
+run exits 0. **Not verified live:** the PnB loop, world entry and placement
+acceptance need an unbanned account Start. The INFO logs (place refused,
+budget spent, above give-up) discriminate the next live run. Root-cause lane
+exp-3 hit a 429 rate-limit, so no new root-cause claim is made.
+
+====================================================================
+=Finished as of 2026-11-05c (a placement is THREE packets — the standing
+reset closes it — read before touching `tileAction`, place, or the PnB task)
+====================================================================
+
+**Break worked, place did not — and the retail capture had the answer.** With
+the seller-token session finally in a world (2026-11-05b), punching tiles
+worked end to end while placements were ignored by the server. Zephyr's
+tile action was two packets (type-3 TILE_CHANGE_REQUEST, then the type-0
+State with kTileChange|kPlace|kStanding = 0xC20 and the item id in `value`) —
+the shape the 2026-10-18 capture recorded. Re-reading the retail 5.61 capture
+from this server era (`trace-20261030-145534`) shows the real client's
+placement is **three** packets:
+
+    type=3  val=<item>  ix/iy=<tile>  flags 0x0 / 0x10
+    type=0  val=<item>  ix/iy=<tile>  flags 0xC20 (facing right) / 0xC30 (left)
+    type=0  val=0  ix=-1  iy=-1  flags 0x20 (right) / 0x30 (left)   <- the reset
+
+The third packet — a bare standing State with val=0 and the tile fields at -1
+— appears after **every** placement in the capture (seven of them, both
+facings) and after **no** punch: the capture's punches are the same two
+packets Zephyr already sends, which is exactly why break worked and place did
+not. The reset's flags mirror the placement's facing.
+
+`GameUpdatePacket::tileAction` now emits the reset after the place state
+(punch stays two packets), `ProtocolTests.placeClosesWithTheStandingResetPacket`
+pins the shape (ProtocolTests 30/30), and GameTests is 212/212. The PnB task,
+the Lua `bot:place`, and every other caller share `sendTileAction`, so the fix
+is one point. The facing on the type-3 packet is left at 0 — the capture mixes
+0x0/0x10 there and the punch precedent shows the server does not require it.
+
+Not verified live: the placement itself — the owner's next place attempt (PnB
+card or Lua) is the test. If it still fails, the next suspects are the type-3
+facing bit and the reset's exact position in the sequence.
+
+**Same evening, the full action audit the owner asked for** — every C2S verb
+in the retail capture compared against Zephyr's builders. Two more mismatches
+found and fixed, both on the **world-entry leg** (the logon after the join's
+OnSendToServer — the step the join fix made reachable):
+
+- **cbits at the world-entry**: the capture carries `cbits|1024` at the door
+  *and* the world entry (the 181823 capture's door `cbits|0` is specific to
+  that Google/FTUE login), while Zephyr sent `redirectCbits` (0) everywhere.
+  `buildRedirectPacket` now sends `c.webCbits` (1024) when `redirect.lmode ==
+  3`. The capture's world-entry meta is identical to its door meta, so the
+  meta echo was already right.
+- **enter_game at the subserver**: the capture sends
+  `action|enter_game\ninvitedWorld|\ncrossplaySetting|0\n` at the subserver
+  (line 192) and the plain form at the door (line 50). `followRedirect` now
+  latches `worldEntryLogon_` from the redirect's lmode (3 = world entry), and
+  `acknowledgeLogon` consumes it to pick the extended form.
+
+Checked and matching, no change: the door greeting and redirect identity
+(fixed earlier today), `aat|2` (already sent), doorID omitted at the world
+entry, the drop flow (`action|drop` → dialog → `dialog_return` with
+`itemID|<id>|` + `count|<n>`, trailing blank line), the wrench-menu answer's
+double `netID|`, `respawn` plain on Text, `refresh_item_data` on-demand only,
+and the tile-action reset shape. Left alone: the type-3 facing bit (the
+capture mixes 0x0/0x10; the punch works without), and the client-UI verbs
+(`get_seed_diary_data`, `store`, `killstore`, `SET_ICON_STATE`) that no bot
+path sends. Not verified live: the world-entry leg end to end (the owner's
+next join) and the placement.
+
+**Same evening, the PnB tab cleanup the owner asked for** — "bisakah place
+and break lebih simpel?" The confusion was structural: the tab held **two**
+different tasks behind two controls — the grid card's `Start` (preset
+`place-break`) and, on the card titled "PnB Settings", an `Enabled` switch for
+the **auto-farm** task — so a user who pressed both got a queued place-break
+behind a farm that never finishes (`AutomationManager::enqueue` appends; the
+queue runs the front task). The fix:
+
+- **Sub-tabs split**: `["PnB", "Auto Farm", "AutoPlant", "AutoFishing", "Chat",
+  "Rotation"]` (was five, switch indices shifted); the grid card draws only on
+  the PnB tab, the farm card only on Auto Farm. One tab, one task, one button.
+- **Last press wins** (the queue is one task at a time): starting one task
+  cancels the other — Start PnB cancels `auto-farm`, Enabled cancels
+  `place-break` — and says so in the status line.
+
+Also found on the way (UITests caught both): `loginHoldKind` and
+`botStateKind` had their mappings neutralized — every hold read Warning and
+Error/Banned read Warning while Created/Disconnected read Error. Ban = Error
+always (a stop, not a wait), Error/Banned = Error, Created/Disconnected =
+Idle, InWorld/Connected = Running. UITests is 27/27; the smoke run (shutdown
+repro, 9 pages) exits 0 with 0 `imgui-error`.
+
+====================================================================
+=Finished as of 2026-11-05b (the seller-token login is SOLVED: the exchange
+exists but only answers the macOS claim — read before touching
+`validateProviderToken`, the seller record format, or the Proxy page's GT
+column)
+====================================================================
+
+**CORRECTED 21:30 the same evening — the silent exchange EXISTS; the macOS
+claim is what gates it.** The seller's own tool (`KaepStore.exe`, a PyInstaller
+bundle the owner downloaded — its payload ships as plain `.py` source) was
+unpacked and read. Its `kaep/gt.py` builds a different checktoken clientData
+and a per-platform User-Agent, and its brain-served regime is **version 5.61 /
+protocol 217 / klv_mode md5** (fetched live from the seller's control
+endpoint). Reproducing their call byte for byte in the harness:
+
+- **platformID|0,1,1 (desktop claim) → the login-choice redirect** (everything
+  Zephyr had tried before, including four clientData variants — all desktop- or
+  mobile-claimed — hit this fork);
+- **platformID|2,1,1 + `UbiServices_SDK_2022.Release.9_MACOS64` → 302 to
+  `/player/growid/validate/checktoken/<double-encoded token>`, and GET-ing
+  that URL answers `{"status":"success","message":"Account
+  Validated.","token":"<472 chars>"}`** — the 472-char game ltoken, exactly the
+  size the retail capture's door-accepted greeting carried. This is the seller
+  instruction "platform = 2 (macOS)" being load-bearing, not cosmetic.
+
+Their clientData shape (kaep/gt.py `build_client_data`), which is what the
+server's fork keys on: `tankIDName|laqelit` (non-empty), **no FCMToken, no
+aid, no vid**, fixed `fz|21568536` / `hash2|-1705591661` / `zf|-275205010` /
+`hash|-506341481`, `cbits|1024`, `player_age|25`, `platformID|<p>,1,1`,
+`deviceVersion|0`, a random 32-hex `wk`, and the **md5-chain KLV** (five fixed
+keys, folds over version/protocol/rid/hash — kaep/klv.py `klv_md5`) over
+protocol 217. The record's `mac`/`rid` are echoed; `wk` is regenerated.
+
+`validateProviderToken` now runs this flow first (seller constants live in
+`GrowtopiaAuthenticator.cpp`: `sellerKlv` + the clientData block), stamps
+`token.platform = "2,1,1"` on success — which is what points
+`greetingPlatformId`/`doorIdentity` at the claim the token validated under —
+and falls back to the legacy shape when the seller flow does not produce a
+session token. `connectOnce` validates into a mutable copy of the credentials
+so the stamp reaches `performLogin`. The login-config override
+`client.identity.mobile_device_version = "0"` aligns the door's deviceVersion
+with the verified clientData. **Verified live 21:57 the same evening: the
+owner's Start with the seller record ran the whole chain and the door answered
+`logon accepted after 1 hop(s)`** — the 472-token greeting under the 2,1,1
+claim is accepted. The seller-record login is end-to-end.
+
+Two operational facts from the same session: KaepStore installs a **hosts
+redirect** (`login.growtopiagame.com` + both growtopiaN.com → 127.0.0.1) while
+it runs and restores it on close — a hard kill leaves it, and every web call
+from any app then flows through its MITM passthrough. And an account logged in
+via KaepStore is ONLINE: a Zephyr Start for the same account fights it
+(ALREADY-ON kick), so disconnect there first.
+
+**Same evening, one step further — the login works, the world join did not,
+and the join channel was the bug.** With the seller-token session finally
+reaching the world-select menu (grow id `KettieHarriett`, inventory 11 items,
+logon accepted after 1 hop), four `join_request`s from the menu on **netid 2**
+drew nothing but chat CallFunctions and the 30 s EnteringWorld timeout fired
+twice. The retail capture (`trace-20261030-145534`, re-read for this) shows the
+real client's menu-join riding **`C2S msg=GAME_MESSAGE` (netid 3)** —
+`action|join_request\nname|<WORLD>\ninvitedWorld|0` — preceded by
+`action|quit_to_exit` on the same channel with **no world behind it**, and
+answered by `OnSendToServer` to the world's subserver (then a reconnect and
+`OnSuperMain`; Zephyr's post-login `followRedirect` already handles that
+shape). Mori's `warp()` also sends the join via `send_game_message` — netid 3
+both times; GTBot-JS's `sendText` (netid 2) was the one dissenting reference
+and the sole basis of the 2026-10-31j switch. That switch's other evidence --
+eight netid-3 joins drawing silence -- came from the 14:31/14:49 sessions
+whose menu never arrived because the item-data refresh was still inside the
+login (the 2026-10-31k table), so the channel evidence was contaminated.
+`makeJoinRequest` now rides `netid::GameMessage`, `joinWorld` sends
+`quit_to_exit` before the join (capture order), and
+`WorldJoin.theRequestRidesGameMessageAndCarriesTheUpperCasedName` pins it.
+**Verified to the join wire only; the world data after the netid-3 join is the
+owner's next Start.**
+
+**Earlier conclusion of this block, now superseded by the correction above:**
+the login-choice redirect was measured before the seller tool was read, and
+"no silent exchange exists" was wrong — the exchange exists behind the macOS
+claim. The measurement history below is kept because every number in it is
+real and the door-refusal vocabulary is still accurate.
+
+**A provider token was refused twice over, and the two refusals had different
+causes.** The live 19:16 run (bot `token_bot`, direct) logged `provider token
+reply was not JSON (status 200, content-type 'text/html; charset=UTF-8', 9302
+bytes)`, fell back to sending the raw seller token to the door, and was refused
+there (`BOT_LOGIN_FAILED: Fail to login. Please try again in 30 seconds`, soft
+block strike 1 of 3).
+
+**Measured 2026-11-05 with throwaway harnesses linked against `ZephyrEngine`
+(rebuilding `validateProviderToken`'s clientData byte for byte):**
+
+- `POST /player/growid/checktoken` with the full clientData answers **HTTP
+  302** to
+  `https://login.growtopiagame.com/player/login/dashboard?token=<600 bytes>`.
+  That URL token is a **pending web-session token, not a session ltoken**: the
+  landing page is the *login-choice* page, carrying the same token into three
+  continuations — `apple/redirect?token=` and `google/redirect?token=` (both
+  302 into the respective OAuth flows) and `player/growid/login?token=`
+  (renders the GrowID form). It also exposes `nativeAndroidSignIn(token)` /
+  `nativeiOSSignIn(token)` bridges for the mobile apps. **No silent exchange
+  exists on this path any more.**
+- lucifer's 2026-09-29 shape — `clientData = "platformID|3,1,1\n"`, JSON
+  success — is dead: the same request now answers 112 bytes of
+  `{"status":"redirect","message":"Token is invalid."}`. Four clientData
+  variants (with/without `zf`+`lmode`, `cbits` 0 vs 1024, `player_age` 20 vs
+  25, mobile vs desktop `platformID`) all produce the same login-choice
+  redirect, so the fork is not a field Zephyr can tune.
+- A `POST /player/login/dashboard` carrying `ltoken|<pending token>` or
+  `ltoken|<seller token>` answers only the HTML page, never JSON.
+- Sizes, for recognition: door-accepted game ltoken **472 chars** (the retail
+  5.61 capture's accepted greeting), seller refreshToken **512**, pending web
+  token **600**.
+
+**What `validateProviderToken` does now:** the JSON reply is still read first
+(in case a deployment answers the historical `{"status":"success"}` again); a
+redirect is reported honestly — "the provider refresh token opened a
+login-choice page (Google/Apple/GrowID) instead of a session token; finish the
+sign-in once with the Google sign-in method, or ask for a fresh dashboard
+token" — so a Start is **not** spent on a token the door cannot accept. An
+earlier version of this block claimed the redirect's token *was* the session
+token; the owner's 20:11/20:21 runs disproved that and this is the correction.
+
+**What a seller record needs now:** one interactive completion — the app's own
+Google sign-in pane (WebView2) with the account's Google credentials produces
+a dashboard JSON token (~472) that the tokenOnly path logs in with (verified
+live 2026-10-14, and it must claim the **desktop** client per 2026-10-30i), or
+the seller supplies a fresh dashboard token / the account's GrowID password.
+The `mac|rid|wk` in the record cannot replace that step.
+
+**The Proxy page's GT column, measured for the pool's AWS AU exit
+`13.55.183.221:1080`** (same harness, through the proxy with the SecureStorage
+password, never printed): `example.com` 200 (1.9–3.8 s), **`growtopia1`
+blackholes the exit** (`SOCKET_TIMEOUT` after the full budget),
+**`growtopia2` answers 200 with a valid server body** (3.3–10.5 s). That is a
+healthy proxy under the 2026-10-27c both-hosts probe — a red GT on this proxy
+means the running exe predates 2026-10-30 (commit `5687b9c`), which probed
+growtopia1 alone. The UDP leg reads "UDP round-trip unconfirmed"
+(`ProxyCapability::UdpFiltered`: the STUN probe target does not answer from
+that exit) and is deliberately mapped tcp=1/udp=0, **not down**; game relays
+opened associations through this proxy the same day, so do not read that column
+as "cannot carry the game" without a failed session to point at.
+
+Also note for the 19:16 run: the bot connected **direct** because
+`proxy.pool.routing` is `none` (config) and the bot had no per-bot proxy — the
+pool holding an entry assigns nothing by itself. That is the documented mode
+semantics, not a defect.
+
+**Door-refusal vocabulary, pinned while debugging:** "Fail to login. Please
+try again in 30 seconds" is the *gateway throttle* wording (nxrth
+`06-bot-core-state.md`, `GATEWAY_THROTTLE_COOLDOWN_MS = 32_000`), and the wrong
+platform refusal looks completely different (`Authentication_error|28` +
+"UPDATE REQUIRED!", 2026-10-30i) — the 20:11/20:21 refusals arrived as bare
+text with no CallFunction at all, which fits the door rejecting an unrecognized
+token before any session exists. Zephyr's classifier maps the throttle sentence
+to `rate_limited`.
+
+**Two more facts from the same evening, both measured:**
+
+- **The ltoken is bound to the IP that minted it** (nxrth `05-login.md` §7):
+  the HTTP token fetch and the ENet logon must leave from the same IP or the
+  gateway answers "Fail to login". Zephyr already satisfies this structurally —
+  `GrowtopiaAuthenticator`'s web steps and the ENet socket share the one bot
+  proxy — but it means a per-bot proxy must be **set before Start**, and a
+  token minted direct is spent direct. Do not switch the bot's proxy between
+  the mint and the logon.
+- **A second pool proxy (`216.26.225.204:1081`) tests fully green** (SOCKS5,
+  HTTP, UDP round-trip, GT). The AWS exit `13.55.183.221` stays GT-red with the
+  10 s probe budget because growtopia2 answered in **10.4 s** on the second
+  measurement — reachable, slower than the budget. `kHttpProbeTimeoutMs` is
+  therefore 10 s -> **15 s** (same precedent as the TCP budget's 4 -> 6 s at
+  the top of `checkOne`); GameTests 212/212 after.
+- **The GT probe now remembers which host answered last** (process-wide
+  `preferredGtHost`, same shape as `fetchServerDataWithFallback`'s preference).
+  The edge block is per host AND exit IP, so for exits where growtopia1
+  blackholes, every check used to burn the full budget on growtopia1 before
+  trying growtopia2 — the reason a Test press takes ~30-40 s on those proxies.
+  Probing the remembered-working host first turns the GT leg into ~3-10 s; a
+  failed preferred host falls back and flips the preference back. Note the
+  health scheduler's 8 in-flight checks share the app's 4-worker task pool
+  (`TaskManager(0)` = min(4, cores/2)), so a 20-proxy sweep is ~4 lanes wide,
+  not 8 — depth-vs-speed is deliberate: the UDP leg exists because the
+  2026-10-30 proxy passed TCP+HTTP and still dropped every game datagram.
+
+Verified 2026-11-05b: Debug `ZephyrEngine` + `Zephyr` build with no new warning
+(the pre-existing GoogleSignIn `C4244` pair, `C4100`, `C4005`, `LNK4006`,
+`C4834` set stands). **GameTests 212/212.** The harnesses
+(`vs\ZProbe*.vcxproj`, clones of `ProtocolTests.vcxproj`) are deleted; the
+captured checktoken HTML and the login-choice landing page are kept at
+`%TEMP%\opencode\zprobe\{checktoken-capture,landing}.html`. **Not verified: a
+live login of this account** — it cannot proceed without the interactive
+Google/GrowID completion described above, which is the owner's (or the
+seller's) to do.
+
+====================================================================
+=Finished as of 2026-11-05 (the project is Zephyr now, and one string was
+deliberately left with the old name — read before renaming anything, touching
+`kMachineIdSalt`, `Storage::kLegacyFolderName`, or the ICO)
+
+**The rename is complete and mechanical: `Sylphie` -> `Zephyr` everywhere.** The
+solution (`Zephyr.sln`), the projects (`Zephyr`, `ZephyrEngine`, `ZephyrUI`,
+`ZephyrTests`, plus their `.user`/`.filters`), `Zephyr.exe`, the C++ namespace
+`zephyr::`, every `SYLPHIE_*` macro (`ZEPHYR_SOURCE_DIR`, `ZEPHYR_HOME`,
+`ZEPHYR_DEV_BYPASS_GATE`, `ZEPHYR_CRASH_CHILD`, `ZEPHYR_REQUIRE_ELEVATION`, ...),
+`config/zephyr.json`, `logs/zephyr.log`, the mutex `Local\Zephyr.Instance.N`, the
+icon resource, both PRD markdown files, `tools/capture-zephyr.ps1` and
+`tools/sign-zephyr.ps1`, `vs/Zephyr.rc` and `vs/ZephyrAtlases.rc`. The Go
+licence-server export in `artifacts/` moved with it (module path
+`github.com/zephyr/luminous-license-go`, `ZEPHYR_*` env vars,
+`zephyr-license.service` with `User=zephyr` and `/opt/zephyr-license`), so a
+deployed unit or env file has to be updated to match. Case mapping is uniform:
+`Sylphie` -> `Zephyr`, `sylphie` -> `zephyr`, `SYLPHIE` -> `ZEPHYR`.
+
+**Two names are NOT renamed, and each has a reason.**
+
+- **`kMachineIdSalt = "|sylphie.machineid.v1"`** (`src/Core/License.cpp`) is
+  hashed into every machine id. Renaming it changes the digest, so every
+  envelope issued before the rename reports `LICENSE_MACHINE_MISMATCH` and the
+  app refuses to start. Measured live: the sweep changed it, the same envelope
+  that had verified at 15:05 that day was refused, and restoring the string
+  fixed it (`license verified: 538898795547590667 (ultimate, max 100 bot(s))`).
+  The salt is a wire constant, not branding — treat any other format-visible
+  magic string the same way. `License.machineIdIsStableAndOpaque` now asserts the
+  digest mentions neither `machineid`, `zephyr` nor `sylphie`.
+- **`SylphieJS`** is a third-party reference client and keeps its name (so does
+  `SylphieVid`); neither is part of this project.
+
+**A first run adopts the old profile instead of starting empty.**
+`Storage::migrateLegacyProfile()` (`src/Core/Storage.cpp`, called from startup
+step "0b" in `src/Core/Application.cpp`, logged once after `setupLogging`)
+copies `%LOCALAPPDATA%\Sylphie` to `%LOCALAPPDATA%\Zephyr` and then leaves the old
+folder in place as a backup. Three rules are load-bearing:
+
+- **It only runs when the new root does not exist.** A stub root created by an
+  earlier launch blocks it — that happened here at 16:07 — so the migration is
+  keyed on absence, not on emptiness.
+- **An explicit root is never a source.** A root that is not the platform
+  profile root (`ZEPHYR_HOME`, a test copy) skips the migration entirely, so a
+  throwaway home can never be seeded from the real profile.
+- **It refuses to merge.** An existing destination stops it rather than blending
+  two profiles into one, and a failed copy removes the partial directory.
+
+`ProfileMigration.adoptsTheOldFolderOnceAndLeavesItAsABackup` pins the copy, the
+rename of `config/sylphie.json` and `logs/sylphie.log*` (rotation suffixes
+included), and that a second run is a no-op;
+`ProfileMigration.neverTouchesAnExplicitRootOrOverwritesALiveProfile` pins the
+other two rules. Verified live on this machine: the log read `profile migrated
+from C:\Users\Oka\AppData\Local\Sylphie to C:\Users\Oka\AppData\Local\Zephyr; the
+old folder is left in place as a backup` exactly once, the migrated profile
+loaded its 3 bots, `config/zephyr.json`, `config/secrets.json` and
+`logs/zephyr.log` all came across, and `%LOCALAPPDATA%\Sylphie` was left intact.
+DPAPI secrets still decrypt because `CryptProtectData`'s `L"Zephyr"` argument is
+only the description, not key material.
+
+**The icon is `assets/Zephyr.ico`, generated from the PNG beside it.**
+`tools/make-icon.ps1` writes six DIB frames (16/24/32/48/64/128) plus one PNG
+frame at 256, and `System.Drawing.Icon` loads the result. Two traps live in that
+script: a PowerShell array returned from a function is unrolled unless it is
+emitted with `return , $out`, and the frame writer needs `[byte[]]` casts or the
+pixel arithmetic produces an array of the wrong width. `assets/Sylphie.ico` is
+deleted and `vs/Zephyr.rc` points at the new file.
+
+**Sweep hygiene, which cost real time.** Do not drive a rename from
+`git ls-files` in bash: git quotes the em-dash filename, and a quoted path
+silently skips both its rename and its content replacement. Plain filesystem
+enumeration found the two files that loop missed. Also check untracked files
+before declaring a rename complete — `WeatherType.{hpp,cpp}` were untracked and
+still declared `namespace sylphie::game`, which is a build break only the
+compiler notices.
+
+Verified 2026-11-05: Debug and Release solution build with no new warnings (the
+enet `C4701/C4703` pair and Release's post-build `sign-zephyr.ps1` exiting 1
+without `ARVC_PFX_PASSWORD` are older and environmental).
+**GameTests 210/210**, **LicenseTests 25/25**, UITests 27/27, ProtocolTests
+29/29, SmokeTests 46/46, 0 failed in each. A Debug smoke run against a throwaway
+`ZEPHYR_HOME` through `tools/shutdown-repro.ps1` exited 0 with `9 pages`, 285
+frames, 0 `imgui-error`, 0 ERROR and 0 FATAL (the one WARN is the expected
+missing proxy password). `build-vs\x64\Release\Zephyr.exe` is produced
+(14,054,912 bytes). The stale pre-rename `Sylphie.exe` was deleted from
+`Desktop\Project\Zephyrlette\DEBUG`, which now holds one exe beside `items.dat`
+and `scripts/`. **Not verified: the Release binary launching** (it needs
+elevation and a licence) and **a clean machine with no old profile**, where the
+migration correctly prints nothing — that is the code path, not a measurement.
+
+====================================================================
+=Finished as of 2026-11-05 (same host:port can hold different proxy
+credentials, and a bundled ltoken is not automatically a provider token — read
+before touching `ProxyHealth`/`ProxyPool::recordCheck` or
+`looksLikeProviderToken`)
+
+**Proxy health belongs to the credentialed row.** A pool can contain several
+accounts at the same `host:port`; the Proxy table already gives each username a
+distinct row id, but the health scheduler and `ProxyPool::recordCheck` used only
+`host:port`. The first worker suppressed checks for the other accounts, and its
+result updated the first matching row. Health in-flight keys and result matching
+now include `user`, so an auth failure on one account cannot paint another red
+or leave its actual status stale. Passwords remain outside both keys and pool
+state.
+
+**A three-pipe token bundle is ambiguous.** `TOKEN|RID|MAC|WK` is both the
+legacy provider export and a regular ltoken bundle that the game login code
+already knows how to split. The automatic credential classifier used to always
+choose `ProviderToken`, which sent an ordinary ltoken through the mobile
+provider/checktoken path. Automatic detection now reserves provider mode for
+unambiguous keyed, compact-seller and official export shapes; a three-pipe bundle
+uses the normal ltoken flow, which extracts its identity and refreshes the bare
+token. `parseProviderToken` still parses the legacy shape when a caller knows
+explicitly that the input came from a provider. Do not re-add the three-pipe
+heuristic to `looksLikeProviderToken`.
+
+Verified 2026-11-05: the Debug solution build succeeds. No live proxy pool or
+unbanned token account was available for an end-to-end login check.
 
 ====================================================================
 =Finished as of 2026-10-31s (Proxy and Switch now import .txt files: a drop
@@ -147,7 +643,7 @@ Verified 2026-10-31s: Debug + Release solution build with no new warnings
 without `ARVC_PFX_PASSWORD`). **UITests 27/27** (the new
 `AccountFile.separatesTokensFromPasswordsAndReportsBadLines`), GameTests
 207/207, ProtocolTests 29/29, SmokeTests 45/45; a Debug smoke run against a
-throwaway `SYLPHIE_HOME` exited 0 with `9 pages`, 0 `imgui-error`, 0 ERROR,
+throwaway `ZEPHYR_HOME` exited 0 with `9 pages`, 0 `imgui-error`, 0 ERROR,
 0 FATAL. Both pages were verified end-to-end in throwaway profiles by
 posting **WM_DROPFILES**: the account file created alicedemo (password),
 tokendemo (bare 96-char token) and caroldemo (pipe record) with
@@ -228,12 +724,12 @@ Verified 2026-10-31r: Debug and Release solution build with no new warnings
 (the old C4100/C4244/C4005/LNK4006/enet set; Release's post-build signer
 still exits 1 without `ARVC_PFX_PASSWORD`, environmental). **UITests 26/26,
 GameTests 207/207, ProtocolTests 29/29, SmokeTests 45/45.** A Debug smoke run
-against a throwaway `SYLPHIE_HOME` exited 0, logged `9 pages`, 0
+against a throwaway `ZEPHYR_HOME` exited 0, logged `9 pages`, 0
 `imgui-error`, 0 ERROR, 0 FATAL. Captures at 1120x720 and 860x600 cover
 Bots, Bot detail (Overview and Automation/PnB), Console, Proxy, World,
 GrowScan, Database, Executor and Switch, plus the 1120 -> 860 resize that
 used to reorder the Switch columns. The Bot detail sub-tab captures used the
-temporary `SYLPHIE_UI_*` Debug hooks (removed before the final build; the
+temporary `ZEPHYR_UI_*` Debug hooks (removed before the final build; the
 harness can only post one click per launch). **Not verified: any page with
 live data** — no login, every account banned, so the empty states and one
 offline demo bot are the ceiling.
@@ -280,7 +776,7 @@ closed the rest:
   logger flushes at static destruction, after the UI, and called `append()` on
   a dead panel (ACCESS_VIOLATION in `mtx_do_lock`). The destructor now clears a
   shared alive flag, removes the "ui" sink and waits on the buffer lock.
-- **Capture harness** (`tools/capture-sylphie.ps1`): pins the window
+- **Capture harness** (`tools/capture-zephyr.ps1`): pins the window
   `HWND_TOPMOST` before both the resize and the grab (CopyFromScreen captured
   Discord without it) and waits for the process to exit before the next batch
   launch; its wheel branch used a bad struct constructor and now works.
@@ -288,7 +784,7 @@ closed the rest:
 Verified 2026-10-31q: Debug and Release build (the Release post-build signer
 still exits 1 without `ARVC_PFX_PASSWORD`, environmental; the exe is produced).
 UITests 26/26, GameTests 207/207, ProtocolTests 29/29, SmokeTests 45/45. A
-Debug smoke run against a throwaway `SYLPHIE_HOME` exited 0, logged `9 pages`,
+Debug smoke run against a throwaway `ZEPHYR_HOME` exited 0, logged `9 pages`,
 0 `imgui-error`, 0 ERROR, 0 FATAL, and shut down without a crash report.
 Captures at 1120x720 and 860x600 cover Bots, List, Executor, Console, World,
 Proxy, Switch, Database, GrowScan and all seven Bot-detail tabs (Automation PnB
@@ -344,9 +840,9 @@ every tab.
 
 Verified 2026-10-31p: Debug + Release build with no new warnings; GameTests
 207/207, UITests 26/26, ProtocolTests 29/29, SmokeTests 45/45; a Debug smoke run
-against a throwaway `SYLPHIE_HOME` exited 0 with 0 `imgui-error`, 0 ERROR and 0
+against a throwaway `ZEPHYR_HOME` exited 0 with 0 `imgui-error`, 0 ERROR and 0
 FATAL. Captures at 1120x720 and 860x600 with a real saved bot (selected through
-a temporary `SYLPHIE_UI_SELECT_BOT` Debug hook, removed before the final build)
+a temporary `ZEPHYR_UI_SELECT_BOT` Debug hook, removed before the final build)
 show: Bots with a row and the selected-bot summary, Bot detail on Overview /
 Session / World / Inventory / Players / Automation / Logs, and Automation > PnB
 at both sizes. The ghost box is gone, the tab labels share a baseline, the PnB
@@ -397,7 +893,7 @@ from that block stands.**
 
 Verified 2026-10-31o: Debug and Release build with no new warnings; GameTests
 207/207, UITests 26/26, ProtocolTests 29/29, SmokeTests 45/45; a Debug smoke run
-against a throwaway `SYLPHIE_HOME` exited 0 with 0 `imgui-error`, 0 ERROR and 0
+against a throwaway `ZEPHYR_HOME` exited 0 with 0 `imgui-error`, 0 ERROR and 0
 FATAL. A capture at 1120x720 shows the page subtitle, the no-bot pill, the
 one-row Bots toolbar, the first-run Add bot CTA and the status bar's
 `no bot selected`. **Not done from the polish list**: table header colour
@@ -512,7 +1008,7 @@ pins the scale and radius.
 
 Verified 2026-10-31n: Debug and Release build with no new warnings.
 **GameTests 207/207, UITests 26/26, ProtocolTests 29/29, SmokeTests 45/45.**
-A Debug smoke run against a throwaway `SYLPHIE_HOME` exited 0 with 0
+A Debug smoke run against a throwaway `ZEPHYR_HOME` exited 0 with 0
 `imgui-error`, 0 ERROR, 0 FATAL and `9 pages`. Captures at 1120x720 (the
 documented 720x480 minimum on this 150% display) and at 860x600 were reviewed.
 The compact rail was captured and fixed: the wordmark was clipped mid-letter in
@@ -562,7 +1058,7 @@ bag" line are unchanged.
 
 Verified 2026-10-31m: Debug and Release build with no new warnings; GameTests
 206/206, UITests 25/25, ProtocolTests 29/29, SmokeTests 45/45; a Debug smoke run
-against a throwaway `SYLPHIE_HOME` exited 0 with 0 `imgui-error`/ERROR/FATAL.
+against a throwaway `ZEPHYR_HOME` exited 0 with 0 `imgui-error`/ERROR/FATAL.
 **Not verified visually: the card was not drawn in a window this time** — it
 needs a bot selected on the Automation → PnB tab, and no capture harness was
 run; the layout is the two-step composition above plus the widget-level tests.
@@ -588,7 +1084,7 @@ credentials change`). Nothing in the run points at a malformed packet: the only
 tile action the log shows is the collection. The risk factors on this machine are
 recorded, not fixable here: ~10 logins on that one account in ~90 minutes from
 the same IP with no proxy, an IP that already lost eight accounts to auto-bans on
-2026-10-22, and **old Sylphie builds still present** (the log interleaves a
+2026-10-22, and **old Zephyr builds still present** (the log interleaves a
 15:03:59 Release session with the pre-2026-10-21 HTTP proxy and 8 pages, i.e. a
 build without the single-instance guard), so multiple instances/accounts could
 log in from one machine. The client cannot see or undo a server ban; do not
@@ -613,12 +1109,12 @@ make that answerable instead of silent:
   (out of reach, no local player, the bag changed between the check and the
   call); repeats stay at Debug.
 
-Note the on-disk `sylphie.log` was truncated at `15:02:48` (the session ended
+Note the on-disk `zephyr.log` was truncated at `15:02:48` (the session ended
 before the logger flushed), so the owner's UI copy is the record for that run.
 
 Verified 2026-10-31l: Debug and Release build with no new warnings; GameTests
 206/206, UITests 25/25, ProtocolTests 29/29, SmokeTests 45/45; a Debug smoke run
-against a throwaway `SYLPHIE_HOME` exited 0 with 0 `imgui-error`/ERROR/FATAL.
+against a throwaway `ZEPHYR_HOME` exited 0 with 0 `imgui-error`/ERROR/FATAL.
 **Not verified live: the PnB card's new messages and an actual place in an
 unlocked world** — that needs an unbanned account.
 
@@ -641,7 +1137,7 @@ correlation across the live sessions is the finding:
 
 The retail client only sends `action|refresh_item_data` because its own
 items.dat is stale, and it waits for `SEND_ITEM_DATABASE` before
-`action|enter_game`; injecting it into Sylphie's login reorders the server's
+`action|enter_game`; injecting it into Zephyr's login reorders the server's
 session flow and the menu never comes. A world-select screen that never arrives
 is an unusable bot, so:
 
@@ -663,7 +1159,7 @@ is an unusable bot, so:
 
 Verified 2026-10-31k: Debug and Release build with no new warnings; GameTests
 206/206, UITests 25/25, ProtocolTests 29/29, SmokeTests 45/45; a Debug smoke
-run against a throwaway `SYLPHIE_HOME` exited 0 with 0
+run against a throwaway `ZEPHYR_HOME` exited 0 with 0
 `imgui-error`/ERROR/FATAL. **Not verified: the join after the refresh moved out
 of login** — that is the owner's next live run. If it still times out, the new
 `packet type` lines and `server said while entering a world:` line are the
@@ -712,7 +1208,7 @@ What changed:
 
 Verified 2026-10-31j: Debug and Release build with no new warning.
 **GameTests 206/206** (the new WorldJoin case), UITests 25/25, ProtocolTests
-29/29, SmokeTests 45/45; a Debug smoke run against a throwaway `SYLPHIE_HOME`
+29/29, SmokeTests 45/45; a Debug smoke run against a throwaway `ZEPHYR_HOME`
 exited 0 with 0 `imgui-error`/ERROR/FATAL and 9 pages. **Not verified: a world
 join after the channel fix** — the owner's next run is the test. The tells are
 `loaded world '<NAME>'`, or, if it still fails, the new `server said while
@@ -728,7 +1224,7 @@ runs until the bag is empty; GrowScan is a card page — read before touching
 
 **The bag is not sent on a normal login, and three live sessions proved it.**
 On 2026-10-31 the owner's account (`osuwardika@gmail.com`) was logged in three
-times (14:11, 14:13 and 14:14, Debug, a copied `SYLPHIE_HOME`) with debug
+times (14:11, 14:13 and 14:14, Debug, a copied `ZEPHYR_HOME`) with debug
 logging. Each session reached `logon accepted` (one redirect, hop 1), received
 the world-menu burst and `SEND_MAP_DATA`, and entered a world (ANANDAKHANEM,
 GM1ALIAKB after a real `join_request`). **Not one `SEND_INVENTORY` (type 9)
@@ -815,7 +1311,7 @@ usual set). **GameTests 205/205**, including the new
 `PlaceBreak.startRefusesWhatItCannotActOn` (a world with no bag of the block is
 now refused; the fixture that starts successfully carries a stack);
 **UITests 25/25**, ProtocolTests 29/29, SmokeTests 45/45. A Debug smoke run
-against a throwaway `SYLPHIE_HOME` exited 0 with 0 `imgui-error`, 0 ERROR and 0
+against a throwaway `ZEPHYR_HOME` exited 0 with 0 `imgui-error`, 0 ERROR and 0
 FATAL, and the log read `UI initialised (9 pages, ...)`. **Not verified: the
 populated GrowScan page, the PnB card drawn with a live bag, and whether the
 bag now arrives** — all three need a live login, which is the owner's to run.
@@ -1068,7 +1564,7 @@ Google/WebView2 sign-in**: the ltoken-only path, Lua `addBot`, the
 scripts-beside-the-exe change, and the Add-bot / Switch / Console UI fixes, each
 with the file to open. Read it before touching the bot-creation form, the Switch
 tab, the inventory parser, or anything WebView2. Two standing traps from that
-session: `SYLPHIE_DEV_BYPASS_GATE` is the only way to see a page without a
+session: `ZEPHYR_DEV_BYPASS_GATE` is the only way to see a page without a
 license (Debug only), and a `BeginTable` given more height than the window has
 returns false and silently drops its whole contents — that is what hid the Add
 bot form for a while.
@@ -1076,31 +1572,31 @@ bot form for a while.
 **THE COMMAND LINE IS GONE (2026-10-13).** The owner removed every flag:
 `--headless`, `--exec`, `--world`, `--no-proxy`, `--no-bots`, `--no-scripts`,
 `--config`, `--root`, `--set`, `--version` and `--help` are all rejected, and
-`Sylphie.exe <anything>` exits **2** with usage on stderr. There is no exception
+`Zephyr.exe <anything>` exits **2** with usage on stderr. There is no exception
 for CI.
 
 This was decided because PRD v0.2 §3 requires the app to *always* run elevated,
 which rules out a headless mode a job could drive without a UAC prompt, and the
 owner preferred removing the automation flags over granting an ADM-4 exemption.
 It also overrides PRD v0.2 §6 (F-1/F-2, the portable folder) — **no portable
-folder was added**; the storage root stays `%LOCALAPPDATA%\Sylphie`.
+folder was added**; the storage root stays `%LOCALAPPDATA%\Zephyr`.
 
 Three consequences that are easy to get wrong:
 
-1. **`SYLPHIE_HOME` still works and is now the only override.** It is an
+1. **`ZEPHYR_HOME` still works and is now the only override.** It is an
    environment variable, not a flag, and `Storage::defaultRoot()` checks it
    first. Every test run in this file that used `--root <copy>` must now set
-   `SYLPHIE_HOME=<copy>` instead, or it will write to the real profile.
+   `ZEPHYR_HOME=<copy>` instead, or it will write to the real profile.
 2. **`main.cpp` sets `startProxy`/`startBots`/`loadScripts` explicitly.**
    `StartupOptions::startBots` defaults to **false**, and `main.cpp` used to
    derive it from `--no-bots`. Inheriting the default silently skips the entire
    saved-bot path, including the "loaded and NOT started" message.
 3. **`main.cpp` is the only translation unit in the app project**
-   (`vs/Sylphie.vcxproj:20`), so `SYLPHIE_REQUIRE_ELEVATION` is defined for it
+   (`vs/Zephyr.vcxproj:20`), so `ZEPHYR_REQUIRE_ELEVATION` is defined for it
    alone.
 
 **Elevation (PRD v0.2 §3, ADM-1/ADM-2/ADM-3), and the Debug exemption.** Release
-carries `UACExecutionLevel=RequireAdministrator` in `vs/Sylphie.vcxproj`, and
+carries `UACExecutionLevel=RequireAdministrator` in `vs/Zephyr.vcxproj`, and
 `main.cpp` re-checks the process token at startup and exits 1 with a
 `MessageBoxA` if it is not elevated. The message box is deliberate: the exe uses
 the Windows subsystem, so there is no console and a `stderr` line would be
@@ -1125,7 +1621,7 @@ window (UIPI).
 Verified: Release refuses to launch from a non-elevated shell
 (`The requested operation requires elevation`), the Release manifest contains
 `requireAdministrator` while the Debug one does not, every old flag exits 2, and a
-Debug run honours `SYLPHIE_HOME`, loads the saved bot and does not connect.
+Debug run honours `ZEPHYR_HOME`, loads the saved bot and does not connect.
 
 ====================================================================
 =Finished as of 2026-10-31h (GrowScan: a page that counts every block, drop and
@@ -1411,7 +1907,7 @@ run through `tools/shutdown-repro.ps1` exited 0 with 0 `imgui-error`, 0 WARN,
 0 ERROR and 0 FATAL. **Not verified: the walk fix and the crash disconnect
 against a real server** — the first needs one live Start then a few tiles of
 walking to see the bot move; the second needs a deliberate crash while a bot is
-online. The live log that produced the report (`sylphie.log`, bot 1 in
+online. The live log that produced the report (`zephyr.log`, bot 1 in
 `GM1ALIAKB`) shows 60-byte State packets being sent continuously for minutes,
 which is what a rejected walk looks like from this side.
 
@@ -1426,7 +1922,7 @@ bot is online, just the name otherwise — and the bot-detail header band shows
 `online for 1h 2m 3s` while the cursor is over it. The format is
 `UIWidgets::formatClock` (always `Xh Ym Zs`), not `formatDuration`: a hover that
 answers "how long" should not answer "3.2m". The online check is
-`sylphie::bot::isOnline(snapshot.state)`; `uptimeMs` is the session clock.
+`zephyr::bot::isOnline(snapshot.state)`; `uptimeMs` is the session clock.
 
 **The "Log" row action opens Bot detail → Logs → World.** It used to set
 `openConsoleForBot`, i.e. jump to the global Console filtered to the bot; the
@@ -1661,7 +2157,7 @@ enet `C4701/C4703` are older). **UITests 25/25** with the new
 `DelayReadout.switchesToSecondsAtOneThousandMilliseconds` (0/750/999 ms,
 1000 -> "1 s", 1500 -> "1.5 s", 30000 -> "30 s", 60000 -> "60 s", 20345 ->
 "20.3 s"). A Debug smoke run through `tools/shutdown-repro.ps1` against a
-throwaway `SYLPHIE_HOME` exited 0 with 0 `imgui-error`, 0 WARN, 0 ERROR and 0
+throwaway `ZEPHYR_HOME` exited 0 with 0 `imgui-error`, 0 WARN, 0 ERROR and 0
 FATAL. Screenshots of all four sub-tabs at the 720x480 minimum (client
 1120x720 at 150%) show the two-column PnB row, the wrapped card sentences,
 "3 s" on Warp, the dimmed Jitter slider, and "60 s" on the chat interval. The
@@ -1724,8 +2220,8 @@ token branch (`BotConnection::connect` line ~271), so the session kept the same
 device. Do not "fix" that path because of this ban.
 
 **Two captured-vs-sent differences were left alone on purpose**: the capture's
-login body carries `cbits|0` (Sylphie sends `webCbits` 1024 on checktoken and
-`redirectCbits` on the door) and an `aat|2>` field Sylphie never sends. Two
+login body carries `cbits|0` (Zephyr sends `webCbits` 1024 on checktoken and
+`redirectCbits` on the door) and an `aat|2>` field Zephyr never sends. Two
 captures disagree on `cbits` (the 2026-10-30e capture recorded 1024), and
 neither field is evidenced as a gate — changing either on one capture would be
 guessing with a live account.
@@ -1774,8 +2270,8 @@ after a success the working host is tried first and the other stays the
 fallback, and a failed preferred host flips the preference back. The
 two-host failure report from earlier is unchanged.
 
-**The Debug deploy target tolerates a running app.** `Sylphielette\DEBUG\
-Sylphie.exe` being open locks the destination file; the copy now retries 3× and
+**The Debug deploy target tolerates a running app.** `Zephyrlette\DEBUG\
+Zephyr.exe` being open locks the destination file; the copy now retries 3× and
 then warns (`ContinueOnError`) instead of failing the build — the link already
 succeeded, and the deployed copy refreshes on the next build once the app is
 closed. Do not "fix" this by making the build depend on the copy.
@@ -1810,7 +2306,7 @@ high port did not round-trip -- this proxy relays only DNS/NTP-style UDP, so
 the game session cannot use it"), which `ProxyHealth::checkOne` maps to
 `tcp=1 udp=0` like a refusal — the Test press now says this before a login
 burns a session. Verified with a throwaway `cl` harness linked against
-`SylphieEngine.lib`: the owner's proxy reports `UDP filtered to DNS/NTP`.
+`ZephyrEngine.lib`: the owner's proxy reports `UDP filtered to DNS/NTP`.
 The STUN anycast IP is a probe target, not protocol data; if it ever moves,
 every proxy will read filtered, so the detail text hedges ("only DNS/NTP-style
 UDP" is a conclusion, "the probe endpoint is unreachable" is the alternative).
@@ -1828,7 +2324,7 @@ the entire login — web handshake, login-gate wait (up to a minute on a soft
 block) and ENet — ran inside one frame and Windows marked the window "Not
 Responding" until it finished. The Bots page never had this because its Start
 goes through `startBotAsync`. Connect now queues
-`sylphie::ui::startBotAsync(*context.app, bot.id())`, is disabled while
+`zephyr::ui::startBotAsync(*context.app, bot.id())`, is disabled while
 `botIsBusy(snapshot.state)` (the same rule as the Bots table) and reports
 "login queued"; Disconnect stays synchronous on purpose — it closes a socket
 and joins an idle reactor, exactly like the Bots page's Stop. **Do not call
@@ -1871,10 +2367,10 @@ here any more. The **chat spammer** is its own **Chat** sub-tab
 a stored setting only**: no task consumes `placeBreakMask` (see the 2026-10-19
 block), so do not describe it as a running behaviour.
 
-**Verified 2026-10-30i:** Debug `SylphieEngine`, `GameTests`, `SylphieUI` and
-`Sylphie` build with no new warning (the pre-existing `C4100`s, the
+**Verified 2026-10-30i:** Debug `ZephyrEngine`, `GameTests`, `ZephyrUI` and
+`Zephyr` build with no new warning (the pre-existing `C4100`s, the
 `C4244` at `Bot.cpp:3085` and GameTests' `C4834`s stand); the Debug build was
-also deployed to `Sylphielette\DEBUG` by the new `DeployDebugToSylphielette`
+also deployed to `Zephyrlette\DEBUG` by the new `DeployDebugToZephyrlette`
 target. **GameTests 196/196**, with the identity cases reworked:
 `ClientIdentity.aBrowserTokenPresentsTheDesktopClientAndAProviderTheMobileOne`
 (password `2`, browser `0,1,1`, provider `3,1,1`, record platform wins),
@@ -1932,7 +2428,7 @@ the file disappears once it is set back to the default.
 
 **A fresh machine writes the curated template beside the exe.**
 `AppContext::configPath()` resolves: beside-exe `config.json` (when it exists)
-→ profile `config/sylphie.json` (when it exists) → **write
+→ profile `config/zephyr.json` (when it exists) → **write
 `freshInstallConfigText()` beside the exe and use it** (when neither exists and
 the exe directory is writable; otherwise fall back to the profile path with the
 same defaults in memory). So the first launch on a clean VPS keeps the shipped
@@ -1947,8 +2443,8 @@ pathfinding_max_nodes`, `proxy.health_interval_seconds/failover`,
 everything else is a compiled-in default. Per-bot pacing ms remains per bot in
 bots.json, not a config key.
 
-**Verified 2026-10-30h:** Debug `SylphieEngine`, `GameTests`, `SylphieUI` and
-`Sylphie` build with no new warning (the `C4244` now reported at `Bot.cpp:3085`
+**Verified 2026-10-30h:** Debug `ZephyrEngine`, `GameTests`, `ZephyrUI` and
+`Zephyr` build with no new warning (the `C4244` now reported at `Bot.cpp:3085`
 is the pre-existing world-retry one, line-shifted by the tutorial work).
 **GameTests 195/195**, including `Config.savesOnlyWhatDiffersFromTheDefaults`
 (changed values written, `"version"`/`"discord"`/`"appearance"`/`"license"`
@@ -1956,7 +2452,7 @@ absent, round trip restores defaults), `Config.keepsTheLinesTheUserLeftInTheFile
 (pin rule), `Config.preservesSectionsTheDefaultsDoNotKnow` and
 `Config.theFreshInstallTemplateIsSmallAndParses` (template has the knobs, none
 of the hardcoded keys, and loads into a fresh Config). A Debug smoke run
-against a throwaway `SYLPHIE_HOME` with **no** config anywhere: the run wrote
+against a throwaway `ZEPHYR_HOME` with **no** config anywhere: the run wrote
 the curated config beside the exe in the build dir, the log read
 `configuration: ...\build-vs\x64\Debug\config.json`, exit 0 with 0
 `imgui-error`/ERROR/FATAL — and the created file was deleted afterwards so
@@ -2040,8 +2536,8 @@ pre-walks, collect rides the Tile clock, `sendTutorialVerb` gates on Tile).
   handled: it is the only signal that a session is a tutorial. Do not move it
   back.
 
-**Verified 2026-10-30g:** Debug `SylphieEngine`, `GameTests`, `SylphieUI` and
-`Sylphie` build with no new warning (the `C4100` in `AutomationManager.hpp:43`,
+**Verified 2026-10-30g:** Debug `ZephyrEngine`, `GameTests`, `ZephyrUI` and
+`Zephyr` build with no new warning (the `C4100` in `AutomationManager.hpp:43`,
 `GameUpdatePacket.cpp:347`, the `C4834`s in GameTests and the enet warnings are
 older). **GameTests 191/191**, including the four new cases:
 `Tutorial.wireFormsMatchTheCapturedFrames` (the seed-diary and lock-edit
@@ -2052,11 +2548,11 @@ questline line, and collected-chatter/player lines rejected),
 foreground, the own lock found anywhere) and
 `Bot.flagsTutorialSessionsAndRecordsTheirProgress` (FTUE flag, console title
 captured once and drained, RML seed-diary flag consumed once). A Debug run
-through `tools/shutdown-repro.ps1` against a throwaway `SYLPHIE_HOME` ran 192
+through `tools/shutdown-repro.ps1` against a throwaway `ZEPHYR_HOME` ran 192
 frames and exited 0 with 0 `imgui-error`, 0 WARN, 0 ERROR and 0 FATAL. The
 Auto Tutorial switch itself was not drawn: the Preferences card needs a bot
 selected on the detail page, which a smoke run never reaches.
-**Not verified: the feature against a live fresh account through Sylphie** —
+**Not verified: the feature against a live fresh account through Zephyr** —
 the account from the capture is now tutored and every other account on this
 machine is banned, so the capture plus the unit cases are the ceiling, the same
 ceiling as every other login-path claim in this file. In particular: whether
@@ -2138,10 +2634,10 @@ test". The web handshake's own identity was available the whole time
   session's value because a real client does not roll a new one mid-session.
 - `applyRedirectIdentity` is now just the session fields plus that helper.
 
-Verified 2026-10-30f: Debug `SylphieEngine` + `Sylphie` and the Release
+Verified 2026-10-30f: Debug `ZephyrEngine` + `Zephyr` and the Release
 solution build with no new warning (the `C4100` in `AutomationManager.hpp:43`,
 the `C4244` at `Bot.cpp:3013`, the `LNK4006` import duplicates and Release's
-`sign-sylphie.ps1` exiting 1 without `ARVC_PFX_PASSWORD` are older).
+`sign-zephyr.ps1` exiting 1 without `ARVC_PFX_PASSWORD` are older).
 **GameTests 187/187**, including `ClientIdentity.
 aRedirectEchoesTheIdentityTheHandshakePresented` (pipe form wins, bare token
 reuses the session identity, nothing generates a well-formed one, a partial
@@ -2151,7 +2647,7 @@ aFailureIsClassifiedBeforeTheGateCountsIt` (rate-limit kinds become
 `RateLimited`, wrong credentials terminal, maintenance/2FA/overload/
 update/banned/proxy/network/empty stay `Other`, and `None` + a refusal never
 returns `None`). **UITests 24/24** (unaffected, re-run). A Debug run through
-`tools/shutdown-repro.ps1` against a throwaway `SYLPHIE_HOME` ran 195 frames
+`tools/shutdown-repro.ps1` against a throwaway `ZEPHYR_HOME` ran 195 frames
 and exited 0 with 0 `imgui-error`, 0 ERROR and 0 FATAL (the 2 WARN are the
 expected missing proxy password). **CoreTests was not re-run** — `LoginGate.cpp`
 gained only a pure function and its `LoginGate.*` cases cover `acquire`/`report`,
@@ -2238,14 +2734,14 @@ identity defaults, both greetings, override pins, `constantsMatchTheClient`).
 
 Verified 2026-10-30e: Debug and Release solutions build with no new warning (the
 old `C4100` in `AutomationManager.hpp:43`, the enet `C4701/C4703` and Release's
-`sign-sylphie.ps1` exiting 1 without `ARVC_PFX_PASSWORD` are all older).
+`sign-zephyr.ps1` exiting 1 without `ARVC_PFX_PASSWORD` are all older).
 **GameTests 185/185**, including the captured-vector case that failed against
 the uppercase implementation and passes only with lowercase SHA-256 folds. A
-Debug run through `tools/shutdown-repro.ps1` against a throwaway `SYLPHIE_HOME`
+Debug run through `tools/shutdown-repro.ps1` against a throwaway `ZEPHYR_HOME`
 ran 309 frames and exited 0 with 0 `imgui-error`, 0 WARN, 0 ERROR and 0 FATAL.
-**Not verified: a live Sylphie login carrying 227 with the new KLV** — that
+**Not verified: a live Zephyr login carrying 227 with the new KLV** — that
 needs an unbanned account, and every account on this machine is banned; the
-capture proves what the real client sends, not that Sylphie's copy of it is
+capture proves what the real client sends, not that Zephyr's copy of it is
 accepted. The first live login is the test.
 
 ====================================================================
@@ -2316,9 +2812,9 @@ map"); `BotDetailPanel::drawWorld` pins `allowZoom = false`, `zoomFactor = 1`,
 `minTilePixels = 0` and pan 0 beside the existing `allowClick = false`, so the
 detail picture is unchanged and cannot inherit a zoom from the main tab.
 
-Verified 2026-10-30d: Debug `SylphieEngine` + `Sylphie` and the Release solution
+Verified 2026-10-30d: Debug `ZephyrEngine` + `Zephyr` and the Release solution
 build with no new warning (the `C4100` in `AutomationManager.hpp:43`, the enet
-`C4701/C4703` and Release's post-build `sign-sylphie.ps1` exiting 1 without
+`C4701/C4703` and Release's post-build `sign-zephyr.ps1` exiting 1 without
 `ARVC_PFX_PASSWORD` are older). **GameTests 185/185**, including the new
 `World.onlyOrdinaryForegroundBlocksAreDiggable` (dirt diggable; background, air,
 seed, door, lock, parented tile, a zero-health block and bedrock not; removing
@@ -2333,7 +2829,7 @@ at ratio 1.5, a ratio-1 no-op, the clamp at both edges, a zoom-out beyond fit
 collapsing to 0, and a non-positive ratio refusing to move) and
 `WorldCanvas.zoomChangesHowMuchOfTheWorldIsVisible` (176 -> 89 -> 200 tiles
 drawn at tile 4, 8 and 2 in a 700 px viewport, plus the constant bounds). A
-Debug run through `tools/shutdown-repro.ps1` against a throwaway `SYLPHIE_HOME`
+Debug run through `tools/shutdown-repro.ps1` against a throwaway `ZEPHYR_HOME`
 ran 307 frames and exited 0 with 0 `imgui-error`, 0 WARN, 0 ERROR and 0 FATAL.
 **Not verified: a real descent through dirt and the wheel zoom drawn in the
 window** — reaching either needs a bot in a world, i.e. a live login, and every
@@ -2417,12 +2913,12 @@ table one row.
 Verified 2026-10-30: Debug solution and Release solution build with no new
 warning (the `C4100` in `AutomationManager.hpp:43`, the `C4244` at `Bot.cpp:2996`
 on `worldRetryCount_`, the `C4005` `APIENTRY` and the enet `C4701/C4703` are
-older; Release's post-build `sign-sylphie.ps1` still exits 1 without
+older; Release's post-build `sign-zephyr.ps1` still exits 1 without
 `ARCV_PFX_PASSWORD`). **GameTests 183/183**, including the new
 `BotManager.refusesAFleetStartThatWouldUseOneAddress` (a paused bot does not
 count, two direct bots are refused, a per-bot proxy lets the same fleet through,
-pausing the direct one passes again). Captured through `tools/capture-sylphie.ps1`
-against a throwaway `SYLPHIE_HOME` seeded with two proxyless bots: at 690x540 and
+pausing the direct one passes again). Captured through `tools/capture-zephyr.ps1`
+against a throwaway `ZEPHYR_HOME` seeded with two proxyless bots: at 690x540 and
 at 720x480 the toolbar reads `2 bot(s), 0 online, 0 in world, 0 logins/h`,
 `Start all` is dimmed, the warning line wraps inside the panel, and the profile's
 log holds 0 `imgui-error`, 0 ERROR and 0 FATAL. With one bot seeded instead, the
@@ -2488,12 +2984,12 @@ cleared in `uninstall()`, following the same lifetime rule as
 that installs the handler and dereferences null, then verifies the parent sees:
 a non-zero exit code, a `.txt` report containing `ACCESS_VIOLATION`,
 `registers:`, `stack:`, `modules:`, and at least one `#0` frame, and a `.dmp`
-file. The child runs with `SYLPHIE_CRASH_CHILD=1` in its environment so it
+file. The child runs with `ZEPHYR_CRASH_CHILD=1` in its environment so it
 knows to crash instead of running the test suite.
 
-Verified 2026-10-30c: Debug `SylphieEngine` builds with 0 errors and 0 warnings
+Verified 2026-10-30c: Debug `ZephyrEngine` builds with 0 errors and 0 warnings
 (the `#pragma comment(lib)` auto-links DbgHelp without touching the vcxproj).
-**Not verified: the child-process test** — `SylphieTests.vcxproj` is a Utility
+**Not verified: the child-process test** — `ZephyrTests.vcxproj` is a Utility
 project that builds no binary, so running `CoreTests` needs a throwaway clone
 of `ProtocolTests.vcxproj` with its `ClCompile` swapped to `CoreTests.cpp`
 (see section 1). The implementation is the code path plus the format; the live
@@ -2555,11 +3051,11 @@ has. It is still created without connecting; a Start is still the user's press.
 
 Verified 2026-10-30b: the Debug and Release solutions build with no new warning
 (the `C4005` `APIENTRY`, the `C4244` in `decodeScriptResult` x2, `LNK4006`, the
-enet `C4701/C4703` and Release's `sign-sylphie.ps1` exiting 1 without
+enet `C4701/C4703` and Release's `sign-zephyr.ps1` exiting 1 without
 `ARVC_PFX_PASSWORD` are all older), **UITests
 22/22** with the new `GrowId.aGeneratedNameLooksLikeAPlayersName` (500 draws from a
 fixed engine: 6..16 characters, upper-case first character, digit last, alnum only,
-no `bot`/`token`/`sylphie`, and at least 490 distinct). Eight sample names read
+no `bot`/`token`/`zephyr`, and at least 490 distinct). Eight sample names read
 `JollyPebble55`, `FancyMoss85`, `BoldNoodle42`, `CalmMoss68`, `NimblePuffin54`,
 `MistyPepper5`, `GrumpyRaven35`, `SnappyOlive31`. The submit script itself was
 extracted from the C++ and run against six fake DOMs — the documented ids, a page
@@ -2570,7 +3066,7 @@ where a form and field exist, `noform`/`noinput` and no submit where they do not
 and the quoted name arrives escaped rather than injected. **GameTests 183/183**
 (the same run as the block above; the selector fallback after it touches
 `GoogleSignIn` only), and a Debug run through `tools/shutdown-repro.ps1` against a
-throwaway `SYLPHIE_HOME` exited 0 with 0 WARN, 0 ERROR, 0 FATAL and 0
+throwaway `ZEPHYR_HOME` exited 0 with 0 WARN, 0 ERROR, 0 FATAL and 0
 `imgui-error`. **Not verified: the live
 form.** Reaching it needs a Google account with no Growtopia account behind it, a
 WebView2 pane and a real sign-in; nothing here has seen that page, so the selector
@@ -2586,7 +3082,7 @@ not dead.** The discrimination was to run a control client (PowerShell +
 `SslStream`, i.e. a stock SOCKS5 + TLS stack) against the same exits in the same
 minute as our path:
 
-| exit | control client | Sylphie before | verdict |
+| exit | control client | Zephyr before | verdict |
 | --- | --- | --- | --- |
 | `104.207.42.209:1081` | `example.com` 200, `growtopia1` **timeout**, `growtopia2` 200 | `SOCKS5 proxy closed the connection mid-handshake: SOCKET_TIMEOUT` | **our bug** |
 | `proxy.darusalfatah.id:9696` | both growtopia hosts 200 | same `mid-handshake: SOCKET_TIMEOUT` | **our bug** |
@@ -2624,7 +3120,7 @@ HTTPS but not the ENet session); the other two → `tcp=0 udp=0 http=0 gt=0`.
 `HttpClient.toleratesAProxySlowerThanTheReadSlice` (new, with a `replyDelayMs`
 knob on the `Socks5Server` fixture) pins the slice fix and was confirmed to
 **fail** against the old abort-on-timeout shape before the fix was restored.
-NetworkTests 54/54. Debug `SylphieEngine`+`Sylphie` and Release `SylphieEngine`
+NetworkTests 54/54. Debug `ZephyrEngine`+`Zephyr` and Release `ZephyrEngine`
 build with no new warning. **Not verified: a proxy carrying a live game
 session** — every account here is banned.
 
@@ -2668,8 +3164,8 @@ regenerated by `applyRedirectIdentity`, and the door accepted it — so the
 `GrowtopiaAuthenticator::identity()` is a real inconsistency but not this
 failure. Do not "fix" that one on the strength of this block.
 
-Verified 2026-10-27b: Debug `SylphieEngine` + `GameTests` and Release
-`SylphieEngine` build with no new warning; **GameTests 180/180**, the
+Verified 2026-10-27b: Debug `ZephyrEngine` + `GameTests` and Release
+`ZephyrEngine` build with no new warning; **GameTests 180/180**, the
 `ClientIdentity` cases 8/8. **Not verified: a live ltoken login reaching
 `logon accepted`** — that needs one unbanned token account, and the account that
 would prove it is the one the six refusals came from.
@@ -2720,12 +3216,12 @@ Two live facts worth keeping from this machine's session:
   step: it is a manual key redeem from the test window (`/v1/extend` then
   `/v1/activate`, 4 s apart), which overwrote the throwaway home's stored
   envelope with another party's legacy key. The heartbeat verification rerun
-  wiped `SYLPHIE_HOME` and re-activated the `SYL-` test key instead.
+  wiped `ZEPHYR_HOME` and re-activated the `SYL-` test key instead.
 - The legacy route answers heartbeat 200 with its own cadence
   (`next_in_seconds` 300 for the legacy store), so a rerun that closes before
   +300 s sees exactly one beat.
 
-Verified 2026-10-27: Debug builds of `SylphieEngine` and `Sylphie` are clean
+Verified 2026-10-27: Debug builds of `ZephyrEngine` and `Zephyr` are clean
 with no new warning. The suite was run through a **throwaway runner**
 (`vs\LicenseTestsRunner.vcxproj`, a clone of `vs\ProtocolTests.vcxproj` with
 its one `ClCompile` swapped to `tests\LicenseTests.cpp` — it still carries the
@@ -2737,7 +3233,7 @@ destructor runs, service #2 is constructed over live manager/storage and beats
 **without** any `restore()` on it, and the pinned assertion is
 `server.heartbeatCalls() == 1`; the pre-fix shape of that beat returns 0 by
 construction, so the case cannot pass on the old code. The other suites were
-not re-run. End-to-end against the localhost server: fresh `SYLPHIE_HOME` →
+not re-run. End-to-end against the localhost server: fresh `ZEPHYR_HOME` →
 gate driven with posted messages → `SYL-G8777-…` typed → activation at
 `07:09:42.624Z` → **`legacy license heartbeat`** + `POST /v1/heartbeat` 200 at
 `07:09:42.685Z`, 63 ms later, on the first beat. **Not verified: a second beat
@@ -2811,11 +3307,11 @@ the suite runs again. It is still run through a throwaway clone of
 Verified 2026-10-25b: Debug and Release solutions build with no new warning (the
 `C4100` in `AutomationManager.hpp:43`, `C4244` at `Bot.cpp:2883`, the `C4005`
 `APIENTRY`, the `LNK4006` import duplicates and the enet `C4701/C4703` are older;
-Release's `sign-sylphie.ps1` still exits 1 without `ARVC_PFX_PASSWORD`).
+Release's `sign-zephyr.ps1` still exits 1 without `ARVC_PFX_PASSWORD`).
 **CoreTests 41/41** (`LoginGate.aStopCancelsTheWaitAndSpendsNoAttempt` pins the
 cancelled decision, that no attempt was counted and that the turn is not left
 held), GameTests 178/178, UITests 20/20, ProtocolTests 29/29, SmokeTests 41/41, 0
-failed in each; a Debug smoke run against a throwaway `SYLPHIE_HOME` ran 97 frames
+failed in each; a Debug smoke run against a throwaway `ZEPHYR_HOME` ran 97 frames
 and exited 0 with 0 `imgui-error`, 0 ERROR and 0 FATAL (the WARN is the expected
 missing proxy password).
 **Not verified: a Stop pressed against a live login.** That needs an account
@@ -2912,7 +3408,7 @@ Verified 2026-10-25: Debug and Release solution build with no new warning (the
 `C4100` in `AutomationManager.hpp:43`, `C4244` at `Bot.cpp:2863`, the `C4005`
 `APIENTRY`, and the enet `C4701/C4703` are older); **GameTests 178/178**,
 UITests 20/20, ProtocolTests 29/29, SmokeTests 41/41, 0 failed in each; a Debug
-smoke run against a throwaway `SYLPHIE_HOME` ran 177 frames and exited 0 with
+smoke run against a throwaway `ZEPHYR_HOME` ran 177 frames and exited 0 with
 0 `imgui-error`, 0 ERROR and 0 FATAL (the WARNs are the expected missing proxy
 password). **Not verified: every wire claim in this block** — a live drop
 confirmation, a live bite, and the AutoFishing card actually drawn — each needs
@@ -2926,7 +3422,7 @@ reports, measured from the pixel position — read before touching
 `Bot::sendTileAction`, `Bot::tileInReach`, or the `kSetCharacterState` case)
 
 **`SetCharacterState` (0x14) is still not a position, but it is the only packet
-that reports the account's build and punch range, and Sylphie was throwing it
+that reports the account's build and punch range, and Zephyr was throwing it
 away.** Two independent decodes agree byte for byte: gtools
 (`gtools/proxy/state.py:586`) reads `build_range = jump_count - 128 + 2` and
 `punch_range = animation_type - 128 + 2`, Mori (`src/bot/core.rs`,
@@ -2961,13 +3457,13 @@ this bit the callers that do not — the click-walk dig and any script verb.
 
 Verified 2026-10-24: Debug and Release solution build with no new warning (the
 `C4100` in `AutomationManager.hpp:43`, `C4244` at `Bot.cpp:2689`, the `C4005`
-`APIENTRY` and the enet `C4701/C4703` are older; Release's `sign-sylphie.ps1`
+`APIENTRY` and the enet `C4701/C4703` are older; Release's `sign-zephyr.ps1`
 still exits 1 without `ARVC_PFX_PASSWORD`, which is environmental). **GameTests
 177/177** (`Bot.takesItsReachFromTheServerAndMeasuresItFromThePixelPosition`
 drives a real 0x14 payload, pins both ranges, pins that three tiles is accepted
 where four is refused, and pins the sub-tile cases including that the standing
 offset does not help toward the opposite side), UITests 20/20, ProtocolTests
-29/29, SmokeTests 41/41; a Debug smoke run against a throwaway `SYLPHIE_HOME`
+29/29, SmokeTests 41/41; a Debug smoke run against a throwaway `ZEPHYR_HOME`
 exited 0 with 0 `imgui-error`, 0 ERROR and 0 FATAL.
 **Not verified: a live 0x14 arriving from the server**, and therefore whether
 the reported range is 2 or something a range mod raised — every account here is
@@ -3065,13 +3561,13 @@ and was left out.
 Verified 2026-10-23: Debug builds clean. **SmokeTests 41/41** (`SaveDat.*` ×2 and
 `LuciferCompat.*` ×5 are new), **GameTests 179/179**
 (`ClientIdentity.aMobileTokenClaimsTheAndroidClient` is new), ProtocolTests 29/29,
-UITests 19/19; a Debug smoke run against a throwaway `SYLPHIE_HOME` ran 550
+UITests 19/19; a Debug smoke run against a throwaway `ZEPHYR_HOME` ran 550
 frames and exited 0 with 0 `imgui-error` and 0 ERROR/FATAL.
 
 **One build trap hit again, worth restating:** `SmokeTests` links
-`SylphieEngine.lib`, and MSBuild does **not** rebuild the engine when only the
+`ZephyrEngine.lib`, and MSBuild does **not** rebuild the engine when only the
 engine's sources changed. A stale `.lib` made a correct `SaveDat` parser fail
-three times in a row. Build `vs\SylphieEngine.vcxproj` explicitly before
+three times in a row. Build `vs\ZephyrEngine.vcxproj` explicitly before
 believing a suite failure that points at engine code.
 
 **Not verified: all three behavioural claims** (the mobile platform opening a
@@ -3139,13 +3635,13 @@ from one IP. The levers are the pacing sliders and the proxy, both of which exis
 Verified 2026-10-22: Debug and Release build with no new warning (the `C4005`
 `APIENTRY`, `C4100` in `AutomationManager.hpp`, `C4244` at `Bot.cpp:2608`, the
 enet `C4701/C4703` and the `C4834` in `GameTests.cpp` are older; Release's
-post-build `sign-sylphie.ps1` still exits 1 without `ARVC_PFX_PASSWORD`, which is
+post-build `sign-zephyr.ps1` still exits 1 without `ARVC_PFX_PASSWORD`, which is
 environmental); **GameTests 178/178** (`Bot.aClickKeepsWalkingThroughAPacedStep`
 spends the walk clock, calls `walkPath` once, and pins that the destination
 survives both that paced step and an `OnSetPos` echo of the bot's own position —
 the two documented causes — plus that `stopWalk` clears it), UITests 19/19,
 ProtocolTests 29/29, SmokeTests 34/34, 0 failed in each; a Debug smoke run
-against a throwaway `SYLPHIE_HOME` exited 0 with 0 `imgui-error`, 0 ERROR,
+against a throwaway `ZEPHYR_HOME` exited 0 with 0 `imgui-error`, 0 ERROR,
 0 FATAL (the WARNs are the expected missing proxy password).
 **Not verified: a real walk over a live session** — the step advance needs an
 open ENet socket, so "one click, twenty tiles" is the unit case plus the code
@@ -3157,15 +3653,15 @@ in a world, i.e. a login, and every account here is banned 60 days.
 three working clients — read before "fixing" an `unhandled call function` line)
 
 **Of the 35 names the live log called unhandled, exactly one was a real gap.**
-The log (`%LOCALAPPDATA%\Sylphie\logs\sylphie.log`) carried 35 distinct
+The log (`%LOCALAPPDATA%\Zephyr\logs\zephyr.log`) carried 35 distinct
 `unhandled call function` names, 18 of them cosmetic pushes repeated per session
 (`OnClearItemTransforms`, `OnEventButtonDataSet`, `OnEmoticonDataChanged`, the
 FTUE and May-2019 skin pushes, auction and daily-challenge UI state). Handling
 those does not change anything the server sees: **a CallFunction the client
 ignores needs no reply**, and the two working C++ references ignore all of them
 too — nxrth (`src/bot/bot_handlers.cpp`) and Mori (`src/bot/core.rs`) handle the
-same ten names Sylphie does, and the single name either of them handles that
-Sylphie did not was `SetHasGrowID`.
+same ten names Zephyr does, and the single name either of them handles that
+Zephyr did not was `SetHasGrowID`.
 
 **`SetHasGrowID` is the only source of the account name on an ltoken login, and
 the name is variant index 2.** An ltoken login authenticated as a token, so
@@ -3316,7 +3812,7 @@ default is what makes the column a wall.
 
 Verified 2026-10-22 for this work: Debug and Release build with no new warning
 (the `C4100` in `AutomationManager.hpp` and `C4244` at `Bot.cpp:2530` are older;
-Release's post-build `sign-sylphie.ps1` still exits 1 without
+Release's post-build `sign-zephyr.ps1` still exits 1 without
 `ARVC_PFX_PASSWORD`, which is environmental); **GameTests 176/176**
 (`Bot.readsAndAnswersADialog` drives a real OnDialogRequest payload -- name with
 its trailing bar, two text lines one of them colour-coded, two buttons -- and
@@ -3325,7 +3821,7 @@ pins the parsed name, the stripped and joined text, the button labels, the exact
 `Pathfinder.reachableIsAFloodFillNotASquare` pins the start, a same-side tile,
 one behind the wall and one outside the radius), UITests 19/19, ProtocolTests
 29/29, SmokeTests 34/34, 0 failed in each; a Debug smoke run against a throwaway
-`SYLPHIE_HOME` ran 196 frames and exited 0 with 0 `imgui-error`, 0 ERROR and
+`ZEPHYR_HOME` ran 196 frames and exited 0 with 0 `imgui-error`, 0 ERROR and
 0 FATAL (the one WARN is the expected missing proxy password).
 **Not verified: a live dialog** -- that needs a bot in a world with a lock or a
 vending machine, i.e. a real login, so the unit case is the ceiling, the same
@@ -3382,7 +3878,7 @@ exactly one thing — `log(Debug, "server said: …")` — so a ban, a maintenan
 window, an update requirement or a token demand ended the session and the bot
 still looked healthy: the socket closed, no state moved, and the user saw a bot
 sitting in a world doing nothing. The live log is the evidence
-(`%LOCALAPPDATA%\Sylphie\logs\sylphie.log`): post-login text frames really are
+(`%LOCALAPPDATA%\Zephyr\logs\zephyr.log`): post-login text frames really are
 only `action|log`, `action|logon_fail`, `action|play_sfx`, and empties.
 
 **The refusal is two frames, and only the pair says why.** The server sends
@@ -3489,7 +3985,7 @@ mentions banning, then the server's own `Warning from System` line with its
 colour codes, and pins the `banned` hold, the `Banned` state, the dropped world
 and the refused `start()`; `Bot.honoursARequestForAFreshTokenOnce` pins that a
 request becomes a login attempt), UITests 19, ProtocolTests 29, SmokeTests 34, 0
-failed in each; Debug smoke run against a throwaway `SYLPHIE_HOME` ran 221 frames
+failed in each; Debug smoke run against a throwaway `ZEPHYR_HOME` ran 221 frames
 and exited 0 with 0 `imgui-error`, 0 WARN (bar the expected missing proxy
 password), 0 ERROR and 0 FATAL. **Not verified: this arriving from a live
 server** — the account that would prove it is banned for 60 days, so the unit
@@ -3523,9 +4019,9 @@ Verified 2026-10-22 for these two: GameTests **171/171**
 the partial-identity fill; `PresetLibrary.autoWarpLoopUsesTheBotsOwnWorldList`
 pins the config list and the <2 refusal), UITests 19/19, ProtocolTests 29/29, SmokeTests 34/34; Debug and
 Release build with no new warning;
-Release's post-build `sign-sylphie.ps1` still exits 1 without
+Release's post-build `sign-zephyr.ps1` still exits 1 without
 `ARVC_PFX_PASSWORD`, which is environmental and predates this. The bots.json
-migration was run for real against a throwaway `SYLPHIE_HOME`: a bot written
+migration was run for real against a throwaway `ZEPHYR_HOME`: a bot written
 without the three keys gained them on the first launch
 (`client_rid 000000000000000018E0D2208EA14EE0`) and kept the identical values on
 the second. **Not verified: that the server is happier with a reused identity** —
@@ -3662,7 +4158,7 @@ Verified 2026-10-22 for this work: Debug and Release build clean with no warning
 from it; **UITests 19/19** (the new `GrowtopiaText.aClippedMessageStaysOneRowAnd
 ReportsTheCut`), **GameTests 164/164** (`ColorCodes.strippedIsWhatTheViewShowsAnd
 WhatAFilterMustMatch`), ProtocolTests 29/29, SmokeTests 34/34, 0 failed; a Debug
-smoke run against a throwaway `SYLPHIE_HOME` ran 203 frames and exited 0 with 0
+smoke run against a throwaway `ZEPHYR_HOME` ran 203 frames and exited 0 with 0
 `imgui-error`, 0 WARN, 0 ERROR and 0 FATAL.
 **Not verified: a real game line with codes drawn in the Console** — that needs a
 bot in a world, i.e. a real login, so the unit and widget tests are the only
@@ -3776,7 +4272,7 @@ sitting over the players. `WM_MOUSEWHEEL` needs `wParam = delta << 16` and
 
 Verified 2026-10-22 for this work: Debug and Release build with no warning from
 it; **UITests 18/18, GameTests 163/163, ProtocolTests 29/29, SmokeTests 34/34**,
-0 failed; a Debug smoke run against a throwaway `SYLPHIE_HOME` ran 313 frames and
+0 failed; a Debug smoke run against a throwaway `ZEPHYR_HOME` ran 313 frames and
 exited 0 with 0 `imgui-error`, 0 WARN, 0 ERROR and 0 FATAL.
 
 Re-verified after the `0x14` position fix (same day): Debug and Release build with
@@ -3784,7 +4280,7 @@ no new warning, **GameTests 165/165** (`Bot.dropsAPositionThatLandsOutsideTheWor
 is the new case), and a Debug smoke run ran 194 frames and exited 0 with
 0 `imgui-error`, 0 ERROR and 0 FATAL. **Not verified: the World tab after the
 fix**, which again needs a real login.
-**Not verified: any of this inside `Sylphie.exe`** — reaching the World tab's map
+**Not verified: any of this inside `Zephyr.exe`** — reaching the World tab's map
 or the bot-detail Overview needs a bot in a world, i.e. a real login, so the
 WorldViewTest window and the unit test are the only evidence. The avatar layer
 order is still unconfirmed (§5.7); fix the order, not the slot mapping, and only
@@ -3914,7 +4410,7 @@ palette spot values, alphabet completeness and non-codes, run splitting,
 plain text staying uncoloured, and doubled/unknown/trailing backticks including
 the `` `wDIJPUSI`` `` name from a capture); **GameTests 163/163** (158 + 5),
 UITests 17, ProtocolTests 29, SmokeTests 34, Debug and Release both clean with no
-warning from this work; a Debug smoke run against a throwaway `SYLPHIE_HOME` ran
+warning from this work; a Debug smoke run against a throwaway `ZEPHYR_HOME` ran
 313 frames and exited 0 with 0 `imgui-error`, 0 WARN and 0 ERROR. The colours
 themselves, the codes being gone from the text and a long line wrapping with its
 colour continuing after the wrap were read off the window through one temporary
@@ -3924,8 +4420,8 @@ real login.
 
 Verified 2026-10-22: Debug and Release solutions build with no warning from this
 work; **GameTests 158/158** (four consecutive runs), UITests 17, ProtocolTests 29,
-SmokeTests 34; a Debug run against a throwaway `SYLPHIE_HOME` with
-`SYLPHIE_DEV_BYPASS_GATE` loaded a seeded bot, drew the card and shut down with 0
+SmokeTests 34; a Debug run against a throwaway `ZEPHYR_HOME` with
+`ZEPHYR_DEV_BYPASS_GATE` loaded a seeded bot, drew the card and shut down with 0
 `imgui-error`, 0 WARN, 0 ERROR. Drawn and read off the window: `Enabled` first and
 off, `AutoCollect` on and dimmed, the ring at radius 3 with 25 lit cells, `Ignore
 Gems`/`Ignore Essences` dimmed, the no-world warning, and a click on a ring cell
@@ -4084,12 +4580,12 @@ label, not its hit padding, lines up with the error title above.
 
 A stable busy state is a `TcpListener` on `127.0.0.1:8787` started but never
 accepting; stopping it produces the `SOCKET_CLOSED` / `LICENSE_SERVER_UNREACHABLE`
-error. The gate must run with `SYLPHIE_DEV_BYPASS_GATE` unset and a fresh
-`SYLPHIE_HOME`; Debug only, because Release demands elevation.
+error. The gate must run with `ZEPHYR_DEV_BYPASS_GATE` unset and a fresh
+`ZEPHYR_HOME`; Debug only, because Release demands elevation.
 
 **Verified 2026-10-21:** Debug and Release both build; `UITests` 17/17
 (`LoginView.aClickOnTheLoginButtonStartsASignIn` included); a Debug run against a
-fresh `SYLPHIE_HOME` with the gate **not** bypassed drew idle, focused, busy,
+fresh `ZEPHYR_HOME` with the gate **not** bypassed drew idle, focused, busy,
 unreachable and details states, resized `690x540 -> 690x654 -> 690x815`, and shut
 down with 0 `imgui-error` and only the two expected `[WARN]` lines from the
 deliberate license-server failure. **Not verified:** the `expiredPrior` "Extend
@@ -4122,7 +4618,7 @@ What changed, each load-bearing:
   `#pragma comment(lib, "d3dcompiler")` — no vcxproj change for it.
 - **GLFW runs with `GLFW_CLIENT_API = GLFW_NO_API`.** Without that hint GLFW
   initialises WGL and loads `opengl32.dll` for a context nothing draws with.
-  `dumpbin /dependents build-vs\x64\Release\Sylphie.exe` lists `d3d11.dll` and
+  `dumpbin /dependents build-vs\x64\Release\Zephyr.exe` lists `d3d11.dll` and
   `D3DCOMPILER_47.dll` and **no** `opengl32.dll`; repeat that check after
   touching the window or the backends.
 - `UIManager` owns the device, the swap chain and the render target view
@@ -4162,21 +4658,21 @@ Verified on both paths:
 absent, so `cmake -S . -B build` could not configure, and no module defined
 anything the VS build lacks. The POSIX branches inside `src` are gone (~690
 lines across 18 files); `#if defined(_WIN32)` guards with no other branch went
-with them, while compound guards (`&& defined(SYLPHIE_HAVE_WEBVIEW2)`,
-`&& defined(SYLPHIE_REQUIRE_ELEVATION)`) stay. Nothing in `src` mentions
+with them, while compound guards (`&& defined(ZEPHYR_HAVE_WEBVIEW2)`,
+`&& defined(ZEPHYR_REQUIRE_ELEVATION)`) stay. Nothing in `src` mentions
 `__linux__`, `__APPLE__`, `unistd.h`, `sys/socket.h`, `poll.h`, `/proc` or
 `machine-id` any more. `vcpkg.json` stays, because MSBuild reads it through
 `VcpkgEnableManifest`. The vendored `third_party\*\CMakeLists.txt` are untouched
 (those projects are built by `vs\*.vcxproj`).
 
-**`SYLPHIE_SOURCE_DIR` must not end in a backslash.** Four runners defined it
-as `"$(SylphieRoot)"` and `SylphieRoot` ends with `\`, so the backslash escaped
+**`ZEPHYR_SOURCE_DIR` must not end in a backslash.** Four runners defined it
+as `"$(ZephyrRoot)"` and `ZephyrRoot` ends with `\`, so the backslash escaped
 the closing quote of the C++ literal: the macro arrived with a quote glued to
 its tail and every path built from it was wrong. It surfaced as
 `CoreTests.UiSources.noPanelPassesAStringBufferToImGui` failing on a directory
 that exists. Every runner now uses
-`<SylphieRootNoSlash>$(SylphieRoot.TrimEnd('\').Replace('\','/'))</SylphieRootNoSlash>`
-and passes `SYLPHIE_SOURCE_DIR="$(SylphieRootNoSlash)"`. A trailing forward
+`<ZephyrRootNoSlash>$(ZephyrRoot.TrimEnd('\').Replace('\','/'))</ZephyrRootNoSlash>`
+and passes `ZEPHYR_SOURCE_DIR="$(ZephyrRootNoSlash)"`. A trailing forward
 slash inside a string literal is harmless; a backslash is not.
 
 **The local MITM/capture proxy is deleted, not disabled.** `src\Proxy\*` (nine
@@ -4192,7 +4688,7 @@ players-only.
 It went rather than merely being switched off because **no bot ever used it**:
 bot traffic leaves through its own SOCKS5 proxy (`Bot::applyConfiguration` →
 `BotConnection::connect`), and the interceptor only ever saw traffic a *user*
-had pointed at Sylphie by hand. It also opened an HTTP listener on
+had pointed at Zephyr by hand. It also opened an HTTP listener on
 `127.0.0.1:18080` on every launch, which is why the log carried an
 `HTTP proxy listening` line even for someone who had configured no proxy at all.
 A view of a bot's *own* packets does exist and is the thing to extend:
@@ -4210,7 +4706,7 @@ the other five were not re-run that day except the four that have runners:
 UITests 17, GameTests 158, ProtocolTests 29, SmokeTests 34, all green on
 2026-10-22 after the `World::parse` change. CoreTests and LicenseTests had never
 been run here, because
-`vs\SylphieTests.vcxproj` builds nothing; they were run through a throwaway copy
+`vs\ZephyrTests.vcxproj` builds nothing; they were run through a throwaway copy
 of `vs\ProtocolTests.vcxproj` with the source file swapped, which is the
 documented way (see §1), and deleted again afterwards.
 
@@ -4240,7 +4736,7 @@ suite can finally be run — read before touching `beginCard`, `toggleSwitch`
 or `BotDetailPanel::drawOverview`)
 
 **A UI suite runs on this machine now.** `vs\UITests.vcxproj` (new) is the
-missing third runner: same shape as `vs\GameTests.vcxproj`, plus `SylphieUI.lib`,
+missing third runner: same shape as `vs\GameTests.vcxproj`, plus `ZephyrUI.lib`,
 `imgui.lib` and `glfw3.lib` on the link line.
 
 ```powershell
@@ -4310,7 +4806,7 @@ switch that looked like it retuned a running task would be lying.
 
 Verified: MSBuild Debug + Release clean; `UITests` 14/14 (17/17 once the `WireLog`
 cases landed later the same day); a Debug run against a
-temp `SYLPHIE_HOME` with `SYLPHIE_DEV_BYPASS_GATE` booted 8 pages, ran 395
+temp `ZEPHYR_HOME` with `ZEPHYR_DEV_BYPASS_GATE` booted 8 pages, ran 395
 frames and shut down with 0 `imgui-error` and 0 WARN/ERROR lines.
 
 **Not verified: the Overview has still never been drawn with a bot selected.**
@@ -4336,7 +4832,7 @@ line of the Session card, with the reason in the tooltip. A raw token such as
 **The bot's own wire log — the `Packets` sub-tab of Logs.** This is a capability
 that did not exist: the old `Proxy::PacketInterceptor` (deleted with the rest of
 the local MITM proxy — see the block above) only ever saw traffic crossing a
-proxy the *user* had pointed Sylphie at, so a bot's own ENet session had no
+proxy the *user* had pointed Zephyr at, so a bot's own ENet session had no
 packet view anywhere in the app.
 
 The seam is `BotConnection::dispatch` (every incoming frame) and `sendPacket`
@@ -4434,7 +4930,7 @@ presence as evidence that farming honours it.
   the single rule set — no separators, no `..`, no control characters, nothing
   Windows-reserved — and it is called from `registerScript`, `loadScript`,
   `saveScript` and `duplicateScript`. It matters most in `saveScript`: a name of
-  `../../config/sylphie` would otherwise create a file outside `scripts/`. The
+  `../../config/zephyr` would otherwise create a file outside `scripts/`. The
   panel calls the same function, so the New button's disabled reason and the
   manager's refusal cannot drift apart.
 - **The Executor warns about unsaved work** (PRD E-10, E-13). Switching scripts
@@ -4450,7 +4946,7 @@ fires at some sizes. 10/10 Debug and 10/10 Release clean at the default size,
 8/8 clean across the resize set.
 
 **The CMake tree is deleted (2026-10-21).** The `cmake/` module directory was
-already absent (`SylphieCompilerOptions`, `SylphieThirdParty`, `SylphieTargets`),
+already absent (`ZephyrCompilerOptions`, `ZephyrThirdParty`, `ZephyrTargets`),
 so `cmake -S . -B build` could not configure and no test binary was produced.
 Rather than leave three files that cannot work, `CMakeLists.txt`,
 `src\CMakeLists.txt` and `tests\CMakeLists.txt` were removed. The VS solution is
@@ -4463,11 +4959,11 @@ was actually run.
 `Application::shutdown` or anything a login job touches)
 
 **Two crashes on 2026-10-19 were unhandled access violations in the *shutdown*
-path, not on the Connect button.** `logs/sylphie-crash-1496.txt` (19:18:04) and
-`logs/sylphie-crash-8724.txt` (19:24:05) both read:
+path, not on the Connect button.** `logs/zephyr-crash-1496.txt` (19:18:04) and
+`logs/zephyr-crash-8724.txt` (19:24:05) both read:
 
 ```
-Sylphie fatal exception
+Zephyr fatal exception
 version 0.1.0
 exception 0xC0000005 at 0x7FF602842F6C (module +0xF02F6C)
 ```
@@ -4532,7 +5028,7 @@ defects. **Fixed in this pass**, each with the reason it was a bug:
 | `BotConnection::connect` | `sharedLoginGate().acquire()` runs for every login, but `report()` ran **only** in the password branch. One Google/ltoken login (success *or* failure) left the gate busy forever, so every later login blocked on a turn that could not come back. Now an RAII `LoginGateTurn` reports on every exit path. |
 | `AutomationManager::enqueue` | logged `task->name()` **after** `std::move(task)` -- a null `shared_ptr` dereference on the first Plant/Preset/Collect click whenever debug logging is on (`LUM_LOG` gates on `isEnabled`, so the argument is evaluated exactly then). |
 | `AutomationManager::tick` | `queue_.front()` after the unlocked `update()` window; `cancelAll()` swaps the queue empty in that window, so it read past the end of an empty deque. It now re-finds the entry it owns and `erase`s that iterator. |
-| `HttpAPI::writeFile` | the sandbox check ran on the **unresolved** path, so `../config/sylphie` passed the prefix test and wrote outside `scripts/`. `readFile` already canonicalised; `writeFile` now does too. |
+| `HttpAPI::writeFile` | the sandbox check ran on the **unresolved** path, so `../config/zephyr` passed the prefix test and wrote outside `scripts/`. `readFile` already canonicalised; `writeFile` now does too. |
 | `BotDetailPanel` | three `EndChild()` calls sat **inside** `if (BeginChild(...))`. `BeginChild` returns false when the child is clipped, and the docs (imgui.h:469) require the matching `EndChild` regardless, so the window stack was left unbalanced exactly when it mattered. |
 | `Bot::wear` | equipped locally *before* `gate(ActionKind::Inventory)`, so a paced-out wear half-happened (the bot's own model showed the item worn, the server heard nothing). The gate now runs first, as `collectObject` does. |
 | `World::parse` | an `objectCount >= kMaxWorldObjects` was silently skipped, leaving the weather trailer to be read out of the middle of the object list: parse returned **ok** with no drops and garbage weather. It is now `WORLD_PARSE_ERROR`. |
@@ -4581,7 +5077,7 @@ or a lock-ordering pass, not a one-liner):
 
 **Two more suite runners** exist beside `vs\GameTests.vcxproj`:
 `vs\ProtocolTests.vcxproj` (same shape, `ProtocolTests.cpp`). Both build against
-`SylphieEngine.lib` with the tests include directory and `SYLPHIE_SOURCE_DIR`.
+`ZephyrEngine.lib` with the tests include directory and `ZEPHYR_SOURCE_DIR`.
 
 Current state on this machine: **ProtocolTests 29/29**, **GameTests 153 passed /
 3 failed**, and the three are the pre-existing ones listed in the block below
@@ -4648,7 +5144,7 @@ releasing at the window, a planted tile held for its own window, and an ordinary
 block still ready immediately.
 
 **A suite can now be run on this machine.** `vs\GameTests.vcxproj` (new) compiles
-`tests/GameTests.cpp` against `SylphieEngine.lib` the way the AGENTS build notes
+`tests/GameTests.cpp` against `ZephyrEngine.lib` the way the AGENTS build notes
 described, so `build-vs\x64\Debug\GameTests.exe <filter>` works:
 
 ```powershell
@@ -4701,7 +5197,7 @@ intent behind for the other.
 `IP Address | Port | Username | Password | Country | Count | Socks5 | HTTP | UDP
 | GT | Latency | Last check | actions`. TCP is renamed Socks5 (it is the SOCKS5
 handshake), Assigned is renamed Count, and **HTTP means "an HTTPS request through
-this proxy returned", not an HTTP-proxy protocol check** -- Sylphie speaks SOCKS5
+this proxy returned", not an HTTP-proxy protocol check** -- Zephyr speaks SOCKS5
 only, the column is the tunnel forwarding application data (`httpOk`, set by
 `ProxyHealth`). UDP stays: without a UDP ASSOCIATE the proxy cannot carry the
 game at all. 13 columns cannot fit 540 px, and `DataTable` forbids horizontal
@@ -4727,7 +5223,7 @@ writes "Unknown", and a failed lookup never clears a code that was known.
 `Bot::logGame`) carrying only the lines the real client prints at the same steps:
 `Getting Server Address...` before the web handshake, `Located server,
 connecting...` before ENet, `Logging on <user>...` when the login text goes out.
-No line is invented -- a step Sylphie does not perform prints nothing -- and the
+No line is invented -- a step Zephyr does not perform prints nothing -- and the
 client's `World X entered. There are N other people here, M online.` is emitted
 as `World X entered.` because the population and the online count are not on the
 wire at that moment (players arrive later as `OnSpawn`). Server console text
@@ -4745,14 +5241,14 @@ Preferences (auto reconnect, start paused -- and **only** those: auto accept and
 auto disconnect-on-mod have no backing feature, so no checkbox), and Movement (a
 3x3 pad of `Bot::moveTo`, centre = Halt = `automation()->cancelAll()`).
 Deliberately absent: Level, account age and an online count, because none of the
-three is in a packet Sylphie decodes. Action pacing lives in the Automation tab
+three is in a packet Zephyr decodes. Action pacing lives in the Automation tab
 and gained the remaining two sliders (chat, drop/wear) plus a **Dynamic delay
 (jitter)** switch that is exactly `jitterMs > 0` -- not a new feature, the pacer
 has jittered since F-34.
 
 Verified: MSBuild Debug + Release clean; Release still refuses a non-elevated
 launch (`The requested operation requires elevation`); a Debug run against
-`SYLPHIE_HOME=%TEMP%\ui-home` booted 8 pages, ran 623 frames and shut down with
+`ZEPHYR_HOME=%TEMP%\ui-home` booted 8 pages, ran 623 frames and shut down with
 0 `imgui-error` and 0 WARN/ERROR lines; `https://api.country.is/8.8.8.8` answered
 200 `{"ip":"8.8.8.8","country":"US"}` and the parser's rule
 (`"country":` + a quoted two-character value) extracted `US`.
@@ -4769,7 +5265,7 @@ proxy *Apply and reconnect* path and the chat spammer still need a real login
 
 **A per-bot chat spammer.** Owner request; reconned first because the brief said
 "check Mori" — **neither Mori nor GTBot-JS has one** (grep: zero hits for spam/
-flood; both expose only `say(text)` + `sleep(ms)`), so this is a Sylphie feature
+flood; both expose only `say(text)` + `sleep(ms)`), so this is a Zephyr feature
 and the shape is ours. `Bot/Automation/ChatSpamTask.{hpp,cpp}` is a
 long-running task that round-robins a list of lines through `Bot::say`, which
 already rides the per-bot Chat pacer — **the pacer is the real rate limit and
@@ -4826,7 +5322,7 @@ fresh state). Adding a code to `pacedOut` rather than editing each task is the
 point — the alternative is twenty tasks each deciding for themselves.
 
 Verified: MSBuild Debug + Release clean, and a Debug run against a copy of the
-real profile (`SYLPHIE_HOME` + `SYLPHIE_DEV_BYPASS_GATE`) loaded a hand-injected
+real profile (`ZEPHYR_HOME` + `ZEPHYR_DEV_BYPASS_GATE`) loaded a hand-injected
 `chat_spam` block and wrote it back byte-identical, with no parse warning.
 
 ====================================================================
@@ -4921,10 +5417,10 @@ online path — *Apply and reconnect* — has not been run against a live sessio
 it needs a bot that is online, i.e. a real login.
 
 ====================================================================
-=Finished as of 2026-10-18 (the `sylphielette` layout — exe-side items.dat, scripts and config.json)
+=Finished as of 2026-10-18 (the `zephyrlette` layout — exe-side items.dat, scripts and config.json)
 ====================================================================
 
-A folder with `sylphie.exe` + `items.dat` + `scripts/` + `config.json` beside it
+A folder with `zephyr.exe` + `items.dat` + `scripts/` + `config.json` beside it
 now works as a self-contained install, and three of those four already did:
 
 - **`items.dat` beside the exe** has always been probed first by
@@ -4935,7 +5431,7 @@ now works as a self-contained install, and three of those four already did:
 - **`scripts/` beside the exe** has always been `LuaManager`'s directory
   (`Storage::executableDirectory() + "/scripts"`), created on scan.
 - **`config.json` beside the exe is new.** `AppContext::configPath()` returns
-  `<exeDir>/config.json` **when that file exists**, and `<root>/config/sylphie.json`
+  `<exeDir>/config.json` **when that file exists**, and `<root>/config/zephyr.json`
   otherwise. Both read and save go through that one accessor, so the file the app
   writes back is the file it read — an edit there cannot be shadowed by a stale
   profile copy.
@@ -4956,11 +5452,11 @@ discarded in full and the app runs on defaults with one generic warning. That is
 exactly the file the user is invited to edit, so a BOM is a supported input, not
 a user error.
 
-The folder shipped here is `Desktop/Project/Sylphielette`, and it is exactly four
-items — `sylphie.exe`, the game's current `items.dat`, `scripts/`, and
+The folder shipped here is `Desktop/Project/Zephyrlette`, and it is exactly four
+items — `zephyr.exe`, the game's current `items.dat`, `scripts/`, and
 `config.json`. **No `assets/` and no `cache/`**: the four fonts and all eighteen
-tile atlases are already RCDATA inside the executable (`vs/Sylphie.rc` and
-`vs/SylphieAtlases.rc`, read by `UIFonts.cpp` and `EmbeddedAtlases.cpp`), so a
+tile atlases are already RCDATA inside the executable (`vs/Zephyr.rc` and
+`vs/ZephyrAtlases.rc`, read by `UIFonts.cpp` and `EmbeddedAtlases.cpp`), so a
 copy on disk is not a requirement and is in fact worse — a disk atlas shadows the
 embedded one, so a stale `cache/` would quietly win. Verified by running the exe
 with an empty profile and neither folder present: `UI initialised (8 pages, fonts
@@ -4973,8 +5469,8 @@ swapped without a rebuild. The atlas set is not versioned that way — the offic
 host publishes the same eighteen pages.
 
 It is **Release**, so it wants a license and an elevated launch. To smoke-test the
-layout itself, drop a Debug `Sylphie.exe` in there instead and set
-`SYLPHIE_DEV_BYPASS_GATE`.
+layout itself, drop a Debug `Zephyr.exe` in there instead and set
+`ZEPHYR_DEV_BYPASS_GATE`.
 
 ====================================================================
 =Finished as of 2026-10-14 (session summary — read this first)
@@ -4986,19 +5482,19 @@ were only verified by *file-probe instrumentation* during a live run, not by
 tests. Where a thing is unverified, it says so.
 
 **Debug gate bypass (dev tool, read this before UI work).** `UIManager::renderFrame`
-reads `SYLPHIE_DEV_BYPASS_GATE` **in non-NDEBUG builds only** and skips the license
+reads `ZEPHYR_DEV_BYPASS_GATE` **in non-NDEBUG builds only** and skips the license
 gate when set. Release is unaffected (compiled out). This exists because the
 machine has no license, so without it the app never leaves the gate and no page
 (`drawPage`) is reached — every UI smoke run in this repo should set it:
-`$env:SYLPHIE_DEV_BYPASS_GATE="1"`. **Do not ship anything that relies on it.**
+`$env:ZEPHYR_DEV_BYPASS_GATE="1"`. **Do not ship anything that relies on it.**
 
 **WebView2 Google sign-in (PRD2 §7.6 follow-on, owner-approved).** A bot can sign
 in with a Google account instead of a GrowID+password, and log in from the
 resulting ltoken.
 - SDK vendored at `third_party/WebView2/` (headers + **static** loader
   `WebView2LoaderStatic.lib`, 13.8 MB, no DLL to ship). Wired in
-  `vs\SylphieUI.vcxproj` (`SYLPHIE_HAVE_WEBVIEW2` define + include dir) and
-  `vs\Sylphie.vcxproj` (link). The static loader needs `advapi32.lib ole32.lib
+  `vs\ZephyrUI.vcxproj` (`ZEPHYR_HAVE_WEBVIEW2` define + include dir) and
+  `vs\Zephyr.vcxproj` (link). The static loader needs `advapi32.lib ole32.lib
   oleaut32.lib user32.lib shlwapi.lib` — already in the link line.
 - `src/UI/Login/GoogleSignIn.{hpp,cpp}` — its **own Win32 window + message loop on
   a worker thread** (GLFW's loop must not be blocked). `start(url, email, newAccountName)`;
@@ -5099,7 +5595,7 @@ Direct, ProxyDown}` + `resolveProxyStatus(snapshot, pool)`. **ProxyDown is never
 shown as Direct** (fail-closed, F-24). Password never enters the status struct.
 
 **Console / footer / header / textbox fixes.**
-- Header no longer shows the status line `sylphie | bots 0/1 | proxy stopped …`
+- Header no longer shows the status line `zephyr | bots 0/1 | proxy stopped …`
   (`UIManager::renderFrame` passes an empty status to `drawHeader`).
 - The page label in `drawHeader` is now **centred**.
 - Console column widths (timestamp/bot/level/subsystem) were too narrow and the
@@ -5132,7 +5628,7 @@ so tiles draw as real sprites regardless of what is on disk. See §5.1.)
 `rowsBudget / kPageCount` (floor 20px) so all 8 rows + footer fit at 720×480; the
 rail has no scrollbar.
 
-**Laptop restarting (NOT Sylphie).** Investigated 2026-10-14: Windows Event Log
+**Laptop restarting (NOT Zephyr).** Investigated 2026-10-14: Windows Event Log
 shows `Kernel-Power 41` with `bugcheck=0` (hard reset, not a BSOD) and
 `WHEA-Logger 47` (ErrorSource=Memory, 175 events in 14 days, 89 in one day,
 different physical addresses, no ECC RAM). That is a **hardware RAM/memory-controller
@@ -5170,7 +5666,7 @@ defect it pins). The other five suites were not re-run.
 .\build-vs\x64\Debug\GameTests.exe <filter>
 ```
 
-**The CMake tree is deleted (2026-10-21).** Sylphie is Windows-only and the
+**The CMake tree is deleted (2026-10-21).** Zephyr is Windows-only and the
 hand-written VS solution is the only build that produces a binary, so
 `CMakeLists.txt`, `src\CMakeLists.txt` and `tests\CMakeLists.txt` are gone, as
 are the `#if !defined(_WIN32)` branches throughout `src`. There is no `cmake/`
@@ -5280,7 +5776,7 @@ What is **not** finished:
    It was believed that a missing on-disk `tiles_page1.rttex` meant dirt, grass,
    stone and trees render as flat blocks. That is wrong: the eighteen
    `tiles_pageN.rttex` atlases are **embedded in the executable**
-   (`vs\SylphieAtlases.rc`, read by `EmbeddedAtlases.cpp`), and
+   (`vs\ZephyrAtlases.rc`, read by `EmbeddedAtlases.cpp`), and
    `AtlasTextures::decode` falls back to the embedded copy when
    `resolvePath` finds no file on disk. Measured 2026-10-22 through
    `tools\worldview` on the real catalogue: **45009/45009 tile layers decoded to
@@ -5326,16 +5822,16 @@ Two traps specific to the current state:
 
 ### Build (Windows / Visual Studio - the only build)
 
-Open `Sylphie.sln`, or from a shell:
+Open `Zephyr.sln`, or from a shell:
 
 ```powershell
 & "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe" `
-  "Sylphie.sln" /p:Configuration=Release /p:Platform=x64 /m:4
+  "Zephyr.sln" /p:Configuration=Release /p:Platform=x64 /m:4
 ```
 
-Output is `build-vs\x64\Release\Sylphie.exe`. The `vs\*.vcxproj` are hand-written
+Output is `build-vs\x64\Release\Zephyr.exe`. The `vs\*.vcxproj` are hand-written
 and lean on the repo-root `Directory.Build.props` (toolset `v145`, `stdcpp20`,
-`/MT`, vcpkg triplet `x64-windows-static`). **Close a running `Sylphie.exe`
+`/MT`, vcpkg triplet `x64-windows-static`). **Close a running `Zephyr.exe`
 before rebuilding** — the link fails on the locked exe.
 
 Two things that surprise people in this tree:
@@ -5343,21 +5839,21 @@ Two things that surprise people in this tree:
 - The test runners are `vs\GameTests.vcxproj`, `vs\ProtocolTests.vcxproj`,
   `vs\UITests.vcxproj`, `vs\SmokeTests.vcxproj` and `vs\WorldViewTest.vcxproj`.
   There is no CMake tree and no `build/bin/*Tests.exe` any more.
-- `vs\SylphieTests.vcxproj` is `ConfigurationType=Utility`: it lists the test
+- `vs\ZephyrTests.vcxproj` is `ConfigurationType=Utility`: it lists the test
   sources but builds **no** test binary, so you cannot run `tests/*.cpp` from the
   solution as-is. To run one suite under the VS toolchain, build a throwaway
   `Application` vcxproj that `ClCompile`s that single test `.cpp`, defines
-  `SYLPHIE_SOURCE_DIR` (some suites read files in the source tree), and links
-  `SylphieUI.lib`, `SylphieEngine.lib`, `imgui.lib`, `glfw3.lib`,
+  `ZEPHYR_SOURCE_DIR` (some suites read files in the source tree), and links
+  `ZephyrUI.lib`, `ZephyrEngine.lib`, `imgui.lib`, `glfw3.lib`,
   `d3d11.lib;dxgi.lib;gdi32.lib` plus the vcpkg libs (`lua libssl libcrypto zs`
   under `vcpkg_installed\x64-windows-static\lib`) and the system libs copied
-  from `vs\Sylphie.vcxproj`. Cloning `vs\ProtocolTests.vcxproj` and swapping its
+  from `vs\Zephyr.vcxproj`. Cloning `vs\ProtocolTests.vcxproj` and swapping its
   one `ClCompile` is the fastest way; that is how CoreTests (40/40) and
   LicenseTests (23/23) were run on 2026-10-21.
-- **`SYLPHIE_SOURCE_DIR` must not end in a backslash** in any of them. It is
-  defined as `SYLPHIE_SOURCE_DIR="$(SylphieRootNoSlash)"` with
-  `<SylphieRootNoSlash>$(SylphieRoot.TrimEnd('\').Replace('\','/'))</SylphieRootNoSlash>`,
-  because `SylphieRoot` ends with `\` and a backslash there escapes the closing
+- **`ZEPHYR_SOURCE_DIR` must not end in a backslash** in any of them. It is
+  defined as `ZEPHYR_SOURCE_DIR="$(ZephyrRootNoSlash)"` with
+  `<ZephyrRootNoSlash>$(ZephyrRoot.TrimEnd('\').Replace('\','/'))</ZephyrRootNoSlash>`,
+  because `ZephyrRoot` ends with `\` and a backslash there escapes the closing
   quote of the C++ string literal. The symptom is a macro with a quote glued to
   its tail and a `std::filesystem` check failing on a directory that exists.
 - **The incremental build can miss a header change, and a missed header change
@@ -5375,11 +5871,11 @@ Two things that surprise people in this tree:
   `build-vs\obj\<project>\x64\<config>\*.obj` against the headers it includes.
   Attach `SetUnhandledExceptionFilter` + `StackWalk64` + `SymFromAddr` for the
   stack; symbolicate an address WER already reported with
-  `llvm-symbolizer.exe --obj=Sylphie.exe <0x140000000 + fault-offset>` (the
+  `llvm-symbolizer.exe --obj=Zephyr.exe <0x140000000 + fault-offset>` (the
   offline address is the module offset, the tool wants the VA).
 
 - **Never use `-j` above 4.** Higher counts have crashed the compiler here.
-- The CMake CI flags (`-DSYLPHIE_WERROR=ON`, `-DSYLPHIE_ENABLE_WARNINGS=ON`,
+- The CMake CI flags (`-DZEPHYR_WERROR=ON`, `-DZEPHYR_ENABLE_WARNINGS=ON`,
   which add `-Wconversion -Wsign-conversion`) went with the CMake tree. The VS
   projects still treat a new warning as a build break; do the same.
 
@@ -5400,7 +5896,7 @@ There **is** a UI test suite now: `tests/UITests.cpp` (17 cases). It drives the
 real widgets and `LoginView` through a headless ImGui context — build a frame,
 focus the widget, type through `AddInputCharactersUTF8`, click through
 `AddMousePosEvent` / `AddMouseButtonEvent`, then read the string or state back.
-It links `Sylphie::UI`, not `Sylphie::Engine`, and lives in
+It links `Zephyr::UI`, not `Zephyr::Engine`, and lives in
 `vs\UITests.vcxproj`. Two things to know before adding a case:
 
 - ImGui needs a font and a built atlas or `NewFrame` asserts and dereferences a
@@ -5419,15 +5915,15 @@ is what `UITests` is for. Reproduce the smoke check locally:
 
 ```powershell
 # The CLI is gone; point a run at a copy with the environment variable.
-$env:SYLPHIE_HOME="$env:TEMP\smoke-home"
-$env:SYLPHIE_DEV_BYPASS_GATE="1"        # Debug builds only
-.\build-vs\x64\Debug\Sylphie.exe
-Select-String -Path "$env:SYLPHIE_HOME\logs\*.log" -Pattern 'imgui-error|\[WARN\]|\[ERROR\]'
+$env:ZEPHYR_HOME="$env:TEMP\smoke-home"
+$env:ZEPHYR_DEV_BYPASS_GATE="1"        # Debug builds only
+.\build-vs\x64\Debug\Zephyr.exe
+Select-String -Path "$env:ZEPHYR_HOME\logs\*.log" -Pattern 'imgui-error|\[WARN\]|\[ERROR\]'
 ```
 
 Close the window properly (post `WM_CLOSE`); the logger buffers, so a process
 killed with `Stop-Process` leaves an empty log. `tools\shutdown-repro.ps1` does
-exactly this: it launches a Debug build against a throwaway `SYLPHIE_HOME`, waits,
+exactly this: it launches a Debug build against a throwaway `ZEPHYR_HOME`, waits,
 posts `WM_CLOSE` and reports the exit code.
 
 **Driving the real window from a script needs posted messages, not `SendKeys`.**
@@ -5546,9 +6042,9 @@ UI/  >  Scripting/  >  Commands/  >  Bot/  >  Proxy/  >  Game/  >  Protocol/  > 
 ```
 
 Nothing below a layer may include a header from the layer above it; the engine
-target must never see an `imgui.h`. The `sylphie_engine` static library is
+target must never see an `imgui.h`. The `zephyr_engine` static library is
 built from `Core`, `Protocol`, `Network`, `Game`, `Bot`, `Proxy`, `Scripting`,
-`Commands` — **no UI**. `sylphie_ui` is a separate target and is the only one
+`Commands` — **no UI**. `zephyr_ui` is a separate target and is the only one
 allowed to include ImGui.
 
 Threading rule that is easy to violate: **nothing on a worker thread may touch
@@ -5560,14 +6056,14 @@ Use `EventBus::publishDeferred` for anything that reaches UI or a script.
 =====================================================================
 
 - One executable, `src/main.cpp`. Everything is a static library under `src/`.
-- `sylphie_engine` is a single monolithic target.
+- `zephyr_engine` is a single monolithic target.
 - The `vs\*.vcxproj` list their sources explicitly, so a new `.cpp` must be
   added to the project that owns it.
-- Runtime state lives under `SYLPHIE_HOME` when it is set, defaulting to the
+- Runtime state lives under `ZEPHYR_HOME` when it is set, defaulting to the
   platform user-data directory. There is no `--root` flag any more; the
   environment variable is the only override. The fonts and tile atlases are
-  linked into the executable as resources (`vs\Sylphie.rc`,
-  `vs\SylphieAtlases.rc`), so nothing needs to be staged beside it.
+  linked into the executable as resources (`vs\Zephyr.rc`,
+  `vs\ZephyrAtlases.rc`), so nothing needs to be staged beside it.
 
 ### UI structure
 
@@ -5621,14 +6117,14 @@ against.
 | Growtopia install (native Windows) | `%LOCALAPPDATA%\Growtopia\` — holds `cache/items.dat` plus `cache/game/*.rttex` (`player_cosmetics4`, `player_feet16`, particles, backgrounds) |
 | Real `items.dat` (v26, 16 386 items) | `<install>/cache/items.dat` |
 | Real sprite atlases | `<install>/cache/game/*.rttex` |
-| Embedded tile atlases (always present) | `vs\SylphieAtlases.rc` — the eighteen `tiles_pageN.rttex`, read by `EmbeddedAtlases.cpp` |
+| Embedded tile atlases (always present) | `vs\ZephyrAtlases.rc` — the eighteen `tiles_pageN.rttex`, read by `EmbeddedAtlases.cpp` |
 | Reference implementations | `~/Desktop/GrowNest` (Rust, read only), `~/Desktop/GTPS` (Go, read only) |
 
 The atlas cache only holds what the client has downloaded so far: mostly
 `player_cosmetics4`, `player_feet16`, `player_pet`, `particles*` and
 `tiles_page17`. **A missing on-disk `tiles_page1.rttex` does not cost anything** —
 dirt, grass, stone and trees come from the **embedded** copy of that page
-(`vs\SylphieAtlases.rc`), which `AtlasTextures::decode` uses whenever
+(`vs\ZephyrAtlases.rc`), which `AtlasTextures::decode` uses whenever
 `resolvePath` finds no file. Measured 2026-10-22: a real world drew
 45009/45009 tile layers as real sprites with 0 flat blocks and no `tiles_page1`
 on disk. What a missing on-disk cosmetic page *does* cost is avatars: those
@@ -5637,7 +6133,7 @@ stable-colour marker (see the world-view block at the top).
 
 Note where `resolvePath` looks: `<assetRoot>/cache/game/<file>`, **not**
 `<assetRoot>/cache/<file>`. A profile whose atlases sit flat in
-`%LOCALAPPDATA%\Sylphie\cache\` is therefore relying on the embedded fallback for
+`%LOCALAPPDATA%\Zephyr\cache\` is therefore relying on the embedded fallback for
 every tile page, which is fine, and gets no cosmetics at all. Point
 `assets.game_asset_root` at a real install to get the cosmetic pages.
 
@@ -5946,7 +6442,7 @@ comment claims there is one; the code does not read one. Trust the code.
 **`0x14 SetCharacterState` carries mod state, not a position.** `value` is the
 local hack type, `vector_x2`/`vector_y2` are gravity/velocity, and
 `jump_count`/`animation_type` are lengths biased by 126 (both references do
-`jump_count - 126`). Sylphie used to multiply the last two by 32 and call it a
+`jump_count - 126`). Zephyr used to multiply the last two by 32 and call it a
 tile, which put a live bot at tile 128,128 in a 100x60 world — no character drawn,
 every click refused. Positions come from `0x00 State` (`vector_x`/`vector_y`
 world pixels) and `OnSetPos` only; `Bot::dispatchGameUpdate` no longer handles
@@ -6085,14 +6581,14 @@ Start, or Start all, when you mean to. The old behaviour is one config key away.
 The earlier `startAll`-ignores-`start_paused` bug (fixed 2026-10-12) was the
 same hazard from a different angle, and the account was already soft-limited by
 it before this change. For a Debug smoke test that must not log in at all, point
-`SYLPHIE_HOME` at a copy with no saved bots.
+`ZEPHYR_HOME` at a copy with no saved bots.
 
-**`SYLPHIE_HOME` must reach every component, and until 2026-10-13 it did not.**
-`Storage::defaultRoot()` only consulted `SYLPHIE_HOME` and the platform
+**`ZEPHYR_HOME` must reach every component, and until 2026-10-13 it did not.**
+`Storage::defaultRoot()` only consulted `ZEPHYR_HOME` and the platform
 directory, so several components that build their own `Storage(defaultRoot())` —
 `BotManager::load`/`save` (bots.json), `LuaManager` (scripts/), `Config`,
 `License` — so `--root <copy>` moved logging, config and items to the copy while
-bots and scripts stayed on the real `%LOCALAPPDATA%\Sylphie`. That is a split
+bots and scripts stayed on the real `%LOCALAPPDATA%\Zephyr`. That is a split
 brain: a run against a copy would read the real bots.json and then **write it
 back**, which is how a saved bot was lost during testing.
 
@@ -6103,7 +6599,7 @@ the root from the context or call `defaultRoot()` *after* the override is set.
 
 Related: the logger buffers, so a launch killed with `Stop-Process` writes an
 empty log. Close the window properly (post `WM_CLOSE`) before reading
-`logs/sylphie.log`, or the evidence is not there.
+`logs/zephyr.log`, or the evidence is not there.
 
 Reference implementations for this conversation:
 
@@ -6447,7 +6943,7 @@ but it catches the mistake the moment someone writes it again.
   is worse than no pacing at all.
 - **An index that advances before its action went out is a silent skip.** This
   bit `ReplantTask` the moment pacing existed.
-- `SYLPHIE_SOURCE_DIR` is defined per test project in `vs\*.vcxproj` so a test
+- `ZEPHYR_SOURCE_DIR` is defined per test project in `vs\*.vcxproj` so a test
   can reach files in the source tree. Test binaries run from `build-vs\x64\<cfg>`,
   so nothing relative works.
 - The Lua examples are checked by **compiling** them (`luaL_loadbuffer`), not
@@ -6511,7 +7007,7 @@ the second was proxied:
 
 GTBot-JS proxies the ENet half and leaves the web steps on the global `fetch`,
 so the account's real IP reaches Ubisoft's web servers while the game traffic
-appears to come from elsewhere. Sylphie proxies both halves, per bot.
+appears to come from elsewhere. Zephyr proxies both halves, per bot.
 
 **Where each half is wired:**
 
@@ -7000,7 +7496,7 @@ code  ->  POST <activation_url>/v1/activate  ->  envelope  ->  verify  ->  store
    `src/Core/LicenseKeys.hpp`; the private key lives with the server and must
    never enter this repo.
 4. Verified envelopes are stored in `SecureStorage` under `license.envelope`,
-   never in `sylphie.json`. `license.key`, `license.edition` and
+   never in `zephyr.json`. `license.key`, `license.edition` and
    `license.online_validation` were removed from `Config` because nothing read
    them any more and a plaintext license field is a bad thing to leave lying in
    a config file.
@@ -7173,7 +7669,7 @@ virtual only so a test could replace it would be the wrong trade.
 - **A code default that a config key overrides is not a fix.** `AtlasTextures`
   was raised 24 → 512 to stop the world canvas blinking, but
   `UIManager::refreshAssets` reads `assets.atlas_cache_size`, and both the
-  `Config` default and every existing `config/sylphie.json` still said 24 — so
+  `Config` default and every existing `config/zephyr.json` still said 24 — so
   the fix reached new installs only through the code default, and the running
   profile kept thrashing. When changing a default, grep for the config key.
 - An assertion that depends on the wall clock crossing a boundary will fail
@@ -7279,7 +7775,7 @@ reply consumed → CLOSE. Then the probe name was reverted and the real
 `discord-ipc-0` confirmed to answer a bogus app id with CLOSE.
 
 **To turn it on:** create the application at discord.com/developers, upload an
-asset whose key matches `discord.large_image` (default `sylphie`), and set
+asset whose key matches `discord.large_image` (default `zephyr`), and set
 `discord.app_id` to the numeric Application ID. `discord.invite_url` defaults to
 `bit.ly/LuminousHub`, the same link the footer uses.
 

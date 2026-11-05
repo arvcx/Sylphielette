@@ -5,7 +5,7 @@
 
 #include "Network/NetworkUtils.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 namespace {
 
@@ -66,4 +66,4 @@ uint64_t Runtime::uptimeSeconds() const { return uptimeMs() / 1000; }
 
 
 
-} // namespace sylphie::core
+} // namespace zephyr::core

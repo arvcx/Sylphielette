@@ -13,7 +13,7 @@
 #include "Scripting/LuaRuntime.hpp"
 #include "Scripting/ScriptContext.hpp"
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 enum class ScriptState : uint8_t {
     Loaded = 0,
@@ -107,4 +107,4 @@ private:
 
 using LuaScriptPtr = std::shared_ptr<LuaScript>;
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

@@ -21,7 +21,7 @@
 
 #include <string>
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 /// The installed WebView2 Runtime version, or empty when there is none.
 [[nodiscard]] std::string webView2RuntimeVersion();
@@ -51,4 +51,4 @@ struct WebView2BootstrapResult {
 /// run on a locked-down machine can legitimately report a refusal here.
 [[nodiscard]] WebView2BootstrapResult ensureWebView2Runtime();
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

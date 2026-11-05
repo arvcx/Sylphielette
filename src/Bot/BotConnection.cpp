@@ -21,7 +21,7 @@
 #include "Protocol/Serialization.hpp"
 #include "Protocol/VariantList.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 
@@ -229,6 +229,11 @@ bool BotConnection::adoptTheVersionTheServerDemands() {
 core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
     connecting_.store(true);
     connected_.store(false);
+    // A mutable copy: the seller/KaepStore flow (2026-11-05c) stamps the
+    // record's platform with the claim its token validated under, and the
+    // greeting plus the door read it from here. The caller's credentials are
+    // not touched.
+    BotCredentials mutableCredentials = credentials;
     // `stopRequested_` is NOT cleared here. Bot::start() clears it once, before
     // the login is queued: clearing it at the top of this function erased a Stop
     // pressed while the attempt waited its turn at the shared gate (up to a 60 s
@@ -255,6 +260,19 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
         decision == LoginGateDecision::RefuseSoftBlocked ||
         decision == LoginGateDecision::RefuseFatal) {
         connecting_.store(false);
+        if (decision == LoginGateDecision::RefuseSoftBlocked) {
+            // acquire() can refuse before a network attempt starts. Preserve a
+            // real refusal cooldown for Bot::start(); otherwise there is no
+            // game-server message to classify and the UI falls back to its 5 s
+            // generic retry, defeating the gate's mandatory 60 s soft-block
+            // pause and risking the account's 24 hour lock.
+            const std::lock_guard lock(refusalMutex_);
+            lastRefusal_.kind = "rate_limited";
+            lastRefusal_.seconds = game::kRateLimitBackoffSeconds;
+            lastRefusal_.stop = false;
+            lastRefusal_.reason = "the account is soft blocked; wait before trying again";
+            lastRefusal_.detail = "the login gate refused this attempt to protect the account";
+        }
         const Error refused = Error(ErrorCode::BOT_LOGIN_FAILED,
                                     decision == LoginGateDecision::RefuseSoftBlocked
                                         ? "the account is rate limited; it needs time, not retries"
@@ -319,19 +337,23 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
             publishError(unusable);
             return Status(unusable);
         }
+        handshake.meta = serverData.value().meta;
+        handshake.server = serverData.value().server;
+        handshake.port = serverData.value().port;
         std::string aid;
         Result<std::string> session =
-            authenticator.validateProviderToken(credentials.provider, serverData.value().meta, aid);
+            authenticator.validateProviderToken(mutableCredentials.provider, serverData.value().meta, aid);
         if (session.hasError()) {
+            // A provider refresh token is not an ENet session token. Sending
+            // it directly after a non-JSON checktoken response has never
+            // succeeded in the observed sessions and spends a login attempt.
             connecting_.store(false);
             publishError(session.error());
             return session.error();
         }
         handshake.ltoken = session.value();
-        handshake.meta = serverData.value().meta;
-        handshake.server = serverData.value().server;
-        handshake.port = serverData.value().port;
-        log(core::LogLevel::Info, "bot %u provider token validated into a session ltoken", botId_);
+        log(core::LogLevel::Info,
+            "bot %u provider token validated into a session ltoken", botId_);
     } else if (credentials.tokenOnly()) {
         // A browser sign-in (the Google flow) already produced the ltoken, so the
         // password handshake is skipped. server_data is still fetched: the ENet
@@ -459,11 +481,9 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
 
     // 2. ENet to the server the handshake named. Two channels, as the client uses.
     //
-    //    With a proxy configured, ENet is pointed at a local UDP relay instead of
-    //    the game server: the relay wraps each datagram for the proxy's UDP
-    //    association. ENet is unaware of it and still believes it is talking to
-    //    the game server, which is what lets the existing EnetSocket be used
-    //    unchanged.
+    //    The SOCKS5 path wraps datagrams inside ENet, using the Growtopia ENet
+    //    transport adapted from zKevz/enet-socks5. The TCP association remains
+    //    open for the lifetime of the ENet socket.
     console("Located server, connecting...");
     net::Endpoint gameEndpoint{session_.serverHost, session_.serverPort};
     if (!settings_.useSocks5) {
@@ -472,26 +492,9 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
         // only evidence that a session was direct.
         log(core::LogLevel::Info, "bot %u connecting direct: no proxy on this session", botId_);
     }
-    if (settings_.useSocks5) {
-        if (!relay_.start(settings_.socks5, gameEndpoint)) {
-            // Fail-closed. Continuing here would connect the game socket straight
-            // to Ubisoft from the real IP while the user believes the bot is
-            // behind its proxy, which is the exact leak the proxy exists to stop
-            // (F-24).
-            connecting_.store(false);
-            const Error unusable = Error(ErrorCode::SOCKS5_FAILED,
-                                         "the configured proxy cannot carry the game connection: " +
-                                             relay_.lastError())
-                                       .with("proxy", settings_.socks5.host + ":" +
-                                                        std::to_string(settings_.socks5.port));
-            publishError(unusable);
-            return Status(unusable);
-        }
-        gameEndpoint = relay_.localEndpoint();
-        log(core::LogLevel::Info, "bot %u routed through %s:%u via the local relay on %s:%u", botId_,
-            settings_.socks5.host.c_str(), static_cast<unsigned>(settings_.socks5.port),
-            gameEndpoint.host.c_str(), static_cast<unsigned>(gameEndpoint.port));
-    }
+    gameSocket_.setSocks5Proxy(settings_.useSocks5
+                                  ? std::optional<net::Socks5Options>(settings_.socks5)
+                                  : std::nullopt);
 
     net::SocketOptions socketOptions;
     socketOptions.connectTimeoutMs = settings_.connectTimeoutMs;
@@ -499,7 +502,6 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
     if (!gameStatus.isOk()) {
         connecting_.store(false);
         gameSocket_.close();
-        relay_.stop();
         publishError(gameStatus.error());
         return gameStatus;
     }
@@ -512,7 +514,6 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
     if (stopRequested_.load()) {
         connecting_.store(false);
         gameSocket_.close();
-        relay_.stop();
         // Stopped by the user: nothing was refused, so the gate learns nothing
         // and must not pace the next Start for it.
         failure = game::LoginFailure::None;
@@ -523,7 +524,7 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
     //    cannot verify. The old packet carried a locally hashed password.
     core::Status loginStatus = core::Status::ok();
     try {
-        loginStatus = performLogin(credentials);
+        loginStatus = performLogin(mutableCredentials);
     } catch (const std::exception& e) {
         log(core::LogLevel::Error, "bot %u performLogin threw exception: %s", botId_, e.what());
         loginStatus = core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
@@ -814,7 +815,10 @@ std::string BotConnection::buildRedirectPacket(const PendingRedirect& redirect) 
     appendField(data, "protocol", static_cast<int32_t>(c.redirectProtocol));
     appendField(data, "game_version", c.gameVersion);
     appendField(data, "fz", c.redirectFz);
-    appendField(data, "cbits", c.redirectCbits);
+    // The world-entry login (lmode 3) echoes the web form's cbits -- 1024 in
+    // the capture (trace-20261030-145534: cbits|1024 at the door *and* the
+    // world entry) -- while the login-door's own was 0 (2026-10-30i).
+    appendField(data, "cbits", redirect.lmode == 3 ? c.webCbits : c.redirectCbits);
     appendField(data, "player_age", c.redirectPlayerAge);
     // The login door answers `GDPR|1` (the web value); only the world-entry
     // redirect of the same captured session raised it to 3, and lmode is what
@@ -866,7 +870,18 @@ core::Status BotConnection::acknowledgeLogon() {
     // enter_game; injecting it into this login reordered the server's session
     // flow. It is now an on-demand action on the Inventory tab
     // (`requestItemData`), used after the session is already established.
-    const core::Status sent = sendText(protocol::netid::Text, "action|enter_game\n");
+    //
+    // The world-entry logon (the join's OnSendToServer, lmode 3) takes the
+    // extended enter_game the captured 5.61 client sends at its subserver --
+    // `action|enter_game\ninvitedWorld|\ncrossplaySetting|0\n`
+    // (trace-20261030-145534 line 192); the door's own enter_game stays plain
+    // (the same capture, line 50). followRedirect set the latch from the
+    // redirect's lmode.
+    const bool worldEntry = worldEntryLogon_.exchange(false);
+    const core::Status sent = sendText(
+        protocol::netid::Text,
+        worldEntry ? "action|enter_game\ninvitedWorld|\ncrossplaySetting|0\n"
+                   : std::string("action|enter_game\n"));
     if (!sent.isOk()) {
         // Put the latch back so a later attempt can still try.
         enterGameSent_.store(false);
@@ -886,29 +901,16 @@ core::Status BotConnection::reconnectTo(const std::string& host, uint16_t port) 
     // and then sent the redirect a second time.
     gameSocket_.close();
 
-    // A redirect moves to a *different* game server, so the relay has to be
-    // rebuilt against the new destination: the destination is written into every
-    // outgoing SOCKS5 header, and reusing the old relay would keep sending
-    // everything to the host we just left.
+    // A redirect creates a fresh ENet socket and UDP association. The new
+    // destination is put in every SOCKS5 UDP header by the ENet transport.
     net::Endpoint destination{host, port};
-    if (settings_.useSocks5) {
-        relay_.stop();
-        if (!relay_.start(settings_.socks5, destination)) {
-            const Error unusable = Error(ErrorCode::SOCKS5_FAILED,
-                                         "the proxy could not follow the redirect: " + relay_.lastError());
-            publishError(unusable);
-            return Status(unusable);
-        }
-        destination = relay_.localEndpoint();
-    }
 
     const Status connected = gameSocket_.connect(destination);
     if (!connected.isOk()) {
         publishError(connected.error());
         return connected;
     }
-    // The session keeps the real server, not the relay endpoint: everything the
-    // user sees and everything a redirect compares has to be the actual host.
+    // The session keeps the real server for the UI and redirect comparison.
     session_.serverHost = host;
     session_.serverPort = port;
     return Status::ok();
@@ -919,6 +921,10 @@ core::Status BotConnection::followRedirect(const protocol::VariantList& data) {
         return Error(ErrorCode::BOT_LOGIN_FAILED, "the redirect could not be handled");
     }
     const PendingRedirect redirect = *pendingRedirect_;
+    // The join's OnSendToServer carries lmode 3 (the door hop's carries 1):
+    // this logon is the world-entry one, and its enter_game takes the extended
+    // field set (capture line 192). Consumed by acknowledgeLogon.
+    worldEntryLogon_.store(redirect.lmode == 3);
     // The new host greets with its own ServerHello, and its answer is the long
     // redirect packet, not the ltoken login. Arming this lets dispatch() greet;
     // performLogin is not around any more, so nobody else would.
@@ -1245,10 +1251,6 @@ void BotConnection::stop() {
     gameSocket_.detach();
     gameSocket_.close();
     unregisterLive(this);
-    // Stopped after the game socket, not before: the relay's control connection
-    // is what keeps the association alive, and tearing it down first would drop
-    // in-flight packets the socket is still draining.
-    relay_.stop();
 }
 
 void BotConnection::disconnectNow() {
@@ -1554,7 +1556,8 @@ protocol::GamePacket BotConnection::makeJoinRequest(std::string_view worldName) 
         ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
     }
     return protocol::GamePacket::makeText(
-        protocol::netid::Text, "action|join_request\nname|" + name + "\ninvitedWorld|0\n");
+        protocol::netid::GameMessage,
+        "action|join_request\nname|" + name + "\ninvitedWorld|0\n");
 }
 
 core::Status BotConnection::requestItemData() {
@@ -1572,34 +1575,40 @@ core::Status BotConnection::joinWorld(std::string_view worldName) {
     }
     // A world join is a text action, not a packet with its own type.
     //
-    // The wire form is byte-for-byte what the real client sends, captured from
-    // live traffic (GTProxy `proxy.1.log`, 2026-09-30):
+    // The wire form is byte-for-byte what the real client sends (retail
+    // capture `trace-20261030-145534`, and GTBot-JS/Mori agree on the fields):
     //
     //   action|join_request
     //   name|GM1AL
-    //   invitedWorld: 0
+    //   invitedWorld|0
     //
-    // and the server answers with PACKET_SEND_MAP_DATA ~0.4 s later. Three
-    // details are load bearing and all three were wrong here before:
+    // Two details are load bearing and both were wrong here before:
     //
     //   * No trailing `|` after the name. `name|<world>|` was copied from
     //     Mori's `name|{name}|{id}`, where the third field is a world id that a
     //     plain warp does not have; leaving it empty appends a stray `|`, and
     //     the server then reads the world name as "<world>|" and never matches a
-    //     real world. GTBot-JS / SylphieJS (verified) send `name|<world>` only.
-    //   * The name must be upper case. World names are stored upper case and the
-    //     server's lookup does not fold case, so the lower-case name from a
-    //     config file ("gm1al") must be folded here — exactly what SylphieJS's
-    //     `join_request` does with `.toUpperCase()`.
-    //   * **It rides netid 2 (Text), not 3 (GameMessage).** Both reference
-    //     clients send every `action|` through their Text channel, and a live
-    //     2026-10-31 session is the evidence: eight join_requests sent on
-    //     GameMessage from the world-select screen drew no reply at all, while
-    //     `enter_game` on Text one second earlier was answered. A join sent from
-    //     *inside* a world happened to work on 3 (the world server tolerates
-    //     it); the door/lobby server that owns the menu does not. `quit_to_exit`
-    //     stays on GameMessage — the retail capture 2026-10-30 sent exactly that
-    //     verb on exactly that channel.
+    //     real world.
+    //   * **It rides netid 3 (GameMessage).** The retail capture's menu-join is
+    //     `C2S msg=GAME_MESSAGE: action|join_request\nname|...\ninvitedWorld|0`,
+    //     and Mori's `warp()` sends it through `send_game_message` -- netid 3
+    //     both times. The 2026-10-31j switch to netid 2 rested on GTBot-JS's
+    //     `sendText` (the one reference that uses netid 2 here) and on eight
+    //     netid-3 joins that drew silence -- but those were the 14:31/14:49
+    //     sessions whose world-select menu never arrived because the
+    //     item-data refresh was still inside the login (the 2026-10-31k table);
+    //     the channel evidence was contaminated. Measured again 2026-11-05c
+    //     with a working seller-token session: four netid-2 joins from the menu
+    //     drew the same silence, while the capture's netid-3 join is answered.
+    //
+    // The capture also shows the client sending `quit_to_exit` (GameMessage)
+    // immediately before the join, with no world behind it -- quit, then join,
+    // answered by OnSendToServer to the world's subserver. Mirror that order.
+    const core::Status quit =
+        sendText(protocol::netid::GameMessage, "action|quit_to_exit\n");
+    if (!quit.isOk()) {
+        return quit;
+    }
     return sendPacket(makeJoinRequest(worldName));
 }
 
@@ -1664,4 +1673,4 @@ void BotConnection::recordPingSample(uint32_t milliseconds) noexcept {
     pingMs_.store(smoothed);
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

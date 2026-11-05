@@ -1,6 +1,6 @@
 #include "Game/Items/ClothingSlot.hpp"
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 const char* clothingSlot::name(size_t slot) noexcept {
     switch (slot) {
@@ -19,4 +19,4 @@ const char* clothingSlot::name(size_t slot) noexcept {
     return "None";
 }
 
-} // namespace sylphie::game
+} // namespace zephyr::game

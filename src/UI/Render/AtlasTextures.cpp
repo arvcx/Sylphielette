@@ -11,7 +11,7 @@
 #include "Game/Render/SpriteAtlas.hpp"
 #include "UI/Render/EmbeddedAtlases.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 constexpr const char* kSubsystem = "ui.atlas";
@@ -306,7 +306,7 @@ bool AtlasTextures::decode(Request& request, game::AtlasImage& out) {
     const std::string path = resolvePath(request.fileName);
     if (path.empty()) {
         // Nothing on disk. Fall back to an atlas compiled into the executable,
-        // which is what lets a lone Sylphie.exe -- no assets folder, no network
+        // which is what lets a lone Zephyr.exe -- no assets folder, no network
         // -- draw real tile art instead of id blocks. `resolvePath` stays
         // disk-only on purpose: it is what tells a user *where* a file was
         // sought, and a resource has no path. A name that is not one of the
@@ -444,4 +444,4 @@ std::vector<std::string> AtlasTextures::failures() const {
     return unique;
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

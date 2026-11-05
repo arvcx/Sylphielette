@@ -11,7 +11,7 @@
 // browser the user drives once.
 //
 // This pane is deliberately manual. The user signs in, including any 2FA, in the
-// embedded browser. Sylphie then reads the Growtopia auth cookie from the
+// embedded browser. Zephyr then reads the Growtopia auth cookie from the
 // browser's own cookie store and hands the ltoken to the connection layer. It
 // does not store the Google password, does not attempt TOTP automation, and does
 // not solve captchas -- all three are both fragile and actively fought by Google,
@@ -27,7 +27,7 @@
 #include <mutex>
 #include <string>
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 /// What a finished sign-in produced.
 enum class GoogleSignInState {
@@ -122,4 +122,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

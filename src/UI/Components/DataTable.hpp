@@ -4,10 +4,9 @@
 //
 // The rules it enforces, so no panel has to remember them:
 //
-//   * fixed columns. WidthFixed on every column but one, and that one stretches.
-//     No column can be dragged wider or narrower (ImGuiTableFlags_NoResize) and
-//     none can be dragged out of order (NoReorderColumns), so two lists that
-//     declare the same columns always line up.
+//   * useful defaults. WidthFixed columns keep their declared starting size and
+//     one column stretches into the remainder. Users may resize and reorder
+//     columns; cells are submitted by stable column index.
 //   * no horizontal scrolling. A table wider than its page is a layout bug, not
 //     something to scroll past (NoScrollX). G-11 is about scrollbars: only the
 //     body scrolls, and only vertically.
@@ -30,7 +29,7 @@
 
 #include "UI/UIWidgets.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 /// One column. `width` is only read when `stretch` is false.
 struct TableColumn {
@@ -61,9 +60,9 @@ struct TableSort {
 
 class DataTable {
 public:
-    /// `flags` is added to the enforced ones, so a caller can still ask for
-    /// borders, RowBg or ScrollY. Passing ScrollX or Resizable is harmless: the
-    /// enforced flags win.
+    /// `flags` is added to the shared defaults, so a caller can still ask for
+    /// borders, RowBg or ScrollY. Data columns are resizable and reorderable;
+    /// horizontal scrolling and hidden columns stay disabled.
     DataTable(const char* id, std::vector<TableColumn> columns, ImGuiTableFlags flags = 0);
 
     /// Begins the table and draws the header row, applying the sort state from
@@ -101,7 +100,7 @@ public:
     void clearSort() { sort_ = TableSort{}; }
 
     /// The bits a caller's flags are stripped of, so a panel cannot ship a table
-    /// whose columns can be dragged, reordered, hidden or scrolled sideways.
+    /// with hidden columns or another horizontal scrolling surface.
     /// Exposed for tests and for a caller laying out around the table.
     [[nodiscard]] static int forbiddenFlags() noexcept;
 
@@ -125,4 +124,4 @@ private:
     bool colorPopped_ = false;
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

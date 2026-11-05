@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 
@@ -81,4 +81,4 @@ bool looksLikeSaveDat(std::string_view blob) {
     return !refreshTokenFromSaveDat(blob).empty();
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

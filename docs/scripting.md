@@ -1,17 +1,59 @@
 # Scripting
 
-Sylphie embeds Lua 5.4. Each script gets its own `lua_State`, its own cooperative
+## Farm rotation
+
+Each bot has a native **Automation → Rotation** page. Enter farm worlds in order
+(optionally `WORLD:DOOR`), a seed item ID, and optional home and seed-storage
+worlds. Start runs the built-in rotation task; Stop cancels it. The task warps
+between farms, harvests and replants, can collect nearby drops, stores seeds
+above the configured reserve, and runs place-and-break at home when a block ID
+and home world are set. The configuration is saved per bot. The bot must be
+online to start from the UI or Zephyr API.
+
+Zephyr's Lua API uses an explicit plan and returns a status from each call:
+
+```lua
+local bot = getBot()
+local ok, err = zephyr.rotation.configure(bot, {
+    farms = { "FARMONE:DOOR", "FARMTWO" },
+    seedId = 4585,
+    home = "MYHOME",
+    blockId = 4584,
+    seedStorage = "SEEDSTORE",
+    farmSeconds = 180,
+    homeSeconds = 60,
+    seedDropAmount = 150,
+})
+if ok then ok, err = zephyr.rotation.start(bot) end
+if not ok then log("error", tostring(err)) end
+-- zephyr.rotation.stop(bot)
+```
+
+`bot:rotate(true|false)` is a short form for start and stop. The Lucifer
+adapter accepts `getWorldManager():addFarm(...)`, seed `addStorage(...)`,
+`selectAll()`, `apply()` and `bot.rotation.enabled/status` used by the core of
+the referenced rotation script. It maps these to the same per-bot plan. This
+is a compatibility subset, not a complete Lucifer runtime: pack storage,
+auto-buy, wearables, webhook notifications and all Lucifer rotation settings
+are not implemented. Lucifer scripts that use those features need changes.
+The script's `pnb_in_home` setting needs a home world configured in Zephyr.
+
+References: [Lucifer rotation script](https://github.com/shizukadev/rotation-script-shizukadev),
+[Lucifer API docs](https://github.com/Seoul-Hub/Lucifer-Docs),
+[Growtopia client dump](https://github.com/SeraphimTeam/growtopia-1).
+
+Zephyr embeds Lua 5.4. Each script gets its own `lua_State`, its own cooperative
 coroutine and its own copy of the API, so two scripts cannot corrupt each other's
 globals.
 
 ## Where scripts live
 
 `<exe dir>/scripts`. The folder is created on start. It is next to the executable
-rather than under `%LOCALAPPDATA%\Sylphie`, so dropping Sylphie in a folder gives
+rather than under `%LOCALAPPDATA%\Zephyr`, so dropping Zephyr in a folder gives
 you a `scripts/` folder beside it. If the executable directory cannot be
 resolved, the storage root is the fallback.
 
-The old `%LOCALAPPDATA%\Sylphie\scripts` folder is **not** migrated
+The old `%LOCALAPPDATA%\Zephyr\scripts` folder is **not** migrated
 automatically. Move the `.lua` files yourself.
 
 ## Running a script
@@ -159,7 +201,7 @@ enough to be worth it, and no reference dispatches one.
 | `log(level, message)` | Log at an explicit level (`info`, `warn`, `error`, …) and publish to the console buffer |
 | `print(...)` | Tab-joined arguments, logged at `info` |
 | `sleep(ms)` | Yield the script body; ignored with a warning elsewhere |
-| `sylphieVersion()` | The running Sylphie version string |
+| `zephyrVersion()` | The running Zephyr version string |
 | `now()` | A monotonic millisecond clock, **not** Unix seconds |
 | `getBotId()` | Id of the bot this script is attached to, or `0` |
 | `addBot{ name=, ltoken=\|token=\|secret= }` | Create a bot from an ltoken. Returns the new bot object (`bot.id` is its id), or `nil, error` |

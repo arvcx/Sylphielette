@@ -31,7 +31,7 @@
 #include "Bot/ProxyHealth.hpp"
 #include "UI/PanelContext.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 class ProxyPanel {
 public:
@@ -75,6 +75,7 @@ private:
 
     // Add / import scratch state.
     std::string newHost_;
+    std::string quickEntry_;
     std::string newPort_;
     std::string newUser_;
     std::string newPassword_;
@@ -123,4 +124,4 @@ private:
     [[nodiscard]] bool geoInFlight(const std::string& key) const;
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

@@ -16,9 +16,9 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
-    <SylphieRoot Condition="'$(SylphieRoot)'==''">$([MSBuild]::GetDirectoryNameOfFileAbove($(MSBuildThisFileDirectory), Sylphie.sln))\</SylphieRoot>
-    <OutDir>$(SylphieRoot)build-vs\$(Platform)\$(Configuration)\</OutDir>
-    <IntDir>$(SylphieRoot)build-vs\obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir>
+    <ZephyrRoot Condition="'$(ZephyrRoot)'==''">$([MSBuild]::GetDirectoryNameOfFileAbove($(MSBuildThisFileDirectory), Zephyr.sln))\</ZephyrRoot>
+    <OutDir>$(ZephyrRoot)build-vs\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(ZephyrRoot)build-vs\obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
@@ -26,15 +26,15 @@
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
-      <AdditionalDependencies>$(SylphieRoot)build-vs\$(Platform)\$(Configuration)\SylphieEngine.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\lua.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\libssl.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\libcrypto.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\zsd.lib;ws2_32.lib;winmm.lib;advapi32.lib;crypt32.lib;shell32.lib;ole32.lib;user32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(ZephyrRoot)build-vs\$(Platform)\$(Configuration)\ZephyrEngine.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\lua.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\libssl.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\libcrypto.lib;$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib\zsd.lib;ws2_32.lib;winmm.lib;advapi32.lib;crypt32.lib;shell32.lib;ole32.lib;user32.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <AdditionalLibraryDirectories>$(VcpkgInstalledDir)\$(VcpkgTriplet)\debug\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="$(SylphieRoot)tools\crashrepro\main.cpp" />
+    <ClCompile Include="$(ZephyrRoot)tools\crashrepro\main.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="SylphieEngine.vcxproj"><Project>{1537DCD5-6F6A-416B-88C7-C159827D76C4}</Project><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference>
+    <ProjectReference Include="ZephyrEngine.vcxproj"><Project>{1537DCD5-6F6A-416B-88C7-C159827D76C4}</Project><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

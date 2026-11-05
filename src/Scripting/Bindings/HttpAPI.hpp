@@ -7,6 +7,6 @@
 
 struct lua_State;
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 void installHttpApi(::lua_State* lua);
 }

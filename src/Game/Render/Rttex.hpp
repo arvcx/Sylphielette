@@ -28,7 +28,7 @@
 
 #include "Core/Error.hpp"
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 using core::Error;
 using core::ErrorCode;
@@ -77,4 +77,4 @@ Status loadFile(const std::string& path, AtlasImage& out);
 
 } // namespace rttex
 
-} // namespace sylphie::game
+} // namespace zephyr::game

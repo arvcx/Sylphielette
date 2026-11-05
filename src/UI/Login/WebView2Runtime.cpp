@@ -2,7 +2,7 @@
 
 // Same guard as the sign-in pane itself: without the SDK there is no runtime to
 // look for, and the stub below keeps the caller compilable and honest.
-#if defined(_WIN32) && defined(SYLPHIE_HAVE_WEBVIEW2)
+#if defined(_WIN32) && defined(ZEPHYR_HAVE_WEBVIEW2)
 
 #include <windows.h>
 // windows.h is included with WIN32_LEAN_AND_MEAN (Directory.Build.props), which
@@ -20,7 +20,7 @@
 #include "Network/HttpClient.hpp"
 #include "WebView2.h"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -183,11 +183,11 @@ WebView2BootstrapResult ensureWebView2Runtime() {
     return WebView2BootstrapResult{false, unavailableReason(failure)};
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui
 
 #else // no WebView2 support in this build
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 std::string webView2RuntimeVersion() { return {}; }
 
@@ -198,6 +198,6 @@ WebView2BootstrapResult ensureWebView2Runtime() {
         false, "this build has no WebView2 support, so Google sign-in is unavailable"};
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui
 
 #endif

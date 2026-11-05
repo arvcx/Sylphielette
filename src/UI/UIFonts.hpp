@@ -12,7 +12,7 @@
 
 #include <imgui.h>
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 /// Sizes in unscaled pixels. Everything the UI draws goes through these, so a
 /// DPI or config change is one reload rather than a hunt through the panels.
@@ -51,4 +51,4 @@ void pushMono();
 void popFont();
 
 /// "icon + label" text in the UI font, centred in the available width.
-} // namespace sylphie::ui
+} // namespace zephyr::ui

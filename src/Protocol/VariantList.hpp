@@ -15,7 +15,7 @@
 #include "Core/Error.hpp"
 #include "Protocol/Variant.hpp"
 
-namespace sylphie::protocol {
+namespace zephyr::protocol {
 
 class VariantList {
 public:
@@ -95,4 +95,4 @@ private:
     Container values_;
 };
 
-} // namespace sylphie::protocol
+} // namespace zephyr::protocol

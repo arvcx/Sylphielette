@@ -11,7 +11,7 @@
 
 #include "UI/PanelContext.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 class DataTable;
 struct BotSnapshot;
@@ -44,4 +44,4 @@ private:
     int proxyFilter_ = 0;
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

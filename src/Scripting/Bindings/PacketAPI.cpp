@@ -12,7 +12,7 @@ extern "C" {
 #include <lualib.h>
 }
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 using core::Error;
 using core::ErrorCode;
@@ -189,4 +189,4 @@ void installPacketApi(lua_State* lua) {
     lua_setglobal(lua, "packetNames");
 }
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

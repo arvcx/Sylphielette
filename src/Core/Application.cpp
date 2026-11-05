@@ -36,7 +36,7 @@
 #include "Network/NetworkUtils.hpp"
 #include "Scripting/LuaManager.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 using core::Status;
 
@@ -173,10 +173,10 @@ Status Application::startup(const StartupOptions& options) {
 
     // Tamper / debugger baseline. Evaluated once, before anything reads the
     // license, because the license gate and bot creation both consult it. A
-    // Debug build (or SYLPHIE_DEV_BYPASS_GATE) relaxes it so a developer is not
+    // Debug build (or ZEPHYR_DEV_BYPASS_GATE) relaxes it so a developer is not
     // locked out; Release does not.
 #if !defined(NDEBUG)
-    core::SecurityIntegrity::setDevelopmentRelaxed(std::getenv("SYLPHIE_DEV_BYPASS_GATE") != nullptr);
+    core::SecurityIntegrity::setDevelopmentRelaxed(std::getenv("ZEPHYR_DEV_BYPASS_GATE") != nullptr);
 #endif
     core::SecurityIntegrity::evaluate();
     if (core::SecurityIntegrity::tampered()) {
@@ -196,6 +196,14 @@ Status Application::startup(const StartupOptions& options) {
         Storage::setDefaultRoot(context_.storage.root());
         LUM_INFO(kSubsystem, "storage root override: %s", context_.storage.root().c_str());
     }
+
+    // 0b. One-time adoption of the pre-rename profile. The root used to be
+    // called `Sylphie`; without this an upgrade would start on an empty profile
+    // and look like the app lost every saved bot. Runs before ensureLayout so
+    // the directories it copies are the ones that get used, and skips an
+    // explicit root (ZEPHYR_HOME / storageRoot) on purpose: those are somebody's
+    // deliberate directory, not the user's profile.
+    const Storage::LegacyProfileMigration migration = Storage::migrateLegacyProfile();
 
     // 1. Storage layout.
     Status status = context_.storage.ensureLayout();
@@ -224,12 +232,25 @@ Status Application::startup(const StartupOptions& options) {
     // own timeout: the hook sends an ENet DISCONNECT on each live session from
     // the crash handler, before the report is written.
     core::CrashHandler::setEmergencyShutdown([] { bot::BotConnection::disconnectAllNow(); });
-    LUM_INFO(kSubsystem, "Sylphie %s starting (root %s)", SYLPHIE_VERSION_STRING,
+    LUM_INFO(kSubsystem, "Zephyr %s starting (root %s)", ZEPHYR_VERSION_STRING,
              context_.storage.root().c_str());
     // Which config file is live is a real question once a `config.json` beside
     // the executable can take over: the two files look alike, and an edit to the
     // one that is not in use changes nothing at all.
     LUM_INFO(kSubsystem, "configuration: %s", configPath.c_str());
+
+    // The migration happens before any sink exists, so it is reported here,
+    // where the log file it is writing to is the one it just renamed.
+    if (migration.attempted) {
+        if (migration.copied) {
+            LUM_INFO(kSubsystem,
+                     "profile migrated from %s to %s; the old folder is left in place as a backup",
+                     migration.from.c_str(), migration.to.c_str());
+        } else {
+            LUM_WARN(kSubsystem, "profile migration from %s failed: %s", migration.from.c_str(),
+                     migration.error.c_str());
+        }
+    }
 
     // 4. Network.
     status = net::initializeNetworking();
@@ -458,7 +479,7 @@ ShutdownReport Application::shutdown() {
     // -- as this did -- put `stopAll()` on the UI thread and the login on a worker
     // in the same object at the same time, which is a data race on `state_`,
     // `config_` and `session_`: a `std::string` torn between two threads. The
-    // reports in `logs/sylphie-crash-*.txt` are that race: two 0xC0000005 in the
+    // reports in `logs/zephyr-crash-*.txt` are that race: two 0xC0000005 in the
     // same build, both a few milliseconds after `bot N login failed in the
     // background` -- i.e. the first allocation after the join, on a corrupted heap.
     // The cost is that closing the window during a login waits for that login to
@@ -497,7 +518,7 @@ bool Application::running() const { return started_ && !context_.runtime.exitReq
 
 void Application::startDiscordPresence() {
     // Presence is always on: the application id is compiled in, not a setting,
-    // so it advertises Sylphie for every user and cannot be switched off. Discord
+    // so it advertises Zephyr for every user and cannot be switched off. Discord
     // not running is normal and handled inside DiscordPresence (silent retry).
     presence_ = std::make_unique<DiscordPresence>();
     presence_->start(core::discord::kApplicationId);
@@ -515,8 +536,8 @@ void Application::updateDiscordPresence() {
     // literal and then onto Discord's UTF-8 payload. A typographic separator
     // needs the compiler to agree about the source encoding, and when it does
     // not it arrives as mojibake on the user's profile.
-    activity.largeImageText = std::string(SYLPHIE_DISPLAY_NAME) + " v" + SYLPHIE_VERSION_STRING +
-                              " (" + SYLPHIE_CHANNEL + ")";
+    activity.largeImageText = std::string(ZEPHYR_DISPLAY_NAME) + " v" + ZEPHYR_VERSION_STRING +
+                              " (" + ZEPHYR_CHANNEL + ")";
     activity.buttonLabel = core::discord::kButtonLabel;
     activity.buttonUrl = core::discord::kInviteUrl;
 
@@ -609,7 +630,7 @@ void Application::maybeHeartbeatLicense() {
 
 std::string Application::statusLine() const {
     std::ostringstream out;
-    out << SYLPHIE_DISPLAY_NAME << ' ' << SYLPHIE_VERSION_STRING << " | ";
+    out << ZEPHYR_DISPLAY_NAME << ' ' << ZEPHYR_VERSION_STRING << " | ";
     if (context_.bots != nullptr) {
         const bot::ManagerStats stats = context_.bots->stats();
         out << "bots " << stats.online << '/' << stats.total << " | ";
@@ -638,7 +659,7 @@ std::vector<std::pair<std::string, std::string>> Application::dashboardStats() c
     // Process health, both realtime and both for THIS process only.
     //
     //   Memory — the working set, which is the RAM the operating system has
-    //            actually committed to Sylphie. Sampled fresh every call, so it
+    //            actually committed to Zephyr. Sampled fresh every call, so it
     //            is live.
     //   CPU    — the delta of this process's own CPU time over the delta of
     //            wall-clock time between samples, NOT an average since launch.
@@ -687,4 +708,4 @@ std::vector<std::pair<std::string, std::string>> Application::dashboardStats() c
     return out;
 }
 
-} // namespace sylphie::core
+} // namespace zephyr::core

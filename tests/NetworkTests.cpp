@@ -22,8 +22,8 @@
 #include <thread>
 #include <vector>
 
-using namespace sylphie;
-using namespace sylphie::net;
+using namespace zephyr;
+using namespace zephyr::net;
 
 namespace {
 
@@ -1962,7 +1962,7 @@ public:
 
     /// One pump. Returns true once a client has completed the handshake.
     bool serviceOnce() {
-        // The C type, not sylphie::net's wrapper of the same name: this is the
+        // The C type, not zephyr::net's wrapper of the same name: this is the
         // raw ENet host the test double drives directly.
         ::ENetEvent event;
         if (enet_host_service(host_, &event, 1) > 0) {
@@ -2102,11 +2102,11 @@ LUM_TEST(EnetSocket, carriesCompressedPayloads) {
 LUM_TEST(ENetEventWrapper, emitsTypedSendAndReceiveEvents) {
     // Every name is qualified: `ENetEvent` and `ENetEventType` also exist in the
     // vendored C ENet that this file includes, so the bare spellings are
-    // ambiguous here. The wrapper's own live in sylphie::net.
-    using sylphie::net::ENetEvent;
-    using sylphie::net::ENetEventType;
-    using sylphie::net::ENetEventWrapper;
-    using sylphie::net::ENetPacketEvent;
+    // ambiguous here. The wrapper's own live in zephyr::net.
+    using zephyr::net::ENetEvent;
+    using zephyr::net::ENetEventType;
+    using zephyr::net::ENetEventWrapper;
+    using zephyr::net::ENetPacketEvent;
     ENetEventWrapper client;
     GrowtopiaServerHost server;
     LUM_CHECK(server.listening());

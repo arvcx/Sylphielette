@@ -11,7 +11,7 @@
 #include "Network/LicenseService.hpp"
 #include "Scripting/LuaManager.hpp"
 
-namespace sylphie::commands {
+namespace zephyr::commands {
 
 namespace {
 constexpr const char* kSubsystem = "commands";
@@ -148,11 +148,11 @@ void CommandRegistry::registerBuiltins() {
                                                                   "no such command: " + args.front()));
                      }});
 
-    registerCommand({"version", "version", "print the Sylphie version", "core",
+    registerCommand({"version", "version", "print the Zephyr version", "core",
                      [](core::AppContext& context, const std::vector<std::string>& args) {
                          (void)args;
                          std::ostringstream out;
-                         out << SYLPHIE_DISPLAY_NAME << ' ' << SYLPHIE_VERSION_STRING << " ("
+                         out << ZEPHYR_DISPLAY_NAME << ' ' << ZEPHYR_VERSION_STRING << " ("
                              << context.runtime.platform().os << ", "
                              << context.runtime.platform().architecture << ", "
                              << context.runtime.platform().compiler << ')';
@@ -229,13 +229,13 @@ void CommandRegistry::registerBuiltins() {
                               // and lands in the shell history. This is what makes
                               // a headless login possible at all, which is the only
                               // way to verify a login without a display.
-                              const char* envUser = std::getenv("SYLPHIE_BOT_USERNAME");
-                              const char* envPass = std::getenv("SYLPHIE_BOT_PASSWORD");
+                              const char* envUser = std::getenv("ZEPHYR_BOT_USERNAME");
+                              const char* envPass = std::getenv("ZEPHYR_BOT_PASSWORD");
                               if (envUser == nullptr || *envUser == '\0' || envPass == nullptr ||
                                   *envPass == '\0') {
                                   return CommandResult::failure(core::Error(
                                       core::ErrorCode::BOT_CREDENTIALS_MISSING,
-                                      "set SYLPHIE_BOT_USERNAME and SYLPHIE_BOT_PASSWORD"));
+                                      "set ZEPHYR_BOT_USERNAME and ZEPHYR_BOT_PASSWORD"));
                               }
                                bot::BotConfig config;
                                config.name = args.size() > 1 && !args[1].empty() ? args[1] : envUser;
@@ -489,4 +489,4 @@ if (args[0] == "warp" && args[1] == "all") {
     LUM_DEBUG(kSubsystem, "registered %zu built in commands", commands().size());
 }
 
-} // namespace sylphie::commands
+} // namespace zephyr::commands

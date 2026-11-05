@@ -10,7 +10,7 @@
 #include "Network/LicenseService.hpp"
 #include "Scripting/LuaManager.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 namespace {
 constexpr const char* kSubsystem = "core.app";
@@ -27,7 +27,7 @@ void AppContext::setStorageRoot(std::string root) {
 
 std::string AppContext::configPath() const {
     // A `config.json` beside the executable is this layout's user-facing config
-    // (the `sylphielette` folder: exe + items.dat + scripts/ + config.json). When
+    // (the `zephyrlette` folder: exe + items.dat + scripts/ + config.json). When
     // it is there it wins, and it is also the file the app writes back to, so an
     // edit in it cannot be shadowed by a stale copy in the profile above.
     const std::string exeDir = Storage::executableDirectory();
@@ -39,7 +39,7 @@ std::string AppContext::configPath() const {
         }
         error.clear();
         const std::filesystem::path profile =
-            std::filesystem::path(storage.path("config/sylphie.json"));
+            std::filesystem::path(storage.path("config/zephyr.json"));
         if (!std::filesystem::is_regular_file(profile, error)) {
             // Fresh machine: nothing is configured anywhere yet, so the first
             // launch writes the curated template beside the exe and the folder
@@ -53,11 +53,11 @@ std::string AppContext::configPath() const {
             }
         }
     }
-    return storage.path("config/sylphie.json");
+    return storage.path("config/zephyr.json");
 }
 
 std::string AppContext::logPath() const {
-    return storage.path("logs/" + config.getString("logging.file_name", "sylphie.log"));
+    return storage.path("logs/" + config.getString("logging.file_name", "zephyr.log"));
 }
 
 void AppContext::createManagers() {
@@ -65,6 +65,7 @@ void AppContext::createManagers() {
     bots->setFeatures(&features);
     bots->setLicense(&license);
     bots->setSecureStorage(&secrets);
+    bots->setTaskManager(&tasks);
     // Before any bot is created: a bot that names no proxy draws one from the
     // pool at construction time, so an empty pool would mean twenty bots all
     // went direct (PRD2 F-23).
@@ -202,4 +203,4 @@ void AppContext::refreshGameAssets() {
     loadItems();
 }
 
-} // namespace sylphie::core
+} // namespace zephyr::core

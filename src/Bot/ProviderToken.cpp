@@ -7,7 +7,7 @@
 #include "Bot/SaveDat.hpp"
 #include "Game/Net/GrowtopiaLogin.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 
@@ -122,6 +122,54 @@ bool looksLikePlatformId(std::string_view value) {
     return digit;
 }
 
+/// Seller export used by the token lists this project receives:
+///
+///   [CODE|]MAC:RID:WK:TOKEN
+///
+/// The first five colons belong to the MAC. The next three separate the
+/// identity fields, and everything after the eighth colon is the token. Using
+/// fixed separator positions instead of a generic split keeps the base64 token
+/// intact and makes the shape unambiguous.
+bool parseCompactColonRecord(std::string_view text, BotCredentials::ProviderToken& provider) {
+    std::string_view payload = text;
+    const size_t bar = text.find('|');
+    if (bar != std::string_view::npos) {
+        // This compact format has at most one pipe: the optional account label.
+        // More pipes belong to one of the established positional/keyed forms.
+        if (text.find('|', bar + 1) != std::string_view::npos) {
+            return false;
+        }
+        provider.name = trim(text.substr(0, bar));
+        payload = text.substr(bar + 1);
+    }
+
+    size_t separators[8]{};
+    size_t count = 0;
+    for (size_t i = 0; i < payload.size() && count < 8; ++i) {
+        if (payload[i] == ':') {
+            separators[count++] = i;
+        }
+    }
+    if (count != 8) {
+        return false;
+    }
+
+    provider.mac = trim(payload.substr(0, separators[5]));
+    provider.rid = trim(payload.substr(separators[5] + 1,
+                                       separators[6] - separators[5] - 1));
+    provider.wk = trim(payload.substr(separators[6] + 1,
+                                      separators[7] - separators[6] - 1));
+    provider.token = trim(payload.substr(separators[7] + 1));
+    // The compact seller lists are consumed by BotHax-style importers with
+    // `platform = 4`. Preserve that identity instead of applying Zephyr's
+    // generic provider default (`3,1,1`): the token and its device tuple were
+    // minted for the Android platform id the export declares implicitly.
+    provider.platform = "4";
+
+    return looksLikeMac(provider.mac) && isHex32(provider.rid) && validWk(provider.wk) &&
+           looksLikeToken(provider.token);
+}
+
 bool safeText(const std::string& value, size_t maxLen) {
     if (value.size() > maxLen) {
         return false;
@@ -138,6 +186,11 @@ bool safeText(const std::string& value, size_t maxLen) {
 } // namespace
 
 bool looksLikeProviderToken(std::string_view text) {
+    BotCredentials::ProviderToken compact;
+    if (parseCompactColonRecord(text, compact)) {
+        return true;
+    }
+
     // A keyed record names its fields. The marker is a `key:` at the start of a
     // segment; a positional record never has one, even though its values (a mac,
     // a base64 token) may contain a colon.
@@ -158,18 +211,30 @@ bool looksLikeProviderToken(std::string_view text) {
         }
     }
     // A positional record is the official export (CODE|TOKEN|MAC|RID|PLATFORM)
-    // or the legacy four-part TOKEN|RID|MAC|WK. Count the pipes: 4 or 5 for the
-    // official shape, 3 for the legacy one.
+    // or an extended official export. The legacy four-part TOKEN|RID|MAC|WK is
+    // ambiguous with a regular ltoken bundle, which has the exact same shape
+    // and is accepted by the login path. Treat that shape as an ltoken by
+    // default; otherwise a desktop ltoken is sent through the provider/mobile
+    // checktoken path and can be refused at login. Callers that know they have a
+    // provider record can still use parseProviderToken() explicitly.
     size_t pipes = 0;
     for (const char ch : text) {
         if (ch == '|') {
             ++pipes;
         }
     }
-    return pipes == 3 || pipes == 4 || pipes == 5;
+    return pipes == 4 || pipes == 5;
 }
 
 bool parseProviderToken(std::string_view text, BotCredentials& out) {
+    BotCredentials::ProviderToken compact;
+    if (parseCompactColonRecord(text, compact)) {
+        out.provider = std::move(compact);
+        out.ltoken = out.provider.token;
+        out.kind = BotCredentials::Kind::ProviderToken;
+        return true;
+    }
+
     const std::vector<std::string> parts = splitPipe(text);
     if (parts.empty()) {
         return false;
@@ -306,4 +371,4 @@ std::string providerRecordFromSaveDat(std::string_view blob) {
     return record;
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

@@ -17,7 +17,7 @@
 #include <windows.h>
 #include <iphlpapi.h>
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 namespace {
 
@@ -45,6 +45,14 @@ constexpr int kMaxSupportedSchema = 1;
 /// same digest under a different product, which would let two vendors correlate
 /// their users. Rotating it invalidates every bound license, so it only changes
 /// when that is the intent.
+///
+/// The spelling is frozen on purpose and still carries the product's old name.
+/// Every license ever issued is bound to the digest this string produces, and
+/// the server compares those digests as opaque text: renaming the salt (a
+/// project-wide rename sweep did exactly that on 2026-11-05) changes every
+/// machine id, so every existing license fails with
+/// `LICENSE_MACHINE_MISMATCH` and has to be reissued. It is a format constant
+/// like `Storage`'s `kLegacyFolderName`, not branding. Do not rename it.
 constexpr const char* kMachineIdSalt = "|sylphie.machineid.v1";
 
 std::mutex g_licenseMutex;
@@ -131,7 +139,7 @@ Result<LicenseData> LicenseData::fromJson(std::string_view json) {
     data.schemaVersion = static_cast<int>(root.getInt("schema", 1));
     if (data.schemaVersion > kMaxSupportedSchema) {
         return Error(ErrorCode::LICENSE_UNSUPPORTED_VERSION,
-                     "license was issued for a newer Sylphie version")
+                     "license was issued for a newer Zephyr version")
             .with("schema", std::to_string(data.schemaVersion));
     }
     data.licensee = root.getString("licensee", "unknown");
@@ -193,14 +201,14 @@ LicenseManager::LicenseManager() {
 }
 
 std::string LicenseManager::defaultVerificationKey() {
-    // SYLPHIE_LICENSE_PUBLIC_KEY may hold an override (for example a release
+    // ZEPHYR_LICENSE_PUBLIC_KEY may hold an override (for example a release
     // key); otherwise the development key compiled into the binary is used.
     //
     // Debug only. In a Release build this override would let anyone substitute
     // their own public key via the environment and activate a self-signed
     // license, so it is compiled out entirely (see SECURITY_AUDIT.md R11).
 #if !defined(NDEBUG)
-    if (const char* override = std::getenv("SYLPHIE_LICENSE_PUBLIC_KEY");
+    if (const char* override = std::getenv("ZEPHYR_LICENSE_PUBLIC_KEY");
         override != nullptr && *override != '\0') {
         return override;
     }
@@ -502,4 +510,4 @@ std::string LicenseManager::machineId() {
     return digest.substr(0, 32);
 }
 
-} // namespace sylphie::core
+} // namespace zephyr::core

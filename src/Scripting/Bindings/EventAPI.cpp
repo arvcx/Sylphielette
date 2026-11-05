@@ -11,7 +11,7 @@ extern "C" {
 #include <lualib.h>
 }
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 namespace {
 
@@ -149,4 +149,4 @@ void installEventApi(lua_State* lua) {
     lua_setglobal(lua, "unlistenEvents");
 }
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

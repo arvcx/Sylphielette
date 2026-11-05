@@ -11,7 +11,7 @@ extern "C" {
 #include <lualib.h>
 }
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 namespace {
 std::atomic<int> g_objectIds{1};
@@ -19,12 +19,12 @@ std::atomic<int> g_objectIds{1};
 
 int storeContext(lua_State* lua, ScriptContext* context) {
     lua_pushlightuserdata(lua, context);
-    lua_setfield(lua, LUA_REGISTRYINDEX, "sylphie.context");
+    lua_setfield(lua, LUA_REGISTRYINDEX, "zephyr.context");
     return 0;
 }
 
 ScriptContext* fetchContext(lua_State* lua) {
-    lua_getfield(lua, LUA_REGISTRYINDEX, "sylphie.context");
+    lua_getfield(lua, LUA_REGISTRYINDEX, "zephyr.context");
     auto* context = static_cast<ScriptContext*>(lua_touserdata(lua, -1));
     lua_pop(lua, 1);
     return context;
@@ -87,7 +87,7 @@ bool readObject(lua_State* lua, int stackIndex, const char* typeName, int& outId
 }
 
 void releaseObject(lua_State* lua, int id) {
-    lua_pushstring(lua, "sylphie.objects");
+    lua_pushstring(lua, "zephyr.objects");
     lua_rawget(lua, LUA_REGISTRYINDEX);
     if (lua_istable(lua, -1)) {
         lua_pushinteger(lua, id);
@@ -97,4 +97,4 @@ void releaseObject(lua_State* lua, int id) {
     lua_pop(lua, 1);
 }
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

@@ -1,6 +1,6 @@
 #include "Bot/BotState.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 const char* toString(BotState state) noexcept {
     switch (state) {
@@ -83,4 +83,4 @@ bool isTerminal(TaskState state) noexcept {
     return state == TaskState::Completed || state == TaskState::Failed || state == TaskState::Cancelled;
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

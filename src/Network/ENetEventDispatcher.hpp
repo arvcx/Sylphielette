@@ -26,7 +26,7 @@
 
 #include "Protocol/GamePacket.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 /// Lower numeric priorities run first. Mirrors GTProxy's event::Priority.
 struct Priority {
@@ -240,4 +240,4 @@ private:
     ENetEventDispatcher::Handle handle_ = ENetEventDispatcher::kInvalidHandle;
 };
 
-} // namespace sylphie::net
+} // namespace zephyr::net

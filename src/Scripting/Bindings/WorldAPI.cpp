@@ -15,7 +15,7 @@ extern "C" {
 #include <lualib.h>
 }
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 using bot::PathNode;
 using bot::PathRequest;
@@ -28,7 +28,7 @@ using core::Status;
 
 namespace {
 
-constexpr const char* kMetatable = "sylphie.World";
+constexpr const char* kMetatable = "zephyr.World";
 
 bot::Bot* worldBot(lua_State* lua) {
     ScriptContext* context = fetchContext(lua);
@@ -199,14 +199,14 @@ int getWorld(lua_State* lua) {
         lua_pushnil(lua);
         return 1;
     }
-    lua_getglobal(lua, "__sylphie_world");
+    lua_getglobal(lua, "__zephyr_world");
     if (lua_isuserdata(lua, -1)) {
         return 1;
     }
     lua_pop(lua, 1);
     pushObject(lua, kMetatable, 1);
     lua_pushvalue(lua, -1);
-    lua_setglobal(lua, "__sylphie_world");
+    lua_setglobal(lua, "__zephyr_world");
     return 1;
 }
 
@@ -714,4 +714,4 @@ void installWorldApi(lua_State* lua) {
     lua_setglobal(lua, "findPath");
 }
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

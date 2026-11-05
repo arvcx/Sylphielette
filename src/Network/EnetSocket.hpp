@@ -8,15 +8,18 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <mutex>
 
 #include "Network/Reactor.hpp"
 #include "Network/Socket.hpp"
+#include "Network/Socks5UdpRelay.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 struct EnetOptions {
     uint32_t connectTimeoutMs = 10000;
@@ -36,6 +39,7 @@ public:
     EnetSocket& operator=(const EnetSocket&) = delete;
 
     Status connect(const Endpoint& endpoint, const SocketOptions& options = {}) override;
+    void setSocks5Proxy(std::optional<Socks5Options> proxy) { proxyOptions_ = std::move(proxy); }
     void close() override;
 
     Result<size_t> send(std::span<const uint8_t> data) override;
@@ -58,6 +62,9 @@ public:
     [[nodiscard]] NativeSocket nativeHandle() const override { return kInvalidSocket; }
     [[nodiscard]] std::string peerDescription() const override { return peer_; }
     [[nodiscard]] std::string lastError() const override { return lastError_; }
+    [[nodiscard]] uint64_t transportPacketsSent() const noexcept;
+    [[nodiscard]] uint64_t transportPacketsReceived() const noexcept;
+    [[nodiscard]] uint64_t transportBytesSent() const noexcept;
 
     /// Attaches the socket to a reactor; service() is then driven automatically.
     void attach(Reactor* reactor);
@@ -99,6 +106,8 @@ private:
     Reactor* reactor_ = nullptr;
     Reactor::TimerId serviceTimer_ = 0;
     uint32_t connectAttempts_ = 0;
+    std::optional<Socks5Options> proxyOptions_;
+    Socks5UdpRelay association_;
 };
 
-} // namespace sylphie::net
+} // namespace zephyr::net

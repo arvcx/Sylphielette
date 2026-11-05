@@ -3,7 +3,7 @@
 #include "Core/Logger.hpp"
 #include "Protocol/GamePacket.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 namespace {
 constexpr const char* kSubsystem = "net.enet.wrapper";
@@ -174,4 +174,4 @@ void ENetEventWrapper::emitExtendedEvent(std::vector<uint8_t> data) {
     dispatcher_.dispatch(event);
 }
 
-} // namespace sylphie::net
+} // namespace zephyr::net

@@ -20,7 +20,7 @@
 
 #include "Core/Error.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 /// Two letter ISO country code (upper case) for `host`, which may be a numeric
 /// address or a name.
@@ -29,4 +29,4 @@ namespace sylphie::bot {
 /// worker, never from the frame.
 core::Result<std::string> lookupCountry(const std::string& host);
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

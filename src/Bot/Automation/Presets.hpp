@@ -25,7 +25,7 @@
 #include "Core/Json.hpp"
 #include "Game/World/World.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 struct CollectProfile {
     std::string name = "auto-collect";
@@ -159,7 +159,7 @@ private:
 /// `(todo)`), so the bot cannot read a flag. What the server does send when a
 /// fish takes the hook is a `SendParticleEffect` whose vector lands on the
 /// bobber's tile, which is exactly what gtools `extension/auto_fish.py` watches
-/// (vector_x/32, vector_y/32). Sylphie records that particle in
+/// (vector_x/32, vector_y/32). Zephyr records that particle in
 /// `Bot::lastParticle()` for the same reason.
 ///
 /// Both the cast and the reel are the *same* tile action -- the bait placed at
@@ -227,4 +227,4 @@ public:
     [[nodiscard]] static std::vector<std::string> names();
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

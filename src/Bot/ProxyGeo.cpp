@@ -6,7 +6,7 @@
 #include "Network/HttpClient.hpp"
 #include "Network/NetworkUtils.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 
@@ -109,4 +109,4 @@ core::Result<std::string> lookupCountry(const std::string& host) {
     return code;
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

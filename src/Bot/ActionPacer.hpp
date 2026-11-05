@@ -20,7 +20,7 @@
 #include "Core/Error.hpp"
 #include "Core/Json.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 using core::Result;
 
@@ -106,4 +106,4 @@ private:
     uint64_t refused_ = 0;
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

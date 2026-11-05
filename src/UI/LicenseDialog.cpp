@@ -10,7 +10,7 @@
 #include "UI/UIChrome.hpp"
 #include "UI/UIWidgets.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -213,4 +213,4 @@ void LicenseDialog::poll() {
     statusKind_ = result.reason == "network" ? StatusKind::Warning : StatusKind::Error;
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

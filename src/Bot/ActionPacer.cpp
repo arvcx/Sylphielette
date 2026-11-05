@@ -5,7 +5,7 @@
 
 #include "Core/Error.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 using core::Error;
 using core::ErrorCode;
@@ -110,4 +110,4 @@ ActionPacer::Settings ActionPacer::settingsFromJson(const core::JsonValue& value
     return settings;
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

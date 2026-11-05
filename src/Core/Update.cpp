@@ -12,7 +12,7 @@
 #include "Core/Version.hpp"
 #include "Network/HttpClient.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 namespace {
 
@@ -160,7 +160,7 @@ const char* toString(UpdateState state) noexcept {
 }
 
 UpdateChecker::UpdateChecker(TaskManager* tasks, net::HttpClient* http, EventBus* bus)
-    : tasks_(tasks), http_(http), bus_(bus), currentVersion_(SYLPHIE_VERSION_STRING) {}
+    : tasks_(tasks), http_(http), bus_(bus), currentVersion_(ZEPHYR_VERSION_STRING) {}
 
 UpdateChecker::~UpdateChecker() = default;
 
@@ -318,4 +318,4 @@ bool UpdateChecker::updateAvailable() const {
     return state_ == UpdateState::Available && release_.has_value();
 }
 
-} // namespace sylphie::core
+} // namespace zephyr::core

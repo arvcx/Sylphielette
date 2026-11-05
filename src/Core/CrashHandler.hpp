@@ -27,7 +27,7 @@
 #include <functional>
 #include <string>
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 class CrashHandler {
 public:
@@ -59,4 +59,4 @@ public:
     [[nodiscard]] static std::string lastMinidumpPath();
 };
 
-} // namespace sylphie::core
+} // namespace zephyr::core

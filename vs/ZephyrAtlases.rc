@@ -1,13 +1,13 @@
 // Tile atlases carried inside the executable.
 //
-// The shipped artifact is a single Sylphie.exe with no assets/ folder beside it,
+// The shipped artifact is a single Zephyr.exe with no assets/ folder beside it,
 // so a machine with no Growtopia install and no network would otherwise draw
 // every tile as a flat id block. src/UI/Render/EmbeddedAtlases.cpp reads these by
 // name, so the casing here and there must match.
 //
 // Two projects compile this:
-//   * vs\Sylphie.vcxproj   -- indirectly, via `#include "SylphieAtlases.rc"` in
-//                             Sylphie.rc, so the shipped app has the sprites.
+//   * vs\Zephyr.vcxproj   -- indirectly, via `#include "ZephyrAtlases.rc"` in
+//                             Zephyr.rc, so the shipped app has the sprites.
 //   * vs\WorldViewTest.vcxproj -- directly, so the throwaway viewer can prove the
 //                             embedded path with no atlas files on disk.
 // No other project needs them. The paths below resolve against the repo's

@@ -13,7 +13,7 @@
 #include <string>
 #include <string_view>
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 struct BotCredentials {
     std::string username;
@@ -144,4 +144,4 @@ struct Session {
     [[nodiscard]] std::string describe() const;
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

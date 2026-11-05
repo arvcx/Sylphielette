@@ -12,7 +12,7 @@
 #include "Bot/BotState.hpp"
 #include "Core/EventBus.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 using core::Error;
 using core::ErrorCode;
@@ -145,4 +145,4 @@ struct BotActivityEvent : core::Event {
     int32_t itemId = 0;
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

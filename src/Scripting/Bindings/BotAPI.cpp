@@ -12,6 +12,7 @@
 #include "Bot/BotManager.hpp"
 #include "Bot/Automation/AutomationManager.hpp"
 #include "Bot/Automation/Presets.hpp"
+#include "Bot/Farming/FarmingEngine.hpp"
 #include "Bot/Pathfinding/Pathfinder.hpp"
 #include "Core/Logger.hpp"
 #include "Protocol/GameUpdatePacket.hpp"
@@ -23,7 +24,7 @@ extern "C" {
 #include <lualib.h>
 }
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 using core::Error;
 using core::ErrorCode;
@@ -794,7 +795,7 @@ int botGetWorld(lua_State* lua) {
     // The world is a live view on the bound bot: identity is shared, so the
     // cached handle is reused when the bot is the script's own.
     if (bot == fetchContext(lua)->bot) {
-        lua_getglobal(lua, "__sylphie_world");
+        lua_getglobal(lua, "__zephyr_world");
         if (lua_isuserdata(lua, -1)) {
             return 1;
         }
@@ -817,7 +818,7 @@ int botGetInventory(lua_State* lua) {
         lua_pushnil(lua);
         return 1;
     }
-    lua_getglobal(lua, "__sylphie_inventory");
+    lua_getglobal(lua, "__zephyr_inventory");
     if (lua_isuserdata(lua, -1)) {
         return 1;
     }
@@ -985,7 +986,7 @@ int getBot(lua_State* lua) {
         }
     }
     // Reuse the cached userdata when possible so identity comparisons hold.
-    lua_getglobal(lua, "__sylphie_bot");
+    lua_getglobal(lua, "__zephyr_bot");
     if (lua_isuserdata(lua, -1)) {
         int id = 0;
         if (readObject(lua, -1, kMetatable, id) && static_cast<uint32_t>(id) == context->bot->id()) {
@@ -1161,6 +1162,168 @@ int botAutoFarm(lua_State* lua) {
     return pushStatus(lua, bot->automation()->enqueue(built.value().front()));
 }
 
+/// Zephyr's native rotation API. Unlike Lucifer's mutable rotation object,
+/// configuration is one explicit table and Start returns a status immediately.
+int rotationConfigure(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr) return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
+    if (!lua_istable(lua, 2)) return pushError(lua, ErrorCode::INVALID_ARGUMENT, "rotation plan must be a table");
+    BotConfig config = bot->config();
+    lua_getfield(lua, 2, "farms");
+    if (lua_istable(lua, -1)) {
+        config.rotationWorlds.clear();
+        const lua_Integer count = static_cast<lua_Integer>(lua_rawlen(lua, -1));
+        for (lua_Integer i = 1; i <= count; ++i) {
+            lua_rawgeti(lua, -1, i);
+            if (lua_isstring(lua, -1)) config.rotationWorlds.emplace_back(lua_tostring(lua, -1));
+            lua_pop(lua, 1);
+        }
+    }
+    lua_pop(lua, 1);
+    const auto stringField = [&](const char* key, std::string& value) {
+        lua_getfield(lua, 2, key);
+        if (lua_isstring(lua, -1)) value = lua_tostring(lua, -1);
+        lua_pop(lua, 1);
+    };
+    const auto numberField = [&](const char* key, uint32_t& value, uint32_t low, uint32_t high) {
+        lua_getfield(lua, 2, key);
+        if (lua_isinteger(lua, -1)) value = static_cast<uint32_t>(std::clamp<lua_Integer>(
+            lua_tointeger(lua, -1), low, high));
+        lua_pop(lua, 1);
+    };
+    stringField("home", config.rotationHomeWorld);
+    stringField("seedStorage", config.rotationSeedStorageWorld);
+    uint32_t seedId = config.rotationSeedId, blockId = config.rotationBlockId;
+    numberField("seedId", seedId, 0, 65535);
+    numberField("blockId", blockId, 0, 65535);
+    config.rotationSeedId = static_cast<uint16_t>(seedId);
+    config.rotationBlockId = static_cast<uint16_t>(blockId);
+    numberField("farmSeconds", config.rotationFarmSeconds, 30, 3600);
+    numberField("homeSeconds", config.rotationHomeSeconds, 10, 3600);
+    numberField("seedDropAmount", config.rotationSeedDropAmount, 1, 200);
+    bot->updateConfig(config);
+    if (ScriptContext* context = fetchContext(lua); context != nullptr && context->bots != nullptr) {
+        static_cast<void>(context->bots->save());
+    }
+    return pushStatus(lua, Status::ok());
+}
+
+int rotationStart(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr || bot->automation() == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot automation is bound to this script");
+    }
+    if (!bot::isOnline(bot->state())) {
+        return pushError(lua, ErrorCode::BOT_DISCONNECTED, "bot must be online for rotation");
+    }
+    const bot::RotationPlan plan = bot::rotationPlanFromConfig(bot->config());
+    const auto* seed = bot->items() != nullptr ? bot->items()->find(plan.seedId) : nullptr;
+    if (plan.farms.empty() || seed == nullptr || !seed->isSeedItem()) {
+        return pushError(lua, ErrorCode::INVALID_ARGUMENT, "configure farm worlds and a valid seed ID first");
+    }
+    bot->automation()->cancelAll();
+    return pushStatus(lua, bot->automation()->enqueue(
+        std::make_shared<bot::FarmRotationTask>(plan), 1));
+}
+
+int rotationStop(lua_State* lua) {
+    bot::Bot* bot = resolveBot(lua, 1);
+    if (bot == nullptr || bot->automation() == nullptr) {
+        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot automation is bound to this script");
+    }
+    const core::Status status = bot->automation()->cancelTaskNamed("farm rotation");
+    if (!status.isOk() && status.error().code() == ErrorCode::NOT_RUNNING) {
+        return pushStatus(lua, Status::ok());
+    }
+    return pushStatus(lua, status);
+}
+
+int botRotate(lua_State* lua) {
+    if (!lua_isboolean(lua, 2)) return pushError(lua, ErrorCode::INVALID_ARGUMENT, "bot:rotate(true|false)");
+    return lua_toboolean(lua, 2) ? rotationStart(lua) : rotationStop(lua);
+}
+
+bot::Bot* compatRotationBot(lua_State* lua) {
+    ScriptContext* context = fetchContext(lua);
+    if (context == nullptr) return nullptr;
+    const uint32_t id = static_cast<uint32_t>(lua_tointeger(lua, lua_upvalueindex(1)));
+    if (context->bot != nullptr && context->bot->id() == id) return context->bot;
+    return context->bots != nullptr ? context->bots->find(id) : nullptr;
+}
+
+int compatRotationIndex(lua_State* lua) {
+    bot::Bot* bot = compatRotationBot(lua);
+    if (bot == nullptr) { lua_pushnil(lua); return 1; }
+    const std::string key = luaL_checkstring(lua, 2);
+    if (key == "enabled" || key == "status") {
+        const bool running = bot->automation() != nullptr &&
+            bot->automation()->hasTaskNamed("farm rotation");
+        if (key == "enabled") lua_pushboolean(lua, running);
+        else lua_pushinteger(lua, running ? 1 : 0);
+    } else if (key == "pnb_world") {
+        lua_pushstring(lua, bot->config().rotationHomeWorld.c_str());
+    } else if (key == "seed_drop_amount") {
+        lua_pushinteger(lua, bot->config().rotationSeedDropAmount);
+    } else if (key == "pnb_in_home" || key == "auto_rest" || key == "harvest_roots" ||
+               key == "dynamic_delay" || key == "visit_random_worlds") {
+        lua_pushboolean(lua, key == "pnb_in_home" && !bot->config().rotationHomeWorld.empty());
+    } else if (key == "harvest_interval" || key == "plant_interval" ||
+               key == "break_interval" || key == "warp_interval") {
+        lua_pushnumber(lua, bot->config().pacing.tileMs / 1000.0);
+    } else {
+        lua_pushnil(lua);
+    }
+    return 1;
+}
+
+int compatRotationNewIndex(lua_State* lua) {
+    bot::Bot* bot = compatRotationBot(lua);
+    if (bot == nullptr) return luaL_error(lua, "rotation bot no longer exists");
+    const std::string key = luaL_checkstring(lua, 2);
+    if (key == "enabled") {
+        if (!lua_isboolean(lua, 3)) return luaL_error(lua, "rotation.enabled needs a boolean");
+        if (bot->automation() == nullptr) return luaL_error(lua, "bot has no automation queue");
+        const core::Status status = lua_toboolean(lua, 3)
+            ? ([&] {
+                const bot::RotationPlan plan = bot::rotationPlanFromConfig(bot->config());
+                const auto* seed = bot->items() != nullptr ? bot->items()->find(plan.seedId) : nullptr;
+                if (plan.farms.empty() || seed == nullptr || !seed->isSeedItem()) {
+                    return core::Status(Error(ErrorCode::INVALID_ARGUMENT,
+                        "configure farm worlds and seed ID before enabling rotation"));
+                }
+                bot->automation()->cancelAll();
+                return bot->automation()->enqueue(std::make_shared<bot::FarmRotationTask>(plan), 1);
+              })()
+            : bot->automation()->cancelTaskNamed("farm rotation");
+        if (!status.isOk() && !(lua_toboolean(lua, 3) == 0 &&
+                                status.error().code() == ErrorCode::NOT_RUNNING)) {
+            return luaL_error(lua, "%s", status.error().toString().c_str());
+        }
+        return 0;
+    }
+    BotConfig config = bot->config();
+    bool changed = false;
+    if (key == "pnb_world" && lua_isstring(lua, 3)) {
+        config.rotationHomeWorld = lua_tostring(lua, 3);
+        changed = true;
+    } else if (key == "seed_drop_amount" && lua_isnumber(lua, 3)) {
+        config.rotationSeedDropAmount = static_cast<uint32_t>(std::clamp<lua_Integer>(
+            lua_tointeger(lua, 3), 1, 200));
+        changed = true;
+    }
+    if (changed) {
+        bot->updateConfig(config);
+        if (ScriptContext* context = fetchContext(lua);
+            context != nullptr && context->bots != nullptr) static_cast<void>(context->bots->save());
+        return 0;
+    }
+    // Preserve unknown Lucifer fields for scripts that inspect what they wrote.
+    lua_pushvalue(lua, 2);
+    lua_pushvalue(lua, 3);
+    lua_rawset(lua, 1);
+    return 0;
+}
+
 /// bot:autocollect(true|false) — the AutoCollect filter of the farm config.
 /// Config overwrites it live: the composite farm task re-reads it every tick,
 /// so a farm already running picks it up without being re-queued. The change
@@ -1222,6 +1385,16 @@ int botIndex(lua_State* lua) {
         lua_pushstring(lua, botStatusName(bot->state()));
     } else if (key == "auto_reconnect") {
         lua_pushboolean(lua, bot->config().autoReconnect ? 1 : 0);
+    } else if (key == "rotation") {
+        lua_newtable(lua);
+        lua_newtable(lua);
+        lua_pushinteger(lua, static_cast<lua_Integer>(bot->id()));
+        lua_pushcclosure(lua, compatRotationIndex, 1);
+        lua_setfield(lua, -2, "__index");
+        lua_pushinteger(lua, static_cast<lua_Integer>(bot->id()));
+        lua_pushcclosure(lua, compatRotationNewIndex, 1);
+        lua_setfield(lua, -2, "__newindex");
+        lua_setmetatable(lua, -2);
     } else if (key == "world") {
         lua_pushstring(lua, bot->hasWorld() ? bot->world().name().c_str() : "");
     } else if (key == "netid") {
@@ -1373,6 +1546,7 @@ const luaL_Reg kBotMethods[] = {
     {"jitterms", botJitterMs},
     {"pacing", botPacing},
     {"autofarm", botAutoFarm},
+    {"rotate", botRotate},
     {"autocollect", botAutoCollect},
     {"setSkin", botSetSkin},
     {"setCountry", botSetCountry},
@@ -1432,7 +1606,7 @@ void installBotApi(lua_State* lua) {
 
     lua_pushstring(lua, kTypeName);
     lua_setfield(lua, -2, "__type");
-    lua_pushstring(lua, "Sylphie.Bot");
+    lua_pushstring(lua, "Zephyr.Bot");
     lua_setfield(lua, -2, "__name");
     lua_pop(lua, 1);
 
@@ -1441,6 +1615,17 @@ void installBotApi(lua_State* lua) {
         lua_setglobal(lua, entry->name);
     }
 
+    lua_newtable(lua);               // zephyr
+    lua_newtable(lua);               // zephyr.rotation
+    lua_pushcfunction(lua, rotationConfigure);
+    lua_setfield(lua, -2, "configure");
+    lua_pushcfunction(lua, rotationStart);
+    lua_setfield(lua, -2, "start");
+    lua_pushcfunction(lua, rotationStop);
+    lua_setfield(lua, -2, "stop");
+    lua_setfield(lua, -2, "rotation");
+    lua_setglobal(lua, "zephyr");
+
     // Types are registered in the registry so readObject can compare them.
     luaL_getmetatable(lua, kMetatable);
     lua_setfield(lua, LUA_REGISTRYINDEX, kMetatable);
@@ -1448,4 +1633,4 @@ void installBotApi(lua_State* lua) {
     static_cast<void>(metatable);
 }
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

@@ -13,7 +13,7 @@
 
 #include "Game/Items/ItemDatabase.hpp"
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 class World;
 
@@ -79,4 +79,4 @@ struct WorldScanResult {
 WorldScanResult scanWorld(const World& world, const ItemDatabase* items,
                           int32_t botTileX, int32_t botTileY, uint32_t playersPresent);
 
-} // namespace sylphie::game
+} // namespace zephyr::game

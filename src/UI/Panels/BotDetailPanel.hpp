@@ -7,11 +7,11 @@
 
 #include "Bot/Automation/ChatSpamTask.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 class BotDetailPanel {
 public:
-    void draw(PanelContext& context);
+    void draw(PanelContext& context, bool embedded = false);
 
     /// Opens the Logs tab at `logTab` (0 All, 1 World, 2 System, 3 Packets).
     /// Called by the UI manager for the Bots table's Log action: the page and
@@ -23,31 +23,37 @@ private:
     /// connect, leave, warp, the movement pad, and the two real preferences. It
     /// is the page a user watches a fleet from, so everything on it is either a
     /// live value or a button that does something.
-    void drawOverview(sylphie::bot::Bot& bot, PanelContext& context);
+    void drawOverview(zephyr::bot::Bot& bot, PanelContext& context);
     /// State and traffic: what the bot is doing and what it is costing. Split out
     /// of the overview so that page is a place to *do* something to the bot
     /// rather than a second copy of its numbers.
-    void drawSession(sylphie::bot::Bot& bot, PanelContext& context);
-    void drawWorld(sylphie::bot::Bot& bot, PanelContext& context);
-    void drawInventory(sylphie::bot::Bot& bot);
-    void drawPlayers(sylphie::bot::Bot& bot);
+    void drawSession(zephyr::bot::Bot& bot, PanelContext& context);
+    void drawWorld(zephyr::bot::Bot& bot, PanelContext& context);
+    void drawInventory(zephyr::bot::Bot& bot);
+    void drawPlayers(zephyr::bot::Bot& bot);
     /// Sub-tabs over the bot's automations: PnB (place and break, with the
     /// position grid first), AutoPlant, AutoFishing and the chat spammer.
-    void drawAutomation(sylphie::bot::Bot& bot, PanelContext& context);
-    void drawPnB(sylphie::bot::Bot& bot, PanelContext& context);
-    void drawAutoPlant(sylphie::bot::Bot& bot);
-    void drawAutoFishing(sylphie::bot::Bot& bot, PanelContext& context);
+    void drawAutomation(zephyr::bot::Bot& bot, PanelContext& context);
+    /// The Automation sub-tabs. `farmTab` selects which of the two task cards
+    /// draws: false = the place-and-break grid card (the PnB tab), true = the
+    /// auto-farm card (the Auto Farm tab). They were one tab until
+    /// 2026-11-05c and the farm card's "PnB Settings" title made its Enabled
+    /// switch read as a place-and-break control.
+    void drawPnB(zephyr::bot::Bot& bot, PanelContext& context);
+    void drawAutoPlant(zephyr::bot::Bot& bot);
+    void drawAutoFishing(zephyr::bot::Bot& bot, PanelContext& context);
+    void drawRotation(zephyr::bot::Bot& bot, PanelContext& context);
     /// The chat spammer, its own sub-tab since 2026-10-30.
-    void drawChatSpam(sylphie::bot::Bot& bot, PanelContext& context);
+    void drawChatSpam(zephyr::bot::Bot& bot, PanelContext& context);
     /// The reach grid card: the 3x3 positions, the block to place, and the
     /// Start/Stop for the place-and-break task. `cardWidth` is 0 for a
     /// full-width card, or half a two-column row in the PnB tab.
-    void drawReachGrids(sylphie::bot::Bot& bot, PanelContext& context, float cardWidth = 0.0f);
+    void drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context, float cardWidth = 0.0f);
     /// The per-bot proxy editor on the Session tab. Applies through
     /// `BotManager::setProxy`, so the panel and any other caller cannot disagree
     /// about what a legal proxy is.
-    void applyProxyEdit(sylphie::bot::Bot& bot, PanelContext& context);
-    void drawLogs(sylphie::bot::Bot& bot, PanelContext& context);
+    void applyProxyEdit(zephyr::bot::Bot& bot, PanelContext& context);
+    void drawLogs(zephyr::bot::Bot& bot, PanelContext& context);
 
     int tab_ = 0;
     /// Which automation sub-tab is showing: farming, planting, fishing.
@@ -99,7 +105,7 @@ private:
     /// run side by side, and `cancelAll()` would take the farm too. A task that
     /// finished or was cancelled by a warp keeps its handle; `stopRequested()`
     /// plus the task's own state is what the card reads.
-    std::shared_ptr<sylphie::bot::ChatSpamTask> chatSpamTask_;
+    std::shared_ptr<zephyr::bot::ChatSpamTask> chatSpamTask_;
     /// Which bot the handle and the fields describe. Switching bots must not
     /// reuse another bot's task for Stop, nor rewrite the text area mid-typing.
     uint32_t chatSpamBotId_ = 0;
@@ -114,6 +120,17 @@ private:
     /// 0 = nothing picked, which is why Plant starts disabled: the tab plants the
     /// seed the user chose and nothing else (ReplantTask refuses a non-seed).
     uint16_t plantSeedId_ = 0;
+    uint32_t rotationBotId_ = 0;
+    std::string rotationFarms_;
+    std::string rotationHome_;
+    std::string rotationStorage_;
+    int rotationBlockId_ = 0;
+    int rotationSeedId_ = 0;
+    int rotationFarmSeconds_ = 120;
+    int rotationHomeSeconds_ = 30;
+    int rotationSeedDropAmount_ = 100;
+    std::string rotationStatus_;
+    StatusKind rotationStatusKind_ = StatusKind::Neutral;
     /// The last Plant outcome on that tab.
     std::string plantStatus_;
     StatusKind plantStatusKind_ = StatusKind::Neutral;
@@ -146,6 +163,7 @@ private:
     /// an accidental click is not recoverable.
     bool confirmDrop_ = false;
     bool confirmTrash_ = false;
+    int dropCount_ = 1;
 
     /// The Place-and-break card on the PnB tab. The mask and the block id are
     /// the bot's own config; only the last Start/Stop outcome is session state.
@@ -153,8 +171,6 @@ private:
     StatusKind pnbStatusKind_ = StatusKind::Neutral;
     /// The persistent action strip's warp target, seeded once per bot from its
     /// configured world (the same rule as every other editor on this page).
-    std::string stripWarp_;
-    uint32_t stripWarpBotId_ = 0;
     /// The item id field's buffer. Seeded from the bot's config once per bot,
     /// the same rule the chat spammer and the proxy editor follow: seeding
     /// every frame would fight the cursor while the user types.
@@ -175,4 +191,4 @@ private:
     uint64_t pnbStartsAtPress_ = 0;
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

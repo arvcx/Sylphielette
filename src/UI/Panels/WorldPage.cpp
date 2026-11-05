@@ -12,10 +12,11 @@
 
 #include "Bot/BotManager.hpp"
 #include "Core/Application.hpp"
+#include "Game/World/WeatherType.hpp"
 #include "UI/Render/EmbeddedAtlases.hpp"
 #include "UI/UIIcons.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -70,7 +71,7 @@ void WorldPage::draw(PanelContext& context) {
 
     // One lookup, one bot: the selection is the same one the Bots page uses, so
     // switching bots there switches worlds here immediately.
-    sylphie::bot::Bot* bot = nullptr;
+    zephyr::bot::Bot* bot = nullptr;
     if (app.bots != nullptr && context.selectedBotId != 0) {
         bot = app.bots->find(context.selectedBotId);
     }
@@ -104,7 +105,11 @@ void WorldPage::draw(PanelContext& context) {
                         : available;
 
                 ImGui::BeginChild("##world_map", ImVec2(mapWidth, 0.0f), ImGuiChildFlags_None);
-                state_.showGrid = showGrid_;
+                // Game look hides the engineering overlays; the canvas reads both
+                // flags, but pinning showGrid off here means the same answer
+                // whether the page or the canvas is asked.
+                state_.gameLook = gameLook_;
+                state_.showGrid = showGrid_ && !gameLook_;
                 state_.showDrops = showDrops_;
                 state_.showPlayers = showPlayers_;
                 state_.showWalkable = showWalkable_;
@@ -114,7 +119,7 @@ void WorldPage::draw(PanelContext& context) {
                 // embedded; now it would hide the very sprites the exe carries.
                 const bool noSprites =
                     context.atlas == nullptr || !spritesAvailable(*context.atlas);
-                state_.blocksOnly = blocksOnly_ || noSprites;
+                state_.flatBlocks = flatBlocks_ || noSprites;
                 // This page owns the click: the canvas publishes a tile and the
                 // handler below walks the bot there. Declared every frame because
                 // the bot detail page draws the same canvas read-only.
@@ -141,8 +146,9 @@ void WorldPage::draw(PanelContext& context) {
 
                 // The gestures are not discoverable from a bare map: a click, a
                 // drag and the wheel do three different things, so they are said
-                // once, in a quiet pill over the corner of the canvas.
-                {
+                // once, in a quiet pill over the corner of the canvas. It is
+                // chrome, so the game look does not draw it.
+                if (!gameLook_) {
                     const ImVec2 winPos = ImGui::GetWindowPos();
                     const ImVec2 winSize = ImGui::GetWindowSize();
                     const char* legend = "click walk  ·  drag pan  ·  wheel zoom";
@@ -203,7 +209,7 @@ void WorldPage::draw(PanelContext& context) {
     endPanelPage();
 }
 
-void WorldPage::drawToolbar(PanelContext& context, sylphie::bot::Bot& bot) {
+void WorldPage::drawToolbar(PanelContext& context, zephyr::bot::Bot& bot) {
     const game::World& world = bot.world().world();
 
     if (beginToolbarRow("world_toolbar")) {
@@ -256,15 +262,39 @@ void WorldPage::drawToolbar(PanelContext& context, sylphie::bot::Bot& bot) {
         }
         setTooltip("Map layers, the inspector and the fit reset");
         if (ImGui::BeginPopup("##world_view_menu")) {
+            // First: it changes what the other entries mean. Grid has nothing to
+            // draw while this is on, so it is disabled rather than silently
+            // overridden by the page.
+            ImGui::Checkbox("Game look", &gameLook_);
+            setTooltip("Draw the map the way the game client does: black backdrop, the world's "
+                       "weather behind the tiles, and no grid, readout or legend");
+            ImGui::BeginDisabled(gameLook_);
             ImGui::Checkbox("Grid", &showGrid_);
+            if (gameLook_) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("(hidden)");
+            }
+            ImGui::EndDisabled();
             ImGui::Checkbox("Players", &showPlayers_);
             ImGui::Checkbox("Drops", &showDrops_);
             ImGui::Checkbox("Walkable", &showWalkable_);
-            ImGui::Checkbox("Blocks only", &blocksOnly_);
-            setTooltip("Draw category-coloured blocks instead of sprites");
+            ImGui::Checkbox("Flat blocks", &flatBlocks_);
+            setTooltip("Draw each tile as a flat coloured square instead of rttex sprites -- no atlas decoding, lighter on low-spec and RDP");
             ImGui::Separator();
             ImGui::Checkbox("Tile inspector", &showInspector_);
             setTooltip("The right-hand panel that describes the tile under the pointer");
+            ImGui::Separator();
+            // The world blob names its weather, and that is what decides the sky
+            // the game look paints -- or why it paints nothing. An id above the
+            // client's own enum still prints, as "weather 91".
+            {
+                const uint16_t weather =
+                    world.currentWeather() != 0 ? world.currentWeather() : world.baseWeather();
+                ImGui::TextDisabled("weather  %s", game::weatherTypeName(weather).c_str());
+                setTooltip("weather id " + std::to_string(weather) +
+                           " from the world file (base " + std::to_string(world.baseWeather()) +
+                           "); the backdrop is a tint, not the retail renderer's own art");
+            }
             ImGui::Separator();
             if (ImGui::MenuItem("Fit / recentre")) {
                 state_.panX = 0.0f;
@@ -317,7 +347,7 @@ void WorldPage::drawToolbar(PanelContext& context, sylphie::bot::Bot& bot) {
     }
 }
 
-void WorldPage::drawInspector(sylphie::bot::Bot& bot) {
+void WorldPage::drawInspector(zephyr::bot::Bot& bot) {
     const game::World& world = bot.world().world();
     const game::ItemDatabase* items = world.items();
 
@@ -435,4 +465,4 @@ void WorldPage::drawAssetStatus(PanelContext& context) {
     }
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

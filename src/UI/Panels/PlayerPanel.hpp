@@ -4,7 +4,7 @@
 
 #include "UI/PanelContext.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 class PlayerPanel {
 public:
@@ -15,4 +15,4 @@ private:
     bool onlyLocal_ = false;
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

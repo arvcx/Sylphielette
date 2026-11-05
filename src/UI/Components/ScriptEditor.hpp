@@ -13,9 +13,11 @@
 #include <string_view>
 #include <vector>
 
+#include "UI/LuaHighlight.hpp"
+
 struct ImVec2;
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 class ScriptEditor {
 public:
@@ -84,6 +86,15 @@ private:
     void drawSurface(const ImVec2& size, float textX, float advance, float height, float fontSize,
                      float gutterWidth, int firstLine, int lastLine);
 
+    /// Recomputes the bracket pair and the word occurrences the surface marks.
+    ///
+    /// Kept out of the draw call because it needs a whole-buffer lex: the editor
+    /// draws line by line, but "is the bracket at N real code?" and "is this
+    /// occurrence the same identifier?" are whole-file questions. The cache is
+    /// keyed on the buffer revision and the caret, so a frame that only scrolls
+    /// costs nothing.
+    void refreshMarks();
+
     /// Undo/redo. `coalesce` merges a change into the previous history entry when
     /// it is part of the same typing run (so Ctrl+Z undoes a burst of keystrokes,
     /// not one character), and is broken by a caret jump, a newline or a
@@ -129,6 +140,28 @@ private:
     int cursor_ = 0;
     int anchor_ = 0;
     int cursorLine_ = 0;
+    /// Bumped by every edit, so the mark cache knows when a re-lex is needed.
+    int revision_ = 0;
+    /// The revision and caret the cached marks were computed from. `-1` means
+    /// "nothing computed yet".
+    int marksRevision_ = -1;
+    int marksCursor_ = -1;
+    int marksAnchor_ = -1;
+    /// One class per byte of `source_`, rebuilt with the marks. `classifyLua`
+    /// returns exactly this, and the editor needs it to tell a bracket in code
+    /// from one inside a string.
+    std::vector<LuaToken> tokens_;
+    /// Byte offsets of the matched bracket pair, or -1. The pair is only drawn
+    /// when both ends were found, so an unmatched bracket shows no mark rather
+    /// than half of one.
+    int matchOpen_ = -1;
+    int matchClose_ = -1;
+    /// The word the occurrences belong to, and every offset it appears at.
+    /// Empty when there is nothing worth marking (a one letter name, a keyword,
+    /// a word inside a comment).
+    int wordStart_ = -1;
+    int wordLength_ = 0;
+    std::vector<int> occurrences_;
     float scrollLines_ = 0.0f;
     /// Horizontal scroll of the text area, in pixels. A long line used to run off
     /// the right edge with no way to reach its tail. Shift + wheel (or a
@@ -159,4 +192,4 @@ private:
     bool saveRequested_ = false;
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

@@ -1,6 +1,6 @@
-# Sylphie
+# Zephyr
 
-Sylphie is a Windows desktop client for Growtopia. It logs a bot in through the
+Zephyr is a Windows desktop client for Growtopia. It logs a bot in through the
 real web + ENet handshake, renders the world it is standing in, and runs
 automation on top of it — with a native Dear ImGui interface.
 
@@ -31,21 +31,21 @@ automation on top of it — with a native Dear ImGui interface.
 
 ## Build
 
-Open `Sylphie.sln`, or from a terminal:
+Open `Zephyr.sln`, or from a terminal:
 
 ```powershell
-msbuild Sylphie.sln /p:Configuration=Release /p:Platform=x64 /m:4
+msbuild Zephyr.sln /p:Configuration=Release /p:Platform=x64 /m:4
 ```
 
-The executable lands in `build-vs\x64\Release\Sylphie.exe` (or `Debug`). Close a
-running `Sylphie.exe` before rebuilding — the linker cannot overwrite it.
+The executable lands in `build-vs\x64\Release\Zephyr.exe` (or `Debug`). Close a
+running `Zephyr.exe` before rebuilding — the linker cannot overwrite it.
 
 ## Run
 
 - **Release** requires administrator rights and a valid license key.
-- **Debug** builds skip the elevation check, and `SYLPHIE_DEV_BYPASS_GATE=1`
+- **Debug** builds skip the elevation check, and `ZEPHYR_DEV_BYPASS_GATE=1`
   skips the license gate while developing (Debug only).
-- Runtime data lives in `%LOCALAPPDATA%\Sylphie`. Set `SYLPHIE_HOME` to use a
+- Runtime data lives in `%LOCALAPPDATA%\Zephyr`. Set `ZEPHYR_HOME` to use a
   different folder.
 
 ## Tests

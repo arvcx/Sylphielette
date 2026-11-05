@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 // ---------------------------------------------------------------------------
 // AutomationConfig
@@ -161,4 +161,4 @@ std::string objectClaimKey(std::string_view world, uint32_t uid) {
     return "obj:" + std::string(world) + ':' + std::to_string(uid);
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

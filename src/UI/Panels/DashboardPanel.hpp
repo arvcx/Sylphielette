@@ -6,7 +6,7 @@
 
 #include "UI/PanelContext.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 class DashboardPanel {
 public:
@@ -14,4 +14,4 @@ public:
     void drawTiles(PanelContext& context);
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

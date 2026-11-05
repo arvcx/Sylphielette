@@ -7,7 +7,7 @@
 #include "Core/Logger.hpp"
 #include "Core/TaskManager.hpp"
 
-namespace sylphie::ui::login {
+namespace zephyr::ui::login {
 
 namespace {
 
@@ -272,4 +272,4 @@ void LoginController::setError(LoginErrorKind kind, std::string title, std::stri
     state_->error = std::move(error);
 }
 
-} // namespace sylphie::ui::login
+} // namespace zephyr::ui::login

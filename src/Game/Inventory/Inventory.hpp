@@ -15,7 +15,7 @@
 #include "Core/Error.hpp"
 #include "Protocol/VariantList.hpp"
 
-namespace sylphie::game {
+namespace zephyr::game {
 
 using core::Error;
 using core::ErrorCode;
@@ -90,4 +90,4 @@ private:
     uint32_t version_ = 0;
 };
 
-} // namespace sylphie::game
+} // namespace zephyr::game

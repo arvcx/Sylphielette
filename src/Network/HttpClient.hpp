@@ -21,7 +21,7 @@
 #include "Network/Socket.hpp"
 #include "Network/Socks5.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 struct ParsedUrl;
 
@@ -36,7 +36,7 @@ struct HttpRequest {
     uint32_t timeoutMs = 15000;
     bool followRedirects = true;
     uint32_t maxRedirects = 4;
-    std::string userAgent = "Sylphie/0.1.0";
+    std::string userAgent = "Zephyr/0.1.0";
     std::vector<std::pair<std::string, std::string>> formFields;
 };
 
@@ -137,4 +137,4 @@ std::string percentEncode(std::string_view text);
 std::string percentDecode(std::string_view text);
 std::string urlDecode(std::string_view text);
 
-} // namespace sylphie::net
+} // namespace zephyr::net

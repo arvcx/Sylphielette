@@ -9,7 +9,7 @@
 
 #include "Protocol/VariantList.hpp"
 
-namespace sylphie::protocol {
+namespace zephyr::protocol {
 
 bool Variant::isNumber() const noexcept {
     // index 1 is std::string and index 11 is a nested list.
@@ -357,4 +357,4 @@ bool Variant::operator==(const Variant& other) const {
     return mine.buffer() == theirs.buffer();
 }
 
-} // namespace sylphie::protocol
+} // namespace zephyr::protocol

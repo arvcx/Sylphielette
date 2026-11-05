@@ -1,5 +1,6 @@
 #include "Bot/ProxyHealth.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <string>
 
@@ -10,7 +11,7 @@
 #include "Network/Socks5.hpp"
 #include "Network/Socks5UdpRelay.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 using core::TaskManager;
 
@@ -28,7 +29,7 @@ constexpr uint32_t kMinIntervalSeconds = 5;
 constexpr const char* kHttpProbeUrl = "https://example.com/";
 
 std::string keyFor(const ProxyEntry& entry) {
-    return entry.host + ":" + std::to_string(entry.port);
+    return entry.host + ":" + std::to_string(entry.port) + ":" + entry.user;
 }
 
 int64_t unixSecondsNow() {
@@ -48,7 +49,12 @@ void probeHttpAndGrowtopia(const net::Socks5Options& options, ProxyCheckOutcome&
     // A longer per-request budget than the SOCKS5 handshake: two full HTTP
     // round trips through a slow proxy need room, and a 4 s timeout made a slow
     // but working proxy read as "http: no" which is the wrong verdict.
-    constexpr uint32_t kHttpProbeTimeoutMs = 10000;
+    //
+    // The GT legs need the same headroom: measured 2026-11-05 through the
+    // owner's AWS exit, growtopia2 answered a valid server body in 3.3 s on one
+    // run and 10.4 s on the next -- a 10 s budget turns a reachable exit red on
+    // the slow run, the same misjudgment the 4 s HTTP budget made above.
+    constexpr uint32_t kHttpProbeTimeoutMs = 15000;
 
     // 1. Neutral host: proves the tunnel forwards HTTP(S), independent of
     //    anything Growtopia does with the exit IP.
@@ -78,7 +84,18 @@ void probeHttpAndGrowtopia(const net::Socks5Options& options, ProxyCheckOutcome&
     //    with a verdict about the wrong thing, and a login would have used the
     //    fallback and succeeded.
     std::string growtopiaDetail;
-    for (const char* host : {"www.growtopia1.com", "www.growtopia2.com"}) {
+    // Which Growtopia host answered last, process-wide. The edge block is per
+    // host AND exit IP (2026-10-27c): many exit IPs reach growtopia2 while
+    // growtopia1 blackholes them, and that blackhole burns the full budget on
+    // every check before the fallback is even tried. Probing the host that
+    // answered last first turns a ~30-40 s check into ~10 s for those exits,
+    // and a failed preferred host falls back and flips the preference back --
+    // the same shape as GrowtopiaAuthenticator::fetchServerDataWithFallback.
+    static std::atomic<int> preferredGtHost{0};
+    const int preferred = preferredGtHost.load(std::memory_order_relaxed);
+    const int hostOrder[2] = {preferred, preferred == 0 ? 1 : 0};
+    for (const int index : hostOrder) {
+        const char* host = index == 0 ? "www.growtopia1.com" : "www.growtopia2.com";
         net::HttpRequest request;
         request.method = net::HttpRequest::Method::Post;
         request.url = std::string("https://") + host + "/growtopia/server_data.php";
@@ -98,6 +115,7 @@ void probeHttpAndGrowtopia(const net::Socks5Options& options, ProxyCheckOutcome&
             if (body.find("server|") != std::string::npos &&
                 body.find("port|") != std::string::npos) {
                 outcome.gtOk = true;
+                preferredGtHost.store(index, std::memory_order_relaxed);
                 growtopiaDetail.clear();
                 break;
             }
@@ -121,27 +139,27 @@ void ProxyHealth::setIntervalSeconds(uint32_t seconds) {
     intervalSeconds_ = seconds < kMinIntervalSeconds ? kMinIntervalSeconds : seconds;
 }
 
-bool ProxyHealth::inFlight(const std::string& host, uint16_t port) const {
-    const std::string key = host + ":" + std::to_string(port);
+bool ProxyHealth::inFlight(const ProxyEntry& entry) const {
+    const std::string key = keyFor(entry);
     // Locked: noteStarted/noteFinished push and erase this from health workers,
     // and an unlocked scan during a reallocation is undefined behaviour.
     std::lock_guard lock(mutex_);
-    for (const std::string& entry : inFlight_) {
-        if (entry == key) {
+    for (const std::string& activeKey : inFlight_) {
+        if (activeKey == key) {
             return true;
         }
     }
     return false;
 }
 
-void ProxyHealth::noteStarted(const std::string& host, uint16_t port) {
+void ProxyHealth::noteStarted(const ProxyEntry& entry) {
     std::lock_guard lock(mutex_);
-    inFlight_.push_back(host + ":" + std::to_string(port));
+    inFlight_.push_back(keyFor(entry));
 }
 
-void ProxyHealth::noteFinished(const std::string& host, uint16_t port) {
+void ProxyHealth::noteFinished(const ProxyEntry& entry) {
     std::lock_guard lock(mutex_);
-    const std::string key = host + ":" + std::to_string(port);
+    const std::string key = keyFor(entry);
     for (auto it = inFlight_.begin(); it != inFlight_.end(); ++it) {
         if (*it == key) {
             inFlight_.erase(it);
@@ -154,6 +172,7 @@ ProxyCheckOutcome ProxyHealth::checkOne(const ProxyEntry& entry, const std::stri
     ProxyCheckOutcome outcome;
     outcome.host = entry.host;
     outcome.port = entry.port;
+    outcome.user = entry.user;
 
     net::Socks5Options options;
     options.host = entry.host;
@@ -185,10 +204,8 @@ ProxyCheckOutcome ProxyHealth::checkOne(const ProxyEntry& entry, const std::stri
     case net::ProxyCapability::NoUdpAssociation:
     case net::ProxyCapability::UdpFiltered:
         // Alive but cannot carry the game. Capable=false, tcpOk=true: the
-        // columns have to say "up but no UDP", not "down". UdpFiltered is the
-        // subtler one -- the association was granted and HTTPS works, but only
-        // DNS/NTP-style UDP is relayed (measured 2026-10-30), so ENet would get
-        // zero packets; it is exactly as unusable for a bot as a refusal.
+        // columns have to say "up but no confirmed UDP", not "down". A failed
+        // public probe alone cannot prove Growtopia's own UDP port is blocked.
         outcome.tcpOk = true;
         outcome.udpOk = false;
         break;
@@ -242,7 +259,7 @@ void ProxyHealth::tick(ProxyPool& pool, TaskManager& tasks, uint64_t nowMs,
                 break;
             }
         }
-        if (inFlight(entry.host, entry.port)) {
+        if (inFlight(entry)) {
             continue;
         }
 
@@ -251,7 +268,7 @@ void ProxyHealth::tick(ProxyPool& pool, TaskManager& tasks, uint64_t nowMs,
                 ? std::string()
                 : (passwords ? passwords(entry.credentialKey) : std::string());
 
-        noteStarted(entry.host, entry.port);
+        noteStarted(entry);
         const ProxyEntry captured = entry;
         // The pool pointer is captured by value (the object outlives the
         // worker: it is owned by the shared BotManager, which the task pool is
@@ -260,16 +277,17 @@ void ProxyHealth::tick(ProxyPool& pool, TaskManager& tasks, uint64_t nowMs,
         ProxyPool* poolPtr = &pool;
         const core::Status scheduled = tasks.submit([this, poolPtr, captured, password] {
             const ProxyCheckOutcome outcome = checkOne(captured, password);
-            poolPtr->recordCheck(outcome.host, outcome.port, outcome.tcpOk, outcome.udpOk,
+            poolPtr->recordCheck(outcome.host, outcome.port, outcome.user,
+                                 outcome.tcpOk, outcome.udpOk,
                                  outcome.latencyMs, unixSecondsNow(), outcome.httpOk, outcome.gtOk);
             {
                 std::lock_guard lock(mutex_);
                 ++checksRun_;
             }
-            noteFinished(outcome.host, outcome.port);
+            noteFinished(captured);
         });
         if (!scheduled.isOk()) {
-            noteFinished(entry.host, entry.port);
+            noteFinished(entry);
             // The queue is saturated; try again next tick rather than spinning.
             LUM_WARN(kSubsystem, "could not schedule a proxy probe: %s",
                      scheduled.error().toString().c_str());
@@ -290,4 +308,4 @@ void ProxyHealth::tick(ProxyPool& pool, TaskManager& tasks, uint64_t nowMs,
     }
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

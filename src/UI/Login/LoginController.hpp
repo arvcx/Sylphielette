@@ -17,11 +17,11 @@
 #include "Network/LicenseService.hpp"
 #include "UI/Login/LoginState.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 class TaskManager;
 }
 
-namespace sylphie::ui::login {
+namespace zephyr::ui::login {
 
 class LoginController {
 public:
@@ -91,4 +91,4 @@ private:
     std::atomic<bool> justSignedIn_{false};
 };
 
-} // namespace sylphie::ui::login
+} // namespace zephyr::ui::login

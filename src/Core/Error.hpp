@@ -13,7 +13,7 @@
 #include <variant>
 #include <vector>
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 enum class ErrorCode : uint16_t {
     None = 0,
@@ -166,7 +166,7 @@ enum class Recovery : uint8_t {
 
 const char* toString(Recovery recovery) noexcept;
 
-/// The recovery strategy Sylphie applies by default for a given code.
+/// The recovery strategy Zephyr applies by default for a given code.
 Recovery defaultRecovery(ErrorCode code) noexcept;
 
 /// Structured error value. Cheap to copy, safe to log, never thrown.
@@ -196,7 +196,7 @@ public:
         return context_;
     }
 
-    [[nodiscard]] std::string codeName() const { return ::sylphie::core::toString(code_); }
+    [[nodiscard]] std::string codeName() const { return ::zephyr::core::toString(code_); }
 
     /// Human readable single line representation used by the console and logs.
     [[nodiscard]] std::string toString() const;
@@ -324,4 +324,4 @@ private:
     Error error_;
 };
 
-} // namespace sylphie::core
+} // namespace zephyr::core

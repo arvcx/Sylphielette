@@ -6,6 +6,6 @@
 
 struct lua_State;
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 void installEventApi(lua_State* lua);
 }

@@ -18,7 +18,7 @@ extern "C" {
 #include <lualib.h>
 }
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 using core::LogLevel;
 
@@ -29,7 +29,7 @@ ScriptContext* contextOf(lua_State* lua) { return fetchContext(lua); }
 /// The runtime that owns this thread, so sleep() can ask whether it is running
 /// inside the cooperative coroutine.
 LuaRuntime* runtimeOf(lua_State* lua) {
-    lua_getfield(lua, LUA_REGISTRYINDEX, "sylphie.runtime");
+    lua_getfield(lua, LUA_REGISTRYINDEX, "zephyr.runtime");
     auto* runtime = static_cast<LuaRuntime*>(lua_touserdata(lua, -1));
     lua_pop(lua, 1);
     return runtime;
@@ -94,7 +94,7 @@ int luaSleep(lua_State* lua) {
 }
 
 int luaVersion(lua_State* lua) {
-    lua_pushstring(lua, SYLPHIE_VERSION_STRING);
+    lua_pushstring(lua, ZEPHYR_VERSION_STRING);
     return 1;
 }
 
@@ -287,7 +287,7 @@ int registerTimer(lua_State* lua, bool repeating) {
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
-    lua_getfield(lua, LUA_REGISTRYINDEX, "sylphie.timers");
+    lua_getfield(lua, LUA_REGISTRYINDEX, "zephyr.timers");
     if (!lua_istable(lua, -1)) {
         lua_pop(lua, 1);
         lua_pushnil(lua);
@@ -319,7 +319,7 @@ int luaEvery(lua_State* lua) { return registerTimer(lua, true); }
 
 /// stopTimer(handle) marks a timer dead so runDueTimers skips it.
 int luaStopTimer(lua_State* lua) {
-    lua_getfield(lua, LUA_REGISTRYINDEX, "sylphie.timers");
+    lua_getfield(lua, LUA_REGISTRYINDEX, "zephyr.timers");
     if (lua_istable(lua, -1)) {
         lua_geti(lua, -1, luaL_checkinteger(lua, 1));
         if (lua_istable(lua, -1)) {
@@ -416,7 +416,7 @@ void installUtilApi(lua_State* lua) {
     registerFunction(lua, "log", luaLog);
     registerFunction(lua, "print", luaPrint);
     registerFunction(lua, "sleep", luaSleep);
-    registerFunction(lua, "sylphieVersion", luaVersion);
+    registerFunction(lua, "zephyrVersion", luaVersion);
     registerFunction(lua, "now", luaNow);
     registerFunction(lua, "getBotId", luaBoundBotId);
     registerFunction(lua, "addBot", luaAddBot);
@@ -454,7 +454,7 @@ void installUtilApi(lua_State* lua) {
     // The coroutine library stays available: scripts may spawn their own
     // coroutines, and sleep() yields the main chunk's one.
     lua_pushboolean(lua, 1);
-    lua_setglobal(lua, "__sylphie_cooperative");
+    lua_setglobal(lua, "__zephyr_cooperative");
 }
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

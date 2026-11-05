@@ -10,7 +10,7 @@
 #include "UI/UIIcons.hpp"
 #include "UI/UITheme.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -197,4 +197,4 @@ void drawNotifications() {
     }
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

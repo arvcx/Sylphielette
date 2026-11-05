@@ -19,7 +19,7 @@
 
 #include "Core/Logger.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 namespace {
 
@@ -396,6 +396,7 @@ Result<size_t> TlsSocket::receive(std::span<uint8_t> buffer) {
         return static_cast<size_t>(0);
     }
     if (error == SSL_ERROR_ZERO_RETURN) {
+        state_ = SocketState::Closed;
         return static_cast<size_t>(0);
     }
     // "unexpected eof while reading" is a **close**, not a failure.
@@ -420,6 +421,7 @@ Result<size_t> TlsSocket::receive(std::span<uint8_t> buffer) {
         const unsigned long queued = ERR_peek_error();
         const std::string reason = queued == 0 ? std::string() : std::string(ERR_reason_error_string(queued));
         if (reason.find("unexpected eof") != std::string::npos) {
+            state_ = SocketState::Closed;
             return static_cast<size_t>(0);
         }
     }
@@ -527,4 +529,4 @@ std::string TlsSocket::cipherName() const {
     return cipher == nullptr ? std::string("none") : SSL_CIPHER_get_name(cipher);
 }
 
-} // namespace sylphie::net
+} // namespace zephyr::net

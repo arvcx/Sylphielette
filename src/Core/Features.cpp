@@ -1,6 +1,6 @@
 #include "Core/Features.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 const char* toString(Edition edition) noexcept {
     switch (edition) {
@@ -93,4 +93,4 @@ std::string FeatureFlags::summary() const {
     return out;
 }
 
-} // namespace sylphie::core
+} // namespace zephyr::core

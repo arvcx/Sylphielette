@@ -27,12 +27,11 @@
 #include "Network/Reactor.hpp"
 #include "Network/Socket.hpp"
 #include "Network/Socks5.hpp"
-#include "Network/Socks5UdpRelay.hpp"
 #include "Protocol/GamePacket.hpp"
 #include "Protocol/GameUpdatePacket.hpp"
 #include "Protocol/VariantList.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 using core::Error;
 using core::ErrorCode;
@@ -79,7 +78,7 @@ struct ConnectionStats {
 /// CallFunction is where gameplay events actually live: "a player joined", "the
 /// local player's data changed" and so on all arrive as a GameUpdatePacket of
 /// type kCallFunction whose first variant is the function name. They are not
-/// outer frame types, and treating them as such is what the old Sylphie code
+/// outer frame types, and treating them as such is what the old Zephyr code
 /// did.
 using CallFunctionHandler = std::function<void(std::string_view name,
                                                 const protocol::VariantList& payload)>;
@@ -129,7 +128,7 @@ public:
     /// the engine's diagnostic trail, this one is what the game's own console
     /// would have shown, and the bot detail page shows them as two views.
     /// Nothing is invented here -- a line is emitted only at the step whose
-    /// client-side wording it is, and a step Sylphie does not perform produces no
+    /// client-side wording it is, and a step Zephyr does not perform produces no
     /// line at all.
     void setConsoleSink(LogSink sink) { consoleSink_ = std::move(sink); }
 
@@ -414,10 +413,6 @@ private:
     /// Written and handed off on the login thread, read on the reactor thread,
     /// with `start()` between the two; no lock needed.
     std::vector<protocol::GamePacket> loginBacklog_;
-    /// The SOCKS5 UDP association ENet is pointed at, when a proxy is
-    /// configured. Empty otherwise, and ENet talks to the game server directly.
-    net::Socks5UdpRelay relay_;
-
     net::Reactor reactor_;
     std::thread thread_;
     std::atomic<bool> running_{false};
@@ -438,6 +433,11 @@ private:
     /// exchange, so the reactor needs this flag to know to greet.
     std::atomic<bool> answerRedirectOnHello_{false};
     std::atomic<bool> enterGameSent_{false};
+    /// The logon being answered is the world-entry one (the join's
+    /// OnSendToServer, lmode 3): its enter_game carries the two extra fields
+    /// the captured 5.61 client sends at its subserver. Set by followRedirect,
+    /// consumed by acknowledgeLogon.
+    std::atomic<bool> worldEntryLogon_{false};
     // The last redirect token and uuid, carried across hops because the server
     // sends a negative token and an empty uuid to mean "reuse the previous one".
     std::string lastRedirectToken_;
@@ -474,4 +474,4 @@ private:
     std::atomic<bool> reconnectScheduled_{false};
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

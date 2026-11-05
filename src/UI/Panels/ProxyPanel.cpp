@@ -13,6 +13,14 @@
 
 #include <imgui.h>
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
 #include "Bot/BotManager.hpp"
 #include "Bot/GrowtopiaAuthenticator.hpp"
 #include "Bot/ProxyGeo.hpp"
@@ -20,20 +28,33 @@
 #include "Core/Application.hpp"
 #include "Core/Logger.hpp"
 #include "Network/EnetSocket.hpp"
-#include "Network/Socks5UdpRelay.hpp"
 #include "Game/Net/GrowtopiaLogin.hpp"
 #include "UI/Components/DataTable.hpp"
 #include "UI/UIIcons.hpp"
 #include "UI/UINotify.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
-using sylphie::bot::ProxyEntry;
-using sylphie::bot::ProxyMode;
+using zephyr::bot::ProxyEntry;
+using zephyr::bot::ProxyMode;
 
 namespace {
 
 constexpr const char* kSubsystem = "ui.proxy";
+
+std::string countryName(const std::string& code) {
+    if (code.size() != 2) return code;
+    std::wstring location = L"en-" + std::wstring(code.begin(), code.end());
+    wchar_t wideName[128] = {};
+    if (GetLocaleInfoEx(location.c_str(), LOCALE_SENGLISHCOUNTRYNAME, wideName, 128) <= 0) {
+        return code;
+    }
+    char utf8Name[384] = {};
+    if (WideCharToMultiByte(CP_UTF8, 0, wideName, -1, utf8Name, 384, nullptr, nullptr) <= 0) {
+        return code;
+    }
+    return utf8Name;
+}
 
 /// A row's identity, and it has to include the user.
 ///
@@ -116,17 +137,18 @@ void ProxyPanel::draw(PanelContext& context) {
     // Adding a proxy is the page's primary action and lives in a modal: inline,
     // the host/port/user/password row alone overflowed a 720px page and pushed
     // the pool table down. Import is the same form with its text area open.
+    bool openAddPopup = false;
     if (beginToolbarRow("proxy_actions")) {
         if (actionButton(icon::Proxy, "Add proxy", true,
                          "Add one proxy by hand", 0, 0.0f, ButtonVariant::Primary)) {
             showImport_ = false;
-            ImGui::OpenPopup("Add proxy##proxy_add_modal");
+            openAddPopup = true;
         }
         ImGui::SameLine();
         if (actionButton(icon::New, "Import list", true,
                          "Paste a host:port list", 0, 0.0f)) {
             showImport_ = true;
-            ImGui::OpenPopup("Add proxy##proxy_add_modal");
+            openAddPopup = true;
         }
         ImGui::SameLine();
         if (actionButton(icon::New, "Import .txt", true,
@@ -137,12 +159,14 @@ void ProxyPanel::draw(PanelContext& context) {
         }
     }
     endToolbarRow();
+    // OpenPopup and BeginPopupModal must share the same window ID stack.
+    if (openAddPopup) ImGui::OpenPopup("Add proxy##proxy_add_modal");
     ImGui::SetNextWindowSizeConstraints(ImVec2(420.0f, 0.0f),
                                         ImVec2(640.0f, ImGui::GetIO().DisplaySize.y * 0.9f));
     if (ImGui::BeginPopupModal("Add proxy##proxy_add_modal", nullptr,
                                ImGuiWindowFlags_AlwaysAutoResize)) {
-        const float formHeight =
-            std::max(200.0f, std::min(420.0f, ImGui::GetIO().DisplaySize.y * 0.55f));
+        const float formHeight = std::min(showImport_ ? 340.0f : 250.0f,
+                                          ImGui::GetIO().DisplaySize.y * 0.55f);
         if (ImGui::BeginChild("##proxy_add_form", ImVec2(0.0f, formHeight))) {
             drawAdd(app);
         }
@@ -284,11 +308,11 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     const float actionsWidth = ImGui::CalcTextSize("Test").x + ImGui::CalcTextSize("Remove").x +
                                4.0f * style.FramePadding.x + 2.0f * style.ItemSpacing.x + 6.0f;
     constexpr float kPortWidth = 46.0f;
-    constexpr float kCountryWidth = 50.0f;
-    constexpr float kCountWidth = 40.0f;
-    constexpr float kDotWidth = 40.0f + 34.0f + 34.0f + 30.0f;
-    constexpr float kCredentialWidth = 80.0f + 92.0f;
-    constexpr float kTimingWidth = 62.0f + 80.0f;
+    constexpr float kCountryWidth = 76.0f;
+    constexpr float kCountWidth = 62.0f;
+    constexpr float kDotWidth = 90.0f + 60.0f + 52.0f + 40.0f;
+    constexpr float kCredentialWidth = 96.0f + 92.0f;
+    constexpr float kTimingWidth = 78.0f + 96.0f;
     /// A host column narrower than this is ellipsis with nothing to read, so the
     /// optional columns give way before it does.
     constexpr float kMinHostWidth = 120.0f;
@@ -327,7 +351,7 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     const int cHost = addCol("IP Address", 0.0f, true, true, false, false, "Proxy address");
     const int cPort = addCol("Port", kPortWidth, false, true, true, false, "Proxy port");
     const int cUser = showCredentials
-                          ? addCol("Username", 80.0f, false, true, false, false, "User, if any")
+                          ? addCol("Username", 96.0f, false, true, false, false, "User, if any")
                           : -1;
     const int cPassword =
         showCredentials
@@ -338,25 +362,28 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     const int cCountry = addCol("Country", kCountryWidth, false, true, false, false,
                                 "Where the proxy's address is, from an on-demand lookup");
     const int cCount = addCol("Count", kCountWidth, false, true, true, false, "Bots using this proxy");
-    const int cSocks5 = addCol("Socks5", 40.0f, false, false, false, false,
+    const int cSocks5 = addCol("SOCKS5", 90.0f, false, false, false, false,
                                "SOCKS5 reachability: cyan when the handshake and auth succeed");
-    const int cHttp = addCol("HTTP", 34.0f, false, false, false, false,
+    const int cHttp = addCol("HTTP", 60.0f, false, false, false, false,
                              "HTTP(S) through the proxy: cyan when an HTTPS request returned");
-    const int cUdp = addCol("UDP", 34.0f, false, false, false, false,
+    const int cUdp = addCol("UDP", 52.0f, false, false, false, false,
                             "UDP ASSOCIATE: cyan when the proxy can carry the game's UDP. "
                             "Without it the proxy cannot run a bot at all");
-    const int cGt = addCol("GT", 30.0f, false, false, false, false,
+    const int cGt = addCol("GT", 40.0f, false, false, false, false,
                            "Growtopia accepts this exit IP: cyan when the server answers it");
-    const int cLatency = showTimings ? addCol("Latency", 62.0f, false, true, true, false,
+    const int cLatency = showTimings ? addCol("Latency", 78.0f, false, true, true, false,
                                               "Round trip of the last check")
                                      : -1;
     const int cLastCheck = showTimings
-                               ? addCol("Last check", 80.0f, false, true, false, false,
+                               ? addCol("Last check", 96.0f, false, true, false, false,
                                         "When it was last checked")
                                : -1;
     const int cActions = addCol("##actions", actionsWidth, false, false, false, true, "");
 
-    DataTable table("##proxypool", std::move(columns),
+    std::string tableId = "##proxypool";
+    tableId += showCredentials ? "_credentials" : "_compact";
+    tableId += showTimings ? "_timings" : "_no_timings";
+    DataTable table(tableId.c_str(), std::move(columns),
                     ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY);
 
     // Sorted before begin(); the header click happened last frame.
@@ -450,6 +477,7 @@ void ProxyPanel::drawTable(core::AppContext& app) {
             // has not been looked up shows an empty cell, not a guess.
             if (!entry.country.empty()) {
                 table.textCell(cCountry, entry.country);
+                setTooltip(countryName(entry.country));
             } else if (geoInFlight(key)) {
                 table.emptyCell(cCountry, "...");
             } else {
@@ -469,33 +497,33 @@ void ProxyPanel::drawTable(core::AppContext& app) {
             // Socks5: alive? A dot -- cyan up, red down, grey unchecked.
             (void)table.nextColumn(cSocks5);
             if (!entry.probed) {
-                statusDotSmall(StatusKind::Idle, "not checked yet");
+                statusDotSmall(StatusKind::Running, "not checked yet");
             } else if (entry.tcpOk) {
                 statusDotSmall(StatusKind::Success, "SOCKS5 handshake OK");
             } else {
-                statusDotSmall(StatusKind::Error, "SOCKS5 handshake failed");
+                statusDotSmall(StatusKind::Warning, "SOCKS5 handshake failed");
             }
 
             // HTTP: did an HTTPS request through the proxy actually return? Not a
-            // statement about the HTTP proxy protocol -- Sylphie speaks SOCKS5
+            // statement about the HTTP proxy protocol -- Zephyr speaks SOCKS5
             // only -- but that the tunnel forwards application data.
             (void)table.nextColumn(cHttp);
             if (!entry.probed) {
-                statusDotSmall(StatusKind::Idle, "not checked yet");
+                statusDotSmall(StatusKind::Running, "not checked yet");
             } else if (entry.httpOk) {
                 statusDotSmall(StatusKind::Success, "carries HTTP(S)");
             } else {
-                statusDotSmall(StatusKind::Error, "HTTP(S) did not go through");
+                statusDotSmall(StatusKind::Warning, "HTTP(S) did not go through");
             }
 
             // UDP: can it carry the game?
             (void)table.nextColumn(cUdp);
             if (!entry.probed) {
-                statusDotSmall(StatusKind::Idle, "not checked yet");
+                statusDotSmall(StatusKind::Running, "not checked yet");
             } else if (entry.udpCapable) {
                 statusDotSmall(StatusKind::Success, "UDP ASSOCIATE granted");
             } else {
-                statusDotSmall(StatusKind::Warning, "up, but no UDP association");
+                statusDotSmall(StatusKind::Warning, "UDP round-trip not confirmed; use Test for GT");
             }
 
             // GT: Growtopia reachability. Green only when the server actually
@@ -512,21 +540,22 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                 }
                 (void)table.nextColumn(cGt);
                 if (probe != nullptr && probe->pending) {
-                    statusDotSmall(StatusKind::Running, "testing...");
+                    statusDotSmall(StatusKind::Warning, "testing...");
                 } else if (probe != nullptr && probe->done) {
                     statusDotSmall(probe->reachable ? StatusKind::Success : StatusKind::Error,
-                                   probe->reachable
-                                       ? "server greeted the proxy (ServerHello)"
-                                       : "no ServerHello -- the game rejected this exit IP");
+                                   probe->detail.empty() ? "GT test did not confirm a response"
+                                                         : probe->detail);
                 } else if (!entry.probed) {
-                    statusDotSmall(StatusKind::Idle, "not checked yet");
+                    statusDotSmall(StatusKind::Running, "not checked yet");
                 } else if (entry.gtReachableNow) {
                     statusDotSmall(StatusKind::Success, "Growtopia answered this exit IP");
                 } else if (entry.httpOk) {
-                    statusDotSmall(StatusKind::Error,
-                                   "HTTP works but Growtopia blocked this exit IP (shadowban)");
+                    statusDotSmall(StatusKind::Warning,
+                                   "HTTP works, but GT server_data was not confirmed. "
+                                   "A timeout, host block, or proxy restriction can cause this; "
+                                   "press Test for a detailed check.");
                 } else {
-                    statusDotSmall(StatusKind::Idle, "not checked yet");
+                    statusDotSmall(StatusKind::Error, "not checked yet");
                 }
             }
 
@@ -612,6 +641,20 @@ void ProxyPanel::drawTable(core::AppContext& app) {
 
 void ProxyPanel::drawAdd(core::AppContext& app) {
     bot::ProxyPool& pool = app.bots->proxyPool();
+
+    // Paste one proxy per line — the most common way to add a single proxy.
+    mutedText("Paste proxy address", true);
+    ImGui::SameLine();
+    textField("proxy_quick_entry", quickEntry_, "host:port:user:password or socks5://...", 0,
+              ImGui::GetContentRegionAvail().x);
+    mutedText("host:port:user:password or socks5://user:password@host:port", true);
+    ImGui::BeginDisabled(quickEntry_.empty());
+    if (ImGui::Button("Add from line", ImVec2(-1.0f, 0.0f))) {
+        if (importPoolText(app, quickEntry_, importMessage_)) quickEntry_.clear();
+    }
+    ImGui::EndDisabled();
+    if (!importMessage_.empty()) mutedText(importMessage_, true);
+    ImGui::SeparatorText("Or enter fields");
 
     // The modal's title is the section title; the form used to draw a second
     // one underneath it.
@@ -796,19 +839,34 @@ void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
     options.password = password;
     options.timeoutMs = 8000;
 
-    const core::Status scheduled = app.tasks.submit([this, options, key] {
+    const core::Status scheduled = app.tasks.submit([this, options, key, entry, password,
+                                                    pool = &app.bots->proxyPool()] {
+        // The Test button updates the same four health columns the periodic
+        // checker updates. Otherwise SOCKS5/HTTP/UDP stay grey while GT alone
+        // turns yellow, which looks like contradictory results.
+        const bot::ProxyCheckOutcome health = bot::ProxyHealth::checkOne(entry, password);
+        pool->recordCheck(health.host, health.port, health.user, health.tcpOk, health.udpOk,
+                          health.latencyMs, unixSecondsNow(), health.httpOk, health.gtOk);
+        // The periodic UDP check targets a public STUN service, which some
+        // otherwise usable proxies block. A failed STUN round-trip must not
+        // prevent the definitive Growtopia ENet test below.
+        if (!health.tcpOk || !health.gtOk) {
+            setProbe(key, false, true, false,
+                     health.detail.empty() ? "Proxy path did not pass every check" : health.detail);
+            return;
+        }
         // The full path a bot takes, but stopping at the first server packet:
-        // server_data through the proxy, a SOCKS5 UDP relay to the game host, an
-        // ENet connection through it, then wait for the server's ServerHello. A
+        // server_data through the proxy, ENet's SOCKS5 UDP transport to the
+        // game host, then wait for the server's ServerHello. A
         // ServerHello is the server actually answering THIS proxy's exit IP --
         // which is what "can I log in through this proxy" really means. Merely
         // getting server_data back proves the IP reaches Growtopia's web tier; a
         // shadowbanned exit can still 403 the login later, so this goes further.
         // On demand only: doing it for a whole pool on a timer is the burst-login
         // pattern the login gate (5.11) exists to avoid.
-        sylphie::bot::GrowtopiaAuthenticator auth;
+        zephyr::bot::GrowtopiaAuthenticator auth;
         auth.setProxy(options);
-        const auto server = auth.fetchServerData(false);
+        const auto server = auth.fetchServerDataWithFallback();
         if (server.hasError()) {
             setProbe(key, false, true, false, "no server_data: " + server.error().toString());
             return;
@@ -818,19 +876,13 @@ void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
             return;
         }
 
-        net::Socks5UdpRelay relay;
         const net::Endpoint destination{server.value().server, server.value().port};
-        if (!relay.start(options, destination)) {
-            setProbe(key, false, true, false, relay.lastError());
-            return;
-        }
-
         net::EnetSocket game;
+        game.setSocks5Proxy(options);
         net::SocketOptions socketOptions;
         socketOptions.connectTimeoutMs = 10000;
-        const core::Status connected = game.connect(relay.localEndpoint(), socketOptions);
+        const core::Status connected = game.connect(destination, socketOptions);
         if (!connected.isOk()) {
-            relay.stop();
             setProbe(key, false, true, false, "enet connect: " + connected.error().toString());
             return;
         }
@@ -859,15 +911,18 @@ void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
 
-        relay.stop();
         game.close();
         if (hello) {
+            // A real ServerHello proves that UDP reached the game even when
+            // the separate public STUN probe was filtered.
+            pool->recordCheck(entry.host, entry.port, entry.user, true, true,
+                              health.latencyMs, unixSecondsNow(), true, true);
             setProbe(key, false, true, true,
                      "server greeted the proxy (ServerHello from " + server.value().server + ")");
         } else {
             setProbe(key, false, true, false,
                      "no ServerHello via " + server.value().server +
-                         " (proxy carries UDP but the server did not answer)");
+                         " (UDP may be filtered, or the game server did not answer)");
         }
     });
 
@@ -945,4 +1000,4 @@ void ProxyPanel::lookupMissingCountries(core::AppContext& app) {
     }
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

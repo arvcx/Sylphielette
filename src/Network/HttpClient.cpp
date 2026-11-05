@@ -14,7 +14,7 @@
 #include "Network/TcpSocket.hpp"
 #include "Protocol/Crypto.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 namespace {
 
@@ -480,6 +480,12 @@ Result<HttpResponse> HttpClient::perform(const HttpRequest& request) {
         response.effectiveUrl = url;
         const size_t headerEnd = raw.find("\r\n\r\n");
         if (headerEnd == std::string::npos) {
+            if (raw.empty()) {
+                return Error(socket->connected() ? ErrorCode::SOCKET_TIMEOUT : ErrorCode::SOCKET_CLOSED,
+                             socket->connected() ? "the server sent no HTTP response before the timeout"
+                                                 : "the server closed before sending HTTP headers")
+                    .with("url", url);
+            }
             return Error(ErrorCode::HTTP_PARSE_ERROR, "response has no header terminator")
                 .with("url", url);
         }
@@ -634,4 +640,4 @@ Result<HttpResponse> HttpClient::postJson(std::string url, std::string json, uin
     return perform(request);
 }
 
-} // namespace sylphie::net
+} // namespace zephyr::net

@@ -5,7 +5,7 @@
 
 #include "Core/Logger.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 namespace {
 constexpr const char* kSubsystem = "core.tasks";
@@ -200,4 +200,4 @@ void TaskManager::drain() {
     }
 }
 
-} // namespace sylphie::core
+} // namespace zephyr::core

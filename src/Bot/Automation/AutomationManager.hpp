@@ -23,7 +23,7 @@
 #include "Core/EventBus.hpp"
 #include "Core/Json.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 using core::Error;
 using core::ErrorCode;
@@ -114,4 +114,4 @@ private:
     std::atomic<uint64_t> cancelled_{0};
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

@@ -4,7 +4,7 @@
 #include <cmath>
 #include <unordered_map>
 
-namespace sylphie::ui::anim {
+namespace zephyr::ui::anim {
 
 namespace {
 
@@ -130,4 +130,4 @@ float pulse(const std::string& key, float periodSeconds, float low, float high) 
     return low + (high - low) * wave;
 }
 
-} // namespace sylphie::ui::anim
+} // namespace zephyr::ui::anim

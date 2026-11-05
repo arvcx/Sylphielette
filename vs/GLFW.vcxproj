@@ -13,40 +13,43 @@
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile><DebugInformationFormat>None</DebugInformationFormat></ClCompile>
+  </ItemDefinitionGroup>
   <PropertyGroup>
-    <SylphieRoot Condition="'$(SylphieRoot)'==''">$([MSBuild]::GetDirectoryNameOfFileAbove($(MSBuildThisFileDirectory), Sylphie.sln))\</SylphieRoot>
+    <ZephyrRoot Condition="'$(ZephyrRoot)'==''">$([MSBuild]::GetDirectoryNameOfFileAbove($(MSBuildThisFileDirectory), Zephyr.sln))\</ZephyrRoot>
   </PropertyGroup>
   <PropertyGroup>
     
-    <OutDir>$(SylphieRoot)build-vs\$(Platform)\$(Configuration)\</OutDir>
-    <IntDir>$(SylphieRoot)build-vs\obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir>
+    <OutDir>$(ZephyrRoot)build-vs\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(ZephyrRoot)build-vs\obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir>
     <TargetName>glfw3</TargetName>
   </PropertyGroup>
 <ItemDefinitionGroup><ClCompile><PreprocessorDefinitions>_GLFW_WIN32;%(PreprocessorDefinitions)</PreprocessorDefinitions><WarningLevel>Level3</WarningLevel></ClCompile></ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\context.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\init.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\input.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\monitor.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\platform.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\vulkan.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\window.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\egl_context.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\osmesa_context.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\null_init.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\null_monitor.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\null_window.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\null_joystick.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\win32_init.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\win32_joystick.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\win32_module.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\win32_monitor.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\win32_thread.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\win32_time.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\win32_window.c" />
-    <ClCompile Include="$(SylphieRoot)third_party\glfw\src\wgl_context.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\context.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\init.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\input.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\monitor.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\platform.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\vulkan.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\window.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\egl_context.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\osmesa_context.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\null_init.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\null_monitor.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\null_window.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\null_joystick.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\win32_init.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\win32_joystick.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\win32_module.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\win32_monitor.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\win32_thread.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\win32_time.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\win32_window.c" />
+    <ClCompile Include="$(ZephyrRoot)third_party\glfw\src\wgl_context.c" />
   </ItemGroup>
-  <ItemGroup><ClInclude Include="$(SylphieRoot)third_party\glfw\include\GLFW\*.h" /><ClInclude Include="$(SylphieRoot)third_party\glfw\src\*.h" /></ItemGroup>
+  <ItemGroup><ClInclude Include="$(ZephyrRoot)third_party\glfw\include\GLFW\*.h" /><ClInclude Include="$(ZephyrRoot)third_party\glfw\src\*.h" /></ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
 

@@ -14,7 +14,7 @@
 #include <windows.h>
 #endif
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 
@@ -84,7 +84,7 @@ bool isEmbeddedAtlas(const std::string& name) { return embeddedPageNumber(name) 
 
 size_t embeddedAtlasCount() noexcept {
 #if defined(_WIN32)
-    // The resources exist because vs\SylphieAtlases.rc is compiled into the
+    // The resources exist because vs\ZephyrAtlases.rc is compiled into the
     // module. On any other platform there is no .rc and no FindResource, so the
     // honest answer is none -- claiming eighteen would make the pages that
     // report this state lie.
@@ -100,7 +100,7 @@ bool loadEmbeddedAtlas(const std::string& name, std::span<const uint8_t>& out) {
     if (page == 0) {
         return false;
     }
-    // The casing here and in SylphieAtlases.rc has to agree; PE resource names
+    // The casing here and in ZephyrAtlases.rc has to agree; PE resource names
     // are matched case-insensitively but keeping them identical stops a rename in
     // one file from looking correct while the other silently misses.
     std::array<wchar_t, 32> resourceName{};
@@ -119,4 +119,4 @@ bool loadEmbeddedAtlas(const std::string& name, std::span<const uint8_t>& out) {
 #endif
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

@@ -1298,10 +1298,30 @@ enet_protocol_receive_incoming_commands (ENetHost * host, ENetEvent * event)
        if (receivedLength == 0)
          return 0;
 
-       host -> receivedData = host -> packetData [0];
-       host -> receivedDataLength = receivedLength;
-      
-       host -> totalReceivedData += receivedLength;
+       if (host -> usingSocks5Udp)
+       {
+          const enet_uint8 * udp = host -> packetData [0];
+          enet_uint16 targetPort;
+          if (receivedLength <= 10 ||
+              host -> receivedAddress.host != host -> socks5RelayAddress.host ||
+              host -> receivedAddress.port != host -> socks5RelayAddress.port ||
+              udp [0] != 0 || udp [1] != 0 || udp [2] != 0 || udp [3] != 1 ||
+              memcmp (udp + 4, & host -> socks5TargetAddress.host, 4) != 0)
+            continue;
+          memcpy (& targetPort, udp + 8, sizeof (targetPort));
+          if (ENET_NET_TO_HOST_16 (targetPort) != host -> socks5TargetAddress.port)
+            continue;
+          host -> receivedData = host -> packetData [0] + 10;
+          host -> receivedDataLength = receivedLength - 10;
+          host -> receivedAddress = host -> socks5TargetAddress;
+       }
+       else
+       {
+          host -> receivedData = host -> packetData [0];
+          host -> receivedDataLength = receivedLength;
+       }
+
+       host -> totalReceivedData += host -> receivedDataLength;
        host -> totalReceivedPackets ++;
 
        if (host -> intercept != NULL)
@@ -1800,7 +1820,21 @@ enet_protocol_send_outgoing_commands (ENetHost * host, ENetEvent * event, int ch
 
         currentPeer -> lastSendTime = host -> serviceTime;
 
-        sentLength = enet_socket_send (host -> socket, & currentPeer -> address, host -> buffers, host -> bufferCount);
+        if (host -> usingSocks5Udp)
+        {
+            enet_uint8 udpHeader [10] = {0, 0, 0, 1};
+            enet_uint16 targetPort = ENET_HOST_TO_NET_16 (host -> socks5TargetAddress.port);
+            ENetBuffer udpBuffers [ENET_BUFFER_MAXIMUM + 1];
+            memcpy (udpHeader + 4, & host -> socks5TargetAddress.host, 4);
+            memcpy (udpHeader + 8, & targetPort, sizeof (targetPort));
+            udpBuffers [0].data = udpHeader;
+            udpBuffers [0].dataLength = sizeof (udpHeader);
+            memcpy (udpBuffers + 1, host -> buffers, host -> bufferCount * sizeof (ENetBuffer));
+            sentLength = enet_socket_send (host -> socket, & host -> socks5RelayAddress,
+                                           udpBuffers, host -> bufferCount + 1);
+        }
+        else
+          sentLength = enet_socket_send (host -> socket, & currentPeer -> address, host -> buffers, host -> bufferCount);
 
         enet_protocol_remove_sent_unreliable_commands (currentPeer, & sentUnreliableCommands);
 

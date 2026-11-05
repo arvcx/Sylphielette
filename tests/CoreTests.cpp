@@ -46,9 +46,9 @@
 #define getpid _getpid
 #endif
 
-using namespace sylphie::core;
-using namespace sylphie::bot;
-using sylphie::game::LoginFailure;
+using namespace zephyr::core;
+using namespace zephyr::bot;
+using zephyr::game::LoginFailure;
 
 namespace {
 
@@ -61,7 +61,7 @@ class TempDir {
 public:
     explicit TempDir(const std::string& name) {
         path_ = std::filesystem::temp_directory_path() /
-                ("sylphie-test-" + name + '-' + std::to_string(::getpid()));
+                ("zephyr-test-" + name + '-' + std::to_string(::getpid()));
         std::filesystem::remove_all(path_);
         std::filesystem::create_directories(path_);
     }
@@ -81,11 +81,11 @@ private:
 
 LUM_TEST(Json, parseAndDump) {
     Result<JsonValue> parsed =
-        JsonValue::parse(R"({"name":"sylphie","port":18080,"nested":{"on":true},"list":[1,2,3]})");
+        JsonValue::parse(R"({"name":"zephyr","port":18080,"nested":{"on":true},"list":[1,2,3]})");
     LUM_CHECK(!parsed.hasError());
 
     const JsonValue& value = parsed.value();
-    LUM_CHECK_EQ(value["name"].asString(), std::string("sylphie"));
+    LUM_CHECK_EQ(value["name"].asString(), std::string("zephyr"));
     LUM_CHECK_EQ(value["port"].asInt(), int64_t{18080});
     LUM_CHECK(value["nested"]["on"].asBool());
     LUM_CHECK_EQ(value["list"].size(), size_t{3});
@@ -159,7 +159,7 @@ LUM_TEST(Config, saveAndLoad) {
     config.resetToDefaults();
     config.setInt("network.http_port", 20080);
 
-    const std::string path = dir.path() + "/sylphie.json";
+    const std::string path = dir.path() + "/zephyr.json";
     LUM_CHECK(config.save(path).isOk());
 
     Config loaded;
@@ -181,8 +181,8 @@ LUM_TEST(Storage, layoutAndPaths) {
 }
 
 LUM_TEST(Storage, rejectsEscapingPaths) {
-    Storage storage("/tmp/sylphie-root-test");
-    LUM_CHECK(storage.isInsideRoot("config/sylphie.json"));
+    Storage storage("/tmp/zephyr-root-test");
+    LUM_CHECK(storage.isInsideRoot("config/zephyr.json"));
     LUM_CHECK(!storage.isInsideRoot("../outside.json"));
     LUM_CHECK(!storage.isInsideRoot("/etc/passwd"));
 }
@@ -393,7 +393,7 @@ LUM_TEST(Update, parsesManifest) {
 LUM_TEST(Update, staysDisabledWithoutManifest) {
     TaskManager tasks;
     tasks.start();
-    sylphie::net::HttpClient http;
+    zephyr::net::HttpClient http;
     EventBus bus;
     UpdateChecker checker(&tasks, &http, &bus);
 
@@ -427,7 +427,7 @@ namespace {
 class ManifestServer {
 public:
     explicit ManifestServer(std::string body) : body_(std::move(body)) {
-        socket_ = std::make_unique<sylphie::net::TcpSocket>();
+        socket_ = std::make_unique<zephyr::net::TcpSocket>();
         if (!socket_->listen("127.0.0.1", 0, 4).isOk()) {
             return;
         }
@@ -458,12 +458,12 @@ public:
 private:
     void loop() {
         while (running_) {
-            Result<sylphie::net::TcpSocketPtr> accepted = socket_->accept();
+            Result<zephyr::net::TcpSocketPtr> accepted = socket_->accept();
             if (accepted.hasError() || !accepted.value()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
             }
-            std::unique_ptr<sylphie::net::TcpSocket> client = std::move(accepted.value());
+            std::unique_ptr<zephyr::net::TcpSocket> client = std::move(accepted.value());
             std::array<uint8_t, 1024> buffer{};
             std::string head;
             while (head.find("\r\n\r\n") == std::string::npos) {
@@ -485,7 +485,7 @@ private:
     }
 
     std::string body_;
-    std::unique_ptr<sylphie::net::TcpSocket> socket_;
+    std::unique_ptr<zephyr::net::TcpSocket> socket_;
     std::thread thread_;
     std::atomic<bool> running_{false};
     uint16_t port_ = 0;
@@ -500,7 +500,7 @@ LUM_TEST(Update, reportsNewerReleaseFromManifest) {
 
     TaskManager tasks;
     tasks.start();
-    sylphie::net::HttpClient http;
+    zephyr::net::HttpClient http;
     EventBus bus;
     UpdateChecker checker(&tasks, &http, &bus);
     checker.setCurrentVersion("0.1.0");
@@ -550,7 +550,7 @@ LUM_TEST(Update, acceptsOlderManifestAsUpToDate) {
 
     TaskManager tasks;
     tasks.start();
-    sylphie::net::HttpClient http;
+    zephyr::net::HttpClient http;
     EventBus bus;
     UpdateChecker checker(&tasks, &http, &bus);
     checker.setCurrentVersion("1.2.3");
@@ -573,7 +573,7 @@ LUM_TEST(Update, reportsMalformedManifest) {
 
     TaskManager tasks;
     tasks.start();
-    sylphie::net::HttpClient http;
+    zephyr::net::HttpClient http;
     EventBus bus;
     UpdateChecker checker(&tasks, &http, &bus);
     checker.setManifestUrl(server.url());
@@ -672,14 +672,14 @@ LUM_TEST(CrashHandler, writesReportAndReraisesSignal) {
     // multithreaded process only to unwind inside a signal handler can deadlock
     // on a lock that was held at fork time.
     const std::filesystem::path directory =
-        std::filesystem::temp_directory_path() / "sylphie-crash-test";
+        std::filesystem::temp_directory_path() / "zephyr-crash-test";
     std::error_code ignored;
     std::filesystem::remove_all(directory, ignored);
     std::filesystem::create_directories(directory, ignored);
 
     // The child branch: install, then fault. Reaching any code after raise() is
     // itself a failure of the handler.
-    if (std::getenv("SYLPHIE_CRASH_CHILD") != nullptr) {
+    if (std::getenv("ZEPHYR_CRASH_CHILD") != nullptr) {
         CrashHandler::install(directory.string());
         std::fflush(nullptr);
         std::raise(SIGSEGV);
@@ -689,7 +689,7 @@ LUM_TEST(CrashHandler, writesReportAndReraisesSignal) {
     const std::filesystem::path self = std::filesystem::absolute(g_argv0);
     const pid_t child = ::fork();
     if (child == 0) {
-        ::setenv("SYLPHIE_CRASH_CHILD", "1", 1);
+        ::setenv("ZEPHYR_CRASH_CHILD", "1", 1);
         // The harness takes the filter as a positional argument, so without it
         // the child would run the whole suite and exit normally.
         ::execl(self.c_str(), self.c_str(), "CrashHandler.writesReport", nullptr);
@@ -707,7 +707,7 @@ LUM_TEST(CrashHandler, writesReportAndReraisesSignal) {
     bool found = false;
     std::string body;
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        if (entry.path().filename().string().rfind("sylphie-crash-", 0) == 0) {
+        if (entry.path().filename().string().rfind("zephyr-crash-", 0) == 0) {
             found = true;
             std::ifstream stream(entry.path());
             body.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
@@ -735,13 +735,13 @@ LUM_TEST(CrashHandler, writesReportWithStackTraceAndMinidump) {
     // and dereferences null. The parent verifies the report contains stack trace,
     // registers, modules, and that a minidump file was written.
     const std::filesystem::path directory =
-        std::filesystem::temp_directory_path() / "sylphie-crash-test-win";
+        std::filesystem::temp_directory_path() / "zephyr-crash-test-win";
     std::error_code ignored;
     std::filesystem::remove_all(directory, ignored);
     std::filesystem::create_directories(directory, ignored);
 
     // The child branch: install, then crash on purpose.
-    if (std::getenv("SYLPHIE_CRASH_CHILD") != nullptr) {
+    if (std::getenv("ZEPHYR_CRASH_CHILD") != nullptr) {
         CrashHandler::install(directory.string());
         // The emergency hook is what tells the game servers the sessions are
         // closing; the marker file is how the parent can prove it ran from the
@@ -766,7 +766,7 @@ LUM_TEST(CrashHandler, writesReportWithStackTraceAndMinidump) {
     std::string cmdLine = "\"" + self.string() + "\" CrashHandler.writesReport";
     
     // Set the environment variable for the child.
-    ::SetEnvironmentVariableA("SYLPHIE_CRASH_CHILD", "1");
+    ::SetEnvironmentVariableA("ZEPHYR_CRASH_CHILD", "1");
     
     STARTUPINFOA si{};
     si.cb = sizeof(si);
@@ -794,7 +794,7 @@ LUM_TEST(CrashHandler, writesReportWithStackTraceAndMinidump) {
     LUM_CHECK(exitCode != 0);
     
     // Clear the environment variable.
-    ::SetEnvironmentVariableA("SYLPHIE_CRASH_CHILD", nullptr);
+    ::SetEnvironmentVariableA("ZEPHYR_CRASH_CHILD", nullptr);
     
     // Verify the crash report was written.
     bool foundReport = false;
@@ -803,7 +803,7 @@ LUM_TEST(CrashHandler, writesReportWithStackTraceAndMinidump) {
     
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
         const std::string filename = entry.path().filename().string();
-        if (filename.rfind("sylphie-crash-", 0) == 0) {
+        if (filename.rfind("zephyr-crash-", 0) == 0) {
             if (filename.find(".txt") != std::string::npos) {
                 foundReport = true;
                 std::ifstream stream(entry.path());
@@ -879,7 +879,7 @@ public:
             // hang; here it would be an instant infinite loop, so it is turned
             // into a failure instead.
             if (++waitBudget_ > kWaitBudget) {
-                throw ::sylphie::testing::Failure{
+                throw ::zephyr::testing::Failure{
                     "the gate waited far more times than the policy allows"};
             }
             if (deadline > now_) {
@@ -1164,7 +1164,7 @@ LUM_TEST(UiSources, noPanelPassesAStringBufferToImGui) {
     // It is checked by reading the sources rather than by driving the widgets,
     // because the failure mode is invisible at runtime by construction. The UI
     // target is not linked into this suite and cannot be, but a grep can.
-    const std::filesystem::path uiDir = std::filesystem::path(SYLPHIE_SOURCE_DIR) / "src" / "UI";
+    const std::filesystem::path uiDir = std::filesystem::path(ZEPHYR_SOURCE_DIR) / "src" / "UI";
     LUM_CHECK(std::filesystem::is_directory(uiDir));
 
     static const char* kBad[] = {
@@ -1209,5 +1209,5 @@ LUM_TEST(UiSources, noPanelPassesAStringBufferToImGui) {
 
 int main(int argc, char** argv) {
     g_argv0 = argv[0];
-    return ::sylphie::testing::run(argc, argv);
+    return ::zephyr::testing::run(argc, argv);
 }

@@ -27,11 +27,11 @@
 
 #include "Bot/ProxyPool.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 class TaskManager;
 }
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 /// Looks up a proxy's password by its credential key. Supplied by the caller so
 /// this class never has to know about SecureStorage -- which also keeps it
@@ -44,6 +44,7 @@ using PasswordLookup = std::function<std::string(const std::string& credentialKe
 struct ProxyCheckOutcome {
     std::string host;
     uint16_t port = 0;
+    std::string user;
     bool tcpOk = false;
     bool udpOk = false;
     /// The proxy carried a plain HTTP(S) request to a neutral host. This is a
@@ -94,9 +95,9 @@ public:
     [[nodiscard]] int64_t lastSweepUnix() const noexcept { return lastSweepUnix_; }
 
 private:
-    bool inFlight(const std::string& host, uint16_t port) const;
-    void noteStarted(const std::string& host, uint16_t port);
-    void noteFinished(const std::string& host, uint16_t port);
+    bool inFlight(const ProxyEntry& entry) const;
+    void noteStarted(const ProxyEntry& entry);
+    void noteFinished(const ProxyEntry& entry);
 
     bool enabled_ = false;
     uint32_t intervalSeconds_ = 15;
@@ -104,11 +105,11 @@ private:
 
     mutable std::mutex mutex_;
     uint64_t lastSweepMs_ = 0;
-    /// Keys currently being probed, as `host:port`, so a slow entry is not
+    /// Keys currently being probed, as `host:port:user`, so a slow entry is not
     /// submitted twice while its first probe is still running.
     std::vector<std::string> inFlight_;
     uint64_t checksRun_ = 0;
     int64_t lastSweepUnix_ = 0;
 };
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

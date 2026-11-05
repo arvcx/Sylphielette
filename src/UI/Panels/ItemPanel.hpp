@@ -15,7 +15,7 @@
 #include "Game/Items/ItemDatabase.hpp"
 #include "UI/PanelContext.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 class ItemPanel {
 public:
@@ -25,10 +25,10 @@ private:
     void drawAssets(PanelContext& context);
     /// Rebuilds `categories_` when the catalogue behind it changed (a new
     /// items.dat, or the text-catalogue fallback replacing it).
-    void refreshCategories(const sylphie::game::ItemDatabase& items);
+    void refreshCategories(const zephyr::game::ItemDatabase& items);
     /// Rebuilds `matches_` when the query, category or flag filter changed.
-    void refreshMatches(const sylphie::game::ItemDatabase& items,
-                        const std::vector<sylphie::game::ItemCategory>& categories);
+    void refreshMatches(const zephyr::game::ItemDatabase& items,
+                        const std::vector<zephyr::game::ItemCategory>& categories);
 
     std::string query_;
     int category_ = 0;
@@ -36,7 +36,7 @@ private:
     int selectedItem_ = 0;
 
     /// Cached `items.categories()` and the catalogue identity it was built for.
-    std::vector<sylphie::game::ItemCategory> categories_;
+    std::vector<zephyr::game::ItemCategory> categories_;
     size_t categoriesForSize_ = 0;
     std::string categoriesForSource_;
     /// Bumped when the catalogue is rebuilt, so cached filter output cannot
@@ -51,4 +51,4 @@ private:
     uint32_t matchesForGeneration_ = 0;
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

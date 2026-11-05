@@ -1,6 +1,6 @@
 #pragma once
 
-// Baseline tamper and debug signals (PRD Sylphie Beta Security §5.1).
+// Baseline tamper and debug signals (PRD Zephyr Beta Security §5.1).
 //
 // Deliberately modest and honest: these RAISE THE COST of a casual patch and
 // give a second, independent place that must agree the app is licensed, but a
@@ -24,7 +24,7 @@
 #include <cstdint>
 #include <string>
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 class SecurityIntegrity {
 public:
@@ -46,10 +46,10 @@ public:
     /// for this binary is a few milliseconds; do not call it every frame.
     static void recheck();
 
-    /// Development override, read once: SYLPHIE_DEV_BYPASS_GATE also disables
+    /// Development override, read once: ZEPHYR_DEV_BYPASS_GATE also disables
     /// the tamper check in non-NDEBUG builds, so a smoke run on an unsigned dev
     /// machine is not blocked. Compiled out of Release.
     static void setDevelopmentRelaxed(bool relaxed);
 };
 
-} // namespace sylphie::core
+} // namespace zephyr::core

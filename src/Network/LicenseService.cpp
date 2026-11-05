@@ -6,7 +6,7 @@
 #include "Core/Version.hpp"
 #include "Network/LicenseClient.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 namespace {
 
@@ -145,7 +145,7 @@ LicenseState LicenseService::signIn(std::string_view code) {
 
     LicenseClient client(baseUrl_, http_);
     Result<ActivationResponse> response =
-        client.activate(trimmed, core::LicenseManager::machineId(), SYLPHIE_VERSION_STRING);
+        client.activate(trimmed, core::LicenseManager::machineId(), ZEPHYR_VERSION_STRING);
     if (response.hasError()) {
         const core::Error& error = response.error();
         return failure(error.toString(), refusalReason(error));
@@ -266,7 +266,7 @@ LicenseState LicenseService::heartbeat() {
 
     LicenseClient client(baseUrl_, http_);
     Result<HeartbeatResponse> response =
-        client.heartbeat(code, core::LicenseManager::machineId(), SYLPHIE_VERSION_STRING);
+        client.heartbeat(code, core::LicenseManager::machineId(), ZEPHYR_VERSION_STRING);
 
     if (response.hasError()) {
         const core::Error& error = response.error();
@@ -368,4 +368,4 @@ void LicenseService::signOut() {
     LUM_INFO(kSubsystem, "signed out");
 }
 
-} // namespace sylphie::net
+} // namespace zephyr::net

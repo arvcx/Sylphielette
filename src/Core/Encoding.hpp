@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 std::string toHex(std::span<const uint8_t> bytes);
 std::string toHex(std::string_view bytes);
@@ -25,4 +25,4 @@ std::string base64Encode(std::string_view bytes);
 /// tolerated. Returns an empty string only when no valid data is present.
 std::vector<uint8_t> base64Decode(std::string_view text);
 
-} // namespace sylphie::core
+} // namespace zephyr::core

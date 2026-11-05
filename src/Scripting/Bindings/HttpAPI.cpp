@@ -12,7 +12,7 @@ extern "C" {
 #include <lualib.h>
 }
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 using core::Error;
 using core::ErrorCode;
@@ -146,7 +146,7 @@ int writeFile(lua_State* lua) {
     const std::filesystem::path root = std::filesystem::weakly_canonical(
         std::filesystem::path(context->scriptRoot), ec);
     // Canonicalised, exactly like readFile: a prefix test on the *unresolved*
-    // path passes for `../config/sylphie` because the string still starts with
+    // path passes for `../config/zephyr` because the string still starts with
     // the root, and the write then resolves `..` at the OS level and lands
     // outside the sandbox. That is a script escaping its directory, which is the
     // one thing this boundary exists to stop.
@@ -187,4 +187,4 @@ void installHttpApi(lua_State* lua) {
     lua_setglobal(lua, "file");
 }
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

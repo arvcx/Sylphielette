@@ -9,7 +9,7 @@
 
 #include "Core/Logger.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 namespace {
 
@@ -306,4 +306,4 @@ size_t CookieJar::size() const {
     return live;
 }
 
-} // namespace sylphie::net
+} // namespace zephyr::net

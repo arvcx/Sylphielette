@@ -9,7 +9,7 @@
 #include "Core/AppContext.hpp"
 #include "Core/Logger.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 namespace {
 constexpr const char* kSubsystem = "bot.async";
@@ -127,4 +127,4 @@ core::Status startAllBotsAsync(core::AppContext& app) {
     return posted;
 }
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

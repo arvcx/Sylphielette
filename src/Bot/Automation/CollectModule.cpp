@@ -5,7 +5,7 @@
 #include "Bot/World/BotWorld.hpp"
 #include "Game/World/World.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 /// How far from the bot a drop may be before it is left to another bot. Keeping
@@ -59,4 +59,4 @@ void CollectModule::tick(Bot& bot, FleetState& fleet) {
     }
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

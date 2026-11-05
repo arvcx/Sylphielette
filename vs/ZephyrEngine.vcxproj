@@ -1,0 +1,42 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+<PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration"><ConfigurationType>StaticLibrary</ConfigurationType><UseDebugLibraries>true</UseDebugLibraries></PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration"><ConfigurationType>StaticLibrary</ConfigurationType><UseDebugLibraries>false</UseDebugLibraries><WholeProgramOptimization>true</WholeProgramOptimization></PropertyGroup>
+  <ItemGroup Label="ProjectConfigurations"><ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration><ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration></ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{1537DCD5-6F6A-416B-88C7-C159827D76C4}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>ZephyrEngine</RootNamespace>
+    <ProjectName>ZephyrEngine</ProjectName>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile><DebugInformationFormat>None</DebugInformationFormat></ClCompile>
+  </ItemDefinitionGroup>
+  <PropertyGroup>
+    <ZephyrRoot Condition="'$(ZephyrRoot)'==''">$([MSBuild]::GetDirectoryNameOfFileAbove($(MSBuildThisFileDirectory), Zephyr.sln))\</ZephyrRoot>
+  </PropertyGroup>
+  <PropertyGroup>
+    <OutDir>$(ZephyrRoot)build-vs\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(ZephyrRoot)build-vs\obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir>
+    <TargetName>ZephyrEngine</TargetName>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PreprocessorDefinitions>%(PreprocessorDefinitions);ZEPHYR_VERSION_MAJOR=0;ZEPHYR_VERSION_MINOR=1;ZEPHYR_VERSION_PATCH=0</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="$(ZephyrRoot)src\Bot\*.cpp;$(ZephyrRoot)src\Bot\Automation\*.cpp;$(ZephyrRoot)src\Bot\Farming\*.cpp;$(ZephyrRoot)src\Bot\Pathfinding\*.cpp;$(ZephyrRoot)src\Bot\World\*.cpp;$(ZephyrRoot)src\Commands\*.cpp;$(ZephyrRoot)src\Core\*.cpp;$(ZephyrRoot)src\Game\Inventory\*.cpp;$(ZephyrRoot)src\Game\Items\*.cpp;$(ZephyrRoot)src\Game\Net\*.cpp;$(ZephyrRoot)src\Game\Players\*.cpp;$(ZephyrRoot)src\Game\Render\*.cpp;$(ZephyrRoot)src\Game\Text\*.cpp;$(ZephyrRoot)src\Game\World\*.cpp;$(ZephyrRoot)src\Network\*.cpp;$(ZephyrRoot)src\Protocol\*.cpp;$(ZephyrRoot)src\Scripting\*.cpp;$(ZephyrRoot)src\Scripting\Bindings\*.cpp" />
+    <ClCompile Include="$(ZephyrRoot)third_party\enet\*.c" Exclude="$(ZephyrRoot)third_party\enet\unix.c" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="$(ZephyrRoot)src\*.hpp;$(ZephyrRoot)src\Bot\*.hpp;$(ZephyrRoot)src\Bot\Automation\*.hpp;$(ZephyrRoot)src\Bot\Farming\*.hpp;$(ZephyrRoot)src\Bot\Pathfinding\*.hpp;$(ZephyrRoot)src\Bot\World\*.hpp;$(ZephyrRoot)src\Commands\*.hpp;$(ZephyrRoot)src\Core\*.hpp;$(ZephyrRoot)src\Game\Inventory\*.hpp;$(ZephyrRoot)src\Game\Items\*.hpp;$(ZephyrRoot)src\Game\Net\*.hpp;$(ZephyrRoot)src\Game\Players\*.hpp;$(ZephyrRoot)src\Game\Render\*.hpp;$(ZephyrRoot)src\Game\Text\*.hpp;$(ZephyrRoot)src\Game\World\*.hpp;$(ZephyrRoot)src\Network\*.hpp;$(ZephyrRoot)src\Protocol\*.hpp;$(ZephyrRoot)src\Scripting\*.hpp;$(ZephyrRoot)src\Scripting\Bindings\*.hpp" />
+    <ClInclude Include="$(ZephyrRoot)third_party\enet\include\enet\*.h" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>
+
+

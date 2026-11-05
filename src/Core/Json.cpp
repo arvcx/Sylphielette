@@ -8,7 +8,7 @@
 
 #include "Core/Storage.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 namespace {
 
 const JsonValue& nullValue() {
@@ -546,4 +546,4 @@ Result<JsonValue> JsonValue::parseFile(const std::string& path) {
     return value;
 }
 
-} // namespace sylphie::core
+} // namespace zephyr::core

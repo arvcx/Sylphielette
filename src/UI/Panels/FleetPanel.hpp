@@ -12,9 +12,9 @@
 //
 // Two columns the reference has and this build cannot fill:
 //
-//   Level  - not in any packet Sylphie decodes (AGENTS.md §8 records the same
+//   Level  - not in any packet Zephyr decodes (AGENTS.md §8 records the same
 //            gap for the Overview page).
-//   Gems   - the balance is on the wire, but Sylphie only keeps the count it
+//   Gems   - the balance is on the wire, but Zephyr only keeps the count it
 //            last saw, not a per-item value; it is shown only when the bot has
 //            reported one.
 //
@@ -27,7 +27,7 @@
 
 #include "UI/PanelContext.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 class FleetPanel {
 public:
@@ -48,4 +48,4 @@ private:
     void drawRowMenu(PanelContext& context, uint32_t botId);
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

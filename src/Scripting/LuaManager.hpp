@@ -24,7 +24,7 @@
 #include "Scripting/LuaEvents.hpp"
 #include "Scripting/LuaScript.hpp"
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 struct ScriptRuntimeConfig;
 
@@ -149,4 +149,4 @@ private:
     void checkHotReload();
 };
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

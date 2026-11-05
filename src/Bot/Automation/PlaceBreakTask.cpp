@@ -8,7 +8,7 @@
 #include "Core/Logger.hpp"
 #include "Game/Items/ItemDatabase.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 constexpr const char* kSubsystem = "bot.pnb";
@@ -22,8 +22,24 @@ constexpr uint64_t kPlaceConfirmMs = 1500;
 /// That covers a selected cell that cannot be built on (the bot's own tile, a
 /// protected tile), which would otherwise be retried once per pass forever.
 constexpr int32_t kMaxPlaceFailures = 3;
+/// Upper bound on break-above-first punches before PnB carries on anyway. A
+/// breakable block (stone, dirt) needs a handful; a lock would need dozens, and
+/// the loop must not spend its whole life on it.
+constexpr int32_t kMaxAbovePunches = 12;
 /// How long a pass that found nothing to do waits before looking again.
 constexpr uint64_t kIdleCycleMs = 250;
+
+/// A punch that never left the client must not eat punch budget: the pacer
+/// refusal is handled by the caller, and these are the local pre-send refusals
+/// (no world, no player, out of reach, not carried). Anything else either
+/// succeeded or was handed to the socket, so it counts as a swing.
+bool punchWasSent(const core::Status& status) {
+    return status.isOk() ||
+           (status.error().code() != ErrorCode::INVALID_ARGUMENT &&
+            status.error().code() != ErrorCode::PLAYER_NOT_FOUND &&
+            status.error().code() != ErrorCode::BOT_NO_WORLD &&
+            status.error().code() != ErrorCode::ITEM_NOT_FOUND);
+}
 } // namespace
 
 PlaceBreakTask::PlaceBreakTask(uint16_t blockItem, uint16_t mask, uint32_t actionDelayMs)
@@ -71,6 +87,9 @@ core::Status PlaceBreakTask::start(Bot& bot) {
     lastTileX_ = 0;
     lastTileY_ = 0;
     nextActionAtMs_ = 0;
+    abovePunchesLeft_ = -1;
+    aboveSeenForeground_ = 0;
+    aboveGiveUpLogged_ = false;
 
     if (blockItem_ == 0) {
         return Error(ErrorCode::INVALID_ARGUMENT, "place and break needs a block item id");
@@ -135,6 +154,60 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
 
     const game::Player& player = *bot.localPlayer();
     const game::World& world = bot.world().world();
+    // Break-above-first: any foreign block on the tile directly above the bot
+    // must go before the place/punch cycle starts on the selected cells.
+    // (Owner rule: "jika block di atasnya itu batu atau block lain, break
+    // dulu block itu".) Our own block above is left to the normal cycle.
+    {
+        const int32_t ax = player.x;
+        const int32_t ay = player.y - 1;
+        const game::Tile* above = world.tile(ax, ay);
+        if (above != nullptr) {
+            const uint16_t fg = above->foreground;
+            if (fg != 0 && fg != blockItem_) {
+                if (fg != aboveSeenForeground_) {
+                    aboveSeenForeground_ = fg;
+                    abovePunchesLeft_ = -1;
+                    aboveGiveUpLogged_ = false;
+                }
+                if (abovePunchesLeft_ < 0) {
+                    abovePunchesLeft_ = std::min<int32_t>(
+                        std::max<int32_t>(4, world.tileHealth(ax, ay)), kMaxAbovePunches);
+                }
+                if (abovePunchesLeft_ > 0) {
+                    ++attempts_;
+                    lastAction_ = CellAction::Punch;
+                    lastTileX_ = ax;
+                    lastTileY_ = ay;
+                    const core::Status status = bot.punch(ax, ay);
+                    if (pacedOut(status)) {
+                        return TaskState::Waiting;
+                    }
+                    if (punchWasSent(status)) {
+                        --abovePunchesLeft_;
+                    }
+                    if (status.isOk()) {
+                        ++punched_;
+                    } else {
+                        LUM_DEBUG(kSubsystem, "%s punch on %d,%d failed: %s", bot.name().c_str(),
+                                  ax, ay, status.error().toString().c_str());
+                    }
+                    nextActionAtMs_ = now + actionDelayMs_;
+                    return TaskState::Waiting;
+                }
+                if (!aboveGiveUpLogged_) {
+                    aboveGiveUpLogged_ = true;
+                    LUM_INFO(kSubsystem,
+                             "%s above tile %d,%d would not break, continuing with PnB",
+                             bot.name().c_str(), ax, ay);
+                }
+            } else {
+                aboveSeenForeground_ = fg;
+                abovePunchesLeft_ = -1;
+                aboveGiveUpLogged_ = false;
+            }
+        }
+    }
     // The bag is re-read every pass: the loop's whole end condition is "the
     // block id the user typed is no longer in the bag", so a cached count would
     // keep placing after the last one was spent.
@@ -143,6 +216,7 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
     bool pending = false;    // a placement is waiting for the server's echo
     bool ourBlock = false;   // a selected tile still holds our block
     bool emptyTile = false;  // a selected tile is empty
+    bool wouldNotBreak = false;  // a selected tile holds our block but its punch budget is spent
 
     for (size_t step = 0; step < cells_.size(); ++step) {
         const size_t cellIndex = (index_ + step) % cells_.size();
@@ -189,6 +263,8 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                 // built-in stub) still gets a few honest swings before the cell
                 // is given up on.
                 cell.punchesLeft = std::max<int32_t>(4, world.tileHealth(x, y));
+            } else if (cell.punchesLeft == 0) {
+                wouldNotBreak = true;
             }
         }
 
@@ -244,8 +320,18 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
             }
             // The tile's own health is the server's answer: a punch that broke
             // the block shows up as an empty tile next pass, not as a budget
-            // refund. The budget only stops a tile that will not break.
-            --cell.punchesLeft;
+            // refund. The budget only stops a tile that will not break, and it
+            // is only spent on a punch that was actually sent (never on a paced
+            // refusal or a local pre-send refusal).
+            if (punchWasSent(status)) {
+                --cell.punchesLeft;
+                if (cell.punchesLeft == 0) {
+                    LUM_INFO(kSubsystem,
+                             "%s leaving tile %d,%d alone: its block would not break after "
+                             "the punch budget ran out",
+                             bot.name().c_str(), x, y);
+                }
+            }
             if (status.isOk()) {
                 ++punched_;
             } else {
@@ -273,6 +359,10 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                      "%s place and break finished: the bag is out and the remaining block(s) "
                      "would not break",
                      bot.name().c_str());
+        } else if (wouldNotBreak && !emptyTile) {
+            LUM_INFO(kSubsystem,
+                     "%s place and break finished: every placed block would not break",
+                     bot.name().c_str());
         } else if (!emptyTile) {
             LUM_INFO(kSubsystem,
                      "%s place and break finished: no selected tile is free to place on",
@@ -299,4 +389,4 @@ core::JsonValue PlaceBreakTask::toJson() const {
     return value;
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

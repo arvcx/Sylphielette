@@ -13,7 +13,7 @@
 #include "Core/Error.hpp"
 #include "Network/Socket.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 struct Socks5Options {
     std::string host = "127.0.0.1";
@@ -33,4 +33,4 @@ Status socks5Handshake(Socket& socket, const Endpoint& target, const Socks5Optio
 Result<std::unique_ptr<Socket>> connectViaSocks5(const Endpoint& target, const Socks5Options& options,
                                                  const SocketOptions& socketOptions = {});
 
-} // namespace sylphie::net
+} // namespace zephyr::net

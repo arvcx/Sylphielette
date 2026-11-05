@@ -1,6 +1,6 @@
 #include "Protocol/PacketTypes.hpp"
 
-namespace sylphie::protocol {
+namespace zephyr::protocol {
 
 std::string netIdName(NetId id) {
     switch (id) {
@@ -15,4 +15,4 @@ std::string netIdName(NetId id) {
     return "MSG_" + std::to_string(id);
 }
 
-} // namespace sylphie::protocol
+} // namespace zephyr::protocol

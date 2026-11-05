@@ -11,7 +11,7 @@
 #include "Game/Items/ItemDatabase.hpp"
 #include "Game/World/World.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 
@@ -289,4 +289,4 @@ core::JsonValue NoTileFarmingTask::toJson() const {
     return value;
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

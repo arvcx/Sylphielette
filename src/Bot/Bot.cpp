@@ -21,7 +21,7 @@
 #include "Protocol/GameUpdatePacket.hpp"
 #include "Protocol/Serialization.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 namespace {
 
@@ -146,8 +146,10 @@ void Bot::applyConfiguration() {
     ConnectionSettings settings;
     settings.loginHost = "growtopia1.com";
     settings.gamePort = 1702;
-    settings.autoReconnect = config_.autoReconnect;
-    settings.reconnectDelayMs = 5000;
+    // The manager owns the full login retry. The connection-level timer only
+    // closes an ENet socket, so enabling both can race the next login.
+    settings.autoReconnect = false;
+    settings.reconnectDelayMs = std::clamp(config_.autoReconnectDelaySeconds, 5u, 300u) * 1000u;
     settings.reconnectMaxDelayMs = 60000;
 
     // The proxy is copied by value because ConnectionSettings outlives this
@@ -236,7 +238,7 @@ void Bot::setAutoReconnect(bool enabled) {
     // by value; updating just this field keeps a live session's behaviour in step
     // without re-reading the proxy or the pacer.
     ConnectionSettings settings = connection_.settings();
-    settings.autoReconnect = enabled;
+    settings.autoReconnect = false;
     connection_.applySettings(settings);
 }
 
@@ -750,6 +752,7 @@ core::Status Bot::start() {
             startCooldownUntilMs_.store(0);
             startStopped_.store(true);
             setLoginHold(holdKind, holdReason, 0);
+            if (holdKind == "banned") setState(BotState::Banned);
             log(core::LogLevel::Error, "bot %u (%s) login refused permanently: %s", id_,
                 name_.c_str(), refusal.reason.c_str());
             if (bus_ != nullptr) {
@@ -945,7 +948,7 @@ core::Status Bot::moveTo(int32_t x, int32_t y) {
     // tile edge: every standing/walking State packet in the 2026-10-18 capture
     // has that offset (f8=(2592.00,738.00) for tile 81,23), and both reference
     // clients walk with `vector_y + 2.0` (Mori core.rs::walk, GTBot-JS
-    // client.js::walk). Sylphie sent the edge, and a move the server will not
+    // client.js::walk). Zephyr sent the edge, and a move the server will not
     // accept looks exactly like a bot that never walks.
     const float dropY = static_cast<float>(y) * 32.0f + 2.0f;
     const protocol::GameUpdatePacket update = protocol::GameUpdatePacket::playerUpdate(
@@ -1279,6 +1282,14 @@ core::Status Bot::punch(int32_t x, int32_t y) {
         }
     }
 
+    // walkTo() may update the local player while it is running. Do not reuse
+    // the pre-walk tile when constructing the action; the server validates the
+    // player pixel position and the player tile together.
+    player = players_.local();
+    if (player == nullptr) {
+        return Error(ErrorCode::PLAYER_NOT_FOUND, "bot has no local player after walking");
+    }
+
     setActivity(ActivityState::Punching);
     const core::Status status = sendTileAction(player->x, player->y, x, y, kWrenchItemId, true);
     setActivity(ActivityState::Idle);
@@ -1286,6 +1297,9 @@ core::Status Bot::punch(int32_t x, int32_t y) {
 }
 
 core::Status Bot::place(int32_t x, int32_t y, uint16_t itemId) {
+    if (!hasWorld()) {
+        return Error(ErrorCode::BOT_NO_WORLD, "bot has no world loaded");
+    }
     if (itemId == 0) {
         return Error(ErrorCode::INVALID_ARGUMENT, "place requires an item id");
     }
@@ -1304,6 +1318,14 @@ core::Status Bot::place(int32_t x, int32_t y, uint16_t itemId) {
         }
     }
 
+    // A placement is more sensitive to the server's build-range validation
+    // than a punch. Refresh the player after a walk so both tileAction packets
+    // contain the actual post-walk position rather than the pre-walk one.
+    player = players_.local();
+    if (player == nullptr) {
+        return Error(ErrorCode::PLAYER_NOT_FOUND, "bot has no local player after walking");
+    }
+
     inventory_.setSelectedItem(itemId);
     setActivity(ActivityState::Placing);
     const core::Status status =
@@ -1320,7 +1342,7 @@ core::Status Bot::refreshItemData() {
     return sent;
 }
 
-core::Status Bot::drop(uint16_t itemId) {
+core::Status Bot::drop(uint16_t itemId, uint32_t count) {
     if (itemId == 0) {
         return Error(ErrorCode::INVALID_ARGUMENT, "drop requires an item id");
     }
@@ -1345,7 +1367,7 @@ core::Status Bot::drop(uint16_t itemId) {
     // bag when that dialog is answered. Sending this frame alone is what made a
     // drop look like it worked and leave the bag untouched (Mori
     // core.rs::drop_item arms a dialog callback for exactly this reason).
-    armItemDialog("drop_item", itemId);
+    armItemDialog("drop_item", itemId, count);
     const core::Status sent = connection_.sendText(
         protocol::netid::GameMessage,
         "action|drop\n|itemID|" + std::to_string(itemId) + "\n");
@@ -1474,11 +1496,14 @@ core::Status Bot::wrenchPlayer(uint32_t netId) {
 }
 
 core::Status Bot::respawn() {
+    if (!hasWorld()) {
+        return Error(ErrorCode::BOT_NO_WORLD, "bot has no world loaded");
+    }
     const core::Status paced = gate(ActionKind::Tile);
     if (!paced.isOk()) {
         return paced;
     }
-    return connection_.sendText(protocol::netid::GameMessage, "action|respawn\n");
+    return connection_.sendText(protocol::netid::Text, "action|respawn\n");
 }
 
 std::vector<std::string> Bot::consumeTutorialCompletions() {
@@ -1564,14 +1589,15 @@ std::string Bot::itemDialogFields(uint16_t itemId, uint32_t count) {
     return "itemID|" + std::to_string(itemId) + "|\ncount|" + std::to_string(count);
 }
 
-void Bot::armItemDialog(const char* name, uint16_t itemId) {
+void Bot::armItemDialog(const char* name, uint16_t itemId, uint32_t count) {
     ItemDialogRequest request;
     request.name = name;
     request.itemId = itemId;
     // The stack the bag holds right now. The dialog's own default is the server
     // capping this same number, so answering with what we know sends nothing the
     // client invented.
-    request.count = std::max<uint32_t>(1, inventory_.countOf(itemId));
+    const uint32_t inBag = inventory_.countOf(itemId);
+    request.count = count == 0 ? std::max<uint32_t>(1, inBag) : std::min(count, inBag);
     const std::lock_guard lock(itemDialogMutex_);
     pendingItemDialog_ = std::move(request);
 }
@@ -1906,6 +1932,14 @@ core::Status Bot::canWarp(std::string_view worldName) const {
 }
 
 core::Status Bot::warp(std::string_view worldName, bool remember) {
+    return warpImpl(worldName, remember, true);
+}
+
+core::Status Bot::warpForAutomation(std::string_view worldName) {
+    return warpImpl(worldName, false, false);
+}
+
+core::Status Bot::warpImpl(std::string_view worldName, bool remember, bool cancelAutomation) {
     // Every refusal happens here, before anything is sent, so a refused warp
     // never half-happens.
     const core::Status allowed = canWarp(worldName);
@@ -1923,7 +1957,7 @@ core::Status Bot::warp(std::string_view worldName, bool remember) {
     // world it started in. Leaving them running means the task farms tile
     // coordinates in a world that no longer exists, which is worse than not
     // running at all: it looks like a working bot doing nothing.
-    if (automation_ != nullptr) {
+    if (cancelAutomation && automation_ != nullptr) {
         automation_->cancelAll();
     }
 
@@ -1997,7 +2031,7 @@ core::Status Bot::loadWorldData(std::span<const uint8_t> data) {
     // The client prints "World <NAME> entered. There are N other people here, M
     // online." at this point. The population and the online count are not on the
     // wire here -- players arrive afterwards as OnSpawn, and the online total is
-    // not in any packet Sylphie decodes -- so the sentence stops where the facts
+    // not in any packet Zephyr decodes -- so the sentence stops where the facts
     // do. A count made up now would be wrong on every busy world.
     logGame("World " + world_.name() + " entered.");
     worldRetryCount_ = 0;
@@ -2435,7 +2469,8 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
 
     if (function == protocol::callFunction::kOnSetBux) {
         // Coins and gems. They are real state the farming loops gate on, so they
-        // are recorded rather than logged and dropped.
+        // are recorded rather than logged and dropped. Level and malady ride
+        // the same pipe map.
         const int32_t coins = protocol::pipeInt(payload, "coins", -1);
         if (coins >= 0) {
             coins_ = static_cast<uint64_t>(coins);
@@ -2444,12 +2479,21 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         if (gems >= 0) {
             gems_ = static_cast<uint64_t>(gems);
         }
+        const int32_t lvl = protocol::pipeInt(payload, "level", -1);
+        if (lvl >= 0) {
+            level_ = static_cast<uint32_t>(lvl);
+            levelKnown_ = true;
+        }
+        const int32_t mal = protocol::pipeInt(payload, "malady", -1);
+        if (mal >= 0) {
+            malady_ = mal != 0;
+        }
         balanceKnown_.store(true);
-        log(core::LogLevel::Debug, "bot %u balance: %lld coins, %lld gems", id_,
+        log(core::LogLevel::Debug, "bot %u balance: %lld coins, %lld gems",
                   static_cast<long long>(coins_), static_cast<long long>(gems_));
         if (bus_ != nullptr) {
             core::BotEvent event(core::EventType::BotStateChanged, id_, name_);
-            event.detail = "coins=" + std::to_string(coins_) + " gems=" + std::to_string(gems_);
+            event.detail = "coins=" + std::to_string(coins_.load()) + " gems=" + std::to_string(gems_.load());
             bus_->publish(std::make_shared<core::BotEvent>(std::move(event)));
         }
         return;
@@ -3382,6 +3426,29 @@ BotSnapshot Bot::snapshot() const {
     out.worldName = world_.name();
     out.worldWidth = world_.width();
     out.worldHeight = world_.height();
+    {
+        const game::World& world = world_.world();
+        const uint64_t revision = world.revision();
+        std::lock_guard cacheLock(jammerCacheMutex_);
+        if (jammerCacheRevision_ != revision) {
+            bool active = false;
+            if (world.loaded()) {
+                const auto guard = world.readGuard();
+                for (int32_t y = 0; y < world.height() && !active; ++y) {
+                    for (int32_t x = 0; x < world.width(); ++x) {
+                        const game::Tile* tile = world.tile(x, y);
+                        if (tile != nullptr && tile->foreground == 226 && tile->isOn()) {
+                            active = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            jammerCacheActive_ = active;
+            jammerCacheRevision_ = revision;
+        }
+        out.hiddenBySignalJammer = jammerCacheActive_;
+    }
 
     const game::Player* player = players_.local();
     if (player != nullptr) {
@@ -3396,6 +3463,9 @@ BotSnapshot Bot::snapshot() const {
     out.playersInWorld = players_.size();
     out.inventoryUsed = inventory_.usedSlots();
     out.scriptName = config_.scriptName;
+    out.level = level_.load();
+    out.hasLevel = levelKnown_.load();
+    out.hasMalady = malady_.load();
     if (config_.hasProxy()) {
         out.proxy = config_.proxyHost + ':' + std::to_string(config_.proxyPort);
     }
@@ -3429,4 +3499,4 @@ BotSnapshot Bot::snapshot() const {
 }
 
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

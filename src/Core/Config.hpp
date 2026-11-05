@@ -22,7 +22,7 @@
 #include "Core/Error.hpp"
 #include "Core/Json.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 /// Enumerates the configuration categories surfaced in Settings.
 enum class ConfigCategory : uint8_t {
@@ -112,9 +112,9 @@ private:
 };
 
 /// The curated configuration written beside the executable on a machine that
-/// has never run Sylphie before. It lists only the knobs a user has reason to
+/// has never run Zephyr before. It lists only the knobs a user has reason to
 /// touch; every other value (Discord presence, the version, protocol constants,
 /// internal limits) is a compiled-in default and is deliberately absent.
 [[nodiscard]] std::string freshInstallConfigText();
 
-} // namespace sylphie::core
+} // namespace zephyr::core

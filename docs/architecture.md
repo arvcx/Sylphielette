@@ -1,6 +1,6 @@
 # Architecture
 
-Sylphie is one process with four runtime concerns: a protocol stack, a network
+Zephyr is one process with four runtime concerns: a protocol stack, a network
 stack, a set of long lived sessions, and a user interface. The layering below is
 strict — nothing below a layer may include a header from the layer above it.
 
@@ -104,7 +104,7 @@ rendered with `snprintf` into a buffer, and `backtrace()` is called once during
 flag guards against a fault inside the handler.
 
 The report lands in the log directory as
-`sylphie-crash-<pid>.txt` with mode `0600`, and the process then re-raises with
+`zephyr-crash-<pid>.txt` with mode `0600`, and the process then re-raises with
 the default disposition — so the exit status still reflects the real signal and a
 core dump is still produced. It never tries to continue, unwind, or repair state:
 after `SIGSEGV` nothing can be relied on, and pretending otherwise is how a small

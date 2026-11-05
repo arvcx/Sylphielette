@@ -10,7 +10,7 @@
 #include "UI/Components/ScriptEditor.hpp"
 #include "UI/PanelContext.hpp"
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 class ScriptPanel {
 public:
@@ -23,7 +23,7 @@ private:
     /// The bot binding combo. Drawn in the toolbar row, always visible: it used
     /// to sit under the editor, which the editor's own height pushed off the
     /// page.
-    void drawBotBinding(PanelContext& context);
+    void drawBotBinding(PanelContext& context, float comboWidth = 150.0f);
     void createScript(PanelContext& context);
 
     [[nodiscard]] bool isRunning(PanelContext& context) const;
@@ -53,4 +53,4 @@ private:
     bool showList_ = true;
 };
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui

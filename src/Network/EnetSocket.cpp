@@ -13,7 +13,7 @@
 
 #include "Core/Logger.hpp"
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 namespace {
 constexpr const char* kSubsystem = "net.enet";
@@ -62,6 +62,18 @@ void EnetSocket::setBandwidth(uint32_t incomingKbps, uint32_t outgoingKbps) {
     if (impl_->host != nullptr) {
         enet_host_bandwidth_limit(impl_->host, incomingKbps, outgoingKbps);
     }
+}
+
+uint64_t EnetSocket::transportPacketsSent() const noexcept {
+    return impl_->host != nullptr ? impl_->host->totalSentPackets : 0;
+}
+
+uint64_t EnetSocket::transportPacketsReceived() const noexcept {
+    return impl_->host != nullptr ? impl_->host->totalReceivedPackets : 0;
+}
+
+uint64_t EnetSocket::transportBytesSent() const noexcept {
+    return impl_->host != nullptr ? impl_->host->totalSentData : 0;
 }
 
 Status EnetSocket::connect(const Endpoint& endpoint, const SocketOptions& options) {
@@ -133,6 +145,29 @@ Status EnetSocket::connect(const Endpoint& endpoint, const SocketOptions& option
             }
         }
     }
+    if (address.host == 0) {
+        lastError_ = "the game server has no IPv4 address";
+        close();
+        return Error(ErrorCode::ENET_CONNECT_FAILED, lastError_);
+    }
+
+    if (proxyOptions_) {
+        if (!association_.startAssociation(*proxyOptions_)) {
+            lastError_ = "the SOCKS5 UDP association failed: " + association_.lastError();
+            close();
+            return Error(ErrorCode::SOCKS5_FAILED, lastError_);
+        }
+        const Endpoint relay = association_.proxyRelayEndpoint();
+        ENetAddress relayAddress{};
+        relayAddress.port = relay.port;
+        if (::inet_pton(AF_INET, relay.host.c_str(), &relayAddress.host) != 1 || relay.port == 0) {
+            lastError_ = "the SOCKS5 UDP relay has no usable IPv4 endpoint";
+            close();
+            return Error(ErrorCode::SOCKS5_FAILED, lastError_);
+        }
+        enet_host_set_socks5_udp(impl_->host, &relayAddress, &address);
+        impl_->host->mtu -= 10; // SOCKS5 adds ten bytes on the wire.
+    }
 
     impl_->peer = enet_host_connect(impl_->host, &address, 2, 0);
     if (impl_->peer == nullptr) {
@@ -171,6 +206,7 @@ void EnetSocket::close() {
         enet_host_destroy(impl_->host);
         impl_->host = nullptr;
     }
+    association_.stop();
     receiveQueue_.clear();
     state_ = SocketState::Closed;
 }
@@ -313,4 +349,4 @@ std::vector<uint8_t> EnetSocket::takeExtended() {
     return out;
 }
 
-} // namespace sylphie::net
+} // namespace zephyr::net

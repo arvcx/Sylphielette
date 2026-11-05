@@ -16,7 +16,7 @@
 
 #include "Core/Error.hpp"
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 class JsonValue;
 
@@ -126,4 +126,4 @@ private:
     JsonObject object_;
 };
 
-} // namespace sylphie::core
+} // namespace zephyr::core

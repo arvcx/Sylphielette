@@ -13,7 +13,7 @@
 #include "Game/Players/Player.hpp"
 #include "Game/World/World.hpp"
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 // The ids, verified two ways against the capture (2026-10-30): the values the
 // retail client put in its own tile-change packets, and gtools/items.db (v27),
@@ -658,4 +658,4 @@ bool TutorialTask::actSetHome(Bot& bot) {
     }
 }
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

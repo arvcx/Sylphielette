@@ -15,22 +15,22 @@ extern "C" {
 
 #include "Core/Logger.hpp"
 
-namespace sylphie::scripting {
+namespace zephyr::scripting {
 
 namespace {
 
 constexpr const char* kSubsystem = "scripting.lua";
-constexpr const char* kInstanceRegistry = "sylphie.objects";
+constexpr const char* kInstanceRegistry = "zephyr.objects";
 /// Registry key anchoring the cooperative coroutine: a raw pointer would dangle
 /// as soon as the collector ran.
-constexpr const char* kCooperativeRegistry = "sylphie.cooperative";
+constexpr const char* kCooperativeRegistry = "zephyr.cooperative";
 /// Registry key holding the instruction counter.
-constexpr const char* kInstructionCounter = "sylphie.instructions";
+constexpr const char* kInstructionCounter = "zephyr.instructions";
 /// Instructions between two hook calls. A count of 0 would leave the hook
 /// counting down from zero instead: it would fire only after the counter
 /// underflowed, so the budget would never be enforced.
 constexpr int kHookGranularity = 1000;
-constexpr const char* kSandboxMarker = "sylphie_sandboxed";
+constexpr const char* kSandboxMarker = "zephyr_sandboxed";
 
 /// A userdata wrapper: the payload is a stable id into the runtime registry
 /// table, so a stale pointer can never be dereferenced after an object died.
@@ -59,7 +59,7 @@ void* luaRealloc(void* ud, void* ptr, size_t osize, size_t nsize) {
 }
 
 LuaRuntime* runtimeOf(lua_State* lua) {
-    lua_getfield(lua, LUA_REGISTRYINDEX, "sylphie.runtime");
+    lua_getfield(lua, LUA_REGISTRYINDEX, "zephyr.runtime");
     auto* runtime = static_cast<LuaRuntime*>(lua_touserdata(lua, -1));
     lua_pop(lua, 1);
     return runtime;
@@ -128,14 +128,14 @@ LuaRuntime::LuaRuntime(ScriptRuntimeConfig config) : config_(std::move(config)) 
 
     // Remember the runtime and its configuration for the hooks.
     lua_pushlightuserdata(state_, this);
-    lua_setfield(state_, LUA_REGISTRYINDEX, "sylphie.runtime");
+    lua_setfield(state_, LUA_REGISTRYINDEX, "zephyr.runtime");
     lua_pushinteger(state_, 0);
-    lua_setfield(state_, LUA_REGISTRYINDEX, "sylphie.instructions");
+    lua_setfield(state_, LUA_REGISTRYINDEX, "zephyr.instructions");
 
     // Registry table holding after()/every() timers: an array of
     // { fn=<function>, due=<ms>, interval=<ms|0>, dead=<bool> }.
     lua_newtable(state_);
-    lua_setfield(state_, LUA_REGISTRYINDEX, "sylphie.timers");
+    lua_setfield(state_, LUA_REGISTRYINDEX, "zephyr.timers");
 
     installStdlib();
     installSandbox();
@@ -164,12 +164,12 @@ void LuaRuntime::installStdlib() {
 
     // Script identity, so scripts can log a stable name.
     lua_pushstring(state_, kSandboxMarker);
-    lua_setglobal(state_, "__SYLPHIE_SANDBOXED");
+    lua_setglobal(state_, "__ZEPHYR_SANDBOXED");
 
     applyHook(state_);
 
     lua_pushboolean(state_, 0);
-    lua_setglobal(state_, "__sylphie_waiting");
+    lua_setglobal(state_, "__zephyr_waiting");
 }
 
 void LuaRuntime::installSandbox() {
@@ -335,7 +335,7 @@ void LuaRuntime::publishWaitingFlag() {
         return;
     }
     lua_pushboolean(state_, suspended_ ? 1 : 0);
-    lua_setglobal(state_, "__sylphie_waiting");
+    lua_setglobal(state_, "__zephyr_waiting");
 }
 
 Result<std::string> LuaRuntime::call(std::string_view functionName, int argumentCount) {
@@ -370,7 +370,7 @@ Result<std::string> LuaRuntime::runDueTimers(uint64_t nowMs) {
     // is what hung it.
     int functionRef = LUA_NOREF;
     {
-        lua_getfield(state_, LUA_REGISTRYINDEX, "sylphie.timers");
+        lua_getfield(state_, LUA_REGISTRYINDEX, "zephyr.timers");
         if (!lua_istable(state_, -1)) {
             lua_pop(state_, 1);
             return std::string{};
@@ -437,7 +437,7 @@ bool LuaRuntime::hasPendingTimers() const {
     if (state_ == nullptr) {
         return false;
     }
-    lua_getfield(state_, LUA_REGISTRYINDEX, "sylphie.timers");
+    lua_getfield(state_, LUA_REGISTRYINDEX, "zephyr.timers");
     bool pending = false;
     if (lua_istable(state_, -1)) {
         const lua_Integer count = luaL_len(state_, -1);
@@ -546,4 +546,4 @@ int LuaRuntime::registryIndex() const {
     return lua_gettop(state_);
 }
 
-} // namespace sylphie::scripting
+} // namespace zephyr::scripting

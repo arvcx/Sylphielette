@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <string>
 
-namespace sylphie::bot {
+namespace zephyr::bot {
 
 /// Lifecycle from the specification: created → connecting → authenticating →
 /// connected → entering world → in world → disconnected.
@@ -76,4 +76,4 @@ enum class TaskState : uint8_t {
 const char* toString(TaskState state) noexcept;
 bool isTerminal(TaskState state) noexcept;
 
-} // namespace sylphie::bot
+} // namespace zephyr::bot

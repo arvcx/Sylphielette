@@ -1,7 +1,7 @@
 # Configuration
 
 The state tree lives under the root passed with `--root`, or the platform user
-data directory when the flag is absent. `config/sylphie.json` is written on exit
+data directory when the flag is absent. `config/zephyr.json` is written on exit
 and on every `save` command. `--config` loads a different file instead.
 
 Two mechanisms change settings:
@@ -106,8 +106,8 @@ reach it by name.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `level` | string | `info` | `trace`, `debug`, `info`, `warn`, `error` |
-| `file_logging` | bool | `true` | Write `logs/sylphie.log` |
-| `file_name` | string | `sylphie.log` | Log file name |
+| `file_logging` | bool | `true` | Write `logs/zephyr.log` |
+| `file_name` | string | `zephyr.log` | Log file name |
 | `max_file_bytes` | int | `4194304` | Rotate at this size |
 | `max_files` | int | `5` | Rotated files to keep |
 | `console_sink` | bool | `true` | Mirror records to the terminal |
@@ -146,12 +146,12 @@ and `update check` returns `UPDATE_DISABLED`. See
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `activation_url` | string | *(empty)* | License server base URL. Empty means the built in `http://127.0.0.1:8787` |
+| `activation_url` | string | *(empty)* | License server base URL. Empty uses the production endpoint compiled into the app. |
 
 The license is **not** a config key. A code is exchanged with the server once,
 and the signed envelope that comes back is written to `SecureStorage` under
 `license.envelope`, which on Linux is a `0600` file in the config directory and
-on Windows is DPAPI. Nothing readable ends up in `sylphie.json`.
+on Windows is DPAPI. Nothing readable ends up in `zephyr.json`.
 
 The flow on first launch is: the window shows a login gate, you paste the code
 from your Discord DM, the app posts it to `<activation_url>/v1/activate`, the
@@ -166,10 +166,10 @@ The GUI shows the gate until a stored license verifies. `--headless` and
 terminal instead of the gate is the same exchange:
 
 ```sh
-Sylphie --headless --exec 'license signin LUM-XXXX-XXXX-XXXX'
-Sylphie --headless --exec 'license status'
-Sylphie --headless --exec 'license signout'
-Sylphie --headless --exec 'license server https://licenses.example.com'
+Zephyr --headless --exec 'license signin LUM-XXXX-XXXX-XXXX'
+Zephyr --headless --exec 'license status'
+Zephyr --headless --exec 'license signout'
+Zephyr --headless --exec 'license server https://licenses.example.com'
 ```
 
 `Settings ▸ License` shows the same state, redeems a code, edits
@@ -196,9 +196,9 @@ unlimited license, which is the one direction a mistake must not go.
 ## Command line
 
 ```sh
-Sylphie --root /srv/sylphie --set network.game_port 1702 --set logging.level debug
-Sylphie --headless --set bots.max_bots 4
-Sylphie --set updates.manifest_url https://example.invalid/manifest.json
+Zephyr --root /srv/zephyr --set network.game_port 1702 --set logging.level debug
+Zephyr --headless --set bots.max_bots 4
+Zephyr --set updates.manifest_url https://example.invalid/manifest.json
 ```
 
 ## Driving it from a script
@@ -207,7 +207,7 @@ Sylphie --set updates.manifest_url https://example.invalid/manifest.json
 run several, and note the non-zero exit on failure:
 
 ```sh
-Sylphie --exec 'update check' --exec 'update status'
+Zephyr --exec 'update check' --exec 'update status'
 ```
 
 The frame loop is pumped between commands, so background work started by one
@@ -217,5 +217,5 @@ command has settled before the next one reads its result.
 needs no quoting tricks:
 
 ```sh
-Sylphie --set general.language id --set proxy.tcp_upstream_host localhost
+Zephyr --set general.language id --set proxy.tcp_upstream_host localhost
 ```

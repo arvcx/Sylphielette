@@ -12,7 +12,7 @@
 #define LUM_GAI_STRERROR(status) ::gai_strerrorA(status)
 using socket_length_type = int;
 
-namespace sylphie::net {
+namespace zephyr::net {
 
 const char* toString(SocketState state) noexcept {
     switch (state) {
@@ -663,4 +663,4 @@ uint16_t TcpSocket::localPort() const {
     return ntohs(reinterpret_cast<sockaddr_in6*>(&storage)->sin6_port);
 }
 
-} // namespace sylphie::net
+} // namespace zephyr::net

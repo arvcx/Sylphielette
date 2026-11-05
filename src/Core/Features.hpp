@@ -10,7 +10,7 @@
 #include <string>
 #include <string_view>
 
-namespace sylphie::core {
+namespace zephyr::core {
 
 /// Ordered by how much a tier unlocks, because `FeatureFlags::has` compares
 /// with `>=`. Development sits at the top: it is a superset of every paid
@@ -87,4 +87,4 @@ private:
     std::array<bool, static_cast<size_t>(Feature::Count)> hasOverride_{};
 };
 
-} // namespace sylphie::core
+} // namespace zephyr::core

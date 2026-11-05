@@ -13,7 +13,7 @@
 
 #include <imgui.h>
 
-namespace sylphie::ui {
+namespace zephyr::ui {
 
 enum class StatusKind : uint8_t {
     Neutral = 0,
@@ -261,4 +261,4 @@ bool pickTextFile(const std::string& title, std::string& outPath);
 /// writes one sentence to `error` on failure.
 bool readTextFile(const std::string& utf8Path, std::string& text, std::string& error);
 
-} // namespace sylphie::ui
+} // namespace zephyr::ui
