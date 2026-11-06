@@ -249,7 +249,7 @@ fields on the bot object; they are stored in a side table and do not error.
 
 **Properties:** `name`, `growid`/`username`, `status`, `world`, `netid`/`netId`,
 `x`, `y`, `ping`, `gem_count`, `auto_collect`, `collect_range`, `auto_farm`,
-`auto_reconnect`, and `level` (always `nil` — not tracked).
+`auto_reconnect`, `pnb_punch_ms`, `pnb_place_ms`, and `level` (always `nil` — not tracked).
 
 `bot.status` answers the SylphieJS/Lucifer vocabulary — `offline`, `connecting`,
 `online`, `error`, `suspended` — so `bot.status == BotStatus.online` is the test
@@ -264,6 +264,11 @@ returns the route as an array of `{x, y}` steps, or `nil`.
 
 `bot.auto_reconnect = true|false` writes the bot's own reconnect flag and the
 live connection's copy, and persists in `bots.json` like the other settings.
+
+`bot.pnb_punch_ms` / `bot.pnb_place_ms` (writable, clamped 10..60000) are the
+place-and-break loop's pacing floors, in milliseconds between two punches and
+between two placements. They persist in `bots.json` and are read when the
+`place-break` preset is built, like the PnB card's sliders.
 
 **Per-bot settings from Lua.** `bot:walkms(500)` (also `tilems`, `chatms`,
 `dropms` — the drop/wear clock, `warpms`, `jitterms`) is the same per-bot pacing

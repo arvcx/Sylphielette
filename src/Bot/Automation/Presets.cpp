@@ -555,8 +555,8 @@ Result<std::vector<TaskPtr>> buildPlaceBreak(const Bot& bot) {
                      "place and break needs at least one selected tile")
             .with("mask", "0");
     }
-    return std::vector<TaskPtr>{
-        std::make_shared<PlaceBreakTask>(config.placeBreakItem, config.placeBreakMask)};
+    return std::vector<TaskPtr>{std::make_shared<PlaceBreakTask>(
+        config.placeBreakItem, config.placeBreakMask, config.pnbPunchMs, config.pnbPlaceMs)};
 }
 
 } // namespace

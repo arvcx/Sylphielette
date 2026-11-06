@@ -70,26 +70,35 @@ std::chrono::milliseconds LoginGate::backoffForAttempt(uint32_t attempt) const {
                         : std::chrono::duration_cast<std::chrono::milliseconds>(policy_.transientBackoff);
 }
 
-void LoginGate::addWaited(std::chrono::milliseconds duration) {
-    totalWaitMs_ += static_cast<uint64_t>(duration.count());
+LoginGate::Lane& LoginGate::laneFor(const std::string& key) {
+    std::lock_guard lock(lanesMutex_);
+    auto& slot = lanes_[key];
+    if (!slot) {
+        slot = std::make_shared<Lane>();
+    }
+    return *slot;
 }
 
-void LoginGate::waitUntil(std::unique_lock<std::mutex>& lock,
+void LoginGate::waitUntil(Lane& lane, std::unique_lock<std::mutex>& lock,
                           std::chrono::steady_clock::time_point deadline,
                           const std::function<bool()>& cancelled) {
     const auto started = clock_();
-    const uint64_t generation = generation_;
-    wait_(lock, deadline, [this, generation, &cancelled] {
-        return generation_ != generation || (cancelled && cancelled());
+    const uint64_t generation = lane.generation;
+    wait_(lock, deadline, [&lane, generation, &cancelled] {
+        return lane.generation != generation || (cancelled && cancelled());
     });
-    addWaited(std::chrono::duration_cast<std::chrono::milliseconds>(clock_() - started));
+    lane.totalWaitMs +=
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  clock_() - started)
+                                  .count());
 }
 
-LoginGateDecision LoginGate::acquire(std::function<bool()> cancelled) {
-    std::unique_lock lock(mutex_);
+LoginGateDecision LoginGate::acquire(const std::string& key, std::function<bool()> cancelled) {
+    Lane& lane = laneFor(key);
+    std::unique_lock lock(lane.mutex);
     // The generation this caller queued under. reset() bumps it, which is how a
     // waiter learns it was cancelled rather than merely given its turn.
-    const uint64_t queuedAt = generation_;
+    const uint64_t queuedAt = lane.generation;
     const auto cancelledNow = [&cancelled] { return cancelled && cancelled(); };
 
     // Two things to wait for: the previous attempt must have finished, and any
@@ -100,28 +109,28 @@ LoginGateDecision LoginGate::acquire(std::function<bool()> cancelled) {
         if (cancelledNow()) {
             return LoginGateDecision::Cancelled;
         }
-        if (generation_ != queuedAt) {
+        if (lane.generation != queuedAt) {
             // reset() ran while queued; the old cycle is void, so start clean.
-            transientFailures_ = 0;
-            softBlockStrikes_ = 0;
-            notBefore_ = clock_();
+            lane.transientFailures = 0;
+            lane.softBlockStrikes = 0;
+            lane.notBefore = clock_();
             break;
         }
         const auto now = clock_();
-        if (!busy_) {
+        if (!lane.busy) {
             // Nobody else is logging in, so the only thing left to wait for is
             // the pacing deadline. The whole deadline is handed to the wait: the
             // wait itself is what has to stay responsive to reset(), and having
             // two places that slice the deadline invites them to disagree.
-            if (now >= notBefore_) {
+            if (now >= lane.notBefore) {
                 break;
             }
-            waitUntil(lock, notBefore_, cancelled);
+            waitUntil(lane, lock, lane.notBefore, cancelled);
             continue;
         }
         // An attempt is in flight. There is no deadline to aim at, only the turn,
         // so a short poll is what notices the release.
-        waitUntil(lock, now + std::chrono::milliseconds(50), cancelled);
+        waitUntil(lane, lock, now + std::chrono::milliseconds(50), cancelled);
     }
 
     // Checked once more before the turn is taken: a stop that landed on the same
@@ -130,95 +139,112 @@ LoginGateDecision LoginGate::acquire(std::function<bool()> cancelled) {
         return LoginGateDecision::Cancelled;
     }
 
-    if (transientFailures_ >= policy_.maxTransientAttempts) {
+    if (lane.transientFailures >= policy_.maxTransientAttempts) {
         LUM_WARN(kSubsystem, "refusing a login: %u consecutive failures (limit %u)",
-                 transientFailures_, policy_.maxTransientAttempts);
+                 lane.transientFailures, policy_.maxTransientAttempts);
         return LoginGateDecision::RefuseExhausted;
     }
-    if (softBlockStrikes_ >= policy_.maxSoftBlockStrikes) {
+    if (lane.softBlockStrikes >= policy_.maxSoftBlockStrikes) {
         // Deliberately not one more try. The soft block is the server asking for
         // space; a fourth attempt inside it is what escalates to a 24 hour lock.
         LUM_WARN(kSubsystem,
                  "refusing a login: %u soft blocks (limit %u); the account needs time, not retries",
-                 softBlockStrikes_, policy_.maxSoftBlockStrikes);
+                 lane.softBlockStrikes, policy_.maxSoftBlockStrikes);
         return LoginGateDecision::RefuseSoftBlocked;
     }
 
-    busy_ = true;
-    const bool afterSoftBlock = softBlockStrikes_ > 0;
-    ++attempts_;
-    LUM_DEBUG(kSubsystem, "login attempt %u granted%s", attempts_,
+    lane.busy = true;
+    const bool afterSoftBlock = lane.softBlockStrikes > 0;
+    ++lane.attempts;
+    LUM_DEBUG(kSubsystem, "login attempt %u granted%s", lane.attempts,
               afterSoftBlock ? " after a soft block" : "");
     return afterSoftBlock ? LoginGateDecision::ProceedAfterSoftBlock
                           : LoginGateDecision::Proceed;
 }
 
-void LoginGate::report(game::LoginFailure failure) {
-    std::unique_lock lock(mutex_);
+LoginGateDecision LoginGate::acquire(std::function<bool()> cancelled) {
+    return acquire(std::string(), std::move(cancelled));
+}
+
+void LoginGate::report(const std::string& key, game::LoginFailure failure) {
+    Lane& lane = laneFor(key);
+    std::unique_lock lock(lane.mutex);
     const auto now = clock_();
 
     switch (failure) {
     case game::LoginFailure::None:
-        transientFailures_ = 0;
-        softBlockStrikes_ = 0;
-        notBefore_ = now;
+        lane.transientFailures = 0;
+        lane.softBlockStrikes = 0;
+        lane.notBefore = now;
         break;
     case game::LoginFailure::RateLimited:
         // A soft block both counts as a failure and imposes its own long wait,
         // which is longer than the ordinary backoff. The deadline is pushed past
         // whatever the backoff would have set, never pulled back to it.
-        ++softBlockStrikes_;
-        ++transientFailures_;
-        notBefore_ = std::max(notBefore_, now + policy_.softBlockBackoff);
+        ++lane.softBlockStrikes;
+        ++lane.transientFailures;
+        lane.notBefore = std::max(lane.notBefore, now + policy_.softBlockBackoff);
         LUM_WARN(kSubsystem,
                  "login soft blocked (strike %u of %u); no login for %lld s",
-                 softBlockStrikes_, policy_.maxSoftBlockStrikes,
+                 lane.softBlockStrikes, policy_.maxSoftBlockStrikes,
                  static_cast<long long>(policy_.softBlockBackoff.count()));
         break;
     case game::LoginFailure::Exhausted:
     case game::LoginFailure::WrongCredentials:
         // Terminal for the session: the account answered, and the answer will
         // not change by being asked again.
-        ++fatalFailures_;
-        transientFailures_ = 0;
-        softBlockStrikes_ = 0;
-        notBefore_ = now;
+        ++lane.fatalFailures;
+        lane.transientFailures = 0;
+        lane.softBlockStrikes = 0;
+        lane.notBefore = now;
         LUM_WARN(kSubsystem, "login refused fatally (%s); not retrying",
                  failure == game::LoginFailure::Exhausted ? "attempts exhausted"
-                                                         : "bad credentials");
+                                                          : "bad credentials");
         break;
     case game::LoginFailure::Other:
-        ++transientFailures_;
-        notBefore_ = std::max(notBefore_, now + backoffForAttempt(transientFailures_));
+        ++lane.transientFailures;
+        lane.notBefore = std::max(lane.notBefore, now + backoffForAttempt(lane.transientFailures));
         break;
     }
 
-    busy_ = false;
-    turn_.notify_all();
+    lane.busy = false;
+    lane.turn.notify_all();
     lock.unlock();
 }
 
+void LoginGate::report(game::LoginFailure failure) {
+    report(std::string(), failure);
+}
+
 LoginGateStats LoginGate::stats() const {
-    std::lock_guard lock(mutex_);
     LoginGateStats out;
-    out.attempts = attempts_;
-    out.transientFailures = transientFailures_;
-    out.softBlocks = softBlockStrikes_;
-    out.fatalFailures = fatalFailures_;
-    out.totalWaitMs = totalWaitMs_;
+    std::lock_guard lock(lanesMutex_);
+    for (const auto& [key, lane] : lanes_) {
+        (void)key;
+        std::lock_guard laneLock(lane->mutex);
+        out.attempts += lane->attempts;
+        out.transientFailures += lane->transientFailures;
+        out.softBlocks += lane->softBlockStrikes;
+        out.fatalFailures += lane->fatalFailures;
+        out.totalWaitMs += lane->totalWaitMs;
+    }
     return out;
 }
 
 void LoginGate::reset() {
-    {
-        std::lock_guard lock(mutex_);
-        transientFailures_ = 0;
-        softBlockStrikes_ = 0;
-        busy_ = false;
-        notBefore_ = clock_();
-        ++generation_;
+    std::lock_guard lock(lanesMutex_);
+    for (const auto& [key, lane] : lanes_) {
+        (void)key;
+        {
+            std::lock_guard laneLock(lane->mutex);
+            lane->transientFailures = 0;
+            lane->softBlockStrikes = 0;
+            lane->busy = false;
+            lane->notBefore = clock_();
+            ++lane->generation;
+        }
+        lane->turn.notify_all();
     }
-    turn_.notify_all();
 }
 
 } // namespace zephyr::bot

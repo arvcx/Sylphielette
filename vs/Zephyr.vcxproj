@@ -9,9 +9,9 @@
   </ItemGroup>
   <PropertyGroup Label="Globals"><ProjectGuid>{A5138D0C-D773-46D8-B48F-4A02B3DD1404}</ProjectGuid><Keyword>Win32Proj</Keyword><ProjectName>Zephyr</ProjectName><WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion></PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
-  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
-    <ClCompile><DebugInformationFormat>None</DebugInformationFormat></ClCompile>
-  </ItemDefinitionGroup>
+  <!-- No Debug override: DebugInformationFormat comes from
+       Directory.Build.props (ProgramDatabase /Zi) like every other project,
+       so Debug builds carry full symbols. -->
   <PropertyGroup>
     <ZephyrRoot Condition="'$(ZephyrRoot)'==''">$([MSBuild]::GetDirectoryNameOfFileAbove($(MSBuildThisFileDirectory), Zephyr.sln))\</ZephyrRoot>
   </PropertyGroup>

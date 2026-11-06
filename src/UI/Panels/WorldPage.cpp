@@ -52,8 +52,8 @@ const char* atlasStateLabel(const AtlasTextures& atlas) {
 StatusKind atlasStateKind(const AtlasTextures& atlas) {
     if (!atlas.assetRootUsable()) {
         // No install on disk is only a problem when there is no embedded set to
-        // fall back to.
-        return embeddedAtlasCount() > 0 ? StatusKind::Success : StatusKind::Error;
+        // fall back to. The built-in fallback is informational, not a success.
+        return embeddedAtlasCount() > 0 ? StatusKind::Neutral : StatusKind::Error;
     }
     if (atlas.queuedCount() > 0) {
         return StatusKind::Running;
@@ -92,8 +92,7 @@ void WorldPage::draw(PanelContext& context) {
 
             if (!bot->hasWorld()) {
                 emptyState("the bot is not in a world",
-                           std::string(bot->name()) + " has not received a world; join one from the "
-                                                     "Bots page");
+                           std::string(bot->name()) + " has not received a world; use the Warp field above to enter one");
                 drawAssetStatus(context);
             } else {
                 const float available = ImGui::GetContentRegionAvail().x;
@@ -131,6 +130,8 @@ void WorldPage::draw(PanelContext& context) {
                 // This page also owns the zoom: the wheel zooms the map, and the
                 // bot detail picture explicitly turns the same field off.
                 state_.allowZoom = true;
+                // The world fills the width edge to edge; the height scrolls.
+                state_.fillWidth = true;
                 // Tiles stay readable, so a world bigger than the map scrolls
                 // under the wheel rather than shrinking past legibility.
                 state_.minTilePixels = kMinTilePixels;
@@ -146,17 +147,20 @@ void WorldPage::draw(PanelContext& context) {
 
                 // The gestures are not discoverable from a bare map: a click, a
                 // drag and the wheel do three different things, so they are said
-                // once, in a quiet pill over the corner of the canvas. It is
-                // chrome, so the game look does not draw it.
-                if (!gameLook_) {
+                // once, in a pill over the canvas corner. Bottom-right: the
+                // canvas readout owns bottom-left, so a pill there would sit
+                // on top of it. Drawn in game look too -- that is the default,
+                // and hiding the only hint there would hide it always.
+                {
                     const ImVec2 winPos = ImGui::GetWindowPos();
                     const ImVec2 winSize = ImGui::GetWindowSize();
-                    const char* legend = "click walk  ·  drag pan  ·  wheel zoom";
+                    const char* legend = "click to walk  ·  drag to pan  ·  wheel zoom";
                     const ImVec2 text = ImGui::CalcTextSize(legend);
                     const ImVec2 pad(8.0f, 4.0f);
-                    const ImVec2 min(winPos.x + 8.0f,
-                                     winPos.y + winSize.y - text.y - pad.y * 2.0f - 8.0f);
-                    const ImVec2 max(min.x + text.x + pad.x * 2.0f, min.y + text.y + pad.y * 2.0f);
+                    const ImVec2 pill(text.x + pad.x * 2.0f, text.y + pad.y * 2.0f);
+                    const ImVec2 min(winPos.x + winSize.x - pill.x - 8.0f,
+                                     winPos.y + winSize.y - pill.y - 8.0f);
+                    const ImVec2 max(min.x + pill.x, min.y + pill.y);
                     const Palette p = palette();
                     ImGui::GetWindowDrawList()->AddRectFilled(
                         min, max,
@@ -166,7 +170,7 @@ void WorldPage::draw(PanelContext& context) {
                     ImGui::GetWindowDrawList()->AddText(
                         ImVec2(min.x + pad.x, min.y + pad.y),
                         ImGui::ColorConvertFloat4ToU32(
-                            ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f)),
+                            ImVec4(p.text[0], p.text[1], p.text[2], 1.0f)),
                         legend);
                 }
 
@@ -188,7 +192,7 @@ void WorldPage::draw(PanelContext& context) {
                         // A refusal sends nothing and loses nothing; the next
                         // click retries. Reporting it as an error would be a lie.
                         walkStatus_ = "walk queued behind the pacer";
-                        walkStatusKind_ = StatusKind::Warning;
+                        walkStatusKind_ = StatusKind::Neutral;
                     } else {
                         walkStatus_ = "cannot walk there: " + std::string(status.error().message());
                         walkStatusKind_ = StatusKind::Error;
@@ -267,7 +271,7 @@ void WorldPage::drawToolbar(PanelContext& context, zephyr::bot::Bot& bot) {
             // overridden by the page.
             ImGui::Checkbox("Game look", &gameLook_);
             setTooltip("Draw the map the way the game client does: black backdrop, the world's "
-                       "weather behind the tiles, and no grid, readout or legend");
+                       "weather behind the tiles, and no grid or coordinate readout");
             ImGui::BeginDisabled(gameLook_);
             ImGui::Checkbox("Grid", &showGrid_);
             if (gameLook_) {
@@ -418,6 +422,7 @@ void WorldPage::drawInspector(zephyr::bot::Bot& bot) {
             const game::Player* player = bot.players().find(netId);
             if (player != nullptr) {
                 ImGui::TextUnformatted(player->name.c_str());
+                setTooltip(player->name);
                 ImGui::SameLine();
                 mutedText("#" + std::to_string(netId));
             }

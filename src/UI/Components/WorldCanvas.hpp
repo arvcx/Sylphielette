@@ -54,6 +54,14 @@ struct WorldCanvasState {
     /// until it fits whole, which is what the bot detail picture asks for -- the
     /// whole world, top to bottom, whatever the window size is.
     float minTilePixels = kMinTilePixels;
+    /// Fit the world to the canvas WIDTH every frame, letting the height
+    /// overflow (and scroll) instead of fitting both axes: no void on the
+    /// sides, the world runs edge to edge. The World page owns this; the bot
+    /// detail picture keeps both-axis fit, which is what makes every row
+    /// visible there whatever the window size. The minTilePixels floor and the
+    /// max clamp still apply, so a huge world at the floor scrolls
+    /// horizontally past the edge instead of shrinking into the void.
+    bool fillWidth = false;
     /// Scroll offset in screen pixels from the auto-fit centre. The wheel writes
     /// it while the world is bigger than the area, clamped to the world's own
     /// edges so a flick cannot lose the world. Zero means centred, which is what

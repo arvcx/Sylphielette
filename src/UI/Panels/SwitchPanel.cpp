@@ -250,23 +250,32 @@ void SwitchPanel::draw(PanelContext& context) {
     // The world column is the stretch one, so every pixel the fixed columns give
     // back goes to the header that was reading "W.". The values still ellipsise
     // with a tooltip at narrow widths.
-    addColumn(kColActive, {"Active", 52.0f, false, false, false, false});
-    addColumn(kColBot, {"Bot", 124.0f, false, true, false, false});
-    addColumn(kColState, {"State", 104.0f, false, true, false, false});
+    //
+    // Widths are sized against the 1100x700 target (table ~880px): every header
+    // label must fit in full -- DataTable ellipsises a too-narrow header and
+    // keeps the full label on hover, but a header that only reads on hover is
+    // the truncated-heading defect this page is fixing. Bot and State are the
+    // widest fixed columns on purpose: bot names were truncating at 124px and
+    // "Authenticating" at 104px. Script (the lowest-value column) only joins
+    // at >= 1000px so the stretch World column keeps ~70px at the target
+    // width instead of ~10px.
+    addColumn(kColActive, {"Active", 56.0f, false, false, false, false});
+    addColumn(kColBot, {"Bot", 148.0f, false, true, false, false});
+    addColumn(kColState, {"State", 128.0f, false, true, false, false});
     addColumn(kColWorld, {"World", 0.0f, true, true, false, false});
-    addColumn(kColLevel, {"Level", 72.0f, false, true, true, false});
-    addColumn(kColMalady, {"Malady", 76.0f, false, true, false, false});
-    addColumn(kColPing, {"Ping", 58.0f, false, true, true, false});
+    addColumn(kColLevel, {"Level", 60.0f, false, true, true, false});
+    addColumn(kColMalady, {"Malady", 70.0f, false, true, false, false});
+    addColumn(kColPing, {"Ping", 60.0f, false, true, true, false});
     if (tableWidth >= 800.0f) {
-        addColumn(kColUptime, {"Uptime", 84.0f, false, true, true, false});
+        addColumn(kColUptime, {"Uptime", 78.0f, false, true, true, false});
     }
-    if (tableWidth >= 690.0f) {
-        addColumn(kColScript, {"Script", 92.0f, false, true, false, false});
+    if (tableWidth >= 1000.0f) {
+        addColumn(kColScript, {"Script", 88.0f, false, true, false, false});
     }
     if (tableWidth >= 610.0f) {
-        addColumn(kColProxy, {"Proxy", 108.0f, false, true, false, false});
+        addColumn(kColProxy, {"Proxy", 100.0f, false, true, false, false});
     }
-    addColumn(kColActions, {"", 110.0f, false, false, false, true});
+    addColumn(kColActions, {"", 108.0f, false, false, false, true});
 
     // The column set changes with the width, and ImGui reconciles the columns
     // by position when a table's set changes between frames: resizing the
@@ -277,10 +286,10 @@ void SwitchPanel::draw(PanelContext& context) {
     std::string tableId = "##switchtable";
     if (tableWidth < 610.0f) {
         tableId += "_min";
-    } else if (tableWidth < 690.0f) {
-        tableId += "_no_script";
     } else if (tableWidth < 800.0f) {
-        tableId += "_no_uptime";
+        tableId += "_no_script";
+    } else if (tableWidth < 1000.0f) {
+        tableId += "_no_script_uptime";
     }
     DataTable table(tableId.c_str(), std::move(columns),
                     ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY);
@@ -308,7 +317,7 @@ void SwitchPanel::draw(PanelContext& context) {
                 // the Bots page and this page could disagree about "active".
                 {
                     const float radioSize = ImGui::CalcTextSize("##active").x;
-                    const float colWidth = 52.0f;
+                    const float colWidth = 56.0f;
                     const float offset = std::max(0.0f, (colWidth - radioSize) * 0.5f);
                     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + offset);
                 }
@@ -317,13 +326,27 @@ void SwitchPanel::draw(PanelContext& context) {
                     context.selectedBotId = snapshot.id;
                 }
 
-                // Bot: status dot + name, one line, vertically aligned.
+                // Bot: status dot + name, one line, vertically aligned. The
+                // selected bot also gets a check glyph before the name, so
+                // "selected" is an icon + the filled radio, never colour alone;
+                // the state is the dot + the state word in the next column.
                 const float botWidth = table.nextColumn(columnIndex[kColBot]);
+                const bool isSelected = context.selectedBotId == snapshot.id;
                 const float dotWidth = ImGui::GetTextLineHeight() * 0.75f + 4.0f;
                 statusDotSmall(botStateKind(snapshot.state), botDisplayName(snapshot));
                 ImGui::SameLine(0.0f, 4.0f);
+                float nameBudget = botWidth - dotWidth;
+                if (isSelected) {
+                    const float checkWidth = ImGui::CalcTextSize(icon::Ok).x + 4.0f;
+                    ImGui::TextUnformatted(icon::Ok);
+                    ImGui::SameLine(0.0f, 4.0f);
+                    nameBudget -= checkWidth;
+                    if (ImGui::IsItemHovered()) {
+                        setTooltip("Selected bot");
+                    }
+                }
                 textEllipsized(botDisplayName(snapshot),
-                               std::max(0.0f, botWidth - dotWidth),
+                               std::max(0.0f, nameBudget),
                                botStateKind(snapshot.state));
 
                 // State: icon-as-dot and label on one line.
@@ -496,13 +519,27 @@ void SwitchPanel::importAccounts(PanelContext& context, const std::string& text)
     };
 
     for (const FileAccount& account : parsed.accounts) {
+        // The bot is named by its kind, never by what the file calls it: a
+        // seller line carries a long email, and the fleet table has to stay
+        // a sequence. Token lines become token_bot1, token_bot2, ...;
+        // password lines become legacy1, legacy2, ... -- or google1,
+        // google2, ... when the username is an email (a GrowID never has
+        // an '@', so the shape names the kind). The counter starts at 1 and
+        // skips names already in the fleet.
+        const auto nextName = [&](const std::string& prefix) {
+            for (uint32_t n = 1;; ++n) {
+                const std::string candidate = prefix + std::to_string(n);
+                if (app.bots->find(candidate) == nullptr) {
+                    return candidate;
+                }
+            }
+        };
         if (account.isToken()) {
             // A name that already exists is refused *before* createFromToken:
             // that call stores the token under `ltoken.bot.<name>` first, so a
             // duplicate would overwrite the existing bot's token and then fail
             // to create anything.
-            const std::string name =
-                account.name.empty() ? app.bots->uniqueTokenBotName() : account.name;
+            const std::string name = nextName("token_bot");
             if (app.bots->find(name) != nullptr) {
                 fail("a bot named " + name + " already exists");
                 continue;
@@ -519,12 +556,11 @@ void SwitchPanel::importAccounts(PanelContext& context, const std::string& text)
             continue;
         }
 
-        if (app.bots->find(account.username) != nullptr) {
-            fail("a bot named " + account.username + " already exists");
-            continue;
-        }
+        const bool google = account.username.find('@') != std::string::npos;
+        const std::string name = nextName(google ? "google" : "legacy");
         zephyr::bot::BotConfig config;
-        config.name = account.username;
+        // The label is generated; the login identity stays the account's own.
+        config.name = name;
         config.username = account.username;
         config.credentialKey = "bot." + account.username;
         // The password never enters bots.json; Bot::start reads it back from

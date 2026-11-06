@@ -38,6 +38,7 @@
 
 #include "Commands/CommandRegistry.hpp"
 #include "Bot/BotManager.hpp"
+#include "Bot/BotProxyStatus.hpp"
 #include "Core/Application.hpp"
 #include "Core/DiscordConstants.hpp"
 #include "Core/LicenseEndpoint.hpp"
@@ -49,7 +50,6 @@
 #include "UI/Panels/BotsPanel.hpp"
 #include "UI/Panels/FleetPanel.hpp"
 #include "UI/Panels/ConsolePanel.hpp"
-#include "UI/Panels/DashboardPanel.hpp"
 #include "UI/Panels/ItemPanel.hpp"
 #include "UI/Panels/PlayerPanel.hpp"
 #include "UI/Panels/ProxyPanel.hpp"
@@ -136,39 +136,27 @@ constexpr double kIdleFrameSeconds = 0.1;
 /// link. A bot that has not exchanged a ping yet reports 0, which is
 /// indistinguishable from a genuine 0, so a bot only counts once it is online
 /// and has reported a non-zero sample.
-/// Header context: the selected bot, in one pill. Empty when nothing is
-/// selected, which is also the state a fresh install is in.
-HeaderBot headerBotFor(const PanelContext& context) {
-    HeaderBot info;
-    if (context.app == nullptr || context.app->bots == nullptr ||
-        context.selectedBotId == 0) {
-        return info;
-    }
-    const bot::Bot* selected = context.app->bots->find(context.selectedBotId);
-    if (selected == nullptr) {
-        return info;
-    }
-    const bot::BotSnapshot snapshot = selected->snapshot();
-    info.valid = true;
-    info.name = botDisplayName(snapshot);
-    info.state = bot::toString(snapshot.state);
-    info.world = snapshot.worldName;
-    info.online = bot::isOnline(snapshot.state);
-    info.pingMs = snapshot.pingMs;
-    return info;
-}
-
 StatusKind statusKindFor(const bot::BotState state) {
+    // Mirrors botStateKind (Panels/BotStatusText.hpp): one mapping for a state
+    // wherever it is drawn. A connected/in-world bot is live (Running/cyan),
+    // a bot mid-login is a wait (Warning), and Success/green stays reserved
+    // for completed outcomes rather than for being online.
     if (state == bot::BotState::InWorld || state == bot::BotState::Connected) {
-        return StatusKind::Success;
+        return StatusKind::Running;
     }
     if (state == bot::BotState::Error || state == bot::BotState::Banned) {
         return StatusKind::Error;
     }
-    if (bot::isOnline(state)) {
-        return StatusKind::Running;
+    switch (state) {
+    case bot::BotState::Connecting:
+    case bot::BotState::Authenticating:
+    case bot::BotState::JoiningServer:
+    case bot::BotState::EnteringWorld:
+    case bot::BotState::Reconnecting:
+        return StatusKind::Warning;
+    default:
+        return StatusKind::Idle;
     }
-    return StatusKind::Idle;
 }
 
 WorkspaceStatus workspaceStatusFor(const PanelContext& context) {
@@ -177,6 +165,9 @@ WorkspaceStatus workspaceStatusFor(const PanelContext& context) {
         const bot::BotManager& bots = *context.app->bots;
         size_t online = 0;
         size_t inWorld = 0;
+        size_t proxied = 0;
+        size_t direct = 0;
+        size_t proxyDown = 0;
         for (const bot::Bot* each : bots.all()) {
             const bot::BotSnapshot snapshot = each->snapshot();
             if (bot::isOnline(snapshot.state)) {
@@ -185,7 +176,31 @@ WorkspaceStatus workspaceStatusFor(const PanelContext& context) {
             if (snapshot.state == bot::BotState::InWorld) {
                 ++inWorld;
             }
+            // Live proxy state, via the same resolver the Switch table uses.
+            // The old segment read proxy.pool.routing from config, so a bot
+            // with routing=single but no pool entry reported "proxy single"
+            // while actually connecting direct.
+            const bot::BotProxyStatus proxy = bot::resolveProxyStatus(snapshot, bots.proxyPool());
+            if (proxy.state == bot::ProxyLinkState::Proxied) {
+                ++proxied;
+            } else if (proxy.state == bot::ProxyLinkState::Direct) {
+                ++direct;
+            } else if (proxy.state == bot::ProxyLinkState::ProxyDown) {
+                ++proxyDown;
+            }
         }
+        if (proxyDown > 0) {
+            status.proxy = "proxy down: " + std::to_string(proxyDown);
+        } else if (proxied > 0) {
+            status.proxy = "proxy: " + std::to_string(proxied) + " proxied";
+            if (direct > 0) {
+                status.proxy += " · " + std::to_string(direct) + " direct";
+            }
+        } else if (direct > 0) {
+            status.proxy = "proxy: " + std::to_string(direct) + " direct";
+        }
+        // Nothing connected and nothing down: no segment. A stopped fleet
+        // with no proxy is idle, not a proxy fault, so it stays blank.
         // "1 bot(s)" is the kind of jagged text that makes a status bar read as
         // debug output; the count is the first number a user looks at, so it
         // gets the right plural.
@@ -202,55 +217,12 @@ WorkspaceStatus workspaceStatusFor(const PanelContext& context) {
             status.world = snapshot.worldName;
         }
     }
-    if (context.app != nullptr) {
-        const std::string routing = context.app->config.getString("proxy.pool.routing", "none");
-        if (!routing.empty() && routing != "none") {
-            status.proxy = "proxy " + routing;
-        }
-    }
+
     // The footer popup owns build/channel details. Repeating the full version,
     // channel and license allowance along the bottom consumed the workspace and
     // looked like diagnostic output rather than useful live status.
     status.version.clear();
     return status;
-}
-
-PingReadout pingReadout(const PanelContext& context) {
-    PingReadout readout;
-    if (context.app == nullptr || context.app->bots == nullptr) {
-        return readout;
-    }
-    const bot::BotManager* bots = context.app->bots.get();
-    if (bots->count() == 0) {
-        return readout;
-    }
-
-    if (context.selectedBotId != 0) {
-        if (const bot::Bot* selected = bots->find(context.selectedBotId);
-            selected != nullptr && selected->snapshot().pingMs > 0) {
-            readout.milliseconds = selected->snapshot().pingMs;
-            readout.label = botDisplayName(selected->snapshot());
-            return readout;
-        }
-    }
-
-    // No usable selected bot: average over the bots that do have a sample, and
-    // say that is what the number is.
-    uint64_t total = 0;
-    size_t counted = 0;
-    for (const bot::Bot* bot : bots->all()) {
-        const uint32_t sample = bot->snapshot().pingMs;
-        if (sample > 0) {
-            total += sample;
-            ++counted;
-        }
-    }
-    if (counted == 0) {
-        return readout;
-    }
-    readout.milliseconds = static_cast<uint32_t>(total / counted);
-    readout.label = "avg of " + std::to_string(counted);
-    return readout;
 }
 
 } // namespace
@@ -404,7 +376,6 @@ Status UIManager::initialize(core::Application& application) {
     }
     refreshTheme();
 
-    dashboard_ = std::make_unique<DashboardPanel>();
     bots_ = std::make_unique<BotsPanel>();
     fleet_ = std::make_unique<FleetPanel>();
     botDetail_ = std::make_unique<BotDetailPanel>();

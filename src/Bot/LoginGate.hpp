@@ -32,7 +32,10 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <unordered_map>
 
 #include "Game/Net/GrowtopiaLogin.hpp"
 
@@ -130,9 +133,19 @@ public:
     /// on to log in after the user had already said no.
     LoginGateDecision acquire(std::function<bool()> cancelled = {});
 
+    /// Same gate, one lane per exit address. The key is the proxy a bot leaves
+    /// from (`host:port:user`); direct sessions share the empty lane, which is
+    /// this machine's own address. Two bots behind different proxies race in
+    /// parallel -- the server counts one burst per IP, not per process -- while
+    /// two bots on one proxy (or both direct) still serialise in one lane.
+    LoginGateDecision acquire(const std::string& lane, std::function<bool()> cancelled = {});
+
     /// Records how an attempt ended. `failure` is what the handshake reported;
     /// `None` means it worked and the pacing state resets.
     void report(game::LoginFailure failure);
+    /// The lane the matching `acquire` took. Must name the same lane the
+    /// attempt acquired, or the wrong lane's turn is released.
+    void report(const std::string& lane, game::LoginFailure failure);
 
     [[nodiscard]] LoginGateStats stats() const;
 
@@ -142,12 +155,35 @@ public:
 
 private:
     [[nodiscard]] std::chrono::milliseconds backoffForAttempt(uint32_t attempt) const;
+
+    /// One serialised lane of the gate: what used to be the whole gate, now
+    /// per exit address.
+    struct Lane {
+        std::mutex mutex;
+        std::condition_variable_any turn;
+        /// True while an attempt is in flight, which is what serialises the
+        /// lane's logins.
+        bool busy = false;
+        /// Bumped by reset() so a waiter can tell it was cancelled rather than
+        /// merely given its turn.
+        uint64_t generation = 0;
+        /// The earliest instant the next attempt may start. Carries both the
+        /// transient backoff and the soft-block wait, so there is one thing to
+        /// check.
+        std::chrono::steady_clock::time_point notBefore{};
+        uint32_t transientFailures = 0;
+        uint32_t softBlockStrikes = 0;
+        uint32_t attempts = 0;
+        uint32_t fatalFailures = 0;
+        uint64_t totalWaitMs = 0;
+    };
+    [[nodiscard]] Lane& laneFor(const std::string& key);
+
     /// Sleeps until `deadline` unless reset() intervenes or the caller is
     /// cancelled. The lock is held by the caller on entry and on return.
-    void waitUntil(std::unique_lock<std::mutex>& lock,
+    void waitUntil(Lane& lane, std::unique_lock<std::mutex>& lock,
                    std::chrono::steady_clock::time_point deadline,
                    const std::function<bool()>& cancelled);
-    void addWaited(std::chrono::milliseconds duration);
 
     Policy policy_{};
     /// Defaulted to the real clock and a real condition wait rather than left
@@ -157,22 +193,8 @@ private:
     ClockFn clock_ = &systemNow;
     WaitFn wait_ = &waitOnCondition;
 
-    mutable std::mutex mutex_;
-    std::condition_variable_any turn_;
-    /// True while an attempt is in flight, which is what serialises the login.
-    bool busy_ = false;
-    /// Bumped by reset() so a waiter can tell it was cancelled rather than merely
-    /// given its turn.
-    uint64_t generation_ = 0;
-    /// The earliest instant the next attempt may start. Carries both the
-    /// transient backoff and the soft-block wait, so there is one thing to check.
-    std::chrono::steady_clock::time_point notBefore_{};
-
-    uint32_t transientFailures_ = 0;
-    uint32_t softBlockStrikes_ = 0;
-    uint32_t attempts_ = 0;
-    uint32_t fatalFailures_ = 0;
-    uint64_t totalWaitMs_ = 0;
+    mutable std::mutex lanesMutex_;
+    std::unordered_map<std::string, std::shared_ptr<Lane>> lanes_;
 };
 
 } // namespace zephyr::bot

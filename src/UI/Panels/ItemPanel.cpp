@@ -30,8 +30,7 @@ namespace zephyr::ui {
 static void drawItemSpecimen(AtlasTextures* atlas, const game::ItemDefinition* definition,
                              float size) {
     const ImVec2 pos = ImGui::GetCursorScreenPos();
-    const float avail = ImGui::GetContentRegionAvail().x;
-    const ImVec2 origin{pos.x + std::max(0.0f, (avail - size) * 0.5f), pos.y};
+    const ImVec2 origin{pos.x, pos.y};
     ImDrawList* draw = ImGui::GetWindowDrawList();
     const Palette p = palette();
     // Checkerboard: two near-identical surfaces alternating, like every
@@ -193,6 +192,11 @@ void ItemPanel::draw(PanelContext& context) {
 
     ImGui::Separator();
 
+    // Both halves share one height: the list scrolls inside it (ScrollY on the
+    // table below) and the detail pane scrolls inside it too, so at 1100x700
+    // neither side clips and the page itself does not need to scroll.
+    const float splitHeight = std::max(120.0f, ImGui::GetContentRegionAvail().y);
+
     // List + detail.
     const bool ItemsplitVisible = ImGui::BeginTable("##itemsplit", 2, ImGuiTableFlags_SizingStretchProp);
     if (ItemsplitVisible) {
@@ -207,15 +211,15 @@ void ItemPanel::draw(PanelContext& context) {
         // The item list through the shared table, so it gets the same fixed
         // columns, header sorting and ellipsising as every other list.
         //
-        // No ScrollY on purpose: a short, fixed window of rows is shown, so there
-        // is nothing to scroll and nothing to blink. Scrolling a table whose rows
-        // are drawn one Selectable at a time was what made the list flicker as the
-        // wheel moved.
+        // The list scrolls inside its own table with an explicit height (the
+        // same shape Proxy/Fleet use): the outer split table has no ScrollY,
+        // so it can never hit the clipped early-out of BeginTableEx, while
+        // DataTable::begin/end own the EndTable pairing for the inner table.
         DataTable table("##itemlist",
                         {{"ID", 60.0f, false, true, true, false},
                          {"Name", 0.0f, true, true, false, false}},
                         ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-                            ImGuiTableFlags_SizingFixedFit);
+                            ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollY);
 
         // Filter and sort *before* begin(). The header click that changed the
         // order happened on the previous frame, so reading sortedColumn() now is
@@ -226,11 +230,6 @@ void ItemPanel::draw(PanelContext& context) {
         // on every frame made typing the expensive part of this page.
         refreshMatches(app.items, categories_);
         std::vector<uint32_t> matches = matches_;
-        // D-13: cap the visible list at 13 rows so a search that matches
-        // hundreds of items never grows a scrollable list past the page.
-        if (matches.size() > 13) {
-            matches.resize(13);
-        }
 
         // D-11: sorting by clicking the header, columns fixed. Sorted here on
         // the id sequence rather than inside search(), because the search order
@@ -257,11 +256,14 @@ void ItemPanel::draw(PanelContext& context) {
             });
         }
 
-        if (table.begin()) {
+        if (table.begin(ImVec2(0.0f, splitHeight))) {
             for (const uint32_t id : matches) {
-                const zephyr::game::ItemDefinition* definition = app.items.find(id);
                 ImGui::PushID(static_cast<int>(id));
                 if (table.nextRow()) {
+                    // Resolved only for visible rows: with a scrollable list
+                    // most rows are off screen, and find() per row per frame
+                    // is the cost ScrollY exists to skip.
+                    const zephyr::game::ItemDefinition* definition = app.items.find(id);
                     table.textCell(0, std::to_string(id), StatusKind::Idle);
 
                     const float nameWidth = table.nextColumn(1);
@@ -293,21 +295,15 @@ void ItemPanel::draw(PanelContext& context) {
         ImGui::TableNextColumn();
         const zephyr::game::ItemDefinition* definition =
             app.items.find(static_cast<uint32_t>(std::max(0, selectedItem_)));
-        // Keep the inspector compact. Letting propertyRow see the full table
-        // cell pushed every value to the far-right edge of a wide window and
-        // left a large, meaningless gap between each label and value.
-        const float detailWidth = std::min(480.0f, ImGui::GetContentRegionAvail().x);
+        // The detail pane fills its cell (the old 480px cap left an unused
+        // block on the right at 1100x700) and shares the split height, so it
+        // scrolls inside itself instead of pushing the page taller.
         const bool detailVisible = ImGui::BeginChild(
-            "##item_detail", ImVec2(detailWidth, 0.0f),
+            "##item_detail", ImVec2(ImGui::GetContentRegionAvail().x, splitHeight),
             ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_AlwaysVerticalScrollbar);
         if (detailVisible && definition == nullptr) {
             emptyState("select an item", "its details will appear here");
         } else if (detailVisible) {
-            // Short and to the point: the few facts a user looks an item up for,
-            // so nothing has to be scrolled for. The raw record fields (material,
-            // sprite coordinates, block health, grow time, rarity, individual
-            // flags) were noise on a page whose job is "can I wear this, is it a
-            // block, is it a seed".
             const bool wearable =
                 definition->category == zephyr::game::ItemCategory::Clothing ||
                 definition->category == zephyr::game::ItemCategory::Tool;
@@ -315,34 +311,119 @@ void ItemPanel::draw(PanelContext& context) {
                                definition->category == zephyr::game::ItemCategory::Platform ||
                                definition->category == zephyr::game::ItemCategory::Ladder;
 
-            // Specimen first, then the name: the item reads as a product tile
-            // (sprite, name, id) instead of a text row. What the table on the
-            // left selects is now answered mainly by what is on the right.
-            drawItemSpecimen(context.atlas, definition, 96.0f);
-            const std::string heading = definition->name + "  #" + std::to_string(definition->id);
-            const ImVec2 headingSize = ImGui::CalcTextSize(heading.c_str());
-            ImGui::SetCursorPosX(
-                ImGui::GetCursorPosX() + std::max(0.0f, (ImGui::GetContentRegionAvail().x -
-                                                        headingSize.x) * 0.5f));
-            ImGui::TextUnformatted(heading.c_str());
-            if (ImGui::Button("Copy ID", ImVec2(90.0f, 0.0f))) {
+            // One hero component: sprite on the left, name + ID + Copy ID +
+            // classification on its right. The metadata groups follow directly
+            // below it with normal spacing, so the pane reads as one block
+            // instead of a floating tile over a distant table.
+            const float heroTop = ImGui::GetCursorPosY();
+            constexpr float kHeroSize = 96.0f;
+            drawItemSpecimen(context.atlas, definition, kHeroSize);
+            ImGui::SameLine();
+            {
+                TextStyleScope title(TextStyle::H2);
+                textEllipsized(definition->name, ImGui::GetContentRegionAvail().x);
+            }
+            mutedText("ID #" + std::to_string(definition->id));
+            badge(zephyr::game::toString(definition->category));
+            ImGui::SameLine();
+            badge(definition->typeName());
+            if (actionButton(icon::Copy, "Copy ID", true,
+                             ("Copy " + std::to_string(definition->id)).c_str())) {
                 const std::string idText = std::to_string(definition->id);
                 ImGui::SetClipboardText(idText.c_str());
                 notify(definition->name + " (ID " + idText + ") copied", StatusKind::Success);
             }
+            // The right-hand column can end above the sprite's bottom edge;
+            // close the hero row at the taller of the two.
+            ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), heroTop + kHeroSize + space(1)));
+            // The description is real item data (the trailing string of the
+            // items.dat record), not filler: some records carry "No info."
+            // here. It belongs with the item, directly under its identity,
+            // and only when the record actually has one.
             if (!definition->description.empty()) {
                 mutedText(definition->description, true);
+                ImGui::Dummy(ImVec2(0.0f, space(1)));
             }
-            formSection("At a glance");
-            propertyRow("category", zephyr::game::toString(definition->category));
-            propertyRow("type", definition->typeName());
-            propertyRow("wearable", wearable ? "yes" : "no");
-            propertyRow("block", block ? "yes" : "no");
-            propertyRow("seed", definition->isSeedItem() ? "yes" : "no");
-            propertyRow("tradeable",
-                        definition->hasFlag(zephyr::game::itemFlags::kUntradeable) ? "no" : "yes");
-            if (wearable && definition->clothingType != zephyr::game::clothingSlot::kNone) {
-                propertyRow("slot", zephyr::game::clothingSlot::name(definition->clothingType));
+            // Every record field is shown, grouped by what it describes.
+            // Values are raw (no invented units for grow time or drop chance)
+            // and propertyRow ellipsises with a tooltip, so a long texture
+            // file never clips.
+            char hexBuf[32];
+            const auto hexColor = [&](uint32_t rgb) {
+                std::snprintf(hexBuf, sizeof(hexBuf), "#%06X", rgb);
+                return std::string(hexBuf);
+            };
+            // Group bodies as lambdas so the same rows serve both the
+            // two-column layout (wide pane) and the single-column fallback.
+            const auto drawGeneral = [&]() {
+                formSection("General");
+                propertyRow("category", zephyr::game::toString(definition->category));
+                propertyRow("type", definition->typeName());
+                propertyRow("wearable", wearable ? "yes" : "no");
+                propertyRow("block", block ? "yes" : "no");
+                propertyRow("seed", definition->isSeedItem() ? "yes" : "no");
+                propertyRow("tradeable",
+                            definition->hasFlag(zephyr::game::itemFlags::kUntradeable) ? "no" : "yes");
+                if (wearable && definition->clothingType != zephyr::game::clothingSlot::kNone) {
+                    propertyRow("slot", zephyr::game::clothingSlot::name(definition->clothingType));
+                }
+            };
+            const auto drawGameplay = [&]() {
+                formSection("Gameplay");
+                propertyRow("block health", std::to_string(definition->blockHealth));
+                propertyRow("collision type", std::to_string(definition->collisionType));
+                propertyRow("grow time", std::to_string(definition->growTime));
+                propertyRow("rarity", std::to_string(definition->rarity));
+                propertyRow("drop chance / hit reset",
+                            std::to_string(definition->dropChanceOrHitReset));
+                propertyRow("material", std::to_string(definition->material));
+            };
+            const auto drawSprite = [&]() {
+                formSection("Sprite");
+                propertyRow("texture file",
+                            definition->textureFile.empty() ? "-" : definition->textureFile);
+                propertyRow("texture position", std::to_string(definition->textureX) + ", " +
+                                                    std::to_string(definition->textureY));
+                propertyRow("render type", definition->renderName());
+                propertyRow("seed sprites", std::to_string(definition->seedBaseSprite) + " / " +
+                                                std::to_string(definition->seedOverlaySprite));
+                propertyRow("tree sprites", std::to_string(definition->treeBaseSprite) + " / " +
+                                                std::to_string(definition->treeOverlaySprite));
+                propertyRow("base color", hexColor(definition->baseColor.toRgb()));
+                propertyRow("overlay color", hexColor(definition->overlayColor.toRgb()));
+            };
+            const auto drawTechnical = [&]() {
+                formSection("Technical");
+                std::snprintf(hexBuf, sizeof(hexBuf), "0x%04X", definition->flags);
+                propertyRow("flags", hexBuf);
+                propertyRow("returnable",
+                            definition->hasFlag(zephyr::game::itemFlags::kReturnable) ? "yes" : "no");
+                propertyRow("public",
+                            definition->hasFlag(zephyr::game::itemFlags::kPublic) ? "yes" : "no");
+                propertyRow("holiday",
+                            definition->hasFlag(zephyr::game::itemFlags::kHoliday) ? "yes" : "no");
+                propertyRow("untradeable",
+                            definition->hasFlag(zephyr::game::itemFlags::kUntradeable) ? "yes" : "no");
+                propertyRow("action type", std::to_string(definition->actionType));
+                propertyRow("source version", std::to_string(definition->sourceVersion));
+            };
+            // Two columns only when each cell still leaves a propertyRow
+            // readable (label + value); the split-list width is untouched,
+            // so the name column keeps its minimum either way.
+            if (ImGui::GetContentRegionAvail().x >= 440.0f &&
+                ImGui::BeginTable("##item_meta", 2, ImGuiTableFlags_SizingStretchProp)) {
+                ImGui::TableNextColumn();
+                drawGeneral();
+                drawGameplay();
+                ImGui::TableNextColumn();
+                drawSprite();
+                drawTechnical();
+                ImGui::EndTable();
+            } else {
+                drawGeneral();
+                drawGameplay();
+                drawSprite();
+                drawTechnical();
             }
         }
         ImGui::EndChild();
@@ -376,12 +457,14 @@ void ItemPanel::refreshMatches(const zephyr::game::ItemDatabase& items,
     matchesForCategory_ = category_;
     matchesForFlag_ = flag_;
 
-    // A fixed window of 15 rows, scrolled or not: the list is a picker, not a
-    // browser, and one screenful is what fits without a scrollbar. The filters
-    // are applied *before* the window: the old order asked search() for fifteen
+    // The list is a picker, not a browser: the cap keeps an empty query (which
+    // matches every record) from building a 16,000-row vector the table then
+    // sorts and walks each frame, and the list scrolls inside its own table
+    // so the cap is never the visible limit on one screen. The filters are
+    // applied *before* the window: the old order asked search() for fifteen
     // name matches and only then removed the ones without the flag, so a flag
     // filter usually returned an empty list while matches existed further down.
-    constexpr size_t kItemListLimit = 15;
+    constexpr size_t kItemListLimit = 500;
     const zephyr::game::ItemCategory category =
         (category_ > 0 && category_ <= static_cast<int>(categories.size()))
             ? categories[static_cast<size_t>(category_ - 1)]

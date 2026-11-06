@@ -285,7 +285,14 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
     // the scroll offset.
     const float worldW = static_cast<float>(std::max(1, world.width()));
     const float worldH = static_cast<float>(std::max(1, world.height()));
-    const float fitTile = std::min(size.x / worldW, size.y / worldH);
+    // Width-fit owners (the World page) derive the tile from the width alone,
+    // so the world runs edge to edge and the height overflows into the pan.
+    // Everyone else fits both axes, which centres the world and leaves void
+    // on the short side -- exactly right for the bot detail picture, wrong
+    // for a page the user reads the world on.
+    const float fitTile = state.fillWidth
+                              ? size.x / worldW
+                              : std::min(size.x / worldW, size.y / worldH);
     // `minTilePixels` decides whether this view scrolls. A floor on the tile
     // size keeps the tiles readable and lets a bigger world run past the edge,
     // which the wheel below scrolls to; 0 lets the world shrink until every row

@@ -1149,6 +1149,66 @@ LUM_TEST(LoginGate, serialisesConcurrentAttempts) {
     LUM_CHECK_EQ(granted.load(), 8);
 }
 
+LUM_TEST(LoginGate, differentLanesRaceWhileOneLaneSerialises) {
+    // A bot behind its own proxy leaves from its own address, so it shares no
+    // burst with a bot behind another proxy. The gate paces per exit address:
+    // lane A and lane B overlap freely, while two acquirers in lane A still
+    // serialise behind each other.
+    LoginGate gate;
+    std::atomic<int> overlaps{0};
+    std::atomic<int> inFlightA{0};
+    std::atomic<int> inFlightB{0};
+    const auto worker = [&](const std::string& lane, std::atomic<int>& inFlight) {
+        const LoginGateDecision decision = gate.acquire(lane);
+        if (decision != LoginGateDecision::Proceed &&
+            decision != LoginGateDecision::ProceedAfterSoftBlock) {
+            return;
+        }
+        if (inFlight.fetch_add(1) != 0) {
+            ++overlaps;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        inFlight.fetch_sub(1);
+        gate.report(lane, LoginFailure::None);
+    };
+    std::vector<std::thread> bots;
+    bots.emplace_back(worker, "proxy-a:1080:u1", std::ref(inFlightA));
+    bots.emplace_back(worker, "proxy-a:1080:u1", std::ref(inFlightA));
+    bots.emplace_back(worker, "proxy-b:1080:u2", std::ref(inFlightB));
+    for (std::thread& bot : bots) {
+        bot.join();
+    }
+    // Lane A serialised (no overlap there); lane B overlapped lane A freely --
+    // if B had queued behind A, the total would still pass the overlap check,
+    // so the real pin is only the serialisation within A, plus that all three
+    // completed. Cross-lane parallelism is the absence of waiting: measured
+    // by lanes not blocking each other, which the fake-clock burst test below
+    // pins deterministically.
+    LUM_CHECK_EQ(overlaps.load(), 0);
+}
+
+LUM_TEST(LoginGate, aBackoffInOneLaneDoesNotDelayAnother) {
+    // Deterministic version of the lane rule: lane A's short backoff is owed
+    // to A's address only. Lane B's first acquire sees no wait at all, while
+    // lane A's second acquire waits the full 3 s.
+    FakeClock fake;
+    LoginGate::Policy policy;
+    policy.maxTransientAttempts = 100;
+    LoginGate gate(policy, fake.clock(), fake.wait());
+
+    LUM_CHECK(gate.acquire("proxy-a:1080:u1") == LoginGateDecision::Proceed);
+    gate.report("proxy-a:1080:u1", LoginFailure::Other);
+
+    const auto start = fake.now();
+    LUM_CHECK(gate.acquire("proxy-b:1080:u2") == LoginGateDecision::Proceed);
+    LUM_CHECK_EQ(fake.now(), start);
+    gate.report("proxy-b:1080:u2", LoginFailure::None);
+
+    LUM_CHECK(gate.acquire("proxy-a:1080:u1") == LoginGateDecision::Proceed);
+    LUM_CHECK(fake.now() - start >= std::chrono::seconds(3));
+    gate.report("proxy-a:1080:u1", LoginFailure::None);
+}
+
 // ---------------------------------------------------------------------------
 // UI source invariants
 // ---------------------------------------------------------------------------

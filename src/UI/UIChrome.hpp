@@ -1,7 +1,7 @@
 #pragma once
 
-// Application chrome: the single fixed window, the navigation rail, the page
-// title row, the per-page sub-toolbar and the bottom action bar.
+// Application chrome: the single fixed window, the top navigation bar, the
+// per-page sub-toolbar and the bottom action bar.
 //
 // Panels never open a window of their own any more. They call beginPanelPage()
 // once and fill the space the page hands them, which is what keeps the layout
@@ -45,8 +45,8 @@ struct PageDescriptor {
     const char* subtitle = "";
 };
 
-/// Everything the navigation rail's footer draws. Assembled from real state by
-/// the UI manager; the rail only lays it out and reports clicks back.
+/// Everything the top navigation's account menu draws. Assembled from real
+/// state by the UI manager; the bar only lays it out and reports clicks back.
 struct NavFooter {
     /// "v0.1.0 · dev", the version row.
     std::string version;
@@ -64,8 +64,8 @@ struct NavFooter {
     bool showSignOut = false;
 };
 
-/// What the rail reports back: the page the pointer chose, plus any footer
-/// action the user took this frame.
+/// What the top navigation reports back: the page the pointer chose, plus
+/// any account-menu action the user took this frame.
 struct NavResult {
     Page page = Page::Bots;
     bool signOut = false;
@@ -73,34 +73,6 @@ struct NavResult {
     bool openCommunity = false;
     bool openHub = false;
     bool openLicense = false;
-};
-
-/// The ping the game itself reported, and where it came from.
-///
-/// The header tweens the number towards `milliseconds` rather than printing it
-/// cold, because a latency that changes by a millisecond every frame is
-/// unreadable when it is re-laid out every frame. The value it settles on is
-/// the measured one; the motion only covers the change.
-///
-/// A bot that has not exchanged a ping yet reports zero, which is
-/// indistinguishable from a real zero, so an unmeasured bot is `valid() == false`
-/// and nothing is shown at all.
-struct PingReadout {
-    uint32_t milliseconds = 0;
-    /// The selected bot's name, or a description of the average's source.
-    std::string label;
-    bool valid() const { return milliseconds > 0; }
-};
-
-/// What the header's right-hand bot pill shows. Built by the UI manager from
-/// the selected bot's snapshot; `valid` is false when nothing is selected.
-struct HeaderBot {
-    bool valid = false;
-    std::string name;
-    std::string state;
-    std::string world;
-    bool online = false;
-    uint32_t pingMs = 0;
 };
 
 /// One-line bottom status for the workspace: the selected bot, the fleet and
@@ -133,31 +105,15 @@ constexpr int pageCount() {
 bool beginHost();
 void endHost();
 
-/// Slim page title row: the current page's name, the live status line and the
-/// measured ping. The window title is the OS title bar, so the product name and
-/// version are not repeated here.
-void drawHeader(Page page, const std::string& status, const PingReadout& ping,
-                const HeaderBot& bot = {}, bool* botClicked = nullptr);
-
-/// Width of the navigation rail. `compact` is the icons-only form, which the
-/// window falls back to when there is not enough width for the labels.
-float navigationWidth(bool compact);
-
-/// The rail. One row per page, with the selection sliding between rows rather
-/// than jumping. Draws the footer from `footer` and reports the page the pointer
-/// chose (defaulting to `current`) plus any footer action.
-NavResult drawNavigation(Page current, bool compact, const NavFooter& footer);
-
-/// The primary navigation for the wide workspace. Unlike the legacy rail this
-/// keeps the page content full-width and makes the app read like one coherent
-/// control surface. The account menu preserves the footer actions.
-/// `logoTexture` is the product mark (invalid when it could not be loaded, in
+/// The primary navigation for the wide workspace. It keeps the page content
+/// full-width so the app reads as one coherent control surface; the account
+/// menu preserves the footer actions. `logoTexture` is the product mark (invalid when it could not be loaded, in
 /// which case the brand falls back to the glyph).
 NavResult drawTopNavigation(Page current, const NavFooter& footer,
                             ImTextureID logoTexture = ImTextureID_Invalid,
                             ImVec2 logoSize = ImVec2(0.0f, 0.0f));
 
-/// The page area to the right of the rail. Runs the page change transition: a
+/// The page area below the top navigation. Runs the page change transition: a
 /// short fade and lift, so switching pages reads as movement rather than a
 /// cut. Pair with endContentRegion().
 bool beginContentRegion(Page page);
@@ -220,15 +176,6 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
 
 /// Fraction of the row width taken by the label column.
 constexpr float kLabelColumnFraction = 0.37f;
-
-bool formCheckbox(const char* label, bool* value, const char* hint = nullptr);
-bool formInputText(const char* label, char* buffer, size_t capacity,
-                   const char* hint = nullptr);
-bool formInputInt(const char* label, int* value, int step = 1, const char* hint = nullptr);
-bool formSliderFloat(const char* label, float* value, float min, float max,
-                     const char* format = "%.2f", const char* hint = nullptr);
-bool formCombo(const char* label, int* current, const char* const items[], int count,
-               const char* hint = nullptr);
 
 /// Section title with a rule underneath; separates groups in a settings page.
 void formSection(const char* title);

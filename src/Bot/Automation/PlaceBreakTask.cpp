@@ -42,10 +42,12 @@ bool punchWasSent(const core::Status& status) {
 }
 } // namespace
 
-PlaceBreakTask::PlaceBreakTask(uint16_t blockItem, uint16_t mask, uint32_t actionDelayMs)
+PlaceBreakTask::PlaceBreakTask(uint16_t blockItem, uint16_t mask, uint32_t punchDelayMs,
+                               uint32_t placeDelayMs)
     : blockItem_(blockItem),
       mask_(static_cast<uint16_t>(mask & BotConfig::kPlaceBreakMaskBits)),
-      actionDelayMs_(actionDelayMs == 0 ? 110 : actionDelayMs) {}
+      punchDelayMs_(punchDelayMs == 0 ? 110 : punchDelayMs),
+      placeDelayMs_(placeDelayMs == 0 ? 110 : placeDelayMs) {}
 
 std::vector<PlaceBreakTask::CellOffset> PlaceBreakTask::cellsForMask(uint16_t mask) {
     std::vector<CellOffset> cells;
@@ -72,8 +74,12 @@ PlaceBreakTask::CellAction PlaceBreakTask::actionFor(uint16_t foreground, uint16
         // this one go, and hammering it would be a packet on every pass forever.
         return punchesLeft > 0 ? CellAction::Punch : CellAction::Skip;
     }
-    // Somebody else's block, a lock, a door: never touched.
-    return CellAction::Skip;
+    // A selected tile the user picked is theirs to build on: a seed or stone
+    // sitting there (owner rule, same as break-above-first) is punched away
+    // with its own budget, then the loop places. Without this a single
+    // floating seed ended the whole run in one pass ("no selected tile is
+    // free"). A budget spent means skip -- the end-state names it.
+    return punchesLeft > 0 ? CellAction::Punch : CellAction::Skip;
 }
 
 core::Status PlaceBreakTask::start(Bot& bot) {
@@ -192,7 +198,7 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                         LUM_DEBUG(kSubsystem, "%s punch on %d,%d failed: %s", bot.name().c_str(),
                                   ax, ay, status.error().toString().c_str());
                     }
-                    nextActionAtMs_ = now + actionDelayMs_;
+                    nextActionAtMs_ = now + punchDelayMs_;
                     return TaskState::Waiting;
                 }
                 if (!aboveGiveUpLogged_) {
@@ -255,16 +261,23 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
         }
         if (foreground == 0) {
             emptyTile = true;
-        } else if (foreground == blockItem_) {
-            ourBlock = true;
+        } else {
+            // Both our block and a foreign one are punched; the difference is
+            // only the budget cap. Ours is uncapped (it is the block we placed,
+            // a stub catalogue may not know its health); a foreign block is
+            // capped like break-above-first (kMaxAbovePunches), so a lock on a
+            // selected tile cannot hog every tick forever.
             if (cell.punchesLeft < 0) {
-                // Remaining server-side health when known, floored at four so a
-                // block whose health this build does not know (no items.dat, the
-                // built-in stub) still gets a few honest swings before the cell
-                // is given up on.
-                cell.punchesLeft = std::max<int32_t>(4, world.tileHealth(x, y));
+                cell.punchesLeft =
+                    foreground == blockItem_
+                        ? std::max<int32_t>(4, world.tileHealth(x, y))
+                        : std::min<int32_t>(std::max<int32_t>(4, world.tileHealth(x, y)),
+                                            kMaxAbovePunches);
             } else if (cell.punchesLeft == 0) {
                 wouldNotBreak = true;
+            }
+            if (foreground == blockItem_) {
+                ourBlock = true;
             }
         }
 
@@ -306,7 +319,7 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                 }
             }
             index_ = (cellIndex + 1) % cells_.size();
-            nextActionAtMs_ = now + actionDelayMs_;
+            nextActionAtMs_ = now + placeDelayMs_;
             return TaskState::Waiting;
         }
         case CellAction::Punch: {
@@ -339,7 +352,7 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                           status.error().toString().c_str());
             }
             index_ = (cellIndex + 1) % cells_.size();
-            nextActionAtMs_ = now + actionDelayMs_;
+            nextActionAtMs_ = now + punchDelayMs_;
             return TaskState::Waiting;
         }
         }

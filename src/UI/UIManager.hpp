@@ -48,7 +48,6 @@ namespace zephyr::ui {
 
 using core::Status;
 
-class DashboardPanel;
 class BotsPanel;
 class FleetPanel;
 class BotDetailPanel;
@@ -253,7 +252,6 @@ private:
     /// as the atlas cache and released before it goes down.
     BrandLogo brandLogo_;
 
-    std::unique_ptr<DashboardPanel> dashboard_;
     std::unique_ptr<BotsPanel> bots_;
     std::unique_ptr<BotDetailPanel> botDetail_;
     std::unique_ptr<ProxyPanel> proxy_;

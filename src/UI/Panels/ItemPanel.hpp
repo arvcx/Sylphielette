@@ -6,7 +6,7 @@
 // database has 16,000+ records, `categories()` is a walk over all of them, and
 // `search()` lowercases a name per record it scans. Recomputing either on every
 // frame made opening this page cost about 12 ms a frame in a Debug build; the
-// cache is what makes the page idle at the cost of drawing a fifteen row table.
+// cache is what makes the page idle at the cost of drawing one screenful of rows.
 
 #include <cstdint>
 #include <string>

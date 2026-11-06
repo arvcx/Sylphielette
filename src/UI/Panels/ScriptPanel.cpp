@@ -190,7 +190,8 @@ void ScriptPanel::draw(PanelContext& context) {
                             style.FramePadding.x * 2.0f + style.ItemSpacing.x;
                     }
                     if (editor_.dirty()) {
-                        adornmentWidth += ImGui::CalcTextSize("*unsaved").x + style.ItemSpacing.x;
+                        adornmentWidth +=
+                            ImGui::CalcTextSize("Unsaved changes").x + style.ItemSpacing.x;
                     }
                     const float nameWidth =
                         std::max(40.0f, ImGui::GetContentRegionAvail().x - adornmentWidth);
@@ -202,7 +203,7 @@ void ScriptPanel::draw(PanelContext& context) {
                     }
                     if (editor_.dirty()) {
                         ImGui::SameLine(0.0f, style.ItemSpacing.x);
-                        coloredText("*unsaved", StatusKind::Warning);
+                        coloredText("Unsaved changes", StatusKind::Warning);
                     }
                 }
 
@@ -267,7 +268,12 @@ void ScriptPanel::draw(PanelContext& context) {
                     summary += ", " + countLabel(formatCount(app.scripts->hotReloads()),
                                               app.scripts->hotReloads(), "hot reload");
                 }
-                mutedText(summary);
+                if (editor_.dirty()) {
+                    summary += ", unsaved changes";
+                    coloredText(summary, StatusKind::Warning);
+                } else {
+                    mutedText(summary);
+                }
             }
 
             if (!showList_) {
@@ -338,7 +344,7 @@ void ScriptPanel::drawActions(PanelContext& context) {
 
     if (beginActionBar("executor_actions")) {
         const ImGuiStyle& style = ImGui::GetStyle();
-        // Every button the same size. actionButton's buttonCount divides the
+        // Widths are computed once. actionButton's buttonCount divides the
         // width *left* at each call, which shrinks after every SameLine(), and
         // the row also ends in a checkbox no button count can account for; so
         // the width is computed once, with the checkbox's own width set aside.
@@ -353,6 +359,13 @@ void ScriptPanel::drawActions(PanelContext& context) {
             std::max(70.0f, (ImGui::GetContentRegionAvail().x - hotReloadWidth -
                              style.ItemSpacing.x * static_cast<float>(kButtonCount)) /
                                 static_cast<float>(kButtonCount));
+        // Run is the action this page exists for, so it is wider than the
+        // equal share as well as Primary; the rest split what is left.
+        const float runWidth = buttonWidth * 1.4f;
+        const float otherWidth =
+            std::max(70.0f, (ImGui::GetContentRegionAvail().x - hotReloadWidth - runWidth -
+                             style.ItemSpacing.x * static_cast<float>(kButtonCount)) /
+                                static_cast<float>(kButtonCount - 1));
 
         // E-13: Run on an unsaved buffer would run the file, not what is on
         // screen, and the difference is invisible until the script misbehaves.
@@ -366,23 +379,27 @@ void ScriptPanel::drawActions(PanelContext& context) {
         }
 
         run = actionButton(running ? icon::Stop : icon::Run, running ? "Stop" : "Run",
-                           script != nullptr, runTooltip.c_str(), 0, buttonWidth);
+                           script != nullptr, runTooltip.c_str(), 0, runWidth,
+                           ButtonVariant::Primary);
         ImGui::SameLine();
         save = actionButton(icon::Save, "Save", script != nullptr,
-                            "Write the buffer back to disk", 0, buttonWidth);
+                            "Write the buffer back to disk", 0, otherWidth,
+                            ButtonVariant::Secondary);
         ImGui::SameLine();
         remove = actionButton(icon::Delete, confirmDelete_ ? "Sure?" : "Delete",
                               script != nullptr,
                               confirmDelete_ ? "Click again to confirm removing this script"
                                              : "Remove the script",
-                              0, buttonWidth);
+                              0, otherWidth, ButtonVariant::Destructive);
         ImGui::SameLine();
         viewError = actionButton(icon::ViewError, "Error", script != nullptr,
-                                 "Last error reported by the script", 0, buttonWidth);
+                                 "Last error reported by the script", 0, otherWidth,
+                                 ButtonVariant::Secondary);
         if (includeConsole) {
             ImGui::SameLine();
             showConsole = actionButton(icon::Console, "Console", true,
-                                       "Open the Console page", 0, buttonWidth);
+                                       "Open the Console page", 0, otherWidth,
+                                       ButtonVariant::Quiet);
         }
 
         ImGui::SameLine();

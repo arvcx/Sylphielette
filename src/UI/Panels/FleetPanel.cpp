@@ -141,9 +141,17 @@ void FleetPanel::draw(PanelContext& context) {
             const bot::BotSnapshot selected = selectedBot->snapshot();
             const bool selectedOnline = countedOnline(selected);
             const StatusKind stateKind = botStateKind(selected.state);
+            // The name gets the leftover width and the full name stays on the
+            // tooltip when it still does not fit (PRD 3.2 #4).
+            const float nameAvail =
+                std::max(ImGui::GetContentRegionAvail().x - 260.0f, 60.0f);
+            const std::string shownName = ellipsize(selected.name, nameAvail);
             ImGui::PushStyleColor(ImGuiCol_Text, statusColor(stateKind));
-            ImGui::TextUnformatted(selected.name.c_str());
+            ImGui::TextUnformatted(shownName.c_str());
             ImGui::PopStyleColor();
+            if (shownName != selected.name && ImGui::IsItemHovered()) {
+                setTooltip(selected.name);
+            }
             ImGui::SameLine();
             badge(selectedOnline ? "Online" : "Offline", selectedOnline ? StatusKind::Success
                                                                             : StatusKind::Idle);
@@ -164,118 +172,39 @@ void FleetPanel::draw(PanelContext& context) {
             }
 
             ImGui::Separator();
-            const ImGuiStyle& style = ImGui::GetStyle();
-            const float gap = style.ItemSpacing.x;
-            const float cellWidth = std::max(
-                1.0f, (ImGui::GetContentRegionAvail().x - gap * 3.0f) / 4.0f);
-            const auto stat = [&](const char* id, const char* label, const std::string& value,
-                                  StatusKind kind, const char* hint) {
-                ImGui::PushID(id);
-                ImGui::BeginChild("##metric", ImVec2(cellWidth, 54.0f),
-                                  ImGuiChildFlags_AlwaysUseWindowPadding);
-                const float* muted = palette().textMuted;
-                ImGui::PushStyleColor(ImGuiCol_Text,
-                                      ImVec4(muted[0], muted[1], muted[2], 1.0f));
-                ImGui::TextUnformatted(label);
-                ImGui::PopStyleColor();
-                ImGui::PushStyleColor(ImGuiCol_Text, statusColor(kind));
-                ImGui::TextUnformatted(value.c_str());
-                ImGui::PopStyleColor();
-                if (ImGui::IsItemHovered() && hint != nullptr) setTooltip(hint);
-                ImGui::EndChild();
-                ImGui::PopID();
-            };
-            stat("overview_gems", "Gems",
-                 selectedBot->hasBalance() ? std::to_string(selectedBot->gems()) : "Not reported",
-                 selectedBot->hasBalance() ? StatusKind::Success : StatusKind::Idle,
-                 "The last balance reported by the game server");
-            ImGui::SameLine(0.0f, gap);
-            stat("overview_level", "Level", "Not reported", StatusKind::Idle,
-                 "Level is not present in the packets decoded by this build");
-            ImGui::SameLine(0.0f, gap);
-            stat("overview_malady", "Malady", "Not tracked", StatusKind::Idle,
-                 "Malady state is not exposed by the current game model");
-            ImGui::SameLine(0.0f, gap);
-            stat("overview_automation", "Automation",
-                 selected.taskName.empty() ? "Idle" : selected.taskName,
-                 selected.taskName.empty() ? StatusKind::Idle : StatusKind::Running,
-                 "The active automation task, when one is running");
+            // One inline summary line instead of four 54px child cards: the
+            // same four facts (gems, level, malady, automation) at one text
+            // row tall, so the table below keeps the page's height.
+            const std::string gems = selectedBot->hasBalance()
+                                         ? std::to_string(selectedBot->gems())
+                                         : "not reported";
+            const std::string automation =
+                selected.taskName.empty() ? "idle" : selected.taskName;
+            mutedText("Gems " + gems + "  ·  Level not reported  ·  Malady not tracked  ·  "
+                      "Automation " + automation);
+            if (ImGui::IsItemHovered()) {
+                setTooltip("Gems: the last balance reported by the game server. "
+                           "Level and malady are not present in the packets decoded by this build. "
+                           "Automation: the active automation task, when one is running");
+            }
         }
         endCard();
     }
 
-    // --- bulk actions ---------------------------------------------------- //
-    // Names follow the reference. Each one asks before acting, because all three
-    // are fleet-wide and not undoable.
+    // The bulk maintenance actions moved to the bottom of the page, below the
+    // table and the statistics strip (PRD 3.2 #4): fleet-wide cleanup must not
+    // compete with the table for the top of the page. See the end of draw().
     const ImGuiStyle& style = ImGui::GetStyle();
-    const float panelWidth = ImGui::GetContentRegionAvail().x;
-    const float bulkWidth = std::max((panelWidth - style.ItemSpacing.x * 2.0f) / 3.0f, 90.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
-                        ImVec2(style.FramePadding.x, std::max(style.FramePadding.y - 1.0f, 1.0f)));
-
-    if (ImGui::Button("Remove Status", ImVec2(bulkWidth, 0.0f))) {
-        // "Status" in the reference means the bots whose last login was refused
-        // or whose session ended in an error: the ones a user clears out after a
-        // ban wave. It never touches a bot that is merely offline by choice.
-        std::vector<uint32_t> doomed;
-        for (const bot::BotSnapshot& snapshot : rows) {
-            if (snapshot.state == bot::BotState::Error || snapshot.state == bot::BotState::Banned) {
-                doomed.push_back(snapshot.id);
-            }
-        }
-        for (const uint32_t id : doomed) {
-            static_cast<void>(app.bots->remove(id));
-        }
-    }
-    setTooltip("Remove every bot whose last session ended in an error or a ban");
-
-    ImGui::SameLine();
-    if (ImGui::Button("Remove Location Banned Proxies", ImVec2(bulkWidth, 0.0f))) {
-        // A "location banned" bot is one whose login hold says the account or
-        // its address was refused. The proxy is cleared rather than the bot
-        // deleted, because the account is usually still good and the address is
-        // what was burned.
-        std::vector<uint32_t> cleared;
-        for (const bot::BotSnapshot& snapshot : rows) {
-            if (snapshot.loginHoldKind == "banned") {
-                cleared.push_back(snapshot.id);
-            }
-        }
-        for (const uint32_t id : cleared) {
-            static_cast<void>(app.bots->setProxy(id, std::string(), std::string("0"),
-                                                 std::string(), std::string()));
-        }
-    }
-    setTooltip("Point every location-banned bot back at a direct connection");
-
-    ImGui::SameLine();
-    if (ImGui::Button("Remove Offline Proxies", ImVec2(bulkWidth, 0.0f))) {
-        // Offline bots keep their proxy address so the next start leaves from
-        // the same place, which is deliberate (sticky addressing). Clearing it
-        // for a bot that is *not* running is therefore safe and is what this
-        // button is for: a pool that has gone bad is not worth a reconnect each.
-        std::vector<uint32_t> cleared;
-        for (const bot::BotSnapshot& snapshot : rows) {
-            if (!countedOnline(snapshot) && !snapshot.proxy.empty()) {
-                cleared.push_back(snapshot.id);
-            }
-        }
-        for (const uint32_t id : cleared) {
-            static_cast<void>(app.bots->setProxy(id, std::string(), std::string("0"),
-                                                 std::string(), std::string()));
-        }
-    }
-    setTooltip("Clear the proxy of every bot that is not currently connected");
-
-    // The bulk row is done; the filter row and the table use the normal frame
-    // height so their text lines up with everything else on the page.
-    ImGui::PopStyleVar();
 
     // --- filter ---------------------------------------------------------- //
     searchInput("fleet_filter", filter_, "Search for bots...");
     ImGui::SameLine();
     static_cast<void>(toggleSwitch("fleet_online_only", "Online only", onlyOnline_,
                                    toggleSwitchWidth("Online only")));
+
+    // The maintenance actions at the bottom of the page act on the whole
+    // fleet, not on the filtered view, so keep an unfiltered copy.
+    const std::vector<bot::BotSnapshot> allRows = rows;
 
     if (!filter_.empty() || onlyOnline_) {
         std::erase_if(rows, [&](const bot::BotSnapshot& snapshot) {
@@ -310,16 +239,23 @@ void FleetPanel::draw(PanelContext& context) {
     const float stripRowHeight = ImGui::GetTextLineHeightWithSpacing();
     const float statStripHeight =
         stripRowHeight * 2.0f + ImGui::GetStyle().ItemSpacing.y + 4.0f;
+    // The maintenance row at the bottom of the page gets one frame height
+    // reserved here, so the table cannot push it below the fold.
+    const float maintenanceHeight =
+        ImGui::GetTextLineHeightWithSpacing() + style.ItemSpacing.y + 4.0f;
     const float tableHeight =
-        std::max(ImGui::GetContentRegionAvail().y - statStripHeight,
+        std::max(ImGui::GetContentRegionAvail().y - statStripHeight - maintenanceHeight,
                  ImGui::GetTextLineHeightWithSpacing() * 6.0f);
 
-    // Fixed column topology, adaptive widths. Gems stays a real fixed column
-    // with a stretch spacer after it; as the stretch column it was squeezed off
-    // the right edge at 1120 and every width below that.
+    // Fixed column topology, adaptive widths. Name is the stretch column now:
+    // at 1100x700 it absorbs the leftover width instead of a trailing empty
+    // spacer, which is what truncated bot names at 140px. Gems stays a real
+    // fixed, right-aligned column; as the stretch column it was squeezed off
+    // the right edge at 1120 and every width below that. DataTable keeps the
+    // columns resizable and reorderable, with no horizontal scroll (G-4).
     const float fleetWidth = ImGui::GetContentRegionAvail().x;
     float idW = 36.0f;
-    float nameW = 140.0f;
+    float nameW = 180.0f;
     float levelW = 64.0f;
     float pingW = 56.0f;
     float statusW = 110.0f;
@@ -352,15 +288,14 @@ void FleetPanel::draw(PanelContext& context) {
 
     DataTable table("##fleetlist",
                     {{"ID", idW, false, true, true, false},
-                     {"Name", nameW, false, true, false, false},
+                     {"Name", nameW, true, true, false, false},
                      {"Level", levelW, false, true, true, false},
                      {"Ping", pingW, false, true, true, false},
                      {"Status", statusW, false, true, false, false},
                      {"Proxy", proxyW, false, true, false, false},
                      {"World", worldW, false, true, false, false},
                      {"Position", positionW, false, true, false, false},
-                     {"Gems", gemsW, false, true, true, false},
-                     {"", 0.0f, true, false, false, true}},
+                     {"Gems", gemsW, false, true, true, false}},
                     ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY);
 
     // Rows are packed: a fleet page exists to show as many bots as fit, and the
@@ -555,6 +490,68 @@ void FleetPanel::draw(PanelContext& context) {
         // Dummy is that item; it has no visual effect.
         if (!oneRow) {
             ImGui::Dummy(ImVec2(0.0f, 1.0f));
+        }
+    }
+
+    // --- bulk maintenance (less dominant, PRD 3.2 #4) --------------------- //
+    // Fleet-wide cleanup, below the table and the counters. Quiet,
+    // fit-content buttons instead of three full-width raw buttons at the top
+    // of the page. Names and behaviour are unchanged; the remove also drops
+    // the credential SecureStorage holds, which is why it stays in the row
+    // menu's two-press rule on the Bots page rather than here.
+    ImGui::Separator();
+    if (actionButton(icon::Delete, "Remove status", true,
+                     "Remove every bot whose last session ended in an error or a ban",
+                     0, 0.0f, ButtonVariant::Quiet)) {
+        // "Status" in the reference means the bots whose last login was refused
+        // or whose session ended in an error: the ones a user clears out after a
+        // ban wave. It never touches a bot that is merely offline by choice.
+        std::vector<uint32_t> doomed;
+        for (const bot::BotSnapshot& snapshot : allRows) {
+            if (snapshot.state == bot::BotState::Error || snapshot.state == bot::BotState::Banned) {
+                doomed.push_back(snapshot.id);
+            }
+        }
+        for (const uint32_t id : doomed) {
+            static_cast<void>(app.bots->remove(id));
+        }
+    }
+    ImGui::SameLine();
+    if (actionButton(icon::Proxy, "Remove location-banned proxies", true,
+                     "Point every location-banned bot back at a direct connection",
+                     0, 0.0f, ButtonVariant::Quiet)) {
+        // A "location banned" bot is one whose login hold says the account or
+        // its address was refused. The proxy is cleared rather than the bot
+        // deleted, because the account is usually still good and the address is
+        // what was burned.
+        std::vector<uint32_t> cleared;
+        for (const bot::BotSnapshot& snapshot : allRows) {
+            if (snapshot.loginHoldKind == "banned") {
+                cleared.push_back(snapshot.id);
+            }
+        }
+        for (const uint32_t id : cleared) {
+            static_cast<void>(app.bots->setProxy(id, std::string(), std::string("0"),
+                                                 std::string(), std::string()));
+        }
+    }
+    ImGui::SameLine();
+    if (actionButton(icon::Refresh, "Remove offline proxies", true,
+                     "Clear the proxy of every bot that is not currently connected",
+                     0, 0.0f, ButtonVariant::Quiet)) {
+        // Offline bots keep their proxy address so the next start leaves from
+        // the same place, which is deliberate (sticky addressing). Clearing it
+        // for a bot that is *not* running is therefore safe and is what this
+        // button is for: a pool that has gone bad is not worth a reconnect each.
+        std::vector<uint32_t> cleared;
+        for (const bot::BotSnapshot& snapshot : allRows) {
+            if (!countedOnline(snapshot) && !snapshot.proxy.empty()) {
+                cleared.push_back(snapshot.id);
+            }
+        }
+        for (const uint32_t id : cleared) {
+            static_cast<void>(app.bots->setProxy(id, std::string(), std::string("0"),
+                                                 std::string(), std::string()));
         }
     }
 

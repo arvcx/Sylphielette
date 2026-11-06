@@ -13,7 +13,9 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-11-05d (seller-token login, three-packet placement, PnB hardening, AutoCollect standalone, Inventory buttons — read before touching `validateProviderToken`, `tileAction`, `PlaceBreakTask`, or `BotDetailPanel::drawReachGrids`)" below.**
+**Newest work is the block "Finished as of 2026-11-06 (PnB pacing, universal store formats, per-IP login lanes, proxy speed, MSVC build config, PRD v1.0/v1.1 UI — read before touching `PlaceBreakTask`, `ProviderToken`, `LoginGate`, `ProxyHealth`, `Directory.Build.props`, or the Proxy/Database/Bots/Console panels)" below.**
+
+**The block below is "Finished as of 2026-11-05d (seller-token login, three-packet placement, PnB hardening, AutoCollect standalone, Inventory buttons — read before touching `validateProviderToken`, `tileAction`, `PlaceBreakTask`, or `BotDetailPanel::drawReachGrids`)" below.**
 
 **The block below is "Finished as of 2026-11-05c (a placement is THREE
 packets — the standing reset closes it — read before touching `tileAction`,
@@ -97,6 +99,120 @@ login, so the Inventory tab names which of three states it is in; place-and-brea
 takes a typed item id and runs until the bag is empty; GrowScan is a card page —
 read before touching `BotConnection::performLogin`, `acknowledgeLogon`,
 `Bot::applyInventoryState`, `PlaceBreakTask`, or `GrowScanPanel`)" below.**
+
+====================================================================
+=Finished as of 2026-11-06 (PnB pacing, universal store formats, per-IP
+login lanes, proxy speed, MSVC build config, PRD v1.0/v1.1 UI — read
+before touching `PlaceBreakTask`, `ProviderToken`, `LoginGate`,
+`ProxyHealth`, `Directory.Build.props`, or the Proxy/Database/Bots/
+Console panels)
+====================================================================
+
+**PnB pacing is per-bot and per-verb.** `BotConfig::pnbPunchMs` /
+`pnbPlaceMs` (`pnb_punch_ms`/`pnb_place_ms`, default 110ms, clamp
+10..60000) gate the PnB loop's punch and place separately; Lua mirrors
+them as `bot.pnb_punch_ms` / `bot.pnb_place_ms`. PnB foreign-block
+breaking: every selected tile holding a foreign foreground block is
+punched with budget `min(max(4,health), kMaxAbovePunches=12)`; an
+exhausted budget skips the tile and names the end state. Placement is
+the three-packet shape with the type-3 request carrying the facing bit
+`0x10` (matching State/reset). `World::applyTileDamage`: `hasParent`
+is not indestructible — damage type 8 proves the hit, and the parent is
+retained when the tile clears.
+
+**Seller/store records are universal, canonical on the way in.**
+`ProviderToken` parses semicolon-keyed, colon-full, `EMAIL|MAC|RID|
+TOKEN`, `EMAIL|TOKEN|MAC|RID|WK`, suffix `|0/1/2/4`, and shuffled
+multi-column shapes; canonical form is `token:..|rid:..|mac:..|wk:..|
+platform:..[|vid:..]` (`vid` preserved for Noth; name/cbits/playerAge
+discarded). `canonicalProviderRecord`/`normalizeProviderToken` run in
+`createFromToken`, `save()`, and `BotConnection::connectOnce`. The
+exchange tries `sellerPlatformAttempts(record)`: the record's platform
+first, then `2,1,1`, `0,1,1`, `0`, `3,1,1`, `4`, `1`, `2`
+(deduplicated); MACOS64 UA only for `2,1,1`/`2`, PC64 services UA
+otherwise; legacy fallback remains. `doorIdentity`: deviceVersion
+follows the resolved platform family (`3,*` → mobile 29, otherwise 0);
+`2,1,1` no longer pairs with 29.
+
+**Login lanes are per IP, proxy speed is raced.** `LoginGate` lanes key
+on proxy `host:port:user`; direct bots share the empty lane; pacing,
+backoff and cancel contracts are unchanged, and `LoginGateTurn` reports
+using the key captured before acquisition. `ProxyHealth` GT probe runs
+HTTP plus both GT hosts in parallel: Panel SOCKS5 timeout 2500ms, ENet
+connect 3000ms, ServerHello deadline 4s, `kGtProbeTimeoutMs` 5000ms.
+Remove-shadowbanned uses only `probed && !gtReachableNow` (`httpOk`
+no longer required). Own-ban detection is `isOwnBanText`: global ban
+broadcasts for other players log at INFO, only the bot's own ban ends
+its session. Placeholder `token_bot*` bots rename to the real GrowID
+after login; `.txt` imports generate kind-based labels (`token_bot1…`,
+`legacy1…`, `google1…`) while the login username stays the real
+account. Auto tutorial: with Auto Tutorial enabled plus FTUE flag or
+"must complete the tutorial" refusal and no loaded world, tick warps
+once to the uppercase GrowID world and enqueues `TutorialTask` after it
+loads. Gazetteer dialogs with one OK button and no input/checkbox are
+auto-answered `buttonClicked|OK` from tick.
+
+**MSVC config (`Directory.Build.props` + five project files).** Runtime
+stays `/MT`/`/MTd` (vcpkg triplet is `x64-windows-static`; the product
+runs without VC++ Redistributable). Release: `/O2 /Ob2 /Oi /Ot /GL
+/Gy /Gw /MT /DNDEBUG`, `/LTCG`, `/OPT:REF`, `/OPT:ICF`, non-incremental
+link, no shipped PDB. Debug: `/Od /Ob0 /RTC1 /MTd /Zi`, `/MP`, `/FS`,
+incremental link, symbols. `/Gw` and `/RTC1` come via `AdditionalOptions`
+(the MSBuild properties did not emit them in toolset v145); `/DEBUG:
+FASTLINK` was rejected by v145 (`LNK4315`) and removed — effective
+Debug link is `/DEBUG:FULL`. The five Debug `DebugInformationFormat=
+None` overrides that removed symbols were deleted; PDB generation
+verified.
+
+**PRD v1.0 (graphite preserved, radius 8, base font 13.5, two-row nav,
+DataTable no-horizontal-scroll).** Phase 1: font-derived nav geometry,
+Quiet focus ring, DPI-scaled `toggleSwitch`, wider `delaySlider` label
+contrast, aligned status/state colors. Phase 2: Bots/BotDetail
+regrouping, Fleet/Overview table prioritization, Proxy toolbar/columns,
+Switch columns and live proxy status, Database internal list scrolling
+and detail groups. Phase 3: Executor button hierarchy and unsaved
+feedback, Console toolbar/empty states, GrowScan contextual empty
+states, LoginView font-scope cleanup, World legend and PlayerPanel
+sort/filter fixes. Dead code removed after grep-proven zero callers:
+`drawHeader`, `drawNavigation`, `navigationWidth`, `PingReadout`,
+`HeaderBot`, `headerBotFor`, `pingReadout`, `DashboardPanel`, rail-only
+constants/statics.
+
+**PRD v1.1 (target 1100×700).** Proxy: compact one-row mode (radios +
+Save), maintenance (Remove dead / Remove shadowbanned / Look up
+countries) behind one `Maintenance` menu, priority columns
+Host/Port/Username/Country/Status/Actions with port/username fully
+inspectable, responsive fit-check (no horizontal scroll), table height
+from `Avail.y - reserved`. Database: hero (sprite + name + `ID #n` +
+badges + Copy ID), description under hero, groups General/Gameplay/
+Sprite/Technical in two columns at ≥440px, internal scroll, caches
+kept; the stray "No info." was the item's real description, now placed
+properly. Bots: emptyState contrast raised (hint/glyph `textMuted` →
+`text`, hierarchy by size), full-width Primary Add bot when empty,
+single primary only, Select all/Start all/Stop all disabled when empty,
+clipped row names get a measured tooltip. Nav: tooltips removed for all
+labeled items (subtitle duplication); Account keeps one. Console:
+two-row toolbar (Max lines moved into row 1 before Search, which
+shrinks first — fits 702px at 720×480 with the 80px floor). Global:
+`searchInput` Clear migrated to the frame-height metric,
+`formCheckbox/formInputText/formInputInt/formSliderFloat/formCombo`
+removed (grep-proven unused), stale rail/header comments cleaned. One
+fix after capture: header-band button measure used raw `6.0f` instead
+of `space(2)`, clipping `Leave world` ~12px at 150% — fixed and
+recaptured.
+
+Verified 2026-11-06: Debug + Release builds clean; **GameTests
+221/221, UITests 27/27, ProtocolTests 31/31**, smoke exit 0; seven
+pages captured at 1100×700 plus a 1440×900 check, no clipping or
+overlap. Seeded isolated profile `%TEMP%\prd-populated` (6 offline
+bots incl. long usernames; no logins spent). **Not verified live:**
+placement acceptance, PnB loop, world entry, multi-platform seller
+exchange, AutoBuyWl purchase, connected/in-world populated states —
+needs an unbanned account. `SHOWCASZEPHYR` join showed total silence
+(needs inbound CallFunction evidence); proxy world-entry timeout needs
+one exact line (`never accepted the login` / `timed out waiting for
+world data` / `enet connect:`); populated Console logs were not
+captured (seeded profile has zero console records).
 
 ====================================================================
 =Finished as of 2026-11-05d (seller-token login, three-packet placement,

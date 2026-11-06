@@ -124,8 +124,16 @@ struct BotCredentials {
                                             std::string_view mobileDeviceVersion,
                                             std::string_view desktopPlatformIds) const {
         if (kind == Kind::ProviderToken) {
-            return DoorIdentity{greetingPlatformId(mobilePlatformIds, desktopPlatformIds),
-                                std::string(mobileDeviceVersion)};
+            const std::string platform = greetingPlatformId(mobilePlatformIds, desktopPlatformIds);
+            // The pair must be a real client: only the mobile triple (3,*) takes
+            // the mobile device version. The seller exchange can stamp a desktop
+            // claim (0,1,1 / 2,1,1), and pairing that with "29" invents a
+            // chimera the retail client never sends (the door-refusal pattern
+            // of 2026-10-27b); its device version is the desktop "0".
+            const std::string version =
+                (!platform.empty() && platform.front() == '3') ? std::string(mobileDeviceVersion)
+                                                                : std::string("0");
+            return DoorIdentity{platform, version};
         }
         return DoorIdentity{std::string(desktopPlatformIds), std::string("0")};
     }

@@ -657,6 +657,8 @@ core::Status Bot::start() {
     // A fresh session is not a tutorial session until the server flags it; the
     // flag arrives right after enter_game, not at connect time.
     ftueActive_.store(false);
+    tutorialRefused_.store(false);
+    tutorialWarped_.store(false);
     {
         const std::lock_guard lock(tutorialMutex_);
         tutorialCompletions_.clear();
@@ -1652,7 +1654,7 @@ void Bot::applyItemDialogAnswer() {
     }
     const core::Status sent = connection_.sendText(protocol::netid::GameMessage, answer);
     if (!sent.isOk()) {
-        log(core::LogLevel::Warn, "bot %u: could not answer the item dialog: %s", id_,
+        log(core::LogLevel::Warn, "bot %u: could not answer the dialog: %s", id_,
             sent.error().toString().c_str());
     }
 }
@@ -1751,6 +1753,21 @@ void Bot::recordDialog(const protocol::PipeMap& payload) {
             }
             continue;
         }
+        // `end_dialog|<name>||<label>|` -- the Gazette-shaped dialogs carry
+        // their name and their one dismiss label here instead of a dialog_name
+        // line and a button list. Cell 0 is the name, cell 2 the label.
+        if (key == "end_dialog") {
+            const std::vector<std::string> parts = cells(value);
+            if (!parts.empty() && dialog.name.empty()) {
+                dialog.name = parts[0];
+            }
+            if (parts.size() > 2 && !parts[2].empty()) {
+                DialogRequest::Button button;
+                button.label = parts[2];
+                dialog.buttons.push_back(std::move(button));
+            }
+            continue;
+        }
         if (key != "button") {
             continue;
         }
@@ -1791,6 +1808,14 @@ void Bot::recordDialog(const protocol::PipeMap& payload) {
     // Answer our own drop/trash confirmation, and only that: a dialog the bot
     // did not open is a question (a lock's access grant), not a formality, and
     // answering it unasked would be a guess with consequences.
+    // A dismiss-only dialog (one OK button, no input, no checkbox) is not a
+    // question: it is the Gazette and its kin, which the retail client closes
+    // with the OK button. Answering it is what a person does with one click,
+    // and leaving it open is the thing that reads as a third-party client
+    // (an account that never dismisses its own Gazette). Scoped to exactly
+    // that shape: anything with an input, a checkbox, or a named choice is a
+    // question and stays for a script. Published like the item-dialog answer
+    // and sent from tick, never from this reactor thread.
     {
         const std::lock_guard lock(itemDialogMutex_);
         if (pendingItemDialog_.itemId != 0 && pendingItemDialog_.name == dialog.name) {
@@ -1798,6 +1823,17 @@ void Bot::recordDialog(const protocol::PipeMap& payload) {
                 dialog.name,
                 itemDialogFields(pendingItemDialog_.itemId, pendingItemDialog_.count));
             pendingItemDialog_ = ItemDialogRequest{};
+        } else if (dialog.buttons.size() == 1 && dialog.inputs.empty() && dialog.checked.empty()) {
+            std::string label = dialog.buttons.front().label;
+            for (char& c : label) {
+                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            }
+            if (label == "OK" && !dialog.name.empty()) {
+                pendingItemDialogAnswer_ =
+                    dialogReturnText(dialog.name, "buttonClicked|OK\n");
+                log(core::LogLevel::Info,
+                    "bot %u: auto-dismissed dialog '%s' (OK)", id_, dialog.name.c_str());
+            }
         }
     }
 }
@@ -2691,6 +2727,14 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
                     pendingRefusal_ = refusal;
                 } else if (lower(game::colorStripped(text)).find("tutorial") !=
                            std::string::npos) {
+                    // A world the user asked for was refused because this account
+                    // has not finished the tutorial. The remedy is not the
+                    // world the user picked: on a token session the server does
+                    // not push the tutorial world by itself (no FTUE flag, no
+                    // SendMapData -- the Gazette is all it sends), so the
+                    // account's own world is the only door it opens. Record it:
+                    // tick warps there when Auto Tutorial is on.
+                    tutorialRefused_.store(true);
                     // A new account that has not finished the tutorial is kicked
                     // out of every world it joins ("You must complete the
                     // tutorial first!"). The account and the session are fine, so
@@ -3378,7 +3422,42 @@ void Bot::tick(uint64_t now) {
     // exits are full stops, so the session ends at the world-select menu either
     // way. maxAttempts 1: a second TutorialTask would replay steps whose server
     // titles are already spent.
-    if (config_.autoTutorial && ftueActive_.load() && hasWorld() && automation_ != nullptr &&
+    //
+    // A seller-token session can reach a different state: no FTUE flag, no
+    // tutorial world pushed (the Gazette dialog is all the server sends after
+    // enter_game), and any world except the account's own refused with "must
+    // complete the tutorial first". The only door such an account opens is its
+    // own world, so when Auto Tutorial is on and the server has flagged that
+    // state (either signal), warp there once. The warp refuses cleanly while
+    // paced out and retries next tick; latched only when the join went out.
+    if (config_.autoTutorial && !hasWorld() && !tutorialWarped_.load() &&
+        (ftueActive_.load() || tutorialRefused_.load())) {
+        std::string own = growId();
+        for (char& c : own) {
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        }
+        // The tutorial world is named after the account (retail capture 181823:
+        // a world named after the account, uppercase). Without a known GrowID
+        // there is nothing to warp to; wait for SetHasGrowID.
+        if (!own.empty() && own.size() <= 32) {
+            if (warpForAutomation(own).isOk()) {
+                tutorialWarped_.store(true);
+                log(core::LogLevel::Info,
+                    "bot %u: auto tutorial warping to the account's own world '%s'", id_,
+                    own.c_str());
+            }
+        }
+    }
+    // Enqueue when the tutorial world is loaded: either the FTUE flag says so,
+    // or we warped to the account's own world for exactly this reason.
+    std::string ownWorld = growId();
+    for (char& c : ownWorld) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    const bool inTutorialWorld = ftueActive_.load() ||
+                                 (tutorialWarped_.load() && !ownWorld.empty() &&
+                                  world_.name() == ownWorld);
+    if (config_.autoTutorial && inTutorialWorld && hasWorld() && automation_ != nullptr &&
         !automation_->hasTaskNamed("auto-tutorial")) {
         log(core::LogLevel::Info,
             "bot %u: auto tutorial queued (server flagged the session, world '%s' loaded)", id_,

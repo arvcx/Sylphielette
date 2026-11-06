@@ -210,7 +210,7 @@ struct GridCell {
 /// Returns true when a square was clicked, having written its `value` into
 /// `selected`.
 bool reachGrid(const std::string& id, const std::vector<GridCell>& cells, int columns,
-               int& selected, float cellSize = 26.0f);
+               int& selected, float cellSize = 0.0f);
 
 /// Tooltip helper: call inside the if-block.
 void setTooltip(const std::string& text);

@@ -3320,6 +3320,38 @@ LUM_TEST(Bot, readsAndAnswersADialog) {
                              "count|5\n"));
 }
 
+LUM_TEST(Bot, readsTheGazetteAndAutoDismissesIt) {
+    // Live evidence (14:36:08, 2026-11-06): after enter_game the server sends
+    // the Gazette -- a dialog with no dialog_name line and no button list, the
+    // name and its one OK label riding `end_dialog|gazette||OK|`. It used to
+    // parse as `dialog '' buttons[]` and nothing ever answered it, which is
+    // the thing that reads as a third-party client: a person closes their own
+    // Gazette with the OK button. The dismiss-only shape is answered from
+    // tick with the dialog's own name and buttonClicked|OK.
+    CollectingBot fixture;
+    fixture.bot.dispatchPacket(callFunctionPacket(
+        protocol::callFunction::kOnDialogRequest,
+        {
+            {"set_default_color|", ""},
+            {"add_textbox", "Voucher Dayz is here!|left|"},
+            {"add_url_button", "survey|Give us your opinion!|noflags|OPENSURVEY||"},
+            {"end_dialog", "gazette||OK|"},
+        }));
+
+    const bot::DialogRequest gazette = fixture.bot.lastDialog();
+    LUM_CHECK_EQ(gazette.name, std::string("gazette"));
+    LUM_CHECK_EQ(gazette.buttons.size(), size_t{1});
+    LUM_CHECK_EQ(gazette.buttons[0].label, std::string("OK"));
+    LUM_CHECK(gazette.inputs.empty());
+    LUM_CHECK(gazette.checked.empty());
+
+    // tick drains the published answer without crashing (the fixture has no
+    // socket, so the send fails closed and logs; the point is the parse and
+    // the publish, not the wire).
+    fixture.bot.tick(1000);
+    LUM_CHECK_EQ(fixture.bot.lastDialog().name, std::string("gazette"));
+}
+
 LUM_TEST(Bot, recordsTheGrowIdTheServerReports) {
     // An ltoken login authenticated as a token, not a name, so the account name
     // arrives nowhere in the handshake: SetHasGrowID is the only source for it.
@@ -3337,6 +3369,57 @@ LUM_TEST(Bot, recordsTheGrowIdTheServerReports) {
     // A second report replaces the first; the field never accumulates.
     fixture.bot.dispatchPacket(setHasGrowIdPacket("SirRuiii2"));
     LUM_CHECK_EQ(fixture.bot.growId(), std::string("SirRuiii2"));
+}
+
+LUM_TEST(BotManager, renamesAPlaceholderBotToTheRealAccountName) {
+    // A token bot is created under a placeholder ("token_bot2"). The moment
+    // the server reports the account's GrowID, the bot takes that name --
+    // table, logs and Lua read the same name. The credential keys live in the
+    // persisted config, not under the name, so nothing is orphaned; a name
+    // the user typed is never touched.
+    TempTree tree("rename-placeholder");
+    // ScopedEnv lives further down this file, so own the env var directly.
+    const char* previousHome = std::getenv("ZEPHYR_HOME");
+    const std::string previousSaved = previousHome != nullptr ? previousHome : "";
+    _putenv_s("ZEPHYR_HOME", tree.path.string().c_str());
+    core::Config config;
+    const game::ItemDatabase emptyItems;
+    bot::BotManager bots(nullptr, &config, &emptyItems);
+
+    bot::BotConfig token;
+    token.username = "token_bot2";
+    token.name = "token_bot2";
+    LUM_CHECK(!bots.create(token).hasError());
+    bot::BotConfig typed;
+    typed.username = "mybot";
+    typed.name = "mybot";
+    LUM_CHECK(!bots.create(typed).hasError());
+
+    bot::Bot* tokenBot = bots.find("token_bot2");
+    bot::Bot* typedBot = bots.find("mybot");
+    LUM_CHECK(tokenBot != nullptr && typedBot != nullptr);
+    if (tokenBot != nullptr) {
+        tokenBot->dispatchPacket(setHasGrowIdPacket("JKABYFHFPL"));
+    }
+    if (typedBot != nullptr) {
+        typedBot->dispatchPacket(setHasGrowIdPacket("SomeoneElse"));
+    }
+
+    bots.tickOnce();
+
+    LUM_CHECK(bots.find("token_bot2") == nullptr);
+    bot::Bot* renamed = bots.find("JKABYFHFPL");
+    LUM_CHECK(renamed != nullptr);
+    if (renamed != nullptr) {
+        LUM_CHECK_EQ(renamed->config().username, std::string("JKABYFHFPL"));
+        LUM_CHECK_EQ(renamed->name(), std::string("JKABYFHFPL"));
+    }
+    // A user-typed name is theirs, even with a different GrowID reported.
+    LUM_CHECK(bots.find("mybot") != nullptr);
+    // Once-only: a second tick does not rename away from the real name.
+    bots.tickOnce();
+    LUM_CHECK(bots.find("JKABYFHFPL") != nullptr);
+    _putenv_s("ZEPHYR_HOME", previousSaved.c_str());
 }
 
 // ---------------------------------------------------------------------------
@@ -4128,8 +4211,11 @@ LUM_TEST(PlaceBreak, onlyEmptyCellsArePlacedAndOnlyOurBlockIsPunched) {
     // Our block with the budget spent: leave it rather than hammer a tile the
     // server is not breaking.
     LUM_CHECK(bot::PlaceBreakTask::actionFor(kDirt, kDirt, true, 0) == Action::Skip);
-    // Someone else's block is never touched.
-    LUM_CHECK(bot::PlaceBreakTask::actionFor(kStone, kDirt, true, 5) == Action::Skip);
+    // A foreign block on a *selected* tile is punched away with its own capped
+    // budget: a floating seed there must not end the whole run in one pass.
+    LUM_CHECK(bot::PlaceBreakTask::actionFor(kStone, kDirt, true, 5) == Action::Punch);
+    // The foreign budget spent leaves the tile alone (its end state names it).
+    LUM_CHECK(bot::PlaceBreakTask::actionFor(kStone, kDirt, true, 0) == Action::Skip);
     // No item chosen places nothing, even on an empty tile with a full bag.
     LUM_CHECK(bot::PlaceBreakTask::actionFor(0, 0, true, 5) == Action::Skip);
 }
@@ -4652,6 +4738,18 @@ LUM_TEST(ClientIdentity, theDoorHearsTheSameClientTheGreetingPresented) {
                                        c.redirectPlatformIds)
                      .platformId,
                  std::string("15,1,0"));
+
+    // A seller claim of macOS (2,1,1) must not pair with the mobile
+    // deviceVersion 29: the dump showed exactly that chimera
+    // (`platformID|2,1,1` + `deviceVersion|29`), a pair the retail client
+    // never sends. Only a 3,* claim takes the mobile version.
+    zephyr::bot::BotCredentials macClaim;
+    macClaim.kind = zephyr::bot::BotCredentials::Kind::ProviderToken;
+    macClaim.provider.platform = "2,1,1";
+    const auto macDoor = macClaim.doorIdentity(c.mobilePlatformIds, c.mobileDeviceVersion,
+                                               c.redirectPlatformIds);
+    LUM_CHECK_EQ(macDoor.platformId, std::string("2,1,1"));
+    LUM_CHECK_EQ(macDoor.deviceVersion, std::string("0"));
 }
 
 LUM_TEST(ClientIdentity, aRedirectEchoesTheIdentityTheHandshakePresented) {
@@ -5992,6 +6090,8 @@ LUM_TEST(AutoBuyWl, theConfigRoundTripsThroughBotsJson) {
     config.autoBuyWlGems = 5000;
     config.autoBuyWlVendingWorld = "VENDING";
     config.autoBuyWlDrop = "SHOP|2";
+    config.pnbPunchMs = 250;
+    config.pnbPlaceMs = 175;
     {
         bot::BotManager manager(nullptr, nullptr, &items);
         LUM_CHECK(!manager.create(config).hasError());
@@ -6006,6 +6106,8 @@ LUM_TEST(AutoBuyWl, theConfigRoundTripsThroughBotsJson) {
         LUM_CHECK_EQ(bot->config().autoBuyWlGems, uint64_t{5000});
         LUM_CHECK_EQ(bot->config().autoBuyWlVendingWorld, std::string("VENDING"));
         LUM_CHECK_EQ(bot->config().autoBuyWlDrop, std::string("SHOP|2"));
+        LUM_CHECK_EQ(bot->config().pnbPunchMs, uint32_t{250});
+        LUM_CHECK_EQ(bot->config().pnbPlaceMs, uint32_t{175});
     }
 }
 

@@ -89,6 +89,10 @@ private:
     mutable std::mutex mutex_;
     std::vector<core::LogRecord> buffer_;
     std::vector<core::LogRecord> frozen_;   ///< shown while paused
+    /// Scratch snapshot for one frame's draw/copy/export. A member, not a
+    /// local: assignment reuses its capacity, so a steady frame allocates
+    /// nothing. The cached index list refers to its size, hence ringVersion_.
+    std::vector<core::LogRecord> snapshot_;
     /// Sequence numbers handed out by append() so a per-line Remove can delete
     /// the exact record by identity: indices into the buffer do not survive new
     /// records appended between the snapshot and the click on another thread.

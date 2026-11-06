@@ -94,17 +94,48 @@ void GrowScanPanel::draw(PanelContext& context) {
 
     if (beginPanelPage("growscan_page")) {
         // Ordered empty states, most fundamental first, each naming its real
-        // reason rather than showing an empty frame.
+        // reason and the one next step that fixes it. The button only ever
+        // navigates (requestPage, the Executor/Console pattern): it never
+        // promises to start a bot or join a world from here.
+        const auto goToPage = [&context](const char* glyph, const char* label, Page page,
+                                         const char* tooltip) {
+            const float width = 180.0f;
+            ImGui::SetCursorPosX(
+                std::max(0.0f, (ImGui::GetContentRegionAvail().x - width) * 0.5f));
+            if (actionButton(glyph, label, true, tooltip, 0, width)) {
+                context.requestPage = static_cast<int>(page);
+            }
+        };
         if (bot == nullptr) {
             if (app.bots == nullptr || app.bots->count() == 0) {
-                emptyState("no bots", "create a bot on the Bots page, then scan its world here");
+                emptyState("no bots",
+                           "GrowScan reads the world a bot is standing in, and there is no bot "
+                           "yet. Create one on the Bots page, start it, and enter a world.");
+                goToPage(icon::Bots, "Open Bots page", Page::Bots,
+                         "Go to the Bots page to create a bot");
             } else {
                 emptyState("no bot selected",
-                           "select a bot on the Bots page and its world is scanned here");
+                           "Pick a bot on the Bots page and GrowScan shows what is in its "
+                           "world.");
+                goToPage(icon::Bots, "Open Bots page", Page::Bots,
+                         "Go to the Bots page to pick a bot");
             }
         } else if (!bot->hasWorld()) {
-            emptyState("the bot is not in a world",
-                       std::string(bot->name()) + " has not received a world; join one first");
+            if (!zephyr::bot::isOnline(bot->state())) {
+                emptyState("the bot is not connected",
+                           std::string(bot->name()) +
+                               " is not connected, so there is no world to scan. Start it from "
+                               "the Bots page, then enter a world.");
+                goToPage(icon::Bots, "Open Bots page", Page::Bots,
+                         "Go to the Bots page to start the bot");
+            } else {
+                emptyState("no world loaded yet",
+                           std::string(bot->name()) +
+                               " is connected but has not entered a world. Join a world from "
+                               "the World page, then come back here.");
+                goToPage(icon::World, "Open World page", Page::World,
+                         "Go to the World page to warp into a world");
+            }
         } else {
             refreshIfDue(*bot);
             drawToolbar(*bot);

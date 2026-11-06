@@ -148,16 +148,17 @@ void ConsolePanel::draw(PanelContext& context) {
     }
 
     // Snapshot under the lock: the sink can append from any subsystem thread
-    // while this frame is being drawn.
-    std::vector<core::LogRecord> snapshot;
+    // while this frame is being drawn. Into the member scratch vector so
+    // its capacity is reused across frames (no per-frame allocation).
     {
         std::lock_guard lock(mutex_);
-        snapshot = paused_ ? frozen_ : buffer_;
+        snapshot_ = paused_ ? frozen_ : buffer_;
     }
+    const std::vector<core::LogRecord>& snapshot = snapshot_;
 
     // One predicate for every consumer — the view, Copy and Export all agree on
     // what "the lines you can see" means. It is defined before the toolbar
-    // because the More menu's export runs from that row.
+    // because Export runs from that row.
     const auto passesRecord = [this](const core::LogRecord& record) {
         if (botFilter_ != 0 && record.botId != botFilter_) {
             return false;
@@ -178,7 +179,14 @@ void ConsolePanel::draw(PanelContext& context) {
         return true;
     };
 
-    if (beginToolbarRow("console_toolbar")) {
+    // Row 1 narrows, row 2 acts. Max lines sits on row 1 between Source and
+    // Search, so Search — the only elastic control — absorbs the squeeze:
+    // searchInput() sizes itself to the room left (clamped 80..240, floor 80),
+    // which is what keeps row 1 inside the 720x480 minimum without a third
+    // row. The old split put the bot filter (a filter) on the actions row and
+    // hid Copy/Export/Auto scroll/Timestamps in a More menu; nothing here
+    // needs hiding.
+    if (beginToolbarRow("console_filters")) {
         // Bot filter first (PRD C-2): it changes what everything else filters,
         // so it belongs at the front where its effect is visible.
         ImGui::SetNextItemWidth(150.0f);
@@ -216,6 +224,37 @@ void ConsolePanel::draw(PanelContext& context) {
         }
 
         ImGui::SameLine();
+        const char* kSeverities[] = {"All", "Trace", "Debug", "Info", "Warn", "Error", "Fatal"};
+        ImGui::SetNextItemWidth(90.0f);
+        ImGui::Combo("##severity", &severity_, kSeverities, 7);
+        setTooltip("Show only lines of this severity; All shows every level");
+        ImGui::SameLine();
+        textField("console_source", source_, "Source", 0, 120.0f);
+        if (ImGui::IsItemHovered()) {
+            setTooltip("Show only lines from this source (subsystem), e.g. bot or ui");
+        }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(80.0f);
+        int lineLimit = static_cast<int>(maxRecords_);
+        if (ImGui::InputInt("Max lines", &lineLimit, 0, 0)) {
+            // Clamped rather than trusted: zero would mean "keep everything",
+            // which is how a chatty subsystem turns into a slow death.
+            const int clamped = std::clamp(lineLimit, 100, 200000);
+            if (clamped != lineLimit) {
+                lineLimit = clamped;
+            }
+            maxRecords_ = static_cast<size_t>(lineLimit);
+            app.config.setInt("logging.ui_capacity", clamped);
+        }
+        if (ImGui::IsItemHovered()) {
+            setTooltip("Max lines kept in memory (minimum 100). Older lines are dropped once it is full.");
+        }
+        ImGui::SameLine();
+        searchInput("console_filter", filter_, "Search messages");
+    }
+    endToolbarRow();
+
+    if (beginToolbarRow("console_toolbar")) {
         if (ImGui::Button(paused_ ? "Resume" : "Pause", ImVec2(80.0f, 0.0f))) {
             paused_ = !paused_;
             {
@@ -248,89 +287,57 @@ void ConsolePanel::draw(PanelContext& context) {
             ++ringVersion_;
             atBottom_ = true;
         }
-        // Copy, Export and the two view switches live in one More menu. At the
-        // 720x480 minimum the actions row ran past the page edge, and the last
-        // controls were not reachable at all; a menu cannot clip.
         ImGui::SameLine();
-        if (ImGui::Button("More", ImVec2(78.0f, 0.0f))) {
-            ImGui::OpenPopup("##console_more");
-        }
-        if (ImGui::BeginPopup("##console_more")) {
-            if (ImGui::MenuItem("Copy filtered lines")) {
-                copyVisible();
-                notify("Copied the visible lines", StatusKind::Success);
-            }
-            if (ImGui::MenuItem("Export to file")) {
-                const std::string path = app.storage.path("logs/console-export.txt");
-                std::ofstream stream(path);
-                size_t written = 0;
-                if (stream) {
-                    for (const core::LogRecord& record : snapshot) {
-                        if (!passesRecord(record)) {
-                            continue;
-                        }
-                        stream << timestampText(record) << ' ';
-                        if (record.botId != 0) {
-                            stream << "[#" << record.botId << ' ' << record.botName << "] ";
-                        }
-                        stream << core::toString(record.level) << ' ' << record.subsystem << ' '
-                               << game::colorStripped(record.message) << '\n';
-                        ++written;
-                    }
-                }
-                notify(stream ? "Exported " + countLabel(written, "line") + " to " +
-                                    path
-                              : "Could not write " + path,
-                       stream ? StatusKind::Success : StatusKind::Error);
-            }
-            ImGui::Separator();
-            ImGui::MenuItem("Auto scroll", nullptr, &autoScroll_);
-            ImGui::MenuItem("Timestamps", nullptr, &timestamps_);
-            ImGui::EndPopup();
-        }
-    }
-    endToolbarRow();
-
-    // The filters get a row of their own. In one row this page's controls came to
-    // about 1350px, and the search box, the severity filter and the source field
-    // were pushed past the page's right edge -- they could not be reached at all
-    // at the default window size, which is how a search box "exists" without
-    // being findable. The split is along meaning: the row above acts, this one
-    // narrows.
-    if (beginToolbarRow("console_filters")) {
-        const char* kSeverities[] = {"All", "Trace", "Debug", "Info", "Warn", "Error", "Fatal"};
-        ImGui::SetNextItemWidth(90.0f);
-        ImGui::Combo("##severity", &severity_, kSeverities, 7);
-        setTooltip("Show only lines of this severity; All shows every level");
-        ImGui::SameLine();
-        searchInput("console_filter", filter_, "Search messages");
-        ImGui::SameLine();
-        textField("console_source", source_, "Source", 0, 120.0f);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(90.0f);
-        int lineLimit = static_cast<int>(maxRecords_);
-        if (ImGui::InputInt("Lines", &lineLimit, 0, 0)) {
-            // Clamped rather than trusted: zero would mean "keep everything",
-            // which is how a chatty subsystem turns into a slow death.
-            const int clamped = std::clamp(lineLimit, 100, 200000);
-            if (clamped != lineLimit) {
-                lineLimit = clamped;
-            }
-            maxRecords_ = static_cast<size_t>(lineLimit);
-            app.config.setInt("logging.ui_capacity", clamped);
+        if (ImGui::Button("Copy", ImVec2(64.0f, 0.0f))) {
+            copyVisible();
+            notify("Copied the visible lines", StatusKind::Success);
         }
         if (ImGui::IsItemHovered()) {
-            setTooltip("Records kept in memory. Older lines are dropped once it is full.");
+            setTooltip("Copy the lines currently shown (after the filters above)");
         }
+        ImGui::SameLine();
+        if (ImGui::Button("Export", ImVec2(72.0f, 0.0f))) {
+            const std::string path = app.storage.path("logs/console-export.txt");
+            std::ofstream stream(path);
+            size_t written = 0;
+            if (stream) {
+                for (const core::LogRecord& record : snapshot) {
+                    if (!passesRecord(record)) {
+                        continue;
+                    }
+                    stream << timestampText(record) << ' ';
+                    if (record.botId != 0) {
+                        stream << "[#" << record.botId << ' ' << record.botName << "] ";
+                    }
+                    stream << core::toString(record.level) << ' ' << record.subsystem << ' '
+                           << game::colorStripped(record.message) << '\n';
+                    ++written;
+                }
+            }
+            notify(stream ? "Exported " + countLabel(written, "line") + " to " +
+                                path
+                          : "Could not write " + path,
+                   stream ? StatusKind::Success : StatusKind::Error);
+        }
+        if (ImGui::IsItemHovered()) {
+            setTooltip("Save the lines currently shown to logs/console-export.txt");
+        }
+        ImGui::SameLine();
+        toggleSwitch("console_autoscroll", "Auto scroll", autoScroll_,
+                     toggleSwitchWidth("Auto scroll"));
+        ImGui::SameLine();
+        toggleSwitch("console_timestamps", "Timestamps", timestamps_,
+                     toggleSwitchWidth("Timestamps"));
     }
     endToolbarRow();
 
     // Indices rather than copies: the ring holds up to 200000 records and copying
-    // the whole thing every frame is the allocation C-10 forbids. This is the one
-    // heap use per frame and it is a single vector of ints.
+    // the whole thing every frame is the allocation C-10 forbids. The index
+    // list is a single vector of ints, and the snapshot copy above reuses the
+    // member vector's capacity.
     // Cached against the ring's mutation counter and the filter tuple. A frame
     // that changes nothing reuses the previous index list; typing in the search
-    // box or a new record invalidates it. The snapshot itself is still copied
+    // box or a new record invalidates it. The snapshot itself is copied
     // under the lock once per frame, which is a memcpy, not a colour-code walk.
     if (visibleVersion_ != ringVersion_ || visibleFilter_ != filter_ ||
         visibleSource_ != source_ || visibleSeverity_ != severity_ ||
@@ -516,12 +523,20 @@ void ConsolePanel::draw(PanelContext& context) {
     ImGui::PopStyleColor();
     if (total == 0) {
         // A filter that matches nothing used to leave an unexplained black box
-        // under a "0 record(s)" line; say which state this is.
+        // under a "0 record(s)" line; say which state this is and what to do.
         const bool unfiltered =
             filter_.empty() && source_.empty() && severity_ == 0 && botFilter_ == 0;
-        emptyState("no matching lines",
-                   unfiltered ? "nothing has been logged yet"
-                              : "no record matches the current filters");
+        if (paused_ && !unfiltered) {
+            emptyState("no lines to show",
+                       "the view is paused and no paused line matches the current filters. "
+                       "Resume, or clear the search or widen the filters");
+        } else if (unfiltered) {
+            emptyState("no lines to show",
+                       "nothing has been logged yet. Lines appear here as the app and bots log");
+        } else {
+            emptyState("no lines to show",
+                       "no lines match the current filters. Clear the search or widen the filters");
+        }
     }
 
     endPanelPage();
@@ -564,6 +579,9 @@ void ConsolePanel::copyVisible() {
     const std::vector<core::LogRecord>& source = paused_ ? frozen_ : buffer_;
     std::string text;
     for (const core::LogRecord& record : source) {
+        // Same predicate as the view and Export (bot/severity/source/search,
+        // search matched on the colour-stripped text), so the clipboard
+        // holds exactly the lines on screen.
         if (botFilter_ != 0 && record.botId != botFilter_) {
             continue;
         }

@@ -1262,6 +1262,10 @@ int compatRotationIndex(lua_State* lua) {
         else lua_pushinteger(lua, running ? 1 : 0);
     } else if (key == "pnb_world") {
         lua_pushstring(lua, bot->config().rotationHomeWorld.c_str());
+    } else if (key == "pnb_punch_ms") {
+        lua_pushinteger(lua, bot->config().pnbPunchMs);
+    } else if (key == "pnb_place_ms") {
+        lua_pushinteger(lua, bot->config().pnbPlaceMs);
     } else if (key == "seed_drop_amount") {
         lua_pushinteger(lua, bot->config().rotationSeedDropAmount);
     } else if (key == "pnb_in_home" || key == "auto_rest" || key == "harvest_roots" ||
@@ -1305,6 +1309,14 @@ int compatRotationNewIndex(lua_State* lua) {
     bool changed = false;
     if (key == "pnb_world" && lua_isstring(lua, 3)) {
         config.rotationHomeWorld = lua_tostring(lua, 3);
+        changed = true;
+    } else if (key == "pnb_punch_ms" && lua_isnumber(lua, 3)) {
+        config.pnbPunchMs = static_cast<uint32_t>(
+            std::clamp<lua_Integer>(lua_tointeger(lua, 3), 10, 60000));
+        changed = true;
+    } else if (key == "pnb_place_ms" && lua_isnumber(lua, 3)) {
+        config.pnbPlaceMs = static_cast<uint32_t>(
+            std::clamp<lua_Integer>(lua_tointeger(lua, 3), 10, 60000));
         changed = true;
     } else if (key == "seed_drop_amount" && lua_isnumber(lua, 3)) {
         config.rotationSeedDropAmount = static_cast<uint32_t>(std::clamp<lua_Integer>(

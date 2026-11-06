@@ -65,8 +65,9 @@ namespace zephyr::ui {
 
 /// Status kind for the proxy-link indicator. Proxied reads as good, Direct is
 /// neutral (it is a valid choice), Proxy down is an error, and not-connected is
-/// idle. Colour is never the only signal -- the cell also carries an icon and a
-/// word.
+/// idle -- a stopped bot with no proxy is the normal state, not a fault, so it
+/// must never be drawn in error red. Colour is never the only signal -- the
+/// cell also carries an icon and a word.
 [[nodiscard]] inline StatusKind proxyKind(bot::ProxyLinkState state) {
     using bot::ProxyLinkState;
     switch (state) {
@@ -75,9 +76,9 @@ namespace zephyr::ui {
     case ProxyLinkState::Direct:
         return StatusKind::Neutral;
     case ProxyLinkState::ProxyDown:
-        return StatusKind::Warning;
-    case ProxyLinkState::NotConnected:
         return StatusKind::Error;
+    case ProxyLinkState::NotConnected:
+        return StatusKind::Idle;
     }
     return StatusKind::Neutral;
 }

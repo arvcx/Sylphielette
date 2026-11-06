@@ -148,14 +148,17 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
     const bool stacked = width < 650.0f;
     bool openAddBot = false;
     const auto sidebar = [&] {
+        const bool noBots = all.empty();
         sectionLabel("Bot list", std::to_string(all.size()), SectionLevel::Card);
         searchInput("bots_filter", filter_, "Search bots");
+        ImGui::BeginDisabled(noBots);
         if (ImGui::SmallButton(!all.empty() && batchSelection_.size() == all.size()
                                    ? "Clear selection" : "Select all")) {
             const bool clear = !all.empty() && batchSelection_.size() == all.size();
             batchSelection_.clear();
             if (!clear) for (const auto& row : all) batchSelection_.insert(row.id);
         }
+        ImGui::EndDisabled();
         ImGui::SameLine();
         mutedText(std::to_string(batchSelection_.size()) + " selected");
         bool running = false;
@@ -231,15 +234,61 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
                     ImGui::PushStyleColor(ImGuiCol_Text, statusColor(
                         online ? StatusKind::Success : StatusKind::Error));
                 }
+                const float selectableWidth = ImGui::GetContentRegionAvail().x;
                 if (ImGui::Selectable(name.c_str(), context.selectedBotId == row.id,
                                       0, ImVec2(0, 28.0f))) context.selectedBotId = row.id;
                 if (online || banned) ImGui::PopStyleColor();
+                // A name wider than the row is clipped by the Selectable itself,
+                // so the full name (with the BANNED suffix) is disclosed on
+                // hover. Measured, not always-on: short names get no tooltip.
+                // Skipped while the row's popup is open, so it cannot draw
+                // over the right-click menu.
+                if (ImGui::CalcTextSize(name.c_str()).x > selectableWidth &&
+                    !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+                    setTooltip(name);
+                }
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Right) && (online || !banned)) {
+                    context.selectedBotId = row.id;
+                    ImGui::OpenPopup("##bot_menu");
+                }
+                if (ImGui::BeginPopup("##bot_menu")) {
+                    const bool actEnabled = !botIsBusy(row.state) && !running;
+                    if (online) {
+                        if (ImGui::MenuItem("Disconnect", nullptr, false, actEnabled)) {
+                            if (bot::Bot* bot = app.bots->find(row.id)) {
+                                static_cast<void>(bot->stop(bot::DisconnectReason::UserRequest));
+                            }
+                            ImGui::CloseCurrentPopup();
+                        }
+                    } else if (!banned) {
+                        if (ImGui::MenuItem("Connect", nullptr, false, actEnabled)) {
+                            static_cast<void>(startBotAsync(app, row.id));
+                            ImGui::CloseCurrentPopup();
+                        }
+                        if (ImGui::MenuItem("Reconnect", nullptr, false, actEnabled)) {
+                            static_cast<void>(reconnectBotAsync(app, row.id));
+                            ImGui::CloseCurrentPopup();
+                        }
+                    }
+                    ImGui::EndPopup();
+                }
                 ImGui::PopID();
             }
-            if (all.empty()) emptyState("No bots yet", "Add a bot to get started");
+            if (noBots) {
+                emptyState("No bots yet", "Add a bot to get started");
+                // The single primary in the empty sidebar: a full-width Add bot
+                // inside the empty area, so the first thing a new user sees is
+                // the onboarding action. Hidden once bots exist, where Add bot
+                // below returns to the plain compact row.
+                if (actionButton(icon::New, "Add bot", true, "Create your first bot",
+                                 0, ImGui::GetContentRegionAvail().x,
+                                 ButtonVariant::Primary)) {
+                    openAddBot = true;
+                }
+            }
         }
         ImGui::EndChild();
-        if (ImGui::Button("Add bot", ImVec2(-1, 0))) openAddBot = true;
+        if (!noBots && ImGui::Button("Add bot", ImVec2(-1, 0))) openAddBot = true;
         const size_t deleteCount = batchSelection_.empty() ? (app.bots->find(context.selectedBotId) ? 1u : 0u)
                                                            : batchSelection_.size();
         ImGui::BeginDisabled(deleteCount == 0 || running);
@@ -251,9 +300,11 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
         }
         ImGui::EndDisabled();
         const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        ImGui::BeginDisabled(noBots);
         if (ImGui::Button("Start all", ImVec2(half, 0))) static_cast<void>(startAllBotsAsync(app));
         ImGui::SameLine();
         if (ImGui::Button("Stop all", ImVec2(half, 0))) static_cast<void>(app.bots->stopAll());
+        ImGui::EndDisabled();
     };
     const auto details = [&] { if (detail != nullptr) detail->draw(context, true); };
     if (!stacked) {
@@ -272,16 +323,24 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
             ImGui::EndTable();
         }
     } else {
-        if (ImGui::BeginChild("##bots_sidebar", ImVec2(0, 260), ImGuiChildFlags_Borders)) sidebar();
+        // Stacked split shares the available height instead of fixed 260/360:
+        // at 1100x700 the fixed pair exceeded the content region and the
+        // details child clipped fleet rows. Both children scroll internally.
+        const float sidebarH = std::clamp(height * 0.42f, 180.0f, height * 0.6f);
+        const float detailsH = std::max(120.0f, height - sidebarH - space(1));
+        if (ImGui::BeginChild("##bots_sidebar", ImVec2(0, sidebarH), ImGuiChildFlags_Borders)) sidebar();
         ImGui::EndChild();
-        if (ImGui::BeginChild("##bots_details", ImVec2(0, std::max(360.0f, height - 270.0f)),
+        if (ImGui::BeginChild("##bots_details", ImVec2(0, detailsH),
                               ImGuiChildFlags_Borders)) details();
         ImGui::EndChild();
     }
     if (openAddBot) ImGui::OpenPopup("Add bot##add_bot_modal");
-    ImGui::SetNextWindowSizeConstraints(ImVec2(400, 0), ImVec2(560, ImGui::GetIO().DisplaySize.y * 0.9f));
+    // Form height derives from the page content height, not DisplaySize.y:
+    // the old 0.62*DisplaySize form was oversized on small windows.
+    const float formH = std::clamp(height * 0.62f, 240.0f, 420.0f);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(400, 0), ImVec2(560, std::max(320.0f, height + 80.0f)));
     if (ImGui::BeginPopupModal("Add bot##add_bot_modal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        if (ImGui::BeginChild("##add_bot_form", ImVec2(0, std::max(240.0f, ImGui::GetIO().DisplaySize.y * 0.62f)))) drawCreateForm(context);
+        if (ImGui::BeginChild("##add_bot_form", ImVec2(0, formH))) drawCreateForm(context);
         ImGui::EndChild();
         if (ImGui::Button("Close", ImVec2(-1, 0))) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();

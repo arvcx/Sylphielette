@@ -190,6 +190,14 @@ struct BotConfig {
     /// foreground block the bot carries, and the Automation tab picks it from
     /// the bag so a block the bot cannot place is not offered.
     uint16_t placeBreakItem = 0;
+    /// Place-and-break pacing, in milliseconds between actions of each kind:
+    /// `pnbPunchMs` between two punches, `pnbPlaceMs` between two placements.
+    /// One per bot, edited on the PnB card, with the same value repeated. The
+    /// floor over both is the Tile pacer (the server counts tile requests, and
+    /// a slower loop cannot outrun it); a zero value falls back to the task's
+    /// own 110 ms floor.
+    uint32_t pnbPunchMs = 110;
+    uint32_t pnbPlaceMs = 110;
     /// Auto-buy a world lock (9640) from a vending machine and drop it.
     ///
     /// Whether the task is *running* is session state, the same rule as the
@@ -841,6 +849,15 @@ private:
     /// Tutorial state, driven by CallFunction handlers on the reactor thread and
     /// consumed by TutorialTask on the tick thread.
     std::atomic<bool> ftueActive_{false};
+    /// The server refused a world join with "must complete the tutorial
+    /// first": this is the signal that the account is in a tutorial state the
+    /// FTUE flag alone did not describe (the flag never arrived on the
+    /// seller-token session below). Set on the reactor thread, read by tick.
+    std::atomic<bool> tutorialRefused_{false};
+    /// Once per session: the auto-tutorial warped the bot to its own world.
+    /// Latched only on a sent warp (a paced refusal retries next tick), so a
+    /// session cannot drift into a warp loop against a world that just refused.
+    std::atomic<bool> tutorialWarped_{false};
     mutable std::mutex tutorialMutex_;
     std::vector<std::string> tutorialCompletions_;
     bool seedDiaryShown_ = false;

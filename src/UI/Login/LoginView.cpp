@@ -24,6 +24,23 @@ ImVec4 lerpColor(const ImVec4& a, const ImVec4& b, float t) {
                   a.w + (b.w - a.w) * t);
 }
 
+/// Pushes `font` at `ratio` x the base UI size, in the form TextStyleScope uses:
+/// PushFont takes the unscaled base size and ImGui multiplies by FontScaleDpi
+/// itself, so the on-screen pixel size is divided back down before pushing.
+/// The face stays the caller's (title/mono/bold have no TextStyle equivalent),
+/// and the ratio keeps the intended size, so measure and draw stay in sync.
+struct ScaledFontScope {
+    ScaledFontScope(ImFont* font, float ratio) {
+        ImGuiStyle& style = ImGui::GetStyle();
+        const float dpi = style.FontScaleDpi;
+        const float pixels = style.FontSizeBase * (dpi > 0.0f ? dpi : 1.0f) * ratio;
+        ImGui::PushFont(font, dpi > 0.0f ? pixels / dpi : pixels);
+    }
+    ~ScaledFontScope() { ImGui::PopFont(); }
+    ScaledFontScope(const ScaledFontScope&) = delete;
+    ScaledFontScope& operator=(const ScaledFontScope&) = delete;
+};
+
 /// A text link: a borderless button whose label this file draws, so the hover
 /// state can brighten the text and underline it without a second widget. Using
 /// ImGui::Button rather than InvisibleButton keeps keyboard activation and the
@@ -35,8 +52,7 @@ ImVec4 lerpColor(const ImVec4& a, const ImVec4& b, float t) {
 bool textLink(const char* label, const char* id, float alpha, float scale, float fontScale,
               bool strong, float width, bool* hoveredOut = nullptr) {
     const Tokens& t = kTokens;
-    ImGuiStyle& style = ImGui::GetStyle();
-    ImGui::PushFont(uiFont(), style.FontSizeBase * fontScale);
+    ScaledFontScope fontScope(uiFont(), fontScale);
     const ImVec2 textSize = ImGui::CalcTextSize(label);
     const ImVec2 pad(t.spaceXs * scale, 2.0f * scale);
     const float itemH = std::max(textSize.y + pad.y * 2.0f, t.linkHeight * scale);
@@ -66,7 +82,6 @@ bool textLink(const char* label, const char* id, float alpha, float scale, float
     }
     ImGui::PopStyleColor(4);
     ImGui::PopStyleVar(2);
-    ImGui::PopFont();
 
     if (hoveredOut != nullptr) {
         *hoveredOut = *hoveredOut || hovered;
@@ -81,7 +96,6 @@ void LoginView::setScale(float scale) { scale_ = scale > 0.0f ? scale : 1.0f; }
 void LoginView::render(const LoginState& state, LoginController& controller) {
     const Tokens& t = kTokens;
     const float s = scale_;
-    ImGuiStyle& style = ImGui::GetStyle();
     ImDrawList* draw = ImGui::GetWindowDrawList();
 
     inputHovered_ = false;
@@ -110,9 +124,10 @@ void LoginView::render(const LoginState& state, LoginController& controller) {
     // Content measures. Kept in one place so the panel height, the window height
     // the host asks for and the vertical placement agree exactly.
     float titleLineH = 0.0f;
-    ImGui::PushFont(titleFont(), style.FontSizeBase * brandRatio);
-    titleLineH = ImGui::GetTextLineHeight();
-    ImGui::PopFont();
+    {
+        ScaledFontScope fontScope(titleFont(), brandRatio);
+        titleLineH = ImGui::GetTextLineHeight();
+    }
     const char* subtitle = "Enter your license key to continue.";
     const float subtitleH = ImGui::CalcTextSize(subtitle, nullptr, false, inner).y;
     const float brandH = titleLineH + t.spaceSm * s + subtitleH;
@@ -124,9 +139,8 @@ void LoginView::render(const LoginState& state, LoginController& controller) {
 
     float footerH = 0.0f;
     {
-        ImGui::PushFont(uiFont(), style.FontSizeBase * t.hintScale);
+        ScaledFontScope fontScope(uiFont(), t.hintScale);
         footerH = ImGui::GetTextLineHeight();
-        ImGui::PopFont();
     }
 
     const float bannerTarget = state.error ? measureErrorBlock(*state.error, inner) : 0.0f;
@@ -222,18 +236,20 @@ float LoginView::drawBrand(const Layout& L) const {
     const Tokens& t = kTokens;
     const float s = L.scale;
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    ImGuiStyle& style = ImGui::GetStyle();
     const float brandRatio = fontMetrics().title / fontMetrics().ui;
 
     // The wordmark is the brand on the gate. A tile carried a gradient and a
     // monogram for the same job; at this size the type alone is the quieter,
     // more confident version of it.
-    ImGui::PushFont(titleFont(), style.FontSizeBase * brandRatio);
-    const float titleLineH = ImGui::GetTextLineHeight();
-    const ImVec2 nameSize = ImGui::CalcTextSize(ZEPHYR_DISPLAY_NAME);
+    float titleLineH = 0.0f;
+    ImVec2 nameSize;
+    {
+        ScaledFontScope fontScope(titleFont(), brandRatio);
+        titleLineH = ImGui::GetTextLineHeight();
+        nameSize = ImGui::CalcTextSize(ZEPHYR_DISPLAY_NAME);
+    }
     draw->AddText(ImVec2(L.x + (L.innerWidth - nameSize.x) * 0.5f, L.y),
                   color(t.text, L.alpha), ZEPHYR_DISPLAY_NAME);
-    ImGui::PopFont();
 
     // Subtitle: one centred line when it fits, wrapped and centred when the
     // panel is very narrow.
@@ -262,12 +278,13 @@ float LoginView::drawLicenseInput(const LoginState& state, LoginController& cont
     const float s = L.scale;
     const float base = ImGui::GetFontSize();
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    ImGuiStyle& style = ImGui::GetStyle();
 
-    ImGui::PushFont(uiFont(), style.FontSizeBase * t.labelScale);
-    const float labelH = ImGui::GetFontSize();
+    float labelH = 0.0f;
+    {
+        ScaledFontScope fontScope(uiFont(), t.labelScale);
+        labelH = ImGui::GetFontSize();
+    }
     draw->AddText(ImVec2(L.x, L.y), color(t.textMuted, L.alpha), "License key");
-    ImGui::PopFont();
 
     const float inputY = L.y + labelH + t.spaceSm * s;
     const float inputH = t.inputHeight * s;
@@ -347,7 +364,6 @@ float LoginView::drawLoginButton(const LoginState& state, LoginController& contr
     const Tokens& t = kTokens;
     const float s = L.scale;
     const float height = t.buttonHeight * s;
-    ImGuiStyle& style = ImGui::GetStyle();
     ImDrawList* draw = ImGui::GetWindowDrawList();
     (void)state;
 
@@ -410,31 +426,32 @@ float LoginView::drawLoginButton(const LoginState& state, LoginController& contr
     ImGui::PopStyleColor(4);
     ImGui::PopStyleVar(2);
 
-    ImGui::PushFont(boldFont(), style.FontSizeBase);
-    const char* label = running ? "Activating..." : "Activate";
-    const ImVec2 labelSize = ImGui::CalcTextSize(label);
-    const float radius = 6.5f * s;
-    const float gap = t.spaceSm * s;
-    const float groupW = running ? radius * 2.0f + gap + labelSize.x : labelSize.x;
-    const float groupX = rmin.x + (L.innerWidth - groupW) * 0.5f;
-    const float centerY = rmin.y + height * 0.5f;
-    const float textX = running ? groupX + radius * 2.0f + gap : groupX;
+    {
+        ScaledFontScope fontScope(boldFont(), 1.0f);
+        const char* label = running ? "Activating..." : "Activate";
+        const ImVec2 labelSize = ImGui::CalcTextSize(label);
+        const float radius = 6.5f * s;
+        const float gap = t.spaceSm * s;
+        const float groupW = running ? radius * 2.0f + gap + labelSize.x : labelSize.x;
+        const float groupX = rmin.x + (L.innerWidth - groupW) * 0.5f;
+        const float centerY = rmin.y + height * 0.5f;
+        const float textX = running ? groupX + radius * 2.0f + gap : groupX;
 
-    if (running) {
-        const ImVec2 center(groupX + radius, centerY);
-        const float phase = anim::clock() * 6.0f;
-        // A faint track makes the arc read as a spinner rather than a random
-        // curve, and it is dark because the fill behind it is light. The arc is
-        // deliberately shorter than half a turn: a near-closed ring reads as a
-        // static "C" at this size.
-        draw->PathArcTo(center, radius, 0.0f, kTwoPi, 32);
-        draw->PathStroke(color(t.buttonText, L.alpha * 0.20f), 0, 1.5f * s);
-        draw->PathArcTo(center, radius, phase, phase + 2.8f, 20);
-        draw->PathStroke(color(t.buttonText, L.alpha), 0, 2.2f * s);
+        if (running) {
+            const ImVec2 center(groupX + radius, centerY);
+            const float phase = anim::clock() * 6.0f;
+            // A faint track makes the arc read as a spinner rather than a random
+            // curve, and it is dark because the fill behind it is light. The arc is
+            // deliberately shorter than half a turn: a near-closed ring reads as a
+            // static "C" at this size.
+            draw->PathArcTo(center, radius, 0.0f, kTwoPi, 32);
+            draw->PathStroke(color(t.buttonText, L.alpha * 0.20f), 0, 1.5f * s);
+            draw->PathArcTo(center, radius, phase, phase + 2.8f, 20);
+            draw->PathStroke(color(t.buttonText, L.alpha), 0, 2.2f * s);
+        }
+        draw->AddText(ImVec2(textX, centerY - labelSize.y * 0.5f),
+                      color(labelColor, L.alpha), label);
     }
-    draw->AddText(ImVec2(textX, centerY - labelSize.y * 0.5f),
-                  color(labelColor, L.alpha), label);
-    ImGui::PopFont();
 
     if (!running && !disabled && ImGui::IsItemHovered()) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -482,7 +499,6 @@ float LoginView::drawExtendLink(const LoginState& state, LoginController& contro
 float LoginView::measureErrorBlock(const LoginError& error, float innerWidth) const {
     const Tokens& t = kTokens;
     const float s = scale_;
-    ImGuiStyle& style = ImGui::GetStyle();
     const float base = ImGui::GetFontSize();
     const float iconW = base;
     const float textW = innerWidth - (iconW + t.spaceSm * s);
@@ -498,12 +514,13 @@ float LoginView::measureErrorBlock(const LoginError& error, float innerWidth) co
 
     float detailsH = 0.0f;
     if (detailsOpen_ && error.hasDetail) {
-        ImGui::PushFont(monoFont(), style.FontSizeBase * t.detailScale);
-        const float detailH =
-            ImGui::CalcTextSize(error.detail.c_str(), nullptr, false,
-                                textW - t.spaceMd * s * 2.0f)
-                .y;
-        ImGui::PopFont();
+        float detailH = 0.0f;
+        {
+            ScaledFontScope fontScope(monoFont(), t.detailScale);
+            detailH = ImGui::CalcTextSize(error.detail.c_str(), nullptr, false,
+                                          textW - t.spaceMd * s * 2.0f)
+                          .y;
+        }
         const float blockH = detailH + t.spaceMd * s * 2.0f;
         detailsH = t.spaceSm * s + blockH + t.spaceXs * s + linkH;
     }
@@ -520,7 +537,6 @@ float LoginView::drawErrorBlock(const LoginState& state, LoginController& contro
     const Tokens& t = kTokens;
     const float s = L.scale;
     const float base = ImGui::GetFontSize();
-    ImGuiStyle& style = ImGui::GetStyle();
     ImDrawList* draw = ImGui::GetWindowDrawList();
 
     const float x = L.x;
@@ -571,24 +587,26 @@ float LoginView::drawErrorBlock(const LoginState& state, LoginController& contro
 
     if (detailsOpen_ && error.hasDetail) {
         ty += t.spaceSm * s;
-        ImGui::PushFont(monoFont(), style.FontSizeBase * t.detailScale);
-        const float innerText = textW - t.spaceMd * s * 2.0f;
-        const float detailH =
-            ImGui::CalcTextSize(error.detail.c_str(), nullptr, false, innerText).y;
-        const float blockH = detailH + t.spaceMd * s * 2.0f;
-        draw->AddRectFilled(ImVec2(textX, ty), ImVec2(textX + textW, ty + blockH),
-                            color(t.inset, L.alpha), t.radiusSm * 0.75f * s);
-        draw->AddRect(ImVec2(textX, ty), ImVec2(textX + textW, ty + blockH),
-                      color(t.border, L.alpha), t.radiusSm * 0.75f * s, 0, 1.0f * s);
-        draw->PushClipRect(ImVec2(textX, ty), ImVec2(textX + textW, ty + blockH), true);
-        ImGui::SetCursorScreenPos(ImVec2(textX + t.spaceMd * s, ty + t.spaceMd * s));
-        ImGui::PushTextWrapPos(textX + textW - t.spaceMd * s);
-        ImGui::PushStyleColor(ImGuiCol_Text, toVec(t.textMuted, L.alpha));
-        ImGui::TextUnformatted(error.detail.c_str());
-        ImGui::PopStyleColor();
-        ImGui::PopTextWrapPos();
-        draw->PopClipRect();
-        ImGui::PopFont();
+        float blockH = 0.0f;
+        {
+            ScaledFontScope fontScope(monoFont(), t.detailScale);
+            const float innerText = textW - t.spaceMd * s * 2.0f;
+            const float detailH =
+                ImGui::CalcTextSize(error.detail.c_str(), nullptr, false, innerText).y;
+            blockH = detailH + t.spaceMd * s * 2.0f;
+            draw->AddRectFilled(ImVec2(textX, ty), ImVec2(textX + textW, ty + blockH),
+                                color(t.inset, L.alpha), t.radiusSm * 0.75f * s);
+            draw->AddRect(ImVec2(textX, ty), ImVec2(textX + textW, ty + blockH),
+                          color(t.border, L.alpha), t.radiusSm * 0.75f * s, 0, 1.0f * s);
+            draw->PushClipRect(ImVec2(textX, ty), ImVec2(textX + textW, ty + blockH), true);
+            ImGui::SetCursorScreenPos(ImVec2(textX + t.spaceMd * s, ty + t.spaceMd * s));
+            ImGui::PushTextWrapPos(textX + textW - t.spaceMd * s);
+            ImGui::PushStyleColor(ImGuiCol_Text, toVec(t.textMuted, L.alpha));
+            ImGui::TextUnformatted(error.detail.c_str());
+            ImGui::PopStyleColor();
+            ImGui::PopTextWrapPos();
+            draw->PopClipRect();
+        }
         ty += blockH + t.spaceXs * s;
 
         ImGui::SetCursorScreenPos(ImVec2(textX, ty));
@@ -605,10 +623,9 @@ float LoginView::drawErrorBlock(const LoginState& state, LoginController& contro
 float LoginView::drawServerFooter(const LoginState& state, const Layout& L) const {
     const Tokens& t = kTokens;
     const float s = L.scale;
-    ImGuiStyle& style = ImGui::GetStyle();
     ImDrawList* draw = ImGui::GetWindowDrawList();
 
-    ImGui::PushFont(uiFont(), style.FontSizeBase * t.hintScale);
+    ScaledFontScope fontScope(uiFont(), t.hintScale);
     const float lineH = ImGui::GetTextLineHeight();
 
     const float* dotColor = t.unknown;
@@ -643,7 +660,6 @@ float LoginView::drawServerFooter(const LoginState& state, const Layout& L) cons
         draw->AddText(ImVec2(startX + dotR * 2.0f + t.spaceSm * s, L.y),
                       color(t.textMuted, L.alpha), status);
     }
-    ImGui::PopFont();
     return lineH;
 }
 

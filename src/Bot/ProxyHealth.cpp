@@ -53,7 +53,11 @@ void probeHttpAndGrowtopia(const net::Socks5Options& options, ProxyCheckOutcome&
     // answers first and the slow outlier never gates the verdict. A 403 (edge
     // block) returns in <1 s, so it is unaffected by the smaller budget.
     constexpr uint32_t kHttpProbeTimeoutMs = 6000;
-    constexpr uint32_t kGtProbeTimeoutMs = 8000;
+    // Both GT hosts race in parallel and the first valid body wins (10.4 s
+    // outlier measured on one host, the other answered), so the per-host
+    // budget is the tie-break only: 5 s, not 8. A 403 returns in <1 s, so it
+    // never pays this budget.
+    constexpr uint32_t kGtProbeTimeoutMs = 5000;
 
     struct LegResult {
         bool hasValue = false;

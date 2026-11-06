@@ -78,8 +78,9 @@ namespace {
 /// it every later Start.
 class LoginGateTurn {
 public:
-    explicit LoginGateTurn(game::LoginFailure& failure) : failure_(failure) {}
-    ~LoginGateTurn() { sharedLoginGate().report(failure_); }
+    LoginGateTurn(game::LoginFailure& failure, std::string lane)
+        : failure_(failure), lane_(std::move(lane)) {}
+    ~LoginGateTurn() { sharedLoginGate().report(lane_, failure_); }
     LoginGateTurn(const LoginGateTurn&) = delete;
     LoginGateTurn& operator=(const LoginGateTurn&) = delete;
     LoginGateTurn(LoginGateTurn&&) = delete;
@@ -87,7 +88,20 @@ public:
 
 private:
     game::LoginFailure& failure_;
+    std::string lane_;
 };
+
+/// The gate lane this session logs in through: its proxy's exit address, or
+/// the shared "direct" lane when there is no proxy. Bots behind different
+/// proxies race in parallel; bots that share an address (or both go direct)
+/// still serialise, because the server counts one burst per IP.
+std::string loginGateLaneOf(const ConnectionSettings& settings) {
+    if (!settings.useSocks5 || settings.socks5.host.empty()) {
+        return {};
+    }
+    return settings.socks5.host + ":" + std::to_string(settings.socks5.port) + ":" +
+           settings.socks5.username;
+}
 
 } // namespace
 
@@ -254,15 +268,18 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
     // reason.
     clearRefusalCooldown();
 
-    // 0. Take a turn at the shared login gate.
+    // 0. Take a turn at the shared login gate, in this session's lane.
     //
     //    Fifty bots each retrying on their own schedule is the traffic pattern
     //    that gets an account soft-blocked, and a soft block retried becomes a
-    //    24 hour hard lock on the account. The gate serialises the web logins and
-    //    paces them; see Bot/LoginGate.hpp. One gate per process, because the
-    //    thing the server counts is the account, not the bot.
+    //    24 hour hard lock on the account. The gate serialises the web logins
+    //    and paces them; see Bot/LoginGate.hpp. One gate per process, lane per
+    //    exit address: two bots behind different proxies race in parallel
+    //    (different IPs), while bots sharing one address -- or both direct --
+    //    still take turns in one lane.
+    const std::string gateLane = loginGateLaneOf(settings_);
     const LoginGateDecision decision =
-        sharedLoginGate().acquire([this] { return stopRequested_.load(); });
+        sharedLoginGate().acquire(gateLane, [this] { return stopRequested_.load(); });
     if (decision == LoginGateDecision::Cancelled) {
         connecting_.store(false);
         return Error(ErrorCode::BOT_DISCONNECTED, "connection stopped while waiting to log in");
@@ -299,7 +316,7 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
     // login and a user stop report `None`; the password branch overwrites this
     // with the page's own classification.
     game::LoginFailure failure = game::LoginFailure::Other;
-    const LoginGateTurn gateTurn(failure);
+    const LoginGateTurn gateTurn(failure, gateLane);
 
     // 1. The web handshake. Growtopia does not accept credentials on the game
     //    socket: the client authenticates through four web endpoints first and

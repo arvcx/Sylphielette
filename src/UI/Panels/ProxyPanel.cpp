@@ -177,6 +177,9 @@ void ProxyPanel::draw(PanelContext& context) {
     // Adding a proxy is the page's primary action and lives in a modal: inline,
     // the host/port/user/password row alone overflowed a 720px page and pushed
     // the pool table down. Import is the same form with its text area open.
+    // One toolbar row: adding/importing/testing are the primary actions;
+    // cleanup and geo lookup sit behind one labelled Maintenance menu so the
+    // table keeps its height at the 1100x700 target.
     bool openAddPopup = false;
     if (beginToolbarRow("proxy_actions")) {
         if (actionButton(icon::Proxy, "Add proxy", true,
@@ -198,21 +201,6 @@ void ProxyPanel::draw(PanelContext& context) {
             importFileDialog(app);
         }
         ImGui::SameLine();
-        if (actionButton(icon::Delete, "Remove dead", true,
-                         "Remove checked proxies that are down (failed checks or a "
-                         "failed SOCKS5 handshake). Unprobed entries are kept.",
-                         0, 0.0f)) {
-            removeMatching(app, false);
-        }
-        ImGui::SameLine();
-        if (actionButton(icon::Delete, "Remove shadowbanned", true,
-                         "Remove checked proxies that carry HTTP but whose exit IP "
-                         "Growtopia does not answer (GT unreachable). Unprobed "
-                         "entries are kept.",
-                         0, 0.0f)) {
-            removeMatching(app, true);
-        }
-        ImGui::SameLine();
         const size_t testing = testingCount();
         if (actionButton(icon::Refresh, "Test all", testing == 0 && !app.bots->proxyPool().empty(),
                          "Run the game through every proxy in the pool (server_data, "
@@ -224,6 +212,39 @@ void ProxyPanel::draw(PanelContext& context) {
         if (testing > 0) {
             setTooltip("Testing " + countLabel(static_cast<uint64_t>(testing), "proxy") +
                        " — the Test buttons stay disabled until each one finishes.");
+        }
+        ImGui::SameLine();
+        if (actionButton(icon::Wrench, "Maintenance", true,
+                         "Pool cleanup and country lookup: remove dead or "
+                         "shadowbanned proxies, or look up countries.",
+                         0, 0.0f, ButtonVariant::Quiet)) {
+            ImGui::OpenPopup("##proxy_maintenance");
+        }
+        setTooltip("Remove dead or shadowbanned proxies, or look up countries.");
+        // BeginPopup must share the toolbar child's ID stack with OpenPopup.
+        if (ImGui::BeginPopup("##proxy_maintenance")) {
+            if (ImGui::MenuItem("Remove dead")) {
+                removeMatching(app, false);
+                ImGui::CloseCurrentPopup();
+            }
+            setTooltip("Remove checked proxies that are down (failed checks or a "
+                       "failed SOCKS5 handshake). Unprobed entries are kept.");
+            if (ImGui::MenuItem("Remove shadowbanned")) {
+                removeMatching(app, true);
+                ImGui::CloseCurrentPopup();
+            }
+            setTooltip("Remove checked proxies that carry HTTP but whose exit IP "
+                       "Growtopia does not answer (GT unreachable). Unprobed "
+                       "entries are kept.");
+            ImGui::Separator();
+            if (ImGui::MenuItem("Look up countries")) {
+                lookupMissingCountries(app);
+                ImGui::CloseCurrentPopup();
+            }
+            setTooltip("Ask api.country.is where each proxy's address is, once per "
+                       "entry, and cache the answer. Entries that already have a "
+                       "country are left alone.");
+            ImGui::EndPopup();
         }
     }
     endToolbarRow();
@@ -258,51 +279,38 @@ void ProxyPanel::drawMode(core::AppContext& app) {
     sectionHeader("Proxy mode", "· How bots reach the network");
     ProxyMode mode = pool.routing();
 
+    // One row at the 1100x700 target: the three modes inline with Save
+    // right-aligned. The mode labels explain themselves, so the only
+    // explanation kept is the actionable warning (Single with an empty pool).
     int selected = static_cast<int>(mode);
-    // One gap token between the three options (PRD §7): the default item
-    // spacing made the labels read as separate controls instead of one choice.
     const float choiceGap = space(4);
     if (ImGui::RadioButton("None (direct)", &selected, static_cast<int>(ProxyMode::None))) {
         pool.setRouting(ProxyMode::None);
     }
     ImGui::SameLine(0.0f, choiceGap);
-    if (ImGui::RadioButton("Single proxy for all bots", &selected, static_cast<int>(ProxyMode::Single))) {
+    if (ImGui::RadioButton("Single", &selected, static_cast<int>(ProxyMode::Single))) {
         pool.setRouting(ProxyMode::Single);
     }
     ImGui::SameLine(0.0f, choiceGap);
-    if (ImGui::RadioButton("One proxy per bot", &selected, static_cast<int>(ProxyMode::PerBot))) {
+    if (ImGui::RadioButton("One per bot", &selected, static_cast<int>(ProxyMode::PerBot))) {
         pool.setRouting(ProxyMode::PerBot);
     }
-
-    // The explanation sits under the choice and wraps instead of running into
-    // the Save button: a sentence clipped at the panel edge is the layout bug
-    // the PRD names explicitly.
-    if (pool.routing() == ProxyMode::None) {
-        mutedText("Every bot connects from this machine's own address.", true);
-    } else if (pool.routing() == ProxyMode::Single) {
-        if (pool.empty()) {
-            coloredText("No proxy is set, so bots cannot start. Add one below.",
-                        StatusKind::Warning, true);
-        } else {
-            const ProxyEntry first = pool.entries().front();
-            mutedText("All bots share " + first.describe() + ".", true);
-        }
-    } else {
-        mutedText("Each bot draws its own entry from the pool below.", true);
+    setTooltip("None: every bot connects directly. Single: all bots share the "
+               "first pool entry. One per bot: each bot draws its own entry.");
+    const float saveWidth = 88.0f;
+    const float rightEdge = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - saveWidth;
+    if (rightEdge > ImGui::GetCursorPosX()) {
+        ImGui::SetCursorPosX(rightEdge);
     }
-
-    // Save is the section's action and gets its own row, right aligned, rather
-    // than following the description on the same line where it read as the
-    // last words of the sentence.
-    ImGui::Dummy(ImVec2(0.0f, space(1)));
-    const float saveWidth = 112.0f;
-    const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
-    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), right - saveWidth));
     if (actionButton(icon::Save, "Save", true,
                      "Write the proxy mode and the pool to disk", 0, saveWidth)) {
         static_cast<void>(app.bots->saveProxyPool());
         static_cast<void>(app.saveAll());
         notify("Proxy settings saved");
+    }
+    if (pool.routing() == ProxyMode::Single && pool.empty()) {
+        coloredText("No proxy is set, so bots cannot start. Add one below.",
+                    StatusKind::Warning, true);
     }
 }
 
@@ -333,13 +341,9 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     }
 
     // Country lookup: on demand, never on a timer. It is the only column whose
-    // value comes from a third party, so the user starts it and the answer is
-    // cached in the pool file -- one request per entry, not one per interval.
-    if (ImGui::Button("Look up countries")) {
-        lookupMissingCountries(app);
-    }
-    setTooltip("Ask api.country.is where each proxy's address is, once per entry, and cache "
-               "the answer. Entries that already have a country are left alone.");
+    // value comes from a third party, so the user starts it (maintenance row
+    // above) and the answer is cached in the pool file -- one request per
+    // entry, not one per interval.
     // Saved once, on the frame that notices the lookup finished, rather than from
     // the worker that produced it: the pool file is written by the frame thread.
     if (geoDirty_.exchange(false)) {
@@ -352,7 +356,6 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                       " got no answer; those cells stay empty rather than guessed.";
     }
     if (!geoMessage_.empty()) {
-        ImGui::SameLine();
         mutedText(geoMessage_);
     }
 
@@ -375,11 +378,20 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     // buttons clips `Remove` behind the table's edge for the same reason.
     const float actionsWidth = ImGui::CalcTextSize("Test").x + ImGui::CalcTextSize("Remove").x +
                                4.0f * style.FramePadding.x + 2.0f * style.ItemSpacing.x + 6.0f;
-    constexpr float kPortWidth = 46.0f;
-    constexpr float kCountryWidth = 76.0f;
-    constexpr float kCountWidth = 62.0f;
-    constexpr float kDotWidth = 90.0f + 60.0f + 52.0f + 40.0f;
-    constexpr float kCredentialWidth = 96.0f + 92.0f;
+    // Widths are sized to the labels, not padded out: at the 1100x700 target
+    // the old widths pushed the credentials past the fit check, so the
+    // username column vanished exactly where a user needs it. The status
+    // columns only hold a dot plus a short header, so they are the first
+    // place to reclaim space. Timings still give way first, credentials
+    // second, and the host keeps its minimum either way.
+    // Space reclaimed from the dot/count/country columns (dot plus a short
+    // header only) goes to Port and Username, the two values a user reads and
+    // that ellipsised at the 1100x700 target.
+    constexpr float kPortWidth = 52.0f;
+    constexpr float kCountryWidth = 60.0f;
+    constexpr float kCountWidth = 40.0f;
+    constexpr float kDotWidth = 52.0f + 44.0f + 32.0f + 30.0f;
+    constexpr float kCredentialWidth = 112.0f + 72.0f;
     constexpr float kTimingWidth = 78.0f + 96.0f;
     /// A host column narrower than this is ellipsis with nothing to read, so the
     /// optional columns give way before it does.
@@ -419,25 +431,25 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     const int cHost = addCol("IP Address", 0.0f, true, true, false, false, "Proxy address");
     const int cPort = addCol("Port", kPortWidth, false, true, true, false, "Proxy port");
     const int cUser = showCredentials
-                          ? addCol("Username", 96.0f, false, true, false, false, "User, if any")
+                          ? addCol("Username", 112.0f, false, true, false, false, "User, if any")
                           : -1;
     const int cPassword =
         showCredentials
-            ? addCol("Password", 92.0f, false, false, false, false,
+            ? addCol("Password", 72.0f, false, false, false, false,
                      "The stored password, from the Windows credential store. Never written to "
                      "the pool file")
             : -1;
     const int cCountry = addCol("Country", kCountryWidth, false, true, false, false,
                                 "Where the proxy's address is, from an on-demand lookup");
     const int cCount = addCol("Count", kCountWidth, false, true, true, false, "Bots using this proxy");
-    const int cSocks5 = addCol("SOCKS5", 90.0f, false, false, false, false,
+    const int cSocks5 = addCol("SOCKS5", 52.0f, false, false, false, false,
                                "SOCKS5 reachability: cyan when the handshake and auth succeed");
-    const int cHttp = addCol("HTTP", 60.0f, false, false, false, false,
+    const int cHttp = addCol("HTTP", 44.0f, false, false, false, false,
                              "HTTP(S) through the proxy: cyan when an HTTPS request returned");
-    const int cUdp = addCol("UDP", 52.0f, false, false, false, false,
+    const int cUdp = addCol("UDP", 32.0f, false, false, false, false,
                             "UDP ASSOCIATE: cyan when the proxy can carry the game's UDP. "
                             "Without it the proxy cannot run a bot at all");
-    const int cGt = addCol("GT", 40.0f, false, false, false, false,
+    const int cGt = addCol("GT", 30.0f, false, false, false, false,
                            "Growtopia accepts this exit IP: cyan when the server answers it");
     const int cLatency = showTimings ? addCol("Latency", 78.0f, false, true, true, false,
                                               "Round trip of the last check")
@@ -502,7 +514,21 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                          });
     }
 
-    if (table.begin()) {
+    // Explicit height so the table's own ScrollY engages: a (0,0) table with
+    // ScrollY sizes to its full content, so rows past the window are clipped
+    // with no scrollbar. Reserve space for the down-entry warnings drawn
+    // after table.end() (capped, so a long down list cannot eat the table),
+    // and floor the height at a header plus a few rows so it never inverts.
+    const float lineHeight = ImGui::GetTextLineHeightWithSpacing();
+    const size_t downCount = static_cast<size_t>(std::count_if(
+        rows.begin(), rows.end(), [](const ProxyEntry& e) { return e.isDown(); }));
+    constexpr size_t kMaxReservedWarningLines = 3;
+    const float reservedHeight =
+        static_cast<float>(std::min(downCount, kMaxReservedWarningLines)) * lineHeight;
+    const float tableHeight = std::max(
+        lineHeight * 4.0f, ImGui::GetContentRegionAvail().y - reservedHeight);
+
+    if (table.begin(ImVec2(0.0f, tableHeight))) {
         for (const ProxyEntry& entry : rows) {
             if (!table.nextRow()) {
                 continue;
@@ -512,9 +538,11 @@ void ProxyPanel::drawTable(core::AppContext& app) {
             table.textCell(cHost, entry.host);
             if (!showCredentials) {
                 // The credentials columns are not on screen at this width, so the
-                // row still says whose proxy it is on hover.
-                setTooltip(entry.user.empty() ? std::string("no authentication")
-                                              : "user " + entry.user);
+                // row still says whose proxy it is on hover. The host itself is
+                // in the text so a truncated address does not lose its full
+                // value behind the user note.
+                setTooltip(entry.host + (entry.user.empty() ? std::string("\nno authentication")
+                                                            : "\nuser " + entry.user));
             }
             table.numberCell(cPort, std::to_string(entry.port));
             if (cUser >= 0) {
@@ -894,9 +922,10 @@ void ProxyPanel::drawHealthSettings(core::AppContext& app) {
             app.proxyHealth->setEnabled(enabled);
         }
     }
-
+    ImGui::SameLine();
     int interval = static_cast<int>(app.config.getInt("proxy.health_interval_seconds", 15));
-    if (ImGui::InputInt("Interval (seconds)", &interval)) {
+    ImGui::SetNextItemWidth(140.0f);
+    if (ImGui::InputInt("Interval (s)", &interval)) {
         // Floored at 5 s (PRD2 §7.6). A 0 would probe every frame.
         if (interval < 5) {
             interval = 5;
@@ -906,7 +935,6 @@ void ProxyPanel::drawHealthSettings(core::AppContext& app) {
             app.proxyHealth->setIntervalSeconds(static_cast<uint32_t>(interval));
         }
     }
-
     const bool failover =
         app.config.getString("proxy.failover", "stop") == "failover";
     bool failoverChoice = failover;
@@ -914,9 +942,8 @@ void ProxyPanel::drawHealthSettings(core::AppContext& app) {
                      failoverChoice)) {
         app.config.setString("proxy.failover", failoverChoice ? "failover" : "stop");
     }
-    mutedText("Off: a bot whose proxy goes down stops with a 'proxy down' status."
-              " On: it moves to another healthy entry. Proxy traffic never falls"
-              " back to a direct connection.", true);
+    mutedText("Off: a down proxy stops the bot. On: it moves to a healthy one. "
+              "Never falls back to direct.", true);
 
     if (app.proxyHealth == nullptr || !app.proxyHealth->enabled()) {
         mutedText("Health checking is off; the columns above show the last known state.");
@@ -932,7 +959,11 @@ void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
     options.port = entry.port;
     options.username = entry.user;
     options.password = password;
-    options.timeoutMs = 8000;
+    // Fast on purpose: the whole GT test is this leg plus the ENet hello wait
+    // below, so a slow-but-healthy proxy should still answer inside this. A
+    // proxy that cannot answer SOCKS5 in 2.5 s cannot carry a login either --
+    // the first handshake of start() would spend the same wait anyway.
+    options.timeoutMs = 2500;
 
     const core::Status scheduled = app.tasks.submit([this, options, key, entry, password,
                                                     pool = &app.bots->proxyPool()] {
@@ -984,9 +1015,9 @@ void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
         net::EnetSocket game;
         game.setSocks5Proxy(options);
         net::SocketOptions socketOptions;
-        // ServerHello arrives ~1-2 s after connect on a healthy exit; 6 s
-        // connect + 8 s hello wait is generous and caps this leg at ~14 s.
-        socketOptions.connectTimeoutMs = 6000;
+        // ServerHello arrives ~1-2 s after connect on a healthy exit; 3 s
+        // connect + 4 s hello wait caps this leg at ~7 s.
+        socketOptions.connectTimeoutMs = 3000;
         const core::Status connected = game.connect(destination, socketOptions);
         if (!connected.isOk()) {
             setProbe(key, false, true, false, "enet connect: " + connected.error().toString());
@@ -997,7 +1028,7 @@ void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
         // inside service(); the ServerHello is the first application datagram.
         bool hello = false;
         std::array<uint8_t, 2048> buffer{};
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
         while (std::chrono::steady_clock::now() < deadline) {
             game.service();
             for (;;) {
@@ -1135,7 +1166,12 @@ void ProxyPanel::removeMatching(core::AppContext& app, bool shadowbanned) {
             return false; // ponytail: unprobed is unknown, not dead
         }
         if (shadowbanned) {
-            return entry.probed && entry.httpOk && !entry.gtReachableNow;
+            // The GT column alone decides: not green there means Growtopia
+            // does not reach this exit, whatever HTTP/UDP said. (The old rule
+            // also required httpOk, which silently kept the shadowbanned
+            // rows that fail HTTP too -- the exact proxies this button
+            // exists to clear.)
+            return entry.probed && !entry.gtReachableNow;
         }
         return entry.isDown() || (!entry.tcpOk && entry.probed);
     };

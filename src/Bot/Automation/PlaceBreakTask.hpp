@@ -15,9 +15,12 @@
 // foreground block, and an id the bag does not carry: the loop consumes one
 // block per placement, so "the block is in the inventory" is part of the task's
 // definition rather than a hint. The rules that keep it safe to leave running
-// are all in `actionFor`: nothing is placed without the block in the bag,
-// nothing is punched unless it is *our* block, and a cell is abandoned once it
-// has spent its punch budget. A pass with nothing left to do ends the task and
+// are all in `actionFor`: nothing is placed without the block in the bag, a
+// selected tile's own block is punched and a foreign block on a *selected*
+// tile is punched away with a capped budget (the owner rule: the tiles the
+// user picked are theirs to build on; a floating seed there must not end the
+// run in one pass), and a cell is abandoned once it has spent its punch
+// budget. A pass with nothing left to do ends the task and
 // says why in the log (the bag ran out, or no selected tile would take it).
 
 #include <cstddef>
@@ -43,9 +46,11 @@ public:
         Punch,
     };
 
-    /// `actionDelayMs` is an extra floor between actions; the pacer owns the
-    /// real interval, exactly like the chat spammer's.
-    PlaceBreakTask(uint16_t blockItem, uint16_t mask, uint32_t actionDelayMs = 110);
+    /// `punchDelayMs` / `placeDelayMs` are the pacing floors between two
+    /// punches and between two placements; the Tile pacer owns the real
+    /// interval, exactly like the chat spammer's.
+    PlaceBreakTask(uint16_t blockItem, uint16_t mask, uint32_t punchDelayMs = 110,
+                   uint32_t placeDelayMs = 110);
 
     const char* name() const override { return "place-break"; }
     core::Status start(Bot& bot) override;
@@ -96,7 +101,8 @@ private:
 
     uint16_t blockItem_;
     uint16_t mask_;
-    uint32_t actionDelayMs_;
+    uint32_t punchDelayMs_;
+    uint32_t placeDelayMs_;
     std::vector<Cell> cells_;
     size_t index_ = 0;
     uint32_t placed_ = 0;

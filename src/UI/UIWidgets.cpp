@@ -311,17 +311,22 @@ bool confirmAction(const char* id, bool& open, const std::string& title,
         ImGui::PushTextWrapPos(ImGui::GetFontSize() * 26.0f);
         ImGui::TextUnformatted(body.c_str());
         ImGui::PopTextWrapPos();
-        ImGui::Dummy(ImVec2(0.0f, 4.0f));
+        ImGui::Dummy(ImVec2(0.0f, space(1)));
         const Palette p = palette();
         // A decision's buttons sit together at the right edge, destructive last:
         // a Cancel/Do pair split across the dialog is the layout that makes a
-        // user click the wrong one.
+        // user click the wrong one. Widths come from the labels, not literals,
+        // so a longer confirm label cannot clip or overflow a narrow modal.
         const ImGuiStyle& style = ImGui::GetStyle();
-        const float buttonsWidth = 110.0f + 140.0f + style.ItemSpacing.x;
+        const float cancelWidth = ImGui::CalcTextSize("Cancel").x + style.FramePadding.x * 2.0f +
+                                  space(4);
+        const float confirmWidth = ImGui::CalcTextSize(confirmLabel.c_str()).x +
+                                   style.FramePadding.x * 2.0f + space(4);
+        const float buttonsWidth = cancelWidth + confirmWidth + style.ItemSpacing.x;
         const float start = ImGui::GetCursorPosX() +
                             std::max(0.0f, ImGui::GetContentRegionAvail().x - buttonsWidth);
         ImGui::SetCursorPosX(start);
-        if (ImGui::Button("Cancel", ImVec2(110.0f, 0.0f))) {
+        if (ImGui::Button("Cancel", ImVec2(cancelWidth, 0.0f))) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
@@ -331,7 +336,7 @@ bool confirmAction(const char* id, bool& open, const std::string& title,
         ImGui::PushStyleColor(ImGuiCol_ButtonActive,
                               ImVec4(p.error[0], p.error[1], p.error[2], 0.42f));
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.error[0], p.error[1], p.error[2], 1.0f));
-        if (ImGui::Button(confirmLabel.c_str(), ImVec2(140.0f, 0.0f))) {
+        if (ImGui::Button(confirmLabel.c_str(), ImVec2(confirmWidth, 0.0f))) {
             confirmed = true;
             ImGui::CloseCurrentPopup();
         }
@@ -372,8 +377,9 @@ bool searchInput(const std::string& id, std::string& query, const std::string& p
 
     // As wide as the row allows, up to the 240 it has always been. A fixed 240
     // overflows a narrow toolbar and the box is then clipped by the window edge,
-    // which reads as a broken control rather than as a small window.
-    const float clearWidth = 60.0f + ImGui::GetStyle().ItemSpacing.x;
+    // which reads as a broken control rather than as a small window. The Clear
+    // width comes from its label, so the field budget matches the button drawn.
+    const float clearWidth = ImGui::CalcTextSize("Clear").x + space(4);
     ImGui::SetNextItemWidth(
         std::clamp(ImGui::GetContentRegionAvail().x - clearWidth, 80.0f, 240.0f));
     char buffer[256];
@@ -400,7 +406,14 @@ bool searchInput(const std::string& id, std::string& query, const std::string& p
         setTooltip(query.empty() ? placeholder : query);
     }
     ImGui::SameLine();
-    if (ImGui::Button("Clear", ImVec2(60.0f, 0.0f))) {
+    // Frame height + theme rounding + padding come from the style, so this
+    // Clear button cannot drift from motionButton/actionButton rows: its
+    // content height (GetTextLineHeight + 2*FramePadding.y) is exactly
+    // ImGui::GetFrameHeight(). motionButton itself lives in UIChrome.cpp and
+    // UIChrome includes UIWidgets, so the frame-height metric is the shared
+    // contract rather than a second implementation. Always enabled, as
+    // before: clearing an empty query is a no-op, not a disabled state.
+    if (ImGui::Button("Clear", ImVec2(clearWidth, ImGui::GetFrameHeight()))) {
         query.clear();
     }
     ImGui::PopID();
@@ -499,8 +512,8 @@ std::string ellipsize(std::string_view text, float maxWidth, ImFont* font) {
     ImFont* face = font != nullptr ? font : ImGui::GetFont();
     const float size = ImGui::GetFontSize();
     // CalcTextSize's fourth argument is a font *size*, not a font, so measuring
-    // in another face goes through the font itself. This is what lets the nav
-    // rail ellipsise in the bold face it actually draws with.
+    // in another face goes through the font itself. This is what lets a
+    // caller ellipsise in the bold face it actually draws with.
     const auto measure = [face, size](const std::string& value) {
         return face->CalcTextSizeA(size, FLT_MAX, 0.0f, value.c_str());
     };
@@ -749,16 +762,25 @@ void endCard() {
     ImGui::PopID();
 }
 
+namespace {
+
+/// Track size derived from the frame height so the switch tracks DPI: a fixed
+/// 34x18 track against a frame that ScaleAllSizes grew to 42px at 150% made
+/// the knob visibly undersized next to its own label.
+float toggleTrackHeight() { return ImGui::GetFrameHeight() * 0.64f; }
+float toggleTrackWidth() { return toggleTrackHeight() * 1.9f; }
+
+} // namespace
+
 float toggleSwitchWidth(const std::string& label) {
-    constexpr float kTrackWidth = 34.0f;
-    return ImGui::CalcTextSize(label.c_str()).x + space(2) + kTrackWidth;
+    return ImGui::CalcTextSize(label.c_str()).x + space(2) + toggleTrackWidth();
 }
 
 bool toggleSwitch(const std::string& id, const std::string& label, bool& value, float width) {
     const Palette p = palette();
     const float rowHeight = ImGui::GetFrameHeight();
-    const float trackWidth = 34.0f;
-    const float trackHeight = 18.0f;
+    const float trackWidth = toggleTrackWidth();
+    const float trackHeight = toggleTrackHeight();
     const float trackRadius = trackHeight * 0.5f;
     const float origin = ImGui::GetCursorScreenPos().x;
     const float rowWidth =
@@ -817,7 +839,7 @@ bool toggleSwitch(const std::string& id, const std::string& label, bool& value, 
     ImVec4 knob = mixColor(knobOff, knobOn, eased);
     knob.w *= alpha;
     draw->AddCircleFilled(ImVec2(knobX, (trackMin.y + trackMax.y) * 0.5f),
-                          trackRadius - 3.0f, ImGui::ColorConvertFloat4ToU32(knob), 16);
+                          trackRadius - trackHeight * 0.17f, ImGui::ColorConvertFloat4ToU32(knob), 16);
 
     ImGui::PopID();
     return changed;
@@ -838,7 +860,7 @@ bool delaySlider(const std::string& id, const std::string& label, int& value, in
 
     ImGui::AlignTextToFramePadding();
     ImGui::PushStyleColor(ImGuiCol_Text,
-                          ImVec4(p.textDim[0], p.textDim[1], p.textDim[2], 1.0f));
+                          ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f));
     ImGui::TextUnformatted(label.c_str());
     ImGui::PopStyleColor();
     ImGui::SameLine(column);
@@ -871,6 +893,12 @@ bool reachGrid(const std::string& id, const std::vector<GridCell>& cells, int co
                int& selected, float cellSize) {
     if (columns <= 0 || cells.empty()) {
         return false;
+    }
+    // 0 means "use the token cell": space(7) is 28px at 1.0 DPI and tracks
+    // the scale instead of freezing yesterday's 26px. A caller that passes a
+    // positive size keeps it, so existing grids do not move.
+    if (cellSize <= 0.0f) {
+        cellSize = space(7);
     }
     const Palette p = palette();
     // A fraction of the one rounding value, the same way a badge derives its own:
@@ -976,10 +1004,11 @@ void emptyState(const std::string& title, const std::string& hint, const char* g
     // it is the one moment worth moving: it lifts and fades in over a fifth of
     // a second. Keyed on the title, so switching from one reason to another
     // restarts it — the two states are genuinely different events.
-    static std::string shownTitle;
+    static std::string shownState;
     static float progress = 1.0f;
-    if (shownTitle != heading) {
-        shownTitle = heading;
+    const std::string stateKey = heading + "\n" + detail;
+    if (shownState != stateKey) {
+        shownState = stateKey;
         progress = 0.0f;
     }
     progress = anim::approach(progress, 1.0f, 10.0f);
@@ -1012,7 +1041,7 @@ void emptyState(const std::string& title, const std::string& hint, const char* g
         const ImVec2 textSize = ImGui::CalcTextSize(glyph);
         ImGui::GetWindowDrawList()->AddText(
             ImVec2(centreX + (size - textSize.x) * 0.5f, pos.y + (size - textSize.y) * 0.5f),
-            ImGui::ColorConvertFloat4ToU32(ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2],
+            ImGui::ColorConvertFloat4ToU32(ImVec4(p.text[0], p.text[1], p.text[2],
                                                   1.0f)),
             glyph);
         // Advance past the disc. Without this the title lands inside it, because
@@ -1042,8 +1071,14 @@ void emptyState(const std::string& title, const std::string& hint, const char* g
             ImGui::SetCursorPosX((width - hintWidth) * 0.5f);
         }
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrapWidth);
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2],
-                                                     1.0f));
+        // Readability pass: the hint was Caption-size textMuted (#B0B0BA) on a
+        // near-black page, which read as too dim next to the bright title.
+        // It is now the full text token at the same Caption size, so the
+        // title/hint hierarchy is carried by size, not by dimming the only
+        // sentence explaining the state. The glyph takes the same step, so
+        // the disc, title and hint read as one message.
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.text[0], p.text[1], p.text[2],
+                                                    1.0f));
         ImGui::TextUnformatted(detail.c_str());
         ImGui::PopStyleColor();
         ImGui::PopTextWrapPos();

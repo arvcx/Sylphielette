@@ -299,20 +299,21 @@ Bot* BotManager::find(std::string_view name) const {
 
 std::string BotManager::uniqueTokenBotName() const {
     // The default name for a token bot whose owner supplied none. The first is
-    // "token_bot", the next "token_bot2", and so on past every name already in
-    // use — including names a user gave their own bots. Before the suffix a
+    // "token_bot1", the next "token_bot2", and so on past every name already
+    // in use — including names a user gave their own bots. Before the suffix a
     // second unnamed token bot also stole the first one's credential key
     // ("bot.token_bot"), which SecureStorage cannot distinguish.
     std::lock_guard lock(mutex_);
-    std::string candidate = "token_bot";
-    for (uint32_t n = 2; std::any_of(bots_.begin(), bots_.end(),
-                                     [&candidate](const BotPtr& bot) {
-                                         return bot->name() == candidate;
-                                     });
-         ++n) {
-        candidate = "token_bot" + std::to_string(n);
+    for (uint32_t n = 1;; ++n) {
+        const std::string candidate = "token_bot" + std::to_string(n);
+        const bool taken = std::any_of(bots_.begin(), bots_.end(),
+                                       [&candidate](const BotPtr& bot) {
+                                           return bot->name() == candidate;
+                                       });
+        if (!taken) {
+            return candidate;
+        }
     }
-    return candidate;
 }
 
 std::vector<Bot*> BotManager::all() const {
@@ -615,6 +616,28 @@ void BotManager::tickOnce() {
     ticks_.fetch_add(1);
     for (Bot* bot : all()) {
         bot->tick(now);
+        // A token bot is created under a placeholder ("token_bot", "token_bot2").
+        // Once the server reports the account's real GrowID, the bot takes that
+        // name: the table, logs and Lua all read the same name. Scoped to the
+        // generated placeholder only -- a name the user typed is theirs. The
+        // credential keys live in the persisted config (credential_key /
+        // ltoken_key in bots.json), not under the name, so renaming orphans
+        // nothing. Once-only by construction: after the rename the username
+        // equals the GrowID and this never fires again.
+        {
+            const std::string real = bot->growId();
+            const std::string placeholder = bot->config().username;
+            if (!real.empty() && real != placeholder && bot->name() == placeholder &&
+                placeholder.rfind("token_bot", 0) == 0 && find(real) == nullptr) {
+                bot::BotConfig renamed = bot->config();
+                renamed.username = real;
+                renamed.name = real;
+                bot->updateConfig(renamed);
+                LUM_INFO(kSubsystem, "bot %u renamed '%s' -> '%s' (real account name)",
+                         bot->id(), placeholder.c_str(), real.c_str());
+                static_cast<void>(save());
+            }
+        }
         const BotState state = bot->state();
         if (isOnline(state) || state == BotState::Disconnected || state == BotState::Banned) {
             reconnectAttempts_.erase(bot->id());
@@ -791,6 +814,8 @@ core::Status BotManager::save() const {
         // Beside the mask because the two are one setting: a shape and what to
         // farm on it.
         entry.set("place_break_item", static_cast<int64_t>(config.placeBreakItem));
+        entry.set("pnb_punch_ms", static_cast<int64_t>(config.pnbPunchMs));
+        entry.set("pnb_place_ms", static_cast<int64_t>(config.pnbPlaceMs));
         // Auto-buy world lock: one switch, one gem floor and two warp targets.
         // Plain values, not credentials. An empty vending world means the
         // preset refuses; an empty drop world means drop where it was bought.
@@ -986,6 +1011,10 @@ core::Status BotManager::load() {
         // chosen one, and the task refuses that rather than guessing an id.
         config.placeBreakItem = static_cast<uint16_t>(
             std::clamp<int64_t>(entry.getInt("place_break_item", 0), 0, 0xFFFF));
+        config.pnbPunchMs = static_cast<uint32_t>(
+            std::clamp<int64_t>(entry.getInt("pnb_punch_ms", 110), 10, 60000));
+        config.pnbPlaceMs = static_cast<uint32_t>(
+            std::clamp<int64_t>(entry.getInt("pnb_place_ms", 110), 10, 60000));
         // Auto-buy world lock. A missing key keeps the defaults (off, 2000
         // gems, no worlds), so every bots.json written before this existed
         // loads unchanged and the preset refuses for lack of a vending world.

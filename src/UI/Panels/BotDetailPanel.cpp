@@ -179,7 +179,7 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
 
     if (!embedded) beginPanelPage("botdetail");
     if (bot == nullptr) {
-        emptyState("no bot selected", "add a bot or pick one from the list on the left");
+        emptyState("No bot selected", "Add a bot or pick one from the list");
         if (!embedded) endPanelPage();
         return;
     }
@@ -199,6 +199,25 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
                               ImGui::ColorConvertFloat4ToU32(
                                   ImVec4(p.surfaceRaised[0], p.surfaceRaised[1], p.surfaceRaised[2], 0.55f)),
                               activeTheme().rounding);
+            // Session actions live on the band's right edge, not in a row of
+            // their own, so the sub-tabs get the height back. Widths are the
+            // same content measure actionButton uses, so the right edge is
+            // exact rather than estimated.
+            const bool online = bot::isOnline(headerSnap.state);
+            const bool busy = botIsBusy(headerSnap.state);
+            const char* connGlyph = online ? icon::Stop : icon::Run;
+            const char* connLabel = online ? "Disconnect" : "Connect";
+            const auto btnWidth = [](const char* glyph, const char* label) {
+                // Gap must be space(2): motionButton uses it, and a raw 6px
+                // does not scale with DPI, so the pair overran the band's
+                // right edge by ~12px at 150% scale (Leave world clipped).
+                return ImGui::CalcTextSize(glyph).x + space(2) + ImGui::CalcTextSize(label).x +
+                       ImGui::GetStyle().FramePadding.x * 2.0f;
+            };
+            const float actionsW = btnWidth(connGlyph, connLabel) +
+                                   ImGui::GetStyle().ItemSpacing.x +
+                                   btnWidth(icon::SignOut, "Leave world");
+            const float actionsX = pos.x + width - actionsW;
             icon::text(icon::Bots, botDisplayName(headerSnap).c_str());
             ImGui::SameLine();
             // The state chip, coloured by state, is the one number a user
@@ -211,23 +230,55 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
             const std::string hold = loginHoldLabel(headerSnap);
             if (!hold.empty()) {
                 ImGui::SameLine();
-                badge(ellipsize(hold, std::max(90.0f, ImGui::GetContentRegionAvail().x - 200.0f)),
+                const float holdAvail =
+                    actionsX - ImGui::GetCursorScreenPos().x - space(1);
+                badge(ellipsize(hold, std::max(60.0f, holdAvail)),
                       loginHoldKind(headerSnap));
                 setTooltip(headerSnap.loginHoldReason.empty() ? hold : headerSnap.loginHoldReason);
             }
 
-            ImGui::SameLine();
-            if (headerSnap.worldName.empty()) {
-                mutedText("no world");
-            } else {
-                ImGui::TextDisabled("%s  (%d, %d)", headerSnap.worldName.c_str(), headerSnap.x,
-                                    headerSnap.y);
+            // World text gives way to the actions at narrow widths.
+            const std::string worldText = headerSnap.worldName.empty()
+                ? "no world"
+                : headerSnap.worldName + "  (" + std::to_string(headerSnap.x) + ", " +
+                      std::to_string(headerSnap.y) + ")";
+            if (ImGui::GetCursorScreenPos().x + ImGui::CalcTextSize(worldText.c_str()).x +
+                    space(1) <
+                actionsX) {
+                ImGui::SameLine();
+                if (headerSnap.worldName.empty()) {
+                    mutedText("no world");
+                } else {
+                    ImGui::TextDisabled("%s  (%d, %d)", headerSnap.worldName.c_str(),
+                                        headerSnap.x, headerSnap.y);
+                }
             }
+
+            bool actionsHovered = false;
+            ImGui::SetCursorScreenPos(ImVec2(actionsX, pos.y));
+            if (actionButton(connGlyph, connLabel, !busy,
+                             online ? "Close this session and stay offline"
+                                    : "Log this bot in; a world is a separate warp",
+                             0, 0.0f, ButtonVariant::Primary)) {
+                if (online) {
+                    static_cast<void>(bot->stop(bot::DisconnectReason::UserRequest));
+                } else {
+                    startBotAsync(*context.app, bot->id());
+                }
+            }
+            actionsHovered = actionsHovered || ImGui::IsItemHovered();
+            ImGui::SameLine();
+            if (actionButton(icon::SignOut, "Leave world", bot->hasWorld(),
+                             "Leave the current world and stay connected")) {
+                static_cast<void>(bot->leaveWorld());
+            }
+            actionsHovered = actionsHovered || ImGui::IsItemHovered();
 
             // Hovering the band answers "how long has it been online": the chip
             // says what it is doing, not since when, and the duration is the
-            // next question a watcher asks.
-            if (zephyr::bot::isOnline(headerSnap.state) && ImGui::IsWindowHovered()) {
+            // next question a watcher asks. Skipped over the buttons, whose
+            // own tooltips own that hover.
+            if (online && !actionsHovered && ImGui::IsWindowHovered()) {
                 ImGui::BeginTooltip();
                 ImGui::TextUnformatted(
                     ("online for " + formatClock(headerSnap.uptimeMs)).c_str());
@@ -240,31 +291,6 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
         ImGui::EndChild();
         ImGui::Dummy(ImVec2(0.0f, 2.0f));
     }
-
-    // Session-level actions stay visible on every tab. World selection belongs
-    // to the Overview card below, so the strip does not duplicate that workflow.
-    const bot::BotSnapshot stripSnap = bot->snapshot();
-    if (beginToolbarRow("botdetail_actions")) {
-        const bool online = bot::isOnline(stripSnap.state);
-        const bool busy = botIsBusy(stripSnap.state);
-        if (actionButton(online ? icon::Stop : icon::Run,
-                         online ? "Disconnect" : "Connect", !busy,
-                         online ? "Close this session and stay offline"
-                                : "Log this bot in; a world is a separate warp",
-                         0, 0.0f, ButtonVariant::Primary)) {
-            if (online) {
-                static_cast<void>(bot->stop(bot::DisconnectReason::UserRequest));
-            } else {
-                startBotAsync(*context.app, bot->id());
-            }
-        }
-        ImGui::SameLine();
-        if (actionButton(icon::SignOut, "Leave world", bot->hasWorld(),
-                         "Leave the current world and stay connected")) {
-            static_cast<void>(bot->leaveWorld());
-        }
-    }
-    endToolbarRow();
 
     const char* tabLabels[] = {"Overview", "Session",    "World", "Inventory",
                                "Players",  "Automation", "Logs"};
@@ -356,6 +382,9 @@ void BotDetailPanel::drawWorld(zephyr::bot::Bot& bot, PanelContext& context) {
     // shared canvas state is reset so a zoom from the main World page cannot
     // leak in. Same rule as allowClick -- each page declares its own intent.
     context.worldCanvas.allowZoom = false;
+    // Width-fit is the World page's; this picture keeps both-axis fit so the
+    // whole world is visible top to bottom.
+    context.worldCanvas.fillWidth = false;
     context.worldCanvas.zoomFactor = 1.0f;
     // No floor on the tile size, so the world shrinks until every row fits its
     // box: the whole world is visible top to bottom at any window size, instead
@@ -393,44 +422,9 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
             actionStatusKind_ = StatusKind::Warning;
         }
     };
-    if (beginToolbarRow("bot_detail_toolbar")) {
-        if (ImGui::Button("Walk to", ImVec2(70.0f, 0.0f))) {
-            ImGui::OpenPopup("walk_to");
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Join", ImVec2(50.0f, 0.0f))) {
-            ImGui::OpenPopup("join");
-        }
-
-        // Quick say: type and press Enter to send. A textbox rather than the old
-        // popup, so a one-line message is one click away.
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(200.0f);
-        if (textField("quick_say", sayText_, "Say...", ImGuiInputTextFlags_EnterReturnsTrue)) {
-            if (sayText_.empty()) {
-                sayStatus_.clear();
-            } else {
-                const core::Status status = bot.say(sayText_);
-                if (status.isOk()) {
-                    sayText_.clear();
-                    sayStatus_.clear();
-                } else if (zephyr::bot::pacedOut(status)) {
-                    sayStatus_ = "Waiting for the pacer";
-                    sayStatusKind_ = StatusKind::Neutral;
-                } else {
-                    sayStatus_ = status.error().message();
-                    sayStatusKind_ = StatusKind::Warning;
-                }
-            }
-        }
-        setTooltip("Press Enter to send this as a chat message");
-        if (!sayStatus_.empty()) {
-            ImGui::SameLine();
-            coloredText(sayStatus_, sayStatusKind_);
-        }
-    }
-    endToolbarRow();
-
+    // Walk to / Join / Say used to sit in a top toolbar competing with the
+    // cards. They now live with what they act on: Walk to and Say in
+    // Movement, Join in Bot Information. The popups below are unchanged.
     static char walkX[32] = "0";
     static char walkY[32] = "0";
     static char joinText[32] = "FARM";
@@ -527,7 +521,14 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
                    "just left.");
         ImGui::EndDisabled();
         if (!warpWorld_.empty() && !bot.canWarp(warpWorld_).isOk()) {
-            mutedText("Not now: offline, already there, or the warp pacer is waiting");
+            mutedText("Warp unavailable right now", true);
+        }
+        // Direct join (joinWorld, not warp): same popup the old toolbar
+        // opened, now grouped with the world it enters.
+        if (actionButton(icon::World, "Join world directly", true,
+                         "Send a join request for the world above without remembering it",
+                         0, ImGui::GetContentRegionAvail().x)) {
+            ImGui::OpenPopup("join");
         }
 
     }
@@ -607,7 +608,37 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
             ImGui::EndTable();
         }
         ImGui::Unindent(padIndent);
-        mutedText("One tile per press; a refusal here is the pacer, not a failure", true);
+        mutedText("One tile per press.", true);
+        // Walk to and Say grouped with the pad they act through: Walk to
+        // opens the coordinate popup, Say is the in-world chat line.
+        if (actionButton(icon::Switch, "Walk to", true,
+                         "Walk to a tile by coordinates")) {
+            ImGui::OpenPopup("walk_to");
+        }
+        ImGui::SameLine();
+        const float sayW = std::max(80.0f, ImGui::GetContentRegionAvail().x);
+        if (textField("quick_say", sayText_, "Say...",
+                      ImGuiInputTextFlags_EnterReturnsTrue, sayW)) {
+            if (sayText_.empty()) {
+                sayStatus_.clear();
+            } else {
+                const core::Status status = bot.say(sayText_);
+                if (status.isOk()) {
+                    sayText_.clear();
+                    sayStatus_.clear();
+                } else if (zephyr::bot::pacedOut(status)) {
+                    sayStatus_ = "Waiting for the pacer";
+                    sayStatusKind_ = StatusKind::Neutral;
+                } else {
+                    sayStatus_ = status.error().message();
+                    sayStatusKind_ = StatusKind::Warning;
+                }
+            }
+        }
+        setTooltip("Press Enter to send this as a chat message");
+        if (!sayStatus_.empty()) {
+            coloredText(sayStatus_, sayStatusKind_);
+        }
     }
     endCard();
     // No nextColumn() here: this card closes the first grid row, so the next one
@@ -704,7 +735,7 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
             }
         }
         setTooltip("1..5 tiles. Same value the PnB tab ring edits.");
-        mutedText("Range 1..5 tiles; same settings as the PnB tab.", true);
+        mutedText("Range 1..5 tiles.", true);
         if (settingsChanged) {
             bot.setAutoFarmSettings(settings);
             if (context.app != nullptr && context.app->bots != nullptr) {
@@ -767,6 +798,10 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
             ImGui::SameLine();
         }
     };
+    // Compact rows for this tab only: propertyRow gaps come from
+    // ItemSpacing.y, so one scoped push tightens every card without touching
+    // the shared theme or any other tab.
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(spacing, space(1)));
 
     // -- Session -------------------------------------------------------------
     //
@@ -929,11 +964,6 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
                     }
                     ImGui::EndCombo();
                 }
-                if (verified.empty()) {
-                    mutedText("No verified proxies yet \xE2\x80\x94 use Test on the Proxy "
-                              "tab first (GT must answer)",
-                              true);
-                }
             }
 
             if (proxyUse_) {
@@ -950,10 +980,6 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
                 textField("bd_proxy_user", proxyUser_, "User (optional)", 0, halfWidth);
                 ImGui::SameLine();
                 passwordField("bd_proxy_pass", proxyPass_, "Password (optional)", halfWidth);
-            } else {
-                // Stated rather than left blank, because "no proxy" is a real
-                // setting here and not the absence of one.
-                mutedText("The web login and the game traffic both leave from this machine", true);
             }
 
             const bool online = zephyr::bot::isOnline(snapshot.state);
@@ -979,8 +1005,6 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
                 } else {
                     badge("live: direct", StatusKind::Neutral);
                 }
-            } else {
-                mutedText("Not connected: the settings are what the next start will use", true);
             }
             if (!proxyStatus_.empty()) {
                 coloredText(proxyStatus_, proxyStatusKind_, true);
@@ -1032,15 +1056,10 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
             if (link.state == ProxyLinkState::ProxyDown && !link.detail.empty()) {
                 coloredText(link.detail, StatusKind::Error, true);
             }
-            if (link.state == ProxyLinkState::NotConnected) {
-                mutedText(link.host.empty()
-                              ? "the next start leaves from this machine; no proxy is configured"
-                              : "the next start would leave through " + link.host,
-                          true);
-            }
         }
     }
     endCard();
+    ImGui::PopStyleVar();
 }
 
 void BotDetailPanel::applyProxyEdit(zephyr::bot::Bot& bot, PanelContext& context) {
@@ -2602,6 +2621,38 @@ void BotDetailPanel::drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context
                 mutedText("items.dat does not know item " + std::to_string(typedId));
             }
             ImGui::TreePop();
+        }
+
+        // Pacing for the loop, one slider per kind. Each is a floor over the
+        // Tile pacer; both save with the card (write on edit-release, like the
+        // item id). Live edits apply to the next task build.
+        {
+            zephyr::bot::BotConfig config = bot.config();
+            int punchMs = static_cast<int>(config.pnbPunchMs);
+            int placeMs = static_cast<int>(config.pnbPlaceMs);
+            if (delaySlider("pnb_punch_delay", "Break delay", punchMs, 10, 60000)) {
+                config.pnbPunchMs = static_cast<uint32_t>(std::clamp(punchMs, 10, 60000));
+            }
+            setTooltip("Milliseconds between two punches while breaking a block.");
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                bot.updateConfig(config);
+                if (context.app != nullptr && context.app->bots != nullptr) {
+                    static_cast<void>(context.app->bots->save());
+                }
+            }
+            // config was already overwritten by the setter above; re-copy so a
+            // second edit in the same frame builds on the first value.
+            config = bot.config();
+            if (delaySlider("pnb_place_delay", "Place delay", placeMs, 10, 60000)) {
+                config.pnbPlaceMs = static_cast<uint32_t>(std::clamp(placeMs, 10, 60000));
+            }
+            setTooltip("Milliseconds between two placements.");
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                bot.updateConfig(config);
+                if (context.app != nullptr && context.app->bots != nullptr) {
+                    static_cast<void>(context.app->bots->save());
+                }
+            }
         }
 
         // Start/Stop. The task itself re-validates everything (the id, the bag,

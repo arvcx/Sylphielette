@@ -75,6 +75,28 @@
     </Link>
   </ItemDefinitionGroup>
 
+  <!-- Debug: fastest edit-build-debug cycle. /Od + /Ob0 keep incremental
+       compilation cheap, /Zi + ProgramDatabase keep full symbols, /RTC1
+       catches stack/_uninitialized errors, /FS serialises shared PDB writes
+       under /MP, incremental linking on, LTCG/WPO off (Release group below
+       owns those). --> 
+  <!-- /DEBUG:FULL is the default debug format; /DEBUG:FASTLINK was tried
+       and this toolset (v145) rejects it (LNK4315, falls back to FULL), so
+       no AdditionalOptions override is set here. -->
+  <ItemDefinitionGroup Condition="'$(Configuration)' == 'Debug'">
+    <ClCompile>
+      <Optimization>Disabled</Optimization>
+      <InlineFunctionExpansion>Disabled</InlineFunctionExpansion>
+      <!-- /RTC1 (basic runtime checks) goes through AdditionalOptions:
+           BasicRuntimeChecks=Default emits nothing in this toolset. -->
+      <AdditionalOptions>/RTC1 %(AdditionalOptions)</AdditionalOptions>
+      <SynchronizedPdb>true</SynchronizedPdb>
+    </ClCompile>
+    <Link>
+      <LinkIncremental>true</LinkIncremental>
+    </Link>
+  </ItemDefinitionGroup>
+
   <!-- ===================================================================
        Release hardening.
 
@@ -143,15 +165,17 @@
       <DebugInformationFormat>None</DebugInformationFormat>
       <WholeProgramOptimization>true</WholeProgramOptimization>
       <Optimization>MaxSpeed</Optimization>
+      <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <OmitFramePointers>true</OmitFramePointers>
       <StringPooling>true</StringPooling>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <SupportJustMyCode>false</SupportJustMyCode>
-      <AdditionalOptions>/Ob2 /Zc:inline /Brepro %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/Ob2 /Gw /Zc:inline /Brepro %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
+      <LinkIncremental>false</LinkIncremental>
       <OptimizeReferences>true</OptimizeReferences>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <RandomizedBaseAddress>true</RandomizedBaseAddress>
