@@ -13,7 +13,12 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-11-06b (Move by Chat owner
+**Newest work is the block "Finished as of 2026-11-06c (security hardening
+v2.0: signed update manifests, /sdl+/guard:cf, release gate — read before
+touching `UpdateChecker`, `LicenseKeys.hpp`, `Directory.Build.props`, or
+`tools/sign-zephyr.ps1`)" below.**
+
+**The block below is "Finished as of 2026-11-06b (Move by Chat owner
 commands, sub-tile smooth walk — read before touching `Bot::tick`'s chat
 handling, `BotConfig::chatOwner`, or `pumpWalk`)" below.**
 
@@ -103,6 +108,78 @@ login, so the Inventory tab names which of three states it is in; place-and-brea
 takes a typed item id and runs until the bag is empty; GrowScan is a card page —
 read before touching `BotConnection::performLogin`, `acknowledgeLogon`,
 `Bot::applyInventoryState`, `PlaceBreakTask`, or `GrowScanPanel`)" below.**
+
+====================================================================
+=Finished as of 2026-11-06c (security hardening v2.0: signed update
+manifests, /sdl + /guard:cf, release gate — read before touching
+`UpdateChecker`, `LicenseKeys.hpp`, `Directory.Build.props`, or
+`tools/sign-zephyr.ps1`)
+====================================================================
+
+Full audit, threat model and honest limits: **`docs/SECURITY-HARDENING-v2.md`**
+(the deliverable of the v2.0 pass; read it before extending any of this).
+
+**Signed update manifests — the one real gap closed.** The update manifest
+was unauthenticated, so the per-asset `sha256` sat in a body any hostile host
+could rewrite. `UpdateChecker` now consumes a signed envelope:
+`{"payload": "<base64 release JSON>", "signature": "<base64
+RSASSA-PKCS1-SHA256 over the decoded payload>"}`. The signature verifies
+**before anything inside the payload is read**; a bad signature refuses the
+manifest whole (`UPDATE_MANIFEST_SIGNATURE_INVALID`, code 854) and the check
+fails. A legacy unsigned manifest still parses for availability but is
+flagged `signatureVerified = false` and logged at WARN — its sha256 is a
+courtesy, not a trust anchor. `parseSignedRelease(json, publicKeyPem)` is
+public and pinned; the checker's end-to-end path (loopback HTTP server →
+verify → `signatureTrusted()`) is pinned too. The verification key is
+`keys::kManifestPublicKey` — today the license server's keypair (one key
+ceremony), a separate constant so it can rotate independently;
+`ZEPHYR_MANIFEST_PUBLIC_KEY` overrides at runtime, compiled out of Release
+exactly like the license key override. The signer is
+`tools/sign-release-manifest.mjs` (Node, zero deps; key from `--key` or
+`ARVC_RELEASE_KEY`, never in the repo). The signed bytes are the payload
+exactly as served — the verifier never re-serializes JSON.
+
+**Release MSVC hardening.** `Directory.Build.props` Release adds `/sdl`,
+`/guard:cf` (compile) and `/GUARD:CF` + explicit `/HIGHENTROPYVA` (link).
+Verified with `dumpbin /headers`: High Entropy VA, Dynamic base, NX
+compatible, Control Flow Guard all present. `/MD` stays rejected — the vcpkg
+triplet is `x64-windows-static` and the product runs without the VC++
+Redistributable. One scope exception: `third_party/enet/*.c` compiles with
+`SDLCheck=false` (per-file metadata in `vs/ZephyrEngine.vcxproj`) because
+`/sdl` promotes enet's long-standing C4703s to errors. **Release smoke
+test:** a green link with the old flags is not evidence the new ones still
+build — after touching these, build Release, not only Debug.
+
+**Release gate.** `tools/sign-zephyr.ps1` now ALWAYS verifies after signing
+(verify failure throws; an untrusted self-signed chain stays a warning). New
+`tools/make-release.ps1` is the single production gate: sign + verify
+Authenticode, sign the release manifest, write `RELEASE-INVENTORY.txt`
+(sha256 per artifact); a signing failure is "not a production release", said
+in one place. Credentials are `ARVC_PFX_PASSWORD` + `ARVC_RELEASE_KEY` from
+the environment, never committed.
+
+**Testing.** CoreTests is 45/45: `Update.signedManifestVerifiesAndTamperedOneIsRefused`
+(valid signs, one flipped payload byte refused, foreign-key manifest refused,
+unsigned flagged, garbage base64 refused without crashing — runtime-generated
+RSA pair, the LicenseTests pattern) and
+`Update.checkerTrustsOnlyVerifiedManifests` (end-to-end through a loopback
+HTTP server). Baseline after this pass: GameTests 226/226, UITests 27/27,
+ProtocolTests 31/31, CoreTests 45/45, smoke exit 0. CoreTests still runs
+through a throwaway clone of ProtocolTests.vcxproj (§1); the clone
+**overwrites ProtocolTests.exe** — delete the clone and rebuild
+`vs\ProtocolTests.vcxproj` afterwards.
+
+**Audit result (no change needed):** licensing is already server-
+authoritative (heartbeat re-issues signed envelopes; refusal locks the app;
+7-day grace is the only offline window); secrets already live in DPAPI
+SecureStorage and never in logs (token *shape* is logged, never the value);
+no private key or backend secret is embedded; tamper signals
+(`SecurityIntegrity`) already feed both the gate and bot creation. What
+stays true and is written down rather than fixed: the client-side gate is
+patchable in principle (heartbeat is the boundary that matters), RTTI names
+survive (`/GR-` rejected with a measured probe), and no packer/virtualization
+was added. **Not measured:** Release-binary timings (needs elevation + a
+license); the CFG overhead quoted is the vendor's, not a measurement here.
 
 **Move by Chat + smooth walk (2026-11-06b — read before touching `Bot::tick`'s
 chat handling, `BotConfig::chatOwner`, or `pumpWalk`).** Overview's **Movement**

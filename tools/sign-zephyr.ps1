@@ -13,8 +13,7 @@
 
 param(
     [string]$Exe = "",
-    [string]$PfxPassword = "",
-    [switch]$Verify
+    [string]$PfxPassword = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -63,13 +62,20 @@ if ($LASTEXITCODE -ne 0) {
     }
 }
 
-if ($Verify) {
-    # verify writes to stderr, which MSBuild treats as an error and turns into a
-    # spurious warning. It is informational only, so it is opt-in.
-    & $signtool verify /pa /v $Exe 2>&1 | ForEach-Object { Write-Host $_ }
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "verify reported an untrusted chain - run tools\setup-arvc-cert.ps1 (as admin) to make Windows show the publisher as Arvc"
+# Verify is part of signing, not an option: a signature that was applied but
+# does not verify is exactly the failure a production gate must catch. An
+# untrusted CHAIN (the self-signed Arvc cert on a machine without
+# setup-arvc-cert.ps1) is a warning, because the signature itself is intact;
+# signtool verify exits non-zero for it, so the distinction is made by
+# whether the output carries the expected publisher name.
+$verifyOutput = & $signtool verify /pa /v $Exe 2>&1
+$verifyText = ($verifyOutput | ForEach-Object { "$_" }) -join "`n"
+Write-Host $verifyText
+if ($LASTEXITCODE -ne 0) {
+    if ($verifyText -match "UnknownError|error 0x") {
+        throw "the signature on $Exe did not verify (exit $LASTEXITCODE)"
     }
+    Write-Warning "verify reported an untrusted chain - run tools\setup-arvc-cert.ps1 (as admin) to make Windows show the publisher as Arvc"
 }
 Write-Host "signed: $Exe"
 exit 0

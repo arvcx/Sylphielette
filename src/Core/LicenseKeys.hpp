@@ -38,4 +38,16 @@ TCvwo6hTDemGbteodz4V6BglUymKhuKzJEjujVrkQOe9gKwCkGYr9JhP6nKZCXFr
 jQIDAQAB
 -----END PUBLIC KEY-----)";
 
+/// The release-manifest verification key. RSASSA-PKCS1-SHA256 over the
+/// manifest payload; verified by UpdateChecker before an update is reported.
+///
+/// Today this is the same keypair as licensing (the license server holds the
+/// private half outside any git tree), which means one key ceremony covers
+/// both artifacts. It is a separate constant rather than an alias so it can
+/// be rotated independently: mint a dedicated release key, replace this PEM,
+/// and old manifests keep verifying against the licensing key without a
+/// client change. `ZEPHYR_MANIFEST_PUBLIC_KEY` overrides it at runtime for
+/// development, compiled out of Release exactly like the license override.
+inline constexpr const char* kManifestPublicKey = kLicensePublicKeyV2;
+
 } // namespace zephyr::core::keys

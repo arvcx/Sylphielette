@@ -130,6 +130,10 @@ enum class ErrorCode : uint16_t {
     UPDATE_CHECK_IN_PROGRESS = 851,
     UPDATE_CHECK_FAILED = 852,
     UPDATE_MANIFEST_MALFORMED = 853,
+    /// A signed update manifest whose signature did not verify. The manifest
+    /// is refused whole: a hostile manifest must never reach the version
+    /// comparison, let alone the asset list.
+    UPDATE_MANIFEST_SIGNATURE_INVALID = 854,
 
     // Application
     UNKNOWN = 900,

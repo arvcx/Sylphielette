@@ -3,14 +3,19 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <memory>
 #include <utility>
 
+#include "Core/Encoding.hpp"
 #include "Core/EventBus.hpp"
+#include "Core/Json.hpp"
+#include "Core/LicenseKeys.hpp"
 #include "Core/Logger.hpp"
 #include "Core/TaskManager.hpp"
 #include "Core/Version.hpp"
 #include "Network/HttpClient.hpp"
+#include "Protocol/Crypto.hpp"
 
 namespace zephyr::core {
 
@@ -141,6 +146,57 @@ Result<ReleaseInfo> parseReleaseInfo(std::string_view json) {
     return info;
 }
 
+Result<ReleaseInfo> parseSignedRelease(std::string_view json, std::string_view publicKeyPem) {
+    Result<JsonValue> parsed = JsonValue::parse(json);
+    if (parsed.hasError()) {
+        return Error(ErrorCode::UPDATE_MANIFEST_MALFORMED, "update manifest is not valid json")
+            .with("reason", std::string(parsed.error().message()));
+    }
+    const JsonValue& root = parsed.value();
+    if (!root.isObject()) {
+        return Error(ErrorCode::UPDATE_MANIFEST_MALFORMED, "update manifest must be an object");
+    }
+
+    // The signed envelope carries the release JSON as base64 in "payload" and
+    // an RSASSA-PKCS1-SHA256 signature over those decoded bytes. The signature
+    // is verified BEFORE anything inside the payload is looked at, so a
+    // hostile manifest cannot reach the version comparison or the asset list.
+    if (root.contains("payload") && root.contains("signature")) {
+        const std::string payloadB64 = root.asObject().at("payload").asString();
+        const std::string signatureB64 = root.asObject().at("signature").asString();
+        // base64Decode is lenient (unknown characters skipped), which is safe
+        // here: anything the decoder tolerates still has to survive the
+        // signature check below, and anything it mangles fails there too.
+        const std::vector<uint8_t> payload = base64Decode(payloadB64);
+        const std::vector<uint8_t> signature = base64Decode(signatureB64);
+        const std::string_view payloadView(reinterpret_cast<const char*>(payload.data()),
+                                           payload.size());
+        if (!crypto::verifyRsaSha256(payloadView,
+                                     std::span<const uint8_t>(signature.data(),
+                                                              signature.size()),
+                                     publicKeyPem)) {
+            return Error(ErrorCode::UPDATE_MANIFEST_SIGNATURE_INVALID,
+                         "the update manifest signature did not verify against the release key");
+        }
+        Result<ReleaseInfo> info = parseReleaseInfo(payloadView);
+        if (info.hasError()) {
+            return info;
+        }
+        info.value().signedManifest = true;
+        info.value().signatureVerified = true;
+        return info;
+    }
+
+    // A legacy unsigned manifest: parsed, but never trusted. The caller says
+    // so rather than letting an unverified sha256 read as a promise.
+    Result<ReleaseInfo> info = parseReleaseInfo(json);
+    if (info.hasValue()) {
+        info.value().signedManifest = false;
+        info.value().signatureVerified = false;
+    }
+    return info;
+}
+
 const char* toString(UpdateState state) noexcept {
     switch (state) {
     case UpdateState::Idle:
@@ -175,6 +231,40 @@ void UpdateChecker::setManifestUrl(std::string url) {
 std::string UpdateChecker::manifestUrl() const {
     std::lock_guard lock(mutex_);
     return manifestUrl_;
+}
+
+void UpdateChecker::setManifestPublicKey(std::string pem) {
+    std::lock_guard lock(mutex_);
+    manifestPublicKey_ = std::move(pem);
+}
+
+/// The effective verification key, WITHOUT locking: callers that already
+/// hold mutex_ use this, because std::mutex is not recursive and the public
+/// accessor below locks.
+std::string UpdateChecker::resolvedManifestKeyLocked() const {
+    if (!manifestPublicKey_.empty()) {
+        return manifestPublicKey_;
+    }
+#ifndef NDEBUG
+    // Development override, compiled out of Release: a release key can be
+    // rehearsed without recompiling, the same policy as the license key
+    // override in License.cpp.
+    if (const char* override = std::getenv("ZEPHYR_MANIFEST_PUBLIC_KEY");
+        override != nullptr && *override != '\0') {
+        return std::string(override);
+    }
+#endif
+    return keys::kManifestPublicKey;
+}
+
+std::string UpdateChecker::manifestPublicKey() const {
+    std::lock_guard lock(mutex_);
+    return resolvedManifestKeyLocked();
+}
+
+bool UpdateChecker::signatureTrusted() const {
+    std::lock_guard lock(mutex_);
+    return release_.has_value() && release_->signatureVerified;
 }
 
 void UpdateChecker::setCurrentVersion(std::string version) {
@@ -242,6 +332,11 @@ Status UpdateChecker::checkNow() {
 
 void UpdateChecker::runCheck(std::string url) {
     LUM_DEBUG(kSubsystem, "checking %s", url.c_str());
+    std::string key;
+    {
+        std::lock_guard lock(mutex_);
+        key = resolvedManifestKeyLocked();
+    }
 
     Result<net::HttpResponse> response = http_->get(url, 10000);
     Error error;
@@ -252,7 +347,7 @@ void UpdateChecker::runCheck(std::string url) {
         error = Error(ErrorCode::UPDATE_CHECK_FAILED, "update endpoint returned an error status")
                     .with("status", std::to_string(response.value().statusCode));
     } else {
-        Result<ReleaseInfo> manifest = parseReleaseInfo(response.value().body);
+        Result<ReleaseInfo> manifest = parseSignedRelease(response.value().body, key);
         if (manifest.hasError()) {
             error = manifest.error();
         } else {
@@ -271,6 +366,18 @@ void UpdateChecker::runCheck(std::string url) {
             LUM_WARN(kSubsystem, "update check failed: %s", error.toString().c_str());
         } else {
             lastError_ = Error();
+            if (!parsed->signatureVerified) {
+                // An unsigned manifest is a courtesy, not a trust anchor: the
+                // sha256 beside an asset is only as honest as the host that
+                // served this body. Named at WARN so a self-hosted mirror
+                // that never signed a manifest is visible in the log.
+                LUM_WARN(kSubsystem,
+                         "the update manifest at %s is unsigned; its asset hashes are not "
+                         "verified against the release key",
+                         url.c_str());
+            } else {
+                LUM_INFO(kSubsystem, "the update manifest signature verified against the release key");
+            }
             const int order = compareVersions(parsed->version, currentVersion_);
             if (order > 0) {
                 state_ = UpdateState::Available;

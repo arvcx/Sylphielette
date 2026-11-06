@@ -3,6 +3,7 @@
 #include "Bot/LoginGate.hpp"
 #include "Core/Config.hpp"
 #include "Core/CrashHandler.hpp"
+#include "Core/Encoding.hpp"
 #include "Core/Error.hpp"
 #include "Core/EventBus.hpp"
 #include "Core/Json.hpp"
@@ -13,6 +14,7 @@
 #include "Core/Update.hpp"
 #include "Network/HttpClient.hpp"
 #include "Network/TcpSocket.hpp"
+#include "Protocol/Crypto.hpp"
 #include "TestHarness.hpp"
 
 #include <array>
@@ -390,6 +392,112 @@ LUM_TEST(Update, parsesManifest) {
               currentPlatform() == "macos");
 }
 
+namespace {
+
+/// A throwaway RSA key pair generated once per process, the same policy the
+/// LicenseTests suite uses: the tests never depend on the compiled production
+/// key and never need the private key that lives with the license server.
+struct ManifestTestKeys {
+    std::string privateKey;
+    std::string publicKey;
+
+    static const ManifestTestKeys& instance() {
+        static const ManifestTestKeys keys = [] {
+            const zephyr::core::Result<std::pair<std::string, std::string>> pair =
+                zephyr::crypto::generateRsaKeyPair(2048);
+            if (pair.hasError()) {
+                LUM_FAIL("could not generate a test RSA key pair: " << pair.error().toString());
+            }
+            return ManifestTestKeys{pair.value().first, pair.value().second};
+        }();
+        return keys;
+    }
+
+    /// Wraps a release JSON into the signed envelope the checker consumes:
+    /// base64 payload, base64 RSASSA-PKCS1-SHA256 over the decoded payload.
+    std::string envelope(std::string_view releaseJson) const {
+        const zephyr::core::Result<std::vector<uint8_t>> signature =
+            zephyr::crypto::signRsaSha256(releaseJson, privateKey);
+        if (signature.hasError()) {
+            LUM_FAIL("could not sign the test manifest: " << signature.error().toString());
+        }
+        const std::string json = std::string("{\"payload\":\"") +
+                                 zephyr::core::base64Encode(std::vector<uint8_t>(
+                                     releaseJson.begin(), releaseJson.end())) +
+                                 "\",\"signature\":\"" +
+                                 zephyr::core::base64Encode(signature.value()) + "\"}";
+        return json;
+    }
+};
+
+} // namespace
+
+LUM_TEST(Update, signedManifestVerifiesAndTamperedOneIsRefused) {
+    const ManifestTestKeys& keys = ManifestTestKeys::instance();
+    const std::string release =
+        R"({"version":"3.1.0","assets":[{"platform":"windows","url":"https://example.invalid/w.zip","sha256":"cd"}]})";
+
+    // A correctly signed manifest parses, and both flags say so.
+    const Result<ReleaseInfo> good = parseSignedRelease(keys.envelope(release), keys.publicKey);
+    LUM_CHECK(good.hasValue());
+    if (good.hasValue()) {
+        LUM_CHECK(good.value().signedManifest);
+        LUM_CHECK(good.value().signatureVerified);
+        LUM_CHECK_EQ(good.value().version, std::string("3.1.0"));
+        LUM_CHECK(good.value().assetFor("windows") != nullptr);
+    }
+
+    // One flipped byte inside the payload: the signature no longer matches,
+    // and the manifest is refused whole instead of parsed.
+    std::string tamperedEnvelope = keys.envelope(release);
+    const size_t payloadStart = tamperedEnvelope.find("\"payload\":\"") + 11;
+    // Flip one base64 character deep inside the payload (well past the JSON's
+    // opening brace, so the payload stays parseable -- proving the refusal is
+    // the signature's verdict, not a parse error).
+    const size_t flipAt = payloadStart + 40;
+    if (flipAt < tamperedEnvelope.size() && tamperedEnvelope[flipAt] != 'A') {
+        tamperedEnvelope[flipAt] = 'A';
+    } else if (flipAt < tamperedEnvelope.size()) {
+        tamperedEnvelope[flipAt] = 'B';
+    }
+    const Result<ReleaseInfo> tampered =
+        parseSignedRelease(tamperedEnvelope, keys.publicKey);
+    LUM_CHECK(tampered.hasError());
+    if (tampered.hasError()) {
+        LUM_CHECK(tampered.error().code() == ErrorCode::UPDATE_MANIFEST_SIGNATURE_INVALID);
+    }
+
+    // A signed envelope verified against the WRONG key is refused too: a
+    // manifest an attacker signed with their own key is worth nothing here.
+    const zephyr::core::Result<std::pair<std::string, std::string>> other =
+        zephyr::crypto::generateRsaKeyPair(2048);
+    LUM_CHECK(other.hasValue());
+    if (other.hasValue()) {
+        const Result<ReleaseInfo> foreign =
+            parseSignedRelease(keys.envelope(release), other.value().second);
+        LUM_CHECK(foreign.hasError());
+        if (foreign.hasError()) {
+            LUM_CHECK(foreign.error().code() == ErrorCode::UPDATE_MANIFEST_SIGNATURE_INVALID);
+        }
+    }
+
+    // A legacy unsigned manifest still parses for availability, but it is
+    // flagged as never verified.
+    const Result<ReleaseInfo> unsignedManifest = parseSignedRelease(release, keys.publicKey);
+    LUM_CHECK(unsignedManifest.hasValue());
+    if (unsignedManifest.hasValue()) {
+        LUM_CHECK(!unsignedManifest.value().signedManifest);
+        LUM_CHECK(!unsignedManifest.value().signatureVerified);
+        LUM_CHECK_EQ(unsignedManifest.value().version, std::string("3.1.0"));
+    }
+
+    // Garbage base64 in either field is a signature failure, not a crash.
+    LUM_CHECK(parseSignedRelease(R"({"payload":"!!!not base64!!!","signature":"ab"})", keys.publicKey)
+                  .hasError());
+}
+
+
+
 LUM_TEST(Update, staysDisabledWithoutManifest) {
     TaskManager tasks;
     tasks.start();
@@ -492,6 +600,34 @@ private:
 };
 
 } // namespace
+
+LUM_TEST(Update, checkerTrustsOnlyVerifiedManifests) {
+    const ManifestTestKeys& keys = ManifestTestKeys::instance();
+    const std::string release = R"({"version":"9.9.0"})";
+
+    // An END-TO-END run: the checker fetches a signed envelope over HTTP from
+    // the loopback server and only then reports the release as trusted. This
+    // is the production verification path, not just the parser.
+    ManifestServer server(keys.envelope(release));
+    LUM_CHECK(server.running());
+
+    TaskManager tasks;
+    tasks.start();
+    zephyr::net::HttpClient http;
+    EventBus bus;
+    UpdateChecker checker(&tasks, &http, &bus);
+    checker.setCurrentVersion("0.1.0");
+    checker.setManifestPublicKey(keys.publicKey);
+    checker.setManifestUrl(server.url());
+    checker.setMinimumInterval(0);
+    LUM_CHECK(checker.checkNow().isOk());
+    for (int i = 0; i < 200 && checker.state() == UpdateState::Checking; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    LUM_CHECK(checker.state() == UpdateState::Available);
+    LUM_CHECK(checker.signatureTrusted());
+    tasks.shutdown();
+}
 
 LUM_TEST(Update, reportsNewerReleaseFromManifest) {
     ManifestServer server(R"({"version":"2.5.0","notes":"notes",

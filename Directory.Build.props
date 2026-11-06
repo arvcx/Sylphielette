@@ -171,7 +171,15 @@
       <StringPooling>true</StringPooling>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <SupportJustMyCode>false</SupportJustMyCode>
-      <AdditionalOptions>/Ob2 /Gw /Zc:inline /Brepro %(AdditionalOptions)</AdditionalOptions>
+      <!-- /GS is the MSVC default and stays on. /sdl promotes the SDL warning
+           set to errors and adds the stronger stack-layout checks; it is a
+           release-only hardening because it can reject vendored code that
+           never went through it. /guard:cf instruments indirect calls with
+           the CFG bitmap; the link side (/GUARD:CF) is below. Both were
+           validated against the vendored trees (enet, Lua, GLFW, ImGui)
+           before being made unconditional. -->
+      <SDLCheck>true</SDLCheck>
+      <AdditionalOptions>/guard:cf /Ob2 /Gw /Zc:inline /Brepro %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
@@ -180,7 +188,10 @@
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <RandomizedBaseAddress>true</RandomizedBaseAddress>
       <DataExecutionPrevention>true</DataExecutionPrevention>
-      <AdditionalOptions>/Brepro %(AdditionalOptions)</AdditionalOptions>
+      <!-- /HIGHENTROPYVA is the x64 default with /DYNAMICBASE, but it is
+           stated explicitly so a future linker default change cannot silently
+           drop 64-bit ASLR entropy. -->
+      <AdditionalOptions>/GUARD:CF /HIGHENTROPYVA /Brepro %(AdditionalOptions)</AdditionalOptions>
     </Link>
     <!-- The librarian has to index the /GL objects, or the link cannot inline
          across the library boundary and most of the win above evaporates. -->

@@ -30,7 +30,14 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="$(ZephyrRoot)src\Bot\*.cpp;$(ZephyrRoot)src\Bot\Automation\*.cpp;$(ZephyrRoot)src\Bot\Farming\*.cpp;$(ZephyrRoot)src\Bot\Pathfinding\*.cpp;$(ZephyrRoot)src\Bot\World\*.cpp;$(ZephyrRoot)src\Commands\*.cpp;$(ZephyrRoot)src\Core\*.cpp;$(ZephyrRoot)src\Game\Inventory\*.cpp;$(ZephyrRoot)src\Game\Items\*.cpp;$(ZephyrRoot)src\Game\Net\*.cpp;$(ZephyrRoot)src\Game\Players\*.cpp;$(ZephyrRoot)src\Game\Render\*.cpp;$(ZephyrRoot)src\Game\Text\*.cpp;$(ZephyrRoot)src\Game\World\*.cpp;$(ZephyrRoot)src\Network\*.cpp;$(ZephyrRoot)src\Protocol\*.cpp;$(ZephyrRoot)src\Scripting\*.cpp;$(ZephyrRoot)src\Scripting\Bindings\*.cpp" />
-    <ClCompile Include="$(ZephyrRoot)third_party\enet\*.c" Exclude="$(ZephyrRoot)third_party\enet\unix.c" />
+    <!-- /sdl (Release, Directory.Build.props) promotes enet's long-standing
+         C4703 "potentially uninitialized pointer" warnings to errors. The
+         vendored C is compiled with its existing behavior; only the SDL
+         promotion is disabled for these files, which is exactly the scope
+         the hardening pass intended for third-party code. -->
+    <ClCompile Include="$(ZephyrRoot)third_party\enet\*.c" Exclude="$(ZephyrRoot)third_party\enet\unix.c">
+      <SDLCheck>false</SDLCheck>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="$(ZephyrRoot)src\*.hpp;$(ZephyrRoot)src\Bot\*.hpp;$(ZephyrRoot)src\Bot\Automation\*.hpp;$(ZephyrRoot)src\Bot\Farming\*.hpp;$(ZephyrRoot)src\Bot\Pathfinding\*.hpp;$(ZephyrRoot)src\Bot\World\*.hpp;$(ZephyrRoot)src\Commands\*.hpp;$(ZephyrRoot)src\Core\*.hpp;$(ZephyrRoot)src\Game\Inventory\*.hpp;$(ZephyrRoot)src\Game\Items\*.hpp;$(ZephyrRoot)src\Game\Net\*.hpp;$(ZephyrRoot)src\Game\Players\*.hpp;$(ZephyrRoot)src\Game\Render\*.hpp;$(ZephyrRoot)src\Game\Text\*.hpp;$(ZephyrRoot)src\Game\World\*.hpp;$(ZephyrRoot)src\Network\*.hpp;$(ZephyrRoot)src\Protocol\*.hpp;$(ZephyrRoot)src\Scripting\*.hpp;$(ZephyrRoot)src\Scripting\Bindings\*.hpp" />
