@@ -639,19 +639,12 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
         if (!sayStatus_.empty()) {
             coloredText(sayStatus_, sayStatusKind_);
         }
-    }
-    endCard();
-    // No nextColumn() here: this card closes the first grid row, so the next one
-    // has to start a new line. nextColumn() belongs after the *first* card of a
-    // row, which is why there is one above the Movement card and one above the
-    // AutoCollect card. The Move by Chat card below is full-width (width 0), so
-    // it owns its own row and also takes no nextColumn(): Preferences starts a
-    // fresh two-column row after it.
-
-    // -- Move by Chat --------------------------------------------------------
-    //
-    // The owner GrowID that chat commands obey. Empty disables the feature.
-    if (beginCard("overview_move_by_chat", icon::label(icon::Console, "Move by Chat"), 0.0f)) {
+        // Move by Chat lives inside the Movement card, below the pad it acts
+        // through: a full-width card of its own made the Overview scroll for
+        // one field. Enter commits; the config-change door and persistence are
+        // the same ones the Preferences card uses.
+        ImGui::Separator();
+        mutedText("Move by chat", false);
         if (chatOwnerBotId_ != bot.id()) {
             chatOwnerBotId_ = bot.id();
             chatOwnerText_ = bot.config().chatOwner;
@@ -673,15 +666,18 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
             }
         }
         setTooltip("Only chat from this GrowID can move the bot. Empty disables Move by Chat.");
-        mutedText("!moveto x, y walks this bot. !walkto makes every bot reply with its "
-                  "number, then !walkto n x, y walks only bot n. Only the owner GrowID "
-                  "above is obeyed.",
+        mutedText("!moveto x, y walks this bot; !walkto asks bots to reply their "
+                  "number; !walkto n x, y walks only bot n.",
                   true);
         if (!chatOwnerStatus_.empty()) {
             coloredText(chatOwnerStatus_, chatOwnerStatusKind_);
         }
     }
     endCard();
+    // No nextColumn() here: this card closes the first grid row, so the next one
+    // has to start a new line. nextColumn() belongs after the *first* card of a
+    // row, which is why there is one above the Movement card and one above the
+    // AutoCollect card.
 
     // -- Preferences ---------------------------------------------------------
     //

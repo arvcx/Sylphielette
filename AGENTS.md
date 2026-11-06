@@ -105,8 +105,10 @@ read before touching `BotConnection::performLogin`, `acknowledgeLogon`,
 `Bot::applyInventoryState`, `PlaceBreakTask`, or `GrowScanPanel`)" below.**
 
 **Move by Chat + smooth walk (2026-11-06b — read before touching `Bot::tick`'s
-chat handling, `BotConfig::chatOwner`, or `pumpWalk`).** Overview gains a
-full-width **Move by Chat** card below Movement: an **Owner GrowID** field
+chat handling, `BotConfig::chatOwner`, or `pumpWalk`).** Overview's **Movement**
+card carries **Move by Chat** below its pad and Say row (caption "Move by
+chat", an **Owner GrowID** field, one compact hint line) — a full-width card of
+its own made the tab scroll for one field, so it was merged on the same day.
 (`BotConfig::chatOwner`, persisted as `chat_owner`, empty = feature off). Only
 chat from that GrowID moves the bot — matching is case-insensitive and
 whitespace-trimmed, and an empty owner matches nothing. Commands (verbs are
@@ -121,7 +123,9 @@ input (missing/non-numeric/negative coords, `!moveto,10,20`, trailing commas,
 next to the (unchanged) `BotChatEvent` publish; `Bot::tick` drains it after the
 `startPaused` early-return, so a paused bot neither walks nor talks. Pinned by
 `Bot.chatMoveParserReadsMoveForms`, `chatMoveParserReadsWalktoClaimForms`,
-`chatMoveParserRejectsMalformedCommands`, `chatMoveOwnerMatches...`.
+`chatMoveParserRejectsMalformedCommands`, `chatMoveOwnerMatches...`. The field
+lives in BotDetailPanel.cpp's Movement card (`chatOwnerText_`/
+`chatOwnerBotId_` seeding, Enter commits via `updateConfig` + `bots->save()`).
 
 **Walking is sub-tile smooth.** `pumpWalk`'s walkable branch no longer sends
 one full-tile State packet (a 32px blink every pacer interval); it sends one
