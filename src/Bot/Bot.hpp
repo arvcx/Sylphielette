@@ -15,6 +15,8 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "Bot/ActionPacer.hpp"
@@ -229,6 +231,9 @@ struct BotConfig {
     uint32_t rotationFarmSeconds = 120;
     uint32_t rotationHomeSeconds = 30;
     uint32_t rotationSeedDropAmount = 100;
+
+    /// GrowID allowed to drive this bot by chat ("Move by Chat"). Empty = off.
+    std::string chatOwner;
 
     [[nodiscard]] bool hasProxy() const noexcept { return !proxyHost.empty() && proxyPort != 0; }
 };
@@ -528,6 +533,12 @@ public:
     /// arithmetic is the only part that can be pinned.
     static bool tileInReach(float worldX, float worldY, int32_t fromX, int32_t fromY, int32_t tileX,
                             int32_t tileY, int32_t reach);
+    /// One substep position along a walk leg, in world pixels. Public and static
+    /// for the same reason `tileInReach` is: no suite can open a socket, so the
+    /// interpolation arithmetic is the only part that can be pinned. `step` is
+    /// 0-based; the final step lands exactly on the target.
+    static std::pair<float, float> walkSubstep(float fromX, float fromY, float toX, float toY, int step,
+                                               int steps);
     core::Status place(int32_t x, int32_t y, uint16_t itemId);
     core::Status drop(uint16_t itemId, uint32_t count = 0);
     /// Asks the server to resend the item data, which is what makes it send the
@@ -622,6 +633,16 @@ public:
     /// Sends a State packet that only flips the facing direction
     /// (Mori core.rs::set_direction). No movement.
     core::Status setDirection(bool facingLeft);
+
+    struct ChatMoveCommand {
+        enum class Kind { None, Move, Claim, IndexedMove };
+        Kind kind = Kind::None;
+        int32_t index = -1;
+        int32_t x = 0;
+        int32_t y = 0;
+    };
+    static ChatMoveCommand parseChatMoveCommand(std::string_view message);
+    static bool chatMoveOwnerMatches(std::string_view speaker, std::string_view owner);
 
     core::Status say(std::string_view message);
     core::Status joinWorld(std::string_view worldName);
@@ -742,6 +763,11 @@ private:
     /// thread, because answering from the reactor would put a paced send on a
     /// thread that owns no pacer state.
     void applyItemDialogAnswer();
+    struct PendingChatMove {
+        ChatMoveCommand command;
+        std::string speaker;
+    };
+    void applyChatMoveCommand();
     /// Applies a refusal `handleServerText` recorded, and honours a pending
     /// `action|request_token`. Runs on the tick thread because both end the
     /// session, and the reactor thread must not join itself.
@@ -836,6 +862,8 @@ private:
     std::mutex itemDialogMutex_;
     ItemDialogRequest pendingItemDialog_;
     std::string pendingItemDialogAnswer_;
+    mutable std::mutex chatMoveMutex_;
+    std::optional<PendingChatMove> pendingChatMove_;
     /// The last particle effect, written by the reactor thread on
     /// `SendParticleEffect` and read by the tick thread when a fishing task is
     /// running, so it needs the same lock treatment the dialog has.
@@ -954,6 +982,17 @@ private:
     /// The number of punches this block is allowed, captured from its health the
     /// first time it is targeted. Recomputed health would shrink with every hit.
     int32_t walkDigBudget_ = 0;
+    /// The walkable leg pumpWalk is interpolating: the step tile being walked
+    /// to, the next substep index to send, whether the Walk gate has been
+    /// consumed for this leg, and the pixel origin captured when the leg
+    /// started. A leg is one tile split into substeps so the position stream
+    /// reads as continuous movement instead of a 32 px teleport per tile.
+    int32_t walkLegX_ = -1;
+    int32_t walkLegY_ = -1;
+    int32_t walkLegStep_ = 0;
+    bool walkLegGated_ = false;
+    float walkLegFromX_ = 0.0f;
+    float walkLegFromY_ = 0.0f;
 
     BotConnection connection_;
     BotWorld world_;

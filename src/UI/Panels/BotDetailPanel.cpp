@@ -644,7 +644,44 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
     // No nextColumn() here: this card closes the first grid row, so the next one
     // has to start a new line. nextColumn() belongs after the *first* card of a
     // row, which is why there is one above the Movement card and one above the
-    // AutoCollect card.
+    // AutoCollect card. The Move by Chat card below is full-width (width 0), so
+    // it owns its own row and also takes no nextColumn(): Preferences starts a
+    // fresh two-column row after it.
+
+    // -- Move by Chat --------------------------------------------------------
+    //
+    // The owner GrowID that chat commands obey. Empty disables the feature.
+    if (beginCard("overview_move_by_chat", icon::label(icon::Console, "Move by Chat"), 0.0f)) {
+        if (chatOwnerBotId_ != bot.id()) {
+            chatOwnerBotId_ = bot.id();
+            chatOwnerText_ = bot.config().chatOwner;
+            chatOwnerStatus_.clear();
+            chatOwnerStatusKind_ = StatusKind::Neutral;
+        }
+        if (textField("overview_chat_owner", chatOwnerText_, "Owner GrowID",
+                      ImGuiInputTextFlags_EnterReturnsTrue, -1.0f)) {
+            if (bots == nullptr) {
+                chatOwnerStatus_ = "Cannot save: the bot manager is unavailable";
+                chatOwnerStatusKind_ = StatusKind::Warning;
+            } else {
+                zephyr::bot::BotConfig config = bot.config();
+                config.chatOwner = chatOwnerText_;
+                bot.updateConfig(config);
+                static_cast<void>(bots->save());
+                chatOwnerStatus_.clear();
+                chatOwnerStatusKind_ = StatusKind::Neutral;
+            }
+        }
+        setTooltip("Only chat from this GrowID can move the bot. Empty disables Move by Chat.");
+        mutedText("!moveto x, y walks this bot. !walkto makes every bot reply with its "
+                  "number, then !walkto n x, y walks only bot n. Only the owner GrowID "
+                  "above is obeyed.",
+                  true);
+        if (!chatOwnerStatus_.empty()) {
+            coloredText(chatOwnerStatus_, chatOwnerStatusKind_);
+        }
+    }
+    endCard();
 
     // -- Preferences ---------------------------------------------------------
     //

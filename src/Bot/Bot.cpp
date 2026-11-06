@@ -51,6 +51,35 @@ std::string lower(std::string text) {
     return text;
 }
 
+std::string_view trimView(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())) != 0) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())) != 0) {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+bool parseNonNegative(std::string_view token, int32_t& out) {
+    if (token.empty()) {
+        return false;
+    }
+    for (const char ch : token) {
+        if (std::isdigit(static_cast<unsigned char>(ch)) == 0) {
+            return false;
+        }
+    }
+    int64_t value = 0;
+    const auto result = std::from_chars(token.data(), token.data() + token.size(), value);
+    if (result.ec != std::errc() || result.ptr != token.data() + token.size() || value < 0 ||
+        value > INT32_MAX) {
+        return false;
+    }
+    out = static_cast<int32_t>(value);
+    return true;
+}
+
 /// True when a banned-kind server line is about THIS bot, not a global
 /// broadcast naming another player. `classifyGameServerRefusal` returns
 /// banned for any line containing "banned", so a global "AUTO-BANNED BY
@@ -1085,6 +1114,12 @@ core::Status Bot::walkPath(int32_t x, int32_t y) {
         walkDigY_ = -1;
         walkDigTries_ = 0;
         walkDigBudget_ = 0;
+        walkLegX_ = -1;
+        walkLegY_ = -1;
+        walkLegStep_ = 0;
+        walkLegGated_ = false;
+        walkLegFromX_ = 0.0f;
+        walkLegFromY_ = 0.0f;
     }
     // Nothing that caches tile lists may keep running: the user just said where
     // the bot should be, and a farm would fight this walk for every step. The
@@ -1104,6 +1139,12 @@ void Bot::stopWalk() {
     walkDigY_ = -1;
     walkDigTries_ = 0;
     walkDigBudget_ = 0;
+    walkLegX_ = -1;
+    walkLegY_ = -1;
+    walkLegStep_ = 0;
+    walkLegGated_ = false;
+    walkLegFromX_ = 0.0f;
+    walkLegFromY_ = 0.0f;
     setActivity(ActivityState::Idle);
 }
 
@@ -1170,7 +1211,72 @@ core::Status Bot::pumpWalk() {
     // Riding `punch` reuses the Tile pacer, the reach check and the fist id.
     core::Status status;
     if (world_.world().isWalkable(step.x, step.y)) {
-        status = moveTo(step.x, step.y);
+        // One tile leg, sent as substeps so the position stream reads as
+        // continuous movement instead of a 32 px teleport per tile. There is
+        // no animation packet to send: playerUpdate already sets kWalk|
+        // kStanding, and the walk animation is rendered from that flag plus
+        // the position stream, so granularity is the whole fix. moveTo (the
+        // single-tile API) is untouched; this is the click-to-walk path only.
+        constexpr int kWalkSubsteps = 8;
+        const float liveX =
+            player->worldX != 0.0f ? player->worldX : static_cast<float>(player->x) * 32.0f;
+        const float liveY =
+            player->worldY != 0.0f ? player->worldY : static_cast<float>(player->y) * 32.0f + 2.0f;
+        int32_t legStep = 0;
+        float fromX = liveX;
+        float fromY = liveY;
+        bool gated = false;
+        {
+            const std::lock_guard lock(walkMutex_);
+            if (walkLegX_ != step.x || walkLegY_ != step.y) {
+                // A re-plan that changed the step tile restarts the leg from
+                // the live pixel position.
+                walkLegX_ = step.x;
+                walkLegY_ = step.y;
+                walkLegStep_ = 0;
+                walkLegGated_ = false;
+                walkLegFromX_ = liveX;
+                walkLegFromY_ = liveY;
+            }
+            legStep = walkLegStep_;
+            fromX = walkLegFromX_;
+            fromY = walkLegFromY_;
+            gated = walkLegGated_;
+        }
+        // The Walk gate is consumed once per leg, on the first substep:
+        // remaining substeps are continuations of the same gated action and
+        // go out on later ticks ungated. A paced-out first substep leaves
+        // walkLegStep_ at 0 and walkLegGated_ false, so the next tick retries
+        // the gate exactly as a paced-out moveTo did.
+        if (!gated) {
+            status = gate(ActionKind::Walk);
+            if (!status.isOk()) {
+                return status;
+            }
+            const std::lock_guard lock(walkMutex_);
+            walkLegGated_ = true;
+        }
+        const float toX = static_cast<float>(step.x) * 32.0f;
+        const float toY = static_cast<float>(step.y) * 32.0f + 2.0f;
+        const auto [px, py] = walkSubstep(fromX, fromY, toX, toY, legStep, kWalkSubsteps);
+        const int32_t facing = directionToward(player->x, step.x);
+        const int32_t hint = (step.x - player->x) + (step.y - player->y);
+        const protocol::GameUpdatePacket update =
+            protocol::GameUpdatePacket::playerUpdate(localPlayerNetId(), px, py, hint);
+        status = connection_.sendUpdate(update);
+        if (status.isOk()) {
+            static_cast<void>(players_.updatePosition(localPlayerNetId(), px, py, facing, 0,
+                                                      game::PlayerState::Walking));
+            const std::lock_guard lock(walkMutex_);
+            if (legStep + 1 >= kWalkSubsteps) {
+                walkLegX_ = -1;
+                walkLegY_ = -1;
+                walkLegStep_ = 0;
+                walkLegGated_ = false;
+            } else {
+                walkLegStep_ = legStep + 1;
+            }
+        }
     } else {
         // A punch is fire and forget, so the tile still standing is the only
         // evidence it will not break. The block's own health bounds how many
@@ -1243,6 +1349,18 @@ constexpr int32_t kRangeBias = 126;
 // pixel position rather than on tile centres.
 constexpr float kStandingEdgePixels = 12.0f;
 } // namespace
+
+std::pair<float, float> Bot::walkSubstep(float fromX, float fromY, float toX, float toY, int step,
+                                          int steps) {
+    if (steps <= 0 || step >= steps - 1) {
+        return {toX, toY};
+    }
+    if (step < 0) {
+        step = 0;
+    }
+    const float t = static_cast<float>(step + 1) / static_cast<float>(steps);
+    return {fromX + (toX - fromX) * t, fromY + (toY - fromY) * t};
+}
 
 bool Bot::tileInReach(float worldX, float worldY, int32_t fromX, int32_t fromY, int32_t tileX,
                       int32_t tileY, int32_t reach) {
@@ -1561,6 +1679,120 @@ core::Status Bot::sendTutorialVerb(std::string_view verb) {
     // GENERIC_TEXT, exactly as the retail client sent both tutorial verbs
     // (capture L1390 complete_seeddiary_tutorial, L2701 on_use_door_tutorial).
     return connection_.sendText(protocol::netid::Text, std::string(verb) + "\n");
+}
+
+Bot::ChatMoveCommand Bot::parseChatMoveCommand(std::string_view message) {
+    ChatMoveCommand command;
+    const std::string_view text = trimView(message);
+    if (text.size() < 2 || text.front() != '!') {
+        return command;
+    }
+    // Verb is the first whitespace-delimited token, case-insensitive.
+    size_t verbEnd = 0;
+    while (verbEnd < text.size() && std::isspace(static_cast<unsigned char>(text[verbEnd])) == 0) {
+        ++verbEnd;
+    }
+    const std::string verb = lower(std::string(text.substr(0, verbEnd)));
+    const bool isMove = verb == "!moveto";
+    const bool isWalk = verb == "!walkto";
+    if (!isMove && !isWalk) {
+        return command;
+    }
+    // Remainder tokens: split on comma and/or whitespace.
+    std::vector<int32_t> numbers;
+    std::string_view rest = trimView(text.substr(verbEnd));
+    while (!rest.empty()) {
+        size_t end = 0;
+        while (end < rest.size() &&
+               std::isspace(static_cast<unsigned char>(rest[end])) == 0 && rest[end] != ',') {
+            ++end;
+        }
+        int32_t value = 0;
+        if (!parseNonNegative(rest.substr(0, end), value)) {
+            return ChatMoveCommand{};
+        }
+        numbers.push_back(value);
+        rest = trimView(rest.substr(end));
+        if (!rest.empty() && rest.front() == ',') {
+            rest = trimView(rest.substr(1));
+            if (rest.empty()) {
+                return ChatMoveCommand{}; // trailing comma = missing coord
+            }
+        }
+    }
+    if (isMove) {
+        if (numbers.size() == 2) {
+            command.kind = ChatMoveCommand::Kind::Move;
+            command.x = numbers[0];
+            command.y = numbers[1];
+        } else if (numbers.size() == 3) {
+            command.kind = ChatMoveCommand::Kind::IndexedMove;
+            command.index = numbers[0];
+            command.x = numbers[1];
+            command.y = numbers[2];
+        }
+        return command;
+    }
+    // walkto: no args or coords-without-index is a claim; indexed is a move.
+    if (numbers.empty()) {
+        command.kind = ChatMoveCommand::Kind::Claim;
+    } else if (numbers.size() == 2) {
+        command.kind = ChatMoveCommand::Kind::Claim;
+        command.x = numbers[0];
+        command.y = numbers[1];
+    } else if (numbers.size() == 3) {
+        command.kind = ChatMoveCommand::Kind::IndexedMove;
+        command.index = numbers[0];
+        command.x = numbers[1];
+        command.y = numbers[2];
+    }
+    return command;
+}
+
+bool Bot::chatMoveOwnerMatches(std::string_view speaker, std::string_view owner) {
+    const std::string_view a = trimView(speaker);
+    const std::string_view b = trimView(owner);
+    if (a.empty() || b.empty()) {
+        return false;
+    }
+    return lower(std::string(a)) == lower(std::string(b));
+}
+
+void Bot::applyChatMoveCommand() {
+    std::optional<PendingChatMove> pending;
+    {
+        const std::lock_guard lock(chatMoveMutex_);
+        pending = std::move(pendingChatMove_);
+        pendingChatMove_.reset();
+    }
+    if (!pending.has_value()) {
+        return;
+    }
+    const ChatMoveCommand& command = pending->command;
+    const std::string& speaker = pending->speaker;
+    switch (command.kind) {
+    case ChatMoveCommand::Kind::Move:
+        log(core::LogLevel::Info, "bot %u: chat move from %s to %d,%d", id_, speaker.c_str(),
+            command.x, command.y);
+        static_cast<void>(walkPath(command.x, command.y));
+        break;
+    case ChatMoveCommand::Kind::Claim:
+        log(core::LogLevel::Info, "bot %u: chat claim from %s", id_, speaker.c_str());
+        static_cast<void>(say(std::to_string(id_)));
+        break;
+    case ChatMoveCommand::Kind::IndexedMove:
+        if (command.index == static_cast<int32_t>(id_)) {
+            log(core::LogLevel::Info, "bot %u: chat move from %s to %d,%d", id_, speaker.c_str(),
+                command.x, command.y);
+            static_cast<void>(walkPath(command.x, command.y));
+        } else {
+            log(core::LogLevel::Debug, "bot %u: chat move for bot %d ignored (from %s)", id_,
+                command.index, speaker.c_str());
+        }
+        break;
+    case ChatMoveCommand::Kind::None:
+        break;
+    }
 }
 
 std::string Bot::dialogReturnText(std::string_view name, std::string_view fields) {
@@ -2682,6 +2914,12 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
                 if (bus_ != nullptr) {
                     bus_->publish(std::make_shared<BotChatEvent>(id_, speaker, message));
                 }
+                const ChatMoveCommand command = parseChatMoveCommand(message);
+                if (command.kind != ChatMoveCommand::Kind::None &&
+                    chatMoveOwnerMatches(speaker, config_.chatOwner)) {
+                    const std::lock_guard lock(chatMoveMutex_);
+                    pendingChatMove_ = PendingChatMove{command, speaker};
+                }
             } else {
                 logGame(text);
                 // Server lines also carry tutorial progress ("Congratulations,
@@ -3417,6 +3655,7 @@ void Bot::tick(uint64_t now) {
     // A click-to-walk target advances one step per tick, which is what lets the
     // whole route ride the walk pacer instead of a click buying one tile.
     static_cast<void>(pumpWalk());
+    applyChatMoveCommand();
     // The auto tutorial. The flag is set at most once per session, right after
     // enter_game, and the task is enqueued exactly once: completed/cancelled
     // exits are full stops, so the session ends at the world-select menu either

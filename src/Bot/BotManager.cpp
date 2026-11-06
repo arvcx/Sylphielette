@@ -814,6 +814,7 @@ core::Status BotManager::save() const {
         // Beside the mask because the two are one setting: a shape and what to
         // farm on it.
         entry.set("place_break_item", static_cast<int64_t>(config.placeBreakItem));
+        entry.set("chat_owner", config.chatOwner);
         entry.set("pnb_punch_ms", static_cast<int64_t>(config.pnbPunchMs));
         entry.set("pnb_place_ms", static_cast<int64_t>(config.pnbPlaceMs));
         // Auto-buy world lock: one switch, one gem floor and two warp targets.
@@ -1011,6 +1012,7 @@ core::Status BotManager::load() {
         // chosen one, and the task refuses that rather than guessing an id.
         config.placeBreakItem = static_cast<uint16_t>(
             std::clamp<int64_t>(entry.getInt("place_break_item", 0), 0, 0xFFFF));
+        config.chatOwner = entry.getString("chat_owner", "");
         config.pnbPunchMs = static_cast<uint32_t>(
             std::clamp<int64_t>(entry.getInt("pnb_punch_ms", 110), 10, 60000));
         config.pnbPlaceMs = static_cast<uint32_t>(

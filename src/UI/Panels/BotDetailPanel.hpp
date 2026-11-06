@@ -85,6 +85,14 @@ private:
     /// *change* and a stale field would send the bot where nobody asked.
     std::string warpWorld_;
 
+    /// The Move by Chat card on Overview. Seeded once per bot from
+    /// bot.config().chatOwner (same rule as pnbItemText_): reseeding every
+    /// frame would overwrite the owner while the user types it.
+    std::string chatOwnerText_;
+    uint32_t chatOwnerBotId_ = 0;
+    std::string chatOwnerStatus_;
+    StatusKind chatOwnerStatusKind_ = StatusKind::Neutral;
+
     /// The proxy edit on the Session tab. The fields are seeded from the selected
     /// bot's config once — on every frame they would overwrite whatever the user
     /// is typing — so `proxySyncedFor_` records which bot they describe.

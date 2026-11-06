@@ -13,7 +13,11 @@ and which parts of the SOCKS5 relay break in which way. Those are the expensive
 facts; they are not visible from the code and they are not inferable from the
 references.
 
-**Newest work is the block "Finished as of 2026-11-06 (PnB pacing, universal store formats, per-IP login lanes, proxy speed, MSVC build config, PRD v1.0/v1.1 UI — read before touching `PlaceBreakTask`, `ProviderToken`, `LoginGate`, `ProxyHealth`, `Directory.Build.props`, or the Proxy/Database/Bots/Console panels)" below.**
+**Newest work is the block "Finished as of 2026-11-06b (Move by Chat owner
+commands, sub-tile smooth walk — read before touching `Bot::tick`'s chat
+handling, `BotConfig::chatOwner`, or `pumpWalk`)" below.**
+
+**The block below is "Finished as of 2026-11-06 (PnB pacing, universal store formats, per-IP login lanes, proxy speed, MSVC build config, PRD v1.0/v1.1 UI — read before touching `PlaceBreakTask`, `ProviderToken`, `LoginGate`, `ProxyHealth`, `Directory.Build.props`, or the Proxy/Database/Bots/Console panels)" below.**
 
 **The block below is "Finished as of 2026-11-05d (seller-token login, three-packet placement, PnB hardening, AutoCollect standalone, Inventory buttons — read before touching `validateProviderToken`, `tileAction`, `PlaceBreakTask`, or `BotDetailPanel::drawReachGrids`)" below.**
 
@@ -99,6 +103,51 @@ login, so the Inventory tab names which of three states it is in; place-and-brea
 takes a typed item id and runs until the bag is empty; GrowScan is a card page —
 read before touching `BotConnection::performLogin`, `acknowledgeLogon`,
 `Bot::applyInventoryState`, `PlaceBreakTask`, or `GrowScanPanel`)" below.**
+
+**Move by Chat + smooth walk (2026-11-06b — read before touching `Bot::tick`'s
+chat handling, `BotConfig::chatOwner`, or `pumpWalk`).** Overview gains a
+full-width **Move by Chat** card below Movement: an **Owner GrowID** field
+(`BotConfig::chatOwner`, persisted as `chat_owner`, empty = feature off). Only
+chat from that GrowID moves the bot — matching is case-insensitive and
+whitespace-trimmed, and an empty owner matches nothing. Commands (verbs are
+case-insensitive, coords are non-negative ints split on comma/space):
+`!moveto x,y` walks this bot (pathfinding, cancels automation); `!walkto` with
+no coordinates makes the bot reply in chat with its own fleet number (the
+BotManager id, `token_bot1` = 1 answers "1"); `!walkto n x,y` walks ONLY bot n
+and every other bot ignores it — an unindexed `!walkto` deliberately never
+walks, because a fleet would otherwise stampede to the same tile. Malformed
+input (missing/non-numeric/negative coords, `!moveto,10,20`, trailing commas,
+4+ numbers) is ignored. The reactor records a pending command under a mutex
+next to the (unchanged) `BotChatEvent` publish; `Bot::tick` drains it after the
+`startPaused` early-return, so a paused bot neither walks nor talks. Pinned by
+`Bot.chatMoveParserReadsMoveForms`, `chatMoveParserReadsWalktoClaimForms`,
+`chatMoveParserRejectsMalformedCommands`, `chatMoveOwnerMatches...`.
+
+**Walking is sub-tile smooth.** `pumpWalk`'s walkable branch no longer sends
+one full-tile State packet (a 32px blink every pacer interval); it sends one
+4px substep per tick — 8 substeps per tile leg, interpolated in world pixels
+from the player's live pixel position toward the step tile's canonical pixel
+(y +2), through the same `playerUpdate` (kWalk|kStanding, no new flags —
+there is no separate animation packet in any capture; the walk animation is
+rendered from the flag plus the position stream) and the same
+`players_.updatePosition` bookkeeping. The Walk gate is consumed once at the
+leg's first substep (paced-out keeps the destination and retries, as before);
+substeps 2..8 are continuations and go out ungated. Leg state (`walkLegX_/Y_`,
+`walkLegStep_`, `walkLegGated_`, `walkLegFromX_/Y_`) lives under `walkMutex_`
+and resets in `walkPath`/`stopWalk`; a re-plan that changes the step tile
+mid-leg restarts the leg from the live pixel position. `moveTo` (dpad, Lua,
+automation) is unchanged, and so is the dig branch. The arithmetic is pinned
+by `Bot.walkSubstepsInterpolateAcrossOneTile` (static `Bot::walkSubstep`,
+same testability pattern as `tileInReach`).
+
+Verified 2026-11-06b: Debug + Release build clean; **GameTests 226/226**
+(5 new cases), UITests 27/27, ProtocolTests 31/31, smoke exit 0. The Move by
+Chat card captured at 1440×900 (below Movement, above Preferences). **Not
+verified live:** owner-chat movement in a real world, and the smooth walk's
+server acceptance — both need an unbanned account; the smooth walk in
+particular changes the packet *rate* (8 State packets per tile instead of 1),
+which a live run must confirm the server tolerates (the 500ms Walk pacer is
+unchanged, so the per-tile action rate is the same).
 
 ====================================================================
 =Finished as of 2026-11-06 (PnB pacing, universal store formats, per-IP

@@ -5602,6 +5602,33 @@ LUM_TEST(Bot, aClickKeepsWalkingThroughAPacedStep) {
     LUM_CHECK(!fixture.bot.walking());
 }
 
+LUM_TEST(Bot, walkSubstepsInterpolateAcrossOneTile) {
+    // A click-to-walk leg is one tile split into 8 substeps of 4 px, so the
+    // position stream reads as continuous movement. Step 0 is one eighth of
+    // the way, the steps advance evenly, and the final step lands exactly on
+    // the target (no accumulated float error past the tile edge).
+    constexpr int kSteps = 8;
+    const auto first = bot::Bot::walkSubstep(0.0f, 2.0f, 32.0f, 2.0f, 0, kSteps);
+    LUM_CHECK_EQ(first.first, 4.0f);
+    LUM_CHECK_EQ(first.second, 2.0f);
+    const auto middle = bot::Bot::walkSubstep(0.0f, 2.0f, 32.0f, 2.0f, 3, kSteps);
+    LUM_CHECK_EQ(middle.first, 16.0f);
+    const auto last = bot::Bot::walkSubstep(0.0f, 2.0f, 32.0f, 2.0f, kSteps - 1, kSteps);
+    LUM_CHECK(last.first == 32.0f && last.second == 2.0f);
+    float previous = -1.0f;
+    for (int step = 0; step < kSteps; ++step) {
+        const auto pos = bot::Bot::walkSubstep(0.0f, 2.0f, 32.0f, 2.0f, step, kSteps);
+        LUM_CHECK(pos.first > previous && pos.first <= 32.0f);
+        previous = pos.first;
+    }
+    // Diagonal leg: both axes interpolate, and the final step is exact.
+    const auto diag = bot::Bot::walkSubstep(32.0f, 34.0f, 64.0f, 66.0f, kSteps - 1, kSteps);
+    LUM_CHECK(diag.first == 64.0f && diag.second == 66.0f);
+    const auto diagFirst = bot::Bot::walkSubstep(32.0f, 34.0f, 64.0f, 66.0f, 0, kSteps);
+    LUM_CHECK_EQ(diagFirst.first, 36.0f);
+    LUM_CHECK_EQ(diagFirst.second, 38.0f);
+}
+
 LUM_TEST(Bot, aPacedOutStatusIsNotAFailure) {
     // The distinction the automation tasks depend on: BOT_ACTION_RATE_LIMITED
     // means retry, everything else means give up.
@@ -5613,6 +5640,54 @@ LUM_TEST(Bot, aPacedOutStatusIsNotAFailure) {
     LUM_CHECK(!bot::pacedOut(real));
     LUM_CHECK(!bot::pacedOut(fine));
     LUM_CHECK_EQ(std::string(paced.error().contextValue("retry_after_ms")), std::string("120"));
+}
+
+LUM_TEST(Bot, chatMoveParserReadsMoveForms) {
+    using Kind = bot::Bot::ChatMoveCommand::Kind;
+    const auto comma = bot::Bot::parseChatMoveCommand("!moveto 10,20");
+    LUM_CHECK(comma.kind == Kind::Move);
+    LUM_CHECK_EQ(comma.x, int32_t{10});
+    LUM_CHECK_EQ(comma.y, int32_t{20});
+    const auto spaced = bot::Bot::parseChatMoveCommand("!moveto 10, 20");
+    LUM_CHECK(spaced.kind == Kind::Move && spaced.x == 10 && spaced.y == 20);
+    const auto spaces = bot::Bot::parseChatMoveCommand("!moveto 10 20");
+    LUM_CHECK(spaces.kind == Kind::Move && spaces.x == 10 && spaces.y == 20);
+    const auto upper = bot::Bot::parseChatMoveCommand("!MOVETO 3,4");
+    LUM_CHECK(upper.kind == Kind::Move && upper.x == 3 && upper.y == 4);
+    const auto indexed = bot::Bot::parseChatMoveCommand("!moveto 2 10,20");
+    LUM_CHECK(indexed.kind == Kind::IndexedMove);
+    LUM_CHECK_EQ(indexed.index, int32_t{2});
+    LUM_CHECK(indexed.x == 10 && indexed.y == 20);
+}
+
+LUM_TEST(Bot, chatMoveParserReadsWalktoClaimForms) {
+    using Kind = bot::Bot::ChatMoveCommand::Kind;
+    LUM_CHECK(bot::Bot::parseChatMoveCommand("!walkto").kind == Kind::Claim);
+    const auto coords = bot::Bot::parseChatMoveCommand("!walkto 10,20");
+    LUM_CHECK(coords.kind == Kind::Claim);
+    const auto indexed = bot::Bot::parseChatMoveCommand("!WALKTO 1 10,20");
+    LUM_CHECK(indexed.kind == Kind::IndexedMove && indexed.index == 1 && indexed.x == 10 &&
+              indexed.y == 20);
+}
+
+LUM_TEST(Bot, chatMoveParserRejectsMalformedCommands) {
+    using Kind = bot::Bot::ChatMoveCommand::Kind;
+    for (const char* text : {"!moveto", "!moveto 10", "!moveto 10,20 junk", "!moveto -1,20",
+                             "!moveto a,b", "!moveto 10,20,30,40", "!walkto 1",
+                             "!walkto 1,2 junk", "!walkto -1 2,3", "moveto 10,20", "!movetox 10,20",
+                             "!moveto 10,", "hello"}) {
+        LUM_CHECK(bot::Bot::parseChatMoveCommand(text).kind == Kind::None);
+    }
+}
+
+LUM_TEST(Bot, chatMoveOwnerMatchesCaseInsensitivelyAndTrims) {
+    LUM_CHECK(bot::Bot::chatMoveOwnerMatches("Owner", "owner"));
+    LUM_CHECK(bot::Bot::chatMoveOwnerMatches("  OWNER ", "owner"));
+    LUM_CHECK(bot::Bot::chatMoveOwnerMatches("owner", " Owner\n"));
+    LUM_CHECK(!bot::Bot::chatMoveOwnerMatches("Other", "owner"));
+    LUM_CHECK(!bot::Bot::chatMoveOwnerMatches("owner", ""));
+    LUM_CHECK(!bot::Bot::chatMoveOwnerMatches("", "owner"));
+    LUM_CHECK(!bot::Bot::chatMoveOwnerMatches("  ", "  "));
 }
 
 LUM_TEST(Bot, publishesChatJoinAndTileEventsForTheBus) {
