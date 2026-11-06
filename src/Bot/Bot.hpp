@@ -190,6 +190,21 @@ struct BotConfig {
     /// foreground block the bot carries, and the Automation tab picks it from
     /// the bag so a block the bot cannot place is not offered.
     uint16_t placeBreakItem = 0;
+    /// Auto-buy a world lock (9640) from a vending machine and drop it.
+    ///
+    /// Whether the task is *running* is session state, the same rule as the
+    /// farm and the chat spammer; these are the values the `auto-buy-wl`
+    /// preset reads. `autoBuyWlVendingWorld` is the world holding the vending
+    /// machine (empty = not configured, the preset refuses). `autoBuyWlDrop`
+    /// is the warp target where the lock is dropped, in warp format
+    /// ("WORLD" or "WORLD|DOOR"; empty = drop where it was bought).
+    /// `autoBuyWlGems` is the balance floor: below it the task does not even
+    /// warp to the vending world, because a warp is a world load the server
+    /// counts.
+    bool autoBuyWl = false;
+    uint64_t autoBuyWlGems = 2000;
+    std::string autoBuyWlVendingWorld;
+    std::string autoBuyWlDrop;
     /// The nine bits of the 3x3 grid. Not a tile count: the grid is always 3x3.
     static constexpr uint16_t kPlaceBreakMaskBits = 0x1FF;
 

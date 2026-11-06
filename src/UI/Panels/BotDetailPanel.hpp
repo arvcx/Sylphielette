@@ -149,6 +149,17 @@ private:
     std::string autoFarmStatus_;
     StatusKind autoFarmStatusKind_ = StatusKind::Neutral;
 
+    /// The Auto Buy World Lock card on the PnB tab. The gems floor, vending
+    /// world and drop target are the bot's own config (seeded once per bot,
+    /// like the chat spammer); only the last toggle/queue outcome is session
+    /// state here. Running is derived from the task queue, not from config.
+    uint32_t autoBuyWlBotId_ = 0;
+    int autoBuyWlGems_ = 2000;
+    std::string autoBuyWlVendingWorld_;
+    std::string autoBuyWlDrop_;
+    std::string autoBuyWlStatus_;
+    StatusKind autoBuyWlStatusKind_ = StatusKind::Neutral;
+
     /// The AutoFishing card. Bait choice lives in the bot's own config (it is a
     /// bag id, like the plant seed), so only the last queue outcome is session
     /// state here.

@@ -13,6 +13,7 @@
 #include "Bot/BotEvents.hpp"
 #include "Bot/GrowtopiaAuthenticator.hpp"
 #include "Bot/LoginGate.hpp"
+#include "Bot/ProviderToken.hpp"
 #include "Core/Logger.hpp"
 #include "Game/Net/GrowtopiaLogin.hpp"
 #include "Network/ENetEventWrapper.hpp"
@@ -234,6 +235,16 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
     // greeting plus the door read it from here. The caller's credentials are
     // not touched.
     BotCredentials mutableCredentials = credentials;
+    // Defense in depth: re-normalize a provider record before validateProviderToken
+    // so a messy stored shape cannot reach the seller/legacy flows unparsed.
+    // Note carries shape labels only, never token bytes.
+    if (mutableCredentials.isProvider()) {
+        std::string note;
+        if (normalizeProviderToken(mutableCredentials, &note) && note != "already canonical") {
+            log(core::LogLevel::Info,
+                "bot %u auto-normalized provider record to canonical (%s)", botId_, note.c_str());
+        }
+    }
     // `stopRequested_` is NOT cleared here. Bot::start() clears it once, before
     // the login is queued: clearing it at the top of this function erased a Stop
     // pressed while the attempt waited its turn at the shared gate (up to a 60 s

@@ -9,6 +9,7 @@
 #include "Bot/Automation/CollectModule.hpp"
 #include "Bot/Automation/SpreadModule.hpp"
 #include "Bot/BotEvents.hpp"
+#include "Bot/ProviderToken.hpp"
 #include "Core/Json.hpp"
 #include "Core/Logger.hpp"
 #include "Core/SecurityIntegrity.hpp"
@@ -196,7 +197,25 @@ core::Result<uint32_t> BotManager::createFromToken(std::string username, const s
         config.credentialKey = "bot." + config.username;
     }
     config.ltokenKey = "ltoken.bot." + config.username;
-    const core::Status stored = secureStorage_->store(config.ltokenKey, ltoken);
+    // Auto-normalize on save: a messy provider record is stored canonical so
+    // the next load/connect never has to guess its shape. Only unambiguous
+    // provider shapes are touched — a 4-part TOKEN|RID|MAC|WK is also a valid
+    // bare-ltoken bundle and keeps the ltoken login path (see
+    // looksLikeProviderToken).
+    std::string storedToken = ltoken;
+    if (looksLikeProviderToken(storedToken)) {
+        BotCredentials creds;
+        creds.ltoken = storedToken;
+        std::string note;
+        if (normalizeProviderToken(creds, &note)) {
+            if (creds.ltoken != storedToken) {
+                LUM_INFO(kSubsystem, "auto-normalized provider record to canonical (%s)",
+                         note.c_str());
+            }
+            storedToken = creds.ltoken;
+        }
+    }
+    const core::Status stored = secureStorage_->store(config.ltokenKey, storedToken);
     if (!stored.isOk()) {
         return stored.error();
     }
@@ -675,6 +694,25 @@ ManagerStats BotManager::stats() const {
 
 
 core::Status BotManager::save() const {
+    // Existing bots.json entries: their token lives in SecureStorage, not in
+    // the file, so normalize there on save — a messy record written before
+    // auto-normalize existed is rewritten canonical on the next save.
+    if (secureStorage_ != nullptr) {
+        for (Bot* bot : all()) {
+            const BotConfig& cfg = bot->config();
+            if (cfg.ltokenKey.empty()) continue;
+            const auto loaded = secureStorage_->load(cfg.ltokenKey);
+            if (loaded.hasError() || !looksLikeProviderToken(loaded.value())) continue;
+            BotCredentials creds;
+            creds.ltoken = loaded.value();
+            std::string note;
+            if (normalizeProviderToken(creds, &note) && creds.ltoken != loaded.value()) {
+                LUM_INFO(kSubsystem, "auto-normalized provider record to canonical (%s)",
+                         note.c_str());
+                static_cast<void>(secureStorage_->store(cfg.ltokenKey, creds.ltoken));
+            }
+        }
+    }
     core::JsonArray entries;
     for (Bot* bot : all()) {
         const BotConfig& config = bot->config();
@@ -753,6 +791,13 @@ core::Status BotManager::save() const {
         // Beside the mask because the two are one setting: a shape and what to
         // farm on it.
         entry.set("place_break_item", static_cast<int64_t>(config.placeBreakItem));
+        // Auto-buy world lock: one switch, one gem floor and two warp targets.
+        // Plain values, not credentials. An empty vending world means the
+        // preset refuses; an empty drop world means drop where it was bought.
+        entry.set("auto_buy_wl", config.autoBuyWl);
+        entry.set("auto_buy_wl_gems", static_cast<int64_t>(config.autoBuyWlGems));
+        entry.set("auto_buy_wl_vending_world", config.autoBuyWlVendingWorld);
+        entry.set("auto_buy_wl_drop", config.autoBuyWlDrop);
         // The auto-warp-loop world list. An array because the order is the
         // rotation order and the names are the user's own.
         {
@@ -941,6 +986,14 @@ core::Status BotManager::load() {
         // chosen one, and the task refuses that rather than guessing an id.
         config.placeBreakItem = static_cast<uint16_t>(
             std::clamp<int64_t>(entry.getInt("place_break_item", 0), 0, 0xFFFF));
+        // Auto-buy world lock. A missing key keeps the defaults (off, 2000
+        // gems, no worlds), so every bots.json written before this existed
+        // loads unchanged and the preset refuses for lack of a vending world.
+        config.autoBuyWl = entry.getBool("auto_buy_wl", false);
+        config.autoBuyWlGems = static_cast<uint64_t>(
+            std::max<int64_t>(0, entry.getInt("auto_buy_wl_gems", 2000)));
+        config.autoBuyWlVendingWorld = entry.getString("auto_buy_wl_vending_world", "");
+        config.autoBuyWlDrop = entry.getString("auto_buy_wl_drop", "");
 
         // The proxy password lives in SecureStorage under its own key, so it is
         // never in bots.json. A missing entry is not an error: a bot with a proxy

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <string>
+#include <thread>
 
 #include "Core/Logger.hpp"
 #include "Core/TaskManager.hpp"
@@ -43,33 +44,92 @@ int64_t unixSecondsNow() {
 /// SOCKS5/UDP probe because these are the slow part and a caller may want the
 /// fast answer first.
 void probeHttpAndGrowtopia(const net::Socks5Options& options, ProxyCheckOutcome& outcome) {
-    net::HttpClient client;
-    client.setProxy(options);
+    // Budgets: HTTP 6 s, GT 8 s per host, all three legs in parallel, so the
+    // worst case for this function is ~one GT timeout (8 s), not the old sum
+    // (15 + 15 + 15 = 45 s). GT at 8 s: measured 2026-11-05, one AWS exit
+    // answered growtopia2 in 10.4 s while growtopia1 timed out -- in the old
+    // sequential order that 10.4 s run read as a failure only if it was tried
+    // first within a 10 s budget. Parallel race makes 8 s safe: the fast host
+    // answers first and the slow outlier never gates the verdict. A 403 (edge
+    // block) returns in <1 s, so it is unaffected by the smaller budget.
+    constexpr uint32_t kHttpProbeTimeoutMs = 6000;
+    constexpr uint32_t kGtProbeTimeoutMs = 8000;
 
-    // A longer per-request budget than the SOCKS5 handshake: two full HTTP
-    // round trips through a slow proxy need room, and a 4 s timeout made a slow
-    // but working proxy read as "http: no" which is the wrong verdict.
-    //
-    // The GT legs need the same headroom: measured 2026-11-05 through the
-    // owner's AWS exit, growtopia2 answered a valid server body in 3.3 s on one
-    // run and 10.4 s on the next -- a 10 s budget turns a reachable exit red on
-    // the slow run, the same misjudgment the 4 s HTTP budget made above.
-    constexpr uint32_t kHttpProbeTimeoutMs = 15000;
+    struct LegResult {
+        bool hasValue = false;
+        bool ok = false;
+        uint32_t statusCode = 0;
+        std::string body;
+        std::string error;
+    };
 
-    // 1. Neutral host: proves the tunnel forwards HTTP(S), independent of
-    //    anything Growtopia does with the exit IP.
-    {
+    LegResult httpResult;
+    LegResult gtResults[2];
+    const char* gtHosts[2] = {"www.growtopia1.com", "www.growtopia2.com"};
+
+    // HTTP + both GT hosts concurrently, each on its own HttpClient. Options
+    // are copied by value into each thread; results land in per-leg slots and
+    // threads are joined before this function returns (never detached).
+    std::thread httpThread([options, &httpResult] {
+        net::HttpClient client;
+        client.setProxy(options);
         net::HttpRequest request;
         request.method = net::HttpRequest::Method::Get;
         request.url = kHttpProbeUrl;
         request.timeoutMs = kHttpProbeTimeoutMs;
         const core::Result<net::HttpResponse> response = client.perform(request);
-        outcome.httpOk = response.hasValue() && response.value().ok();
-        if (response.hasError()) {
-            outcome.detail = "http: " + response.error().toString();
-        } else if (!outcome.httpOk) {
-            outcome.detail = "http: status " + std::to_string(response.value().statusCode);
+        if (response.hasValue()) {
+            httpResult.hasValue = true;
+            httpResult.ok = response.value().ok();
+            httpResult.statusCode = response.value().statusCode;
+            httpResult.body = response.value().body;
+        } else {
+            httpResult.error = response.error().toString();
         }
+    });
+    std::thread gtThreads[2];
+    for (int index = 0; index < 2; ++index) {
+        const std::string host = gtHosts[index];
+        gtThreads[index] = std::thread(
+            [options, host, index, &gtResults] {
+                net::HttpClient client;
+                client.setProxy(options);
+                net::HttpRequest request;
+                request.method = net::HttpRequest::Method::Post;
+                request.url = "https://" + host + "/growtopia/server_data.php";
+                request.timeoutMs = kGtProbeTimeoutMs;
+                // The same agent the real handshake uses. Without it the edge
+                // answers 403 to a request that is otherwise identical, which
+                // reads as "this exit IP is blocked" -- a verdict about the
+                // proxy drawn from a missing header.
+                request.userAgent = game::growtopiaConstants().servicesUserAgent;
+                request.formFields = {{"platform", "0"},
+                                      {"protocol",
+                                       std::to_string(game::growtopiaConstants().protocol)},
+                                      {"version", game::growtopiaConstants().gameVersion}};
+                const core::Result<net::HttpResponse> response = client.perform(request);
+                LegResult& result = gtResults[index];
+                if (response.hasValue()) {
+                    result.hasValue = true;
+                    result.ok = response.value().ok();
+                    result.statusCode = response.value().statusCode;
+                    result.body = response.value().body;
+                } else {
+                    result.error = response.error().toString();
+                }
+            });
+    }
+    httpThread.join();
+    gtThreads[0].join();
+    gtThreads[1].join();
+
+    // 1. Neutral host: proves the tunnel forwards HTTP(S), independent of
+    //    anything Growtopia does with the exit IP.
+    outcome.httpOk = httpResult.hasValue && httpResult.ok;
+    if (!outcome.httpOk) {
+        outcome.detail = httpResult.hasValue
+                             ? "http: status " + std::to_string(httpResult.statusCode)
+                             : "http: " + httpResult.error;
     }
 
     // 2. Growtopia server_data. A usable exit answers the pipe-delimited server
@@ -77,56 +137,45 @@ void probeHttpAndGrowtopia(const net::Socks5Options& options, ProxyCheckOutcome&
     //    case this check exists to expose -- so a 403 is named, not left as a
     //    bare status number.
     //
-    //    BOTH hosts, in the same order `fetchServerDataWithFallback` uses. The
-    //    edge block is per host *and* exit IP: measured 2026-10-27, growtopia1
-    //    timed out from exit IPs that growtopia2 served with a complete body in
-    //    the same minute. Probing the primary alone painted those proxies red
-    //    with a verdict about the wrong thing, and a login would have used the
-    //    fallback and succeeded.
-    std::string growtopiaDetail;
-    // Which Growtopia host answered last, process-wide. The edge block is per
-    // host AND exit IP (2026-10-27c): many exit IPs reach growtopia2 while
-    // growtopia1 blackholes them, and that blackhole burns the full budget on
-    // every check before the fallback is even tried. Probing the host that
-    // answered last first turns a ~30-40 s check into ~10 s for those exits,
-    // and a failed preferred host falls back and flips the preference back --
-    // the same shape as GrowtopiaAuthenticator::fetchServerDataWithFallback.
+    //    Which Growtopia host answered last, process-wide. The edge block is per
+    //    host AND exit IP (2026-10-27c): many exit IPs reach growtopia2 while
+    //    growtopia1 blackholes them. Probing both in parallel removes the
+    //    sequential preferred-host burn; the preference is still recorded so
+    //    the next check's tie-break (both hosts valid) favours the proven one.
     static std::atomic<int> preferredGtHost{0};
     const int preferred = preferredGtHost.load(std::memory_order_relaxed);
     const int hostOrder[2] = {preferred, preferred == 0 ? 1 : 0};
+    std::string growtopiaDetail;
     for (const int index : hostOrder) {
-        const char* host = index == 0 ? "www.growtopia1.com" : "www.growtopia2.com";
-        net::HttpRequest request;
-        request.method = net::HttpRequest::Method::Post;
-        request.url = std::string("https://") + host + "/growtopia/server_data.php";
-        request.timeoutMs = kHttpProbeTimeoutMs;
-        // The same agent the real handshake uses. Without it the edge answers
-        // 403 to a request that is otherwise identical, which reads as "this
-        // exit IP is blocked" -- a verdict about the proxy drawn from a missing
-        // header. growtopia2 answered 200 to the identical request with this
-        // agent and 403 without it, from the same exit, on 2026-10-27.
-        request.userAgent = game::growtopiaConstants().servicesUserAgent;
-        request.formFields = {{"platform", "0"},
-                              {"protocol", std::to_string(game::growtopiaConstants().protocol)},
-                              {"version", game::growtopiaConstants().gameVersion}};
-        const core::Result<net::HttpResponse> response = client.perform(request);
-        if (response.hasValue() && response.value().ok()) {
-            const std::string& body = response.value().body;
-            if (body.find("server|") != std::string::npos &&
-                body.find("port|") != std::string::npos) {
+        const LegResult& result = gtResults[index];
+        const char* host = gtHosts[index];
+        if (result.hasValue && result.ok) {
+            const core::Result<game::ServerData> parsed = game::parseServerData(result.body);
+            if (parsed.hasValue() && parsed.value().usable()) {
                 outcome.gtOk = true;
+                outcome.gtHost = host;
+                outcome.gtServer = parsed.value().server;
+                outcome.gtPort = parsed.value().port;
+                preferredGtHost.store(index, std::memory_order_relaxed);
+                growtopiaDetail.clear();
+                break;
+            }
+            if (result.body.find("server|") != std::string::npos &&
+                result.body.find("port|") != std::string::npos) {
+                outcome.gtOk = true;
+                outcome.gtHost = host;
                 preferredGtHost.store(index, std::memory_order_relaxed);
                 growtopiaDetail.clear();
                 break;
             }
             growtopiaDetail = std::string(host) + ": unexpected body";
-        } else if (response.hasError()) {
-            growtopiaDetail = std::string(host) + ": " + response.error().toString();
-        } else if (response.value().statusCode == 403) {
+        } else if (!result.hasValue) {
+            growtopiaDetail = std::string(host) + ": " + result.error;
+        } else if (result.statusCode == 403) {
             growtopiaDetail = std::string(host) + ": 403 - this exit IP is blocked";
         } else {
-            growtopiaDetail = std::string(host) + ": status " +
-                              std::to_string(response.value().statusCode);
+            growtopiaDetail =
+                std::string(host) + ": status " + std::to_string(result.statusCode);
         }
     }
     if (!outcome.gtOk && !growtopiaDetail.empty()) {

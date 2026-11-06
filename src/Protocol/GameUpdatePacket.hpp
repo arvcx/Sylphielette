@@ -235,9 +235,15 @@ public:
     /// Step one of a tile action: the TileChangeRequest itself. `playerX/Y` is
     /// the actor's position in **world pixels**, `tileX/Y` is the target tile.
     /// `itemId` is the block being placed, or 18 (the fist's item id in the
-    /// current items.dat, verified live 2026-10-18) when punching.
+    /// current items.dat, verified live 2026-10-18) when punching. The flags on
+    /// this packet carry only the facing bit, matching the retail client: the
+    /// live captures show `0x10` there whenever the player faces left (every
+    /// placement in both captures, and the leftward punches), and `0x0` facing
+    /// right. Sending `0x0` while the State packet claims left-facing was the
+    /// one hard-coded lie in the trio.
     static GameUpdatePacket tileChangeRequest(float playerX, float playerY, int32_t tileX,
-                                              int32_t tileY, int32_t itemId);
+                                              int32_t tileY, int32_t itemId,
+                                              bool facingLeft = false);
     /// Step two of a tile action: the State packet that actually performs the
     /// swing or the placement. It carries the kTileChange|kPunch/kPlace|kStanding
     /// flags (live capture 2026-10-18: PLACE state = 0xC20, PUNCH state = 0xA20)

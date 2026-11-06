@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "Bot/ProviderToken.hpp"
 #include "Core/Json.hpp"
 #include "Core/Logger.hpp"
 #include "Protocol/Crypto.hpp"
@@ -636,70 +637,87 @@ core::Result<std::string> GrowtopiaAuthenticator::validateProviderToken(
         }
         if (!sellerMeta.empty()) {
             const std::string klv = sellerKlv(token.rid, c.gameVersion);
-            std::string clientData;
-            clientData += "tankIDName|laqelit\n";
-            clientData += "tankIDPass|\n";
-            clientData += "requestedName|\n";
-            clientData += "f|1\n";
-            clientData += "protocol|217\n";
-            clientData += "game_version|" + c.gameVersion + "\n";
-            clientData += "fz|21568536\n";
-            clientData += "cbits|1024\n";
-            clientData += "player_age|25\n";
-            clientData += "GDPR|1\n";
-            clientData += "category|_-5100\n";
-            clientData += "totalPlaytime|0\n";
-            clientData += "klv|" + klv + "\n";
-            clientData += "hash2|-1705591661\n";
-            clientData += "meta|" + sellerMeta + "\n";
-            clientData += "fhash|" + std::to_string(c.fhash) + "\n";
-            clientData += "rid|" + token.rid + "\n";
-            clientData += "platformID|2,1,1\n";
-            clientData += "deviceVersion|0\n";
-            clientData += "country|us\n";
-            clientData += "hash|-506341481\n";
-            clientData += "mac|" + token.mac + "\n";
-            clientData += "wk|" + game::randomHex(32) + "\n";
-            clientData += "zf|-275205010";
+            // Stores differ in format AND platform claim (hunter empty -> 2,1,1
+            // macOS, Kaep compact 0, BotHax 4). Try each claim in order; only
+            // the matching one answers the validate redirect. UA follows the
+            // claim: macOS gets MACOS64, all others the PC64 services UA (the
+            // only other Ubi UA this codebase carries; legacy mobile path uses it).
+            for (const std::string& candidate : sellerPlatformAttempts(token.platform)) {
+                const char* ua =
+                    (candidate == "2,1,1" || candidate == "2") ? kSellerUa : c.servicesUserAgent.c_str();
+                std::string clientData;
+                clientData += "tankIDName|laqelit\n";
+                clientData += "tankIDPass|\n";
+                clientData += "requestedName|\n";
+                clientData += "f|1\n";
+                clientData += "protocol|217\n";
+                clientData += "game_version|" + c.gameVersion + "\n";
+                clientData += "fz|21568536\n";
+                clientData += "cbits|1024\n";
+                clientData += "player_age|25\n";
+                clientData += "GDPR|1\n";
+                clientData += "category|_-5100\n";
+                clientData += "totalPlaytime|0\n";
+                clientData += "klv|" + klv + "\n";
+                clientData += "hash2|-1705591661\n";
+                clientData += "meta|" + sellerMeta + "\n";
+                clientData += "fhash|" + std::to_string(c.fhash) + "\n";
+                clientData += "rid|" + token.rid + "\n";
+                clientData += "platformID|" + candidate + "\n";
+                clientData += "deviceVersion|0\n";
+                clientData += "country|us\n";
+                clientData += "hash|-506341481\n";
+                clientData += "mac|" + token.mac + "\n";
+                clientData += "wk|" + game::randomHex(32) + "\n";
+                clientData += "zf|-275205010";
 
-            net::HttpRequest request;
-            request.method = net::HttpRequest::Method::Post;
-            request.url =
-                "https://login.growtopiagame.com/player/growid/checktoken?valKey=" + c.valKey;
-            request.timeoutMs = kHttpTimeoutMs;
-            request.followRedirects = false;
-            request.userAgent = kSellerUa;
-            request.formFields = {{"refreshToken", token.token}, {"clientData", clientData}};
-            core::Result<net::HttpResponse> response = client.perform(request);
-            if (response.hasValue()) {
-                const std::string location = response.value().header("Location");
-                if (response.value().statusCode >= 300 && response.value().statusCode < 400 &&
-                    location.find("/player/growid/validate/checktoken/") != std::string::npos) {
-                    net::HttpRequest follow;
-                    follow.method = net::HttpRequest::Method::Get;
-                    follow.url = location;
-                    follow.timeoutMs = kHttpTimeoutMs;
-                    follow.followRedirects = false;
-                    follow.userAgent = kSellerUa;
-                    core::Result<net::HttpResponse> landing = client.perform(follow);
-                    if (landing.hasValue()) {
-                        core::Result<core::JsonValue> json =
-                            core::JsonValue::parse(landing.value().body);
-                        if (json.hasValue() &&
-                            json.value().getString("status", "") == "success") {
-                            const std::string fresh = json.value().getString("token", "");
-                            if (!fresh.empty()) {
-                                token.platform = "2,1,1";
-                                outAid = token.name;
-                                LUM_INFO(kSubsystem,
-                                         "provider token validated for '%s' (seller flow, "
-                                         "%zu-char session token)",
-                                         token.name.empty() ? "(unnamed)" : token.name.c_str(),
-                                         fresh.size());
-                                return fresh;
+                net::HttpRequest request;
+                request.method = net::HttpRequest::Method::Post;
+                request.url =
+                    "https://login.growtopiagame.com/player/growid/checktoken?valKey=" + c.valKey;
+                request.timeoutMs = kHttpTimeoutMs;
+                request.followRedirects = false;
+                request.userAgent = ua;
+                request.formFields = {{"refreshToken", token.token}, {"clientData", clientData}};
+                core::Result<net::HttpResponse> response = client.perform(request);
+                int status = response.hasValue() ? response.value().statusCode : -1;
+                bool validated = false;
+                if (response.hasValue()) {
+                    const std::string location = response.value().header("Location");
+                    if (response.value().statusCode >= 300 && response.value().statusCode < 400 &&
+                        location.find("/player/growid/validate/checktoken/") != std::string::npos) {
+                        net::HttpRequest follow;
+                        follow.method = net::HttpRequest::Method::Get;
+                        follow.url = location;
+                        follow.timeoutMs = kHttpTimeoutMs;
+                        follow.followRedirects = false;
+                        follow.userAgent = ua;
+                        core::Result<net::HttpResponse> landing = client.perform(follow);
+                        if (landing.hasValue()) {
+                            core::Result<core::JsonValue> json =
+                                core::JsonValue::parse(landing.value().body);
+                            if (json.hasValue() &&
+                                json.value().getString("status", "") == "success") {
+                                const std::string fresh = json.value().getString("token", "");
+                                if (!fresh.empty()) {
+                                    token.platform = candidate;
+                                    outAid = token.name;
+                                    LUM_INFO(kSubsystem,
+                                             "provider token validated for '%s' (seller flow, "
+                                             "platform %s, %zu-char session token)",
+                                             token.name.empty() ? "(unnamed)" : token.name.c_str(),
+                                             candidate.c_str(), fresh.size());
+                                    return fresh;
+                                }
                             }
                         }
                     }
+                }
+                if (!validated) {
+                    LUM_WARN(kSubsystem,
+                             "seller token flow platform %s: no session token (status %d); "
+                             "trying next claim",
+                             candidate.c_str(), status);
                 }
             }
             LUM_WARN(kSubsystem,

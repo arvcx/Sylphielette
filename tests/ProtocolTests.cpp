@@ -417,9 +417,10 @@ LUM_TEST(GameUpdate, buildersRoundTripThroughPacket) {
     LUM_CHECK(leftParsed.has(updateFlags::kFacingLeft));
 }
 
-LUM_TEST(GameUpdate, tileChangeRequestCarriesNoActionFlags) {
-    // The flags on this half are deliberately clear; the action flags travel on
-    // the State packet that follows. A builder that sets them here is wrong.
+LUM_TEST(GameUpdate, tileChangeRequestCarriesFacingNotActionFlags) {
+    // No PUNCH/PLACE/STANDING on this half -- those travel on the State packet
+    // that follows. The one flag it does carry is the facing bit: the retail
+    // client sends 0x10 here whenever the player faces left.
     const GameUpdatePacket request =
         GameUpdatePacket::tileChangeRequest(320.0f, 640.0f, 10, 20, 258);
     LUM_CHECK_EQ(request.packetType(), packetType::kTileChangeRequest);
@@ -429,6 +430,14 @@ LUM_TEST(GameUpdate, tileChangeRequestCarriesNoActionFlags) {
     LUM_CHECK_EQ(request.intY(), 20);
     LUM_CHECK_NEAR(request.vectorX(), 320.0, 0.01);
     LUM_CHECK_NEAR(request.vectorY(), 640.0, 0.01);
+
+    const GameUpdatePacket left =
+        GameUpdatePacket::tileChangeRequest(320.0f, 640.0f, 5, 20, 258, true);
+    LUM_CHECK(left.has(updateFlags::kFacingLeft));
+    LUM_CHECK(!left.has(updateFlags::kPlace));
+    LUM_CHECK(!left.has(updateFlags::kPunch));
+    LUM_CHECK(!left.has(updateFlags::kTileChange));
+    LUM_CHECK(!left.has(updateFlags::kStanding));
 }
 
 LUM_TEST(GameUpdate, tileActionStateCarriesTheActionFlags) {
@@ -504,6 +513,43 @@ LUM_TEST(GameUpdate, placeClosesWithTheStandingResetPacket) {
     const std::vector<GameUpdatePacket> punch =
         GameUpdatePacket::tileAction(320.0f, 640.0f, 12, 20, 18, true);
     LUM_CHECK_EQ(punch.size(), size_t(2));
+}
+
+LUM_TEST(GameUpdate, placeAboveCarriesFacingOnAllThreePackets) {
+    // A tile directly above the bot (dy = -1, the PnB row): the column is the
+    // same, so the target-derived facing is right -- unless the target is the
+    // column to the left. Every packet of the trio must agree: this is the
+    // shape the retail client sends (type-3 flags 0x10 facing left in the
+    // captures), and the hard-coded 0x0 on the request was the one packet
+    // that always claimed the other direction.
+    const std::vector<GameUpdatePacket> aboveRight =
+        GameUpdatePacket::tileAction(320.0f, 640.0f, 10, 19, 2, false);
+    LUM_CHECK_EQ(aboveRight.size(), size_t(3));
+    LUM_CHECK_EQ(aboveRight[0].flags(), updateFlags::kNone);
+    LUM_CHECK(!aboveRight[0].has(updateFlags::kFacingLeft));
+    LUM_CHECK(aboveRight[1].has(updateFlags::kPlace));
+    LUM_CHECK(!aboveRight[1].has(updateFlags::kFacingLeft));  // 0xC20
+    LUM_CHECK(!aboveRight[2].has(updateFlags::kFacingLeft));  // reset 0x20
+
+    const std::vector<GameUpdatePacket> aboveLeft =
+        GameUpdatePacket::tileAction(320.0f, 640.0f, 9, 19, 2, false);
+    LUM_CHECK_EQ(aboveLeft.size(), size_t(3));
+    LUM_CHECK(aboveLeft[0].has(updateFlags::kFacingLeft));  // type-3 0x10
+    LUM_CHECK(aboveLeft[1].has(updateFlags::kFacingLeft));  // State 0xC30
+    LUM_CHECK(aboveLeft[2].has(updateFlags::kFacingLeft));  // reset 0x30
+    LUM_CHECK_EQ(aboveLeft[1].value(), 2u);
+    LUM_CHECK_EQ(aboveLeft[2].value(), 0u);
+    LUM_CHECK_EQ(aboveLeft[2].intX(), -1);
+    LUM_CHECK_EQ(aboveLeft[2].intY(), -1);
+
+    // The punch above stays two packets with the same facing agreement.
+    const std::vector<GameUpdatePacket> punchAbove =
+        GameUpdatePacket::tileAction(320.0f, 640.0f, 9, 19, 18, true);
+    LUM_CHECK_EQ(punchAbove.size(), size_t(2));
+    LUM_CHECK(punchAbove[0].has(updateFlags::kFacingLeft));
+    LUM_CHECK(punchAbove[1].has(updateFlags::kFacingLeft));
+    LUM_CHECK(punchAbove[1].has(updateFlags::kPunch));
+    LUM_CHECK_EQ(punchAbove[1].value(), 0u);
 }
 
 LUM_TEST(GameUpdate, itemActivateIsAPacketNotATextAction) {

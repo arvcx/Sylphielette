@@ -51,6 +51,36 @@ std::string lower(std::string text) {
     return text;
 }
 
+/// True when a banned-kind server line is about THIS bot, not a global
+/// broadcast naming another player. `classifyGameServerRefusal` returns
+/// banned for any line containing "banned", so a global "AUTO-BANNED BY
+/// SYSTEM" / "Ban mod added" broadcast used to end this bot's session.
+/// Own-ban shapes: "you've been banned" (and suspended/disabled
+/// equivalents), "this account is banned/suspended/disabled", or the
+/// line names this bot. Everything else is a broadcast about someone
+/// else and must not touch pendingRefusal_.
+bool isOwnBanText(const std::string& strippedText, const std::string& ownName) {
+    const std::string text = lower(strippedText);
+    for (const char* phrase : {"you've been banned", "you have been banned", "you are banned",
+                               "you've been suspended", "you have been suspended",
+                               "you are suspended", "you've been disabled",
+                               "you have been disabled", "you are disabled"}) {
+        if (text.find(phrase) != std::string::npos) {
+            return true;
+        }
+    }
+    if (text.find("this account is") != std::string::npos &&
+        (text.find("banned") != std::string::npos ||
+         text.find("suspended") != std::string::npos ||
+         text.find("disabled") != std::string::npos)) {
+        return true;
+    }
+    if (!ownName.empty() && text.find(lower(ownName)) != std::string::npos) {
+        return true;
+    }
+    return false;
+}
+
 /// Action identifiers the server understands for tile interactions.
 constexpr int32_t kActionPunch = 0;
 constexpr int32_t kActionPlace = 1;
@@ -2318,9 +2348,17 @@ void Bot::answerPingRequest(const protocol::GameUpdatePacket& update) {
     static_cast<void>(connection_.sendUpdate(
         protocol::GameUpdatePacket::pingReply(localPlayerNetId(), stamp, x, y)));
 
-    const int64_t delta = static_cast<int64_t>(stamp) - static_cast<int64_t>(update.value());
-    if (delta >= 0 && delta <= 60000) {
-        connection_.recordPingSample(static_cast<uint32_t>(delta));
+    // ENet RTT is the real ack round trip (Mori parity: host.peer_rtt). The
+    // old stamp-minus-challenge compared two different epochs (our session
+    // elapsed starts after logon, the server's at ENet accept), so delta was a
+    // constant negative and the guard rejected every sample forever. 0 means
+    // no ack yet = not measured. This runs on the reactor/pump thread, the
+    // same thread as EnetSocket::service(), so reading peer->roundTripTime
+    // here is safe; do not read it from Bot::tick/UI.
+    static_cast<void>(update);
+    const uint32_t rtt = connection_.peerRttMs();
+    if (rtt > 0) {
+        connection_.recordPingSample(rtt);
     }
 }
 
@@ -2631,6 +2669,22 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
                 const game::LoginCooldown refusal =
                     game::classifyGameServerRefusal("msg|" + game::colorStripped(text));
                 if (refusal.stop) {
+                    // A banned-kind line only ends this bot when it is about
+                    // this bot: global broadcasts ban OTHER players by name
+                    // ("AUTO-BANNED BY SYSTEM", "Ban mod added") on every
+                    // session in the world. Update/wrong-credentials are not
+                    // broadcast about other players, so the gate is banned only.
+                    if (refusal.kind == "banned") {
+                        std::string ownName = growId();
+                        if (ownName.empty()) {
+                            ownName = config_.username;
+                        }
+                        if (!isOwnBanText(game::colorStripped(text), ownName)) {
+                            log(core::LogLevel::Info,
+                                "bot %u: global ban broadcast, not this bot", id_);
+                            return;
+                        }
+                    }
                     log(core::LogLevel::Error, "bot %u: the server ended this session (%s)", id_,
                         refusal.kind.c_str());
                     const std::lock_guard lock(serverTextMutex_);

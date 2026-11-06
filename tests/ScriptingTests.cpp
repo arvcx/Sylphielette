@@ -1168,7 +1168,9 @@ LUM_TEST(ProviderToken, parsesKeyedAndPositionalRecords) {
         "@neja_i0j8hvkkdx34ril1e9kya|" + std::string(300, 'A') +
         "|02:64:B9:9F:89:D6|000000000000000018DD01C91ED13830|-1961471292|macos";
     LUM_CHECK(zephyr::bot::parseProviderToken(exportLine, shifted));
-    LUM_CHECK(shifted.provider.platform.empty());
+    // The trailing platform name is the panda suffix and maps to its id.
+    LUM_CHECK_EQ(shifted.provider.platform, std::string("2"));
+    LUM_CHECK(shifted.provider.vid.empty());
     LUM_CHECK_EQ(shifted.provider.rid, std::string("000000000000000018DD01C91ED13830"));
     LUM_CHECK_EQ(shifted.provider.wk, std::string("NONE0"));
 
@@ -1179,6 +1181,222 @@ LUM_TEST(ProviderToken, parsesKeyedAndPositionalRecords) {
             "000000000000000018DD01C91ED13830|3,1,1",
         pinned));
     LUM_CHECK_EQ(pinned.provider.platform, std::string("3,1,1"));
+}
+
+LUM_TEST(ProviderToken, sellerPlatformAttemptsTryRecordFirstThenKnownClaims) {
+    // Hunter (empty platform): 2,1,1 macOS claim first, exactly as before.
+    auto hunter = zephyr::bot::sellerPlatformAttempts("");
+    LUM_CHECK(!hunter.empty());
+    LUM_CHECK_EQ(hunter.front(), std::string("2,1,1"));
+    LUM_CHECK_EQ(hunter.size(), static_cast<size_t>(7));
+    // Kaep compact (0) / BotHax (4): record claim first, then known claims.
+    auto kaep = zephyr::bot::sellerPlatformAttempts("0");
+    LUM_CHECK_EQ(kaep.front(), std::string("0"));
+    LUM_CHECK_EQ(kaep[1], std::string("2,1,1"));
+    auto bothax = zephyr::bot::sellerPlatformAttempts("4");
+    LUM_CHECK_EQ(bothax.front(), std::string("4"));
+    // Record already 2,1,1: deduplicated, no duplicate entry.
+    auto mac = zephyr::bot::sellerPlatformAttempts("2,1,1");
+    LUM_CHECK_EQ(mac.size(), static_cast<size_t>(7));
+    LUM_CHECK_EQ(mac.front(), std::string("2,1,1"));
+    // Full known order preserved after the record claim.
+    LUM_CHECK_EQ(kaep[2], std::string("0,1,1"));
+    LUM_CHECK_EQ(kaep[3], std::string("3,1,1"));
+    LUM_CHECK_EQ(kaep[4], std::string("4"));
+    LUM_CHECK_EQ(kaep[5], std::string("1"));
+    LUM_CHECK_EQ(kaep[6], std::string("2"));
+}
+
+LUM_TEST(ProviderToken, autoNormalizesEveryShapeToCanonical) {
+    const std::string token(100, 'A');
+    const std::string rid = "000000000000000018DD01C91ED13830";
+    const std::string mac = "02:64:B9:9F:89:D6";
+    const std::string canonical =
+        "token:" + token + "|rid:" + rid + "|mac:" + mac + "|wk:NONE0";
+    auto normalize = [](const std::string& raw, std::string* noteOut) {
+        zephyr::bot::BotCredentials creds;
+        creds.ltoken = raw;
+        std::string note;
+        if (!zephyr::bot::normalizeProviderToken(creds, &note)) return std::string();
+        if (noteOut) *noteOut = note;
+        LUM_CHECK(creds.isProvider());
+        LUM_CHECK_EQ(creds.provider.token, std::string(100, 'A'));
+        LUM_CHECK_EQ(creds.provider.rid, std::string("000000000000000018DD01C91ED13830"));
+        LUM_CHECK_EQ(creds.provider.mac, std::string("02:64:B9:9F:89:D6"));
+        LUM_CHECK_EQ(creds.provider.wk, std::string("NONE0"));
+        return creds.ltoken;
+    };
+    // Official 5-field (signed platform slot -> empty), keyed, 4-part, canonical itself.
+    LUM_CHECK_EQ(normalize("code|" + token + "|" + mac + "|" + rid + "|-1961471292", nullptr), canonical);
+    LUM_CHECK_EQ(normalize("name:neja|token:" + token + "|rid:" + rid + "|mac:" + mac + "|wk:NONE0", nullptr), canonical);
+    LUM_CHECK_EQ(normalize(token + "|" + rid + "|" + mac + "|NONE0", nullptr), canonical);
+    std::string note;
+    LUM_CHECK_EQ(normalize(canonical, &note), canonical);
+    LUM_CHECK_EQ(note, std::string("already canonical"));
+    // Compact colon: NONE0 + real MAC detects macOS (2), the panda rule.
+    const std::string compactCanon = canonical + "|platform:2";
+    LUM_CHECK_EQ(normalize(mac + ":" + rid + ":NONE0:" + token, nullptr), compactCanon);
+    LUM_CHECK_EQ(normalize(compactCanon, nullptr), compactCanon);
+    // Malformed / bare still rejected.
+    LUM_CHECK_EQ(normalize("token:x|rid:short|mac:m|wk:NONE0", nullptr), std::string());
+    LUM_CHECK_EQ(normalize("just-a-plain-ltoken-string", nullptr), std::string());
+}
+
+LUM_TEST(ProviderToken, mascononKeyedSemicolonParses) {
+    const std::string token(100, 'A');
+    const std::string rid = "000000000000000018DD01C91ED13830";
+    const std::string mac = "02:64:B9:9F:89:D6";
+    const std::string wk = "0123456789abcdef0123456789abcdef";
+    zephyr::bot::BotCredentials creds;
+    const std::string line =
+        "token:" + token + ";mac:" + mac + ";rid:" + rid + ";wk:" + wk;
+    LUM_CHECK(zephyr::bot::looksLikeProviderToken(line));
+    LUM_CHECK(zephyr::bot::parseProviderToken(line, creds));
+    LUM_CHECK_EQ(creds.provider.token, token);
+    LUM_CHECK_EQ(creds.provider.mac, mac);
+    LUM_CHECK_EQ(creds.provider.rid, rid);
+    LUM_CHECK_EQ(creds.provider.wk, wk);
+}
+
+LUM_TEST(ProviderToken, mascononColonFullParsesWithWk) {
+    const std::string token(100, 'B');
+    const std::string rid = "000000000000000018DD01C91ED13830";
+    const std::string mac = "02:64:B9:9F:89:D6";
+    const std::string wk = "0123456789abcdef0123456789abcdef";
+    zephyr::bot::BotCredentials creds;
+    const std::string line = "user@example.com:" + mac + ":" + rid + ":" + wk + ":" + token;
+    LUM_CHECK(zephyr::bot::looksLikeProviderToken(line));
+    LUM_CHECK(zephyr::bot::parseProviderToken(line, creds));
+    LUM_CHECK_EQ(creds.provider.name, std::string("user@example.com"));
+    LUM_CHECK_EQ(creds.provider.mac, mac);
+    LUM_CHECK_EQ(creds.provider.rid, rid);
+    LUM_CHECK_EQ(creds.provider.wk, wk);
+    LUM_CHECK_EQ(creds.provider.token, token);
+    // A real wk detects windows (0).
+    LUM_CHECK_EQ(creds.provider.platform, std::string("0"));
+}
+
+LUM_TEST(ProviderToken, mascononColonNoWkFallsBackToValKey) {
+    const std::string token(100, 'C');
+    const std::string rid = "000000000000000018DD01C91ED13830";
+    const std::string mac = "02:64:B9:9F:89:D6";
+    zephyr::bot::BotCredentials creds;
+    const std::string line = "user@example.com:" + mac + ":" + rid + ":" + token;
+    LUM_CHECK(zephyr::bot::parseProviderToken(line, creds));
+    LUM_CHECK_EQ(creds.provider.wk, std::string("40db4045f2d8c572efe8c4a060605726"));
+    LUM_CHECK_EQ(creds.provider.rid, rid);
+    LUM_CHECK_EQ(creds.provider.token, token);
+    LUM_CHECK_EQ(creds.provider.platform, std::string("0"));
+}
+
+LUM_TEST(ProviderToken, mascononPipeMultiColumnShuffledParses) {
+    const std::string token(100, 'D');
+    const std::string rid = "000000000000000018DD01C91ED13830";
+    const std::string mac = "02:64:B9:9F:89:D6";
+    const std::string wk = "0123456789abcdef0123456789abcdef";
+    zephyr::bot::BotCredentials creds;
+    // Token first, growid, email, rid, mac, wk -- no fixed order.
+    const std::string line = token + "|some_growid|user@example.com|" + rid + "|" + mac + "|" + wk;
+    LUM_CHECK(zephyr::bot::looksLikeProviderToken(line));
+    LUM_CHECK(zephyr::bot::parseProviderToken(line, creds));
+    LUM_CHECK_EQ(creds.provider.token, token);
+    LUM_CHECK_EQ(creds.provider.name, std::string("user@example.com"));
+    LUM_CHECK_EQ(creds.provider.mac, mac);
+    LUM_CHECK_EQ(creds.provider.rid, rid);
+    LUM_CHECK_EQ(creds.provider.wk, wk);
+}
+
+LUM_TEST(ProviderToken, pandaFormat3EmailMacRidTokenParses) {
+    const std::string token(100, 'E');
+    const std::string rid = "000000000000000018DD01C91ED13830";
+    const std::string mac = "02:64:B9:9F:89:D6";
+    zephyr::bot::BotCredentials creds;
+    const std::string line = "user@example.com|" + mac + "|" + rid + "|" + token;
+    LUM_CHECK(zephyr::bot::looksLikeProviderToken(line));
+    LUM_CHECK(zephyr::bot::parseProviderToken(line, creds));
+    LUM_CHECK_EQ(creds.provider.token, token);
+    LUM_CHECK_EQ(creds.provider.mac, mac);
+    LUM_CHECK_EQ(creds.provider.rid, rid);
+    LUM_CHECK_EQ(creds.provider.wk, std::string("NONE0"));
+    // NONE0 + real MAC detects macOS (2).
+    LUM_CHECK_EQ(creds.provider.platform, std::string("2"));
+}
+
+LUM_TEST(ProviderToken, pandaSuffixOnFormat1WinsOverDetect) {
+    const std::string token(100, 'F');
+    const std::string rid = "000000000000000018DD01C91ED13830";
+    const std::string mac = "02:64:B9:9F:89:D6";
+    const std::string wk = "0123456789abcdef0123456789abcdef";
+    zephyr::bot::BotCredentials creds;
+    // Format1 with |2 suffix: detect would say windows (real wk), suffix wins.
+    const std::string line = "user@example.com|" + token + "|" + mac + "|" + rid + "|" + wk + "|2";
+    LUM_CHECK(zephyr::bot::parseProviderToken(line, creds));
+    LUM_CHECK_EQ(creds.provider.wk, wk);
+    LUM_CHECK_EQ(creds.provider.platform, std::string("2"));
+    zephyr::bot::BotCredentials named;
+    const std::string namedLine =
+        "user@example.com|" + token + "|" + mac + "|" + rid + "|" + wk + "|android";
+    LUM_CHECK(zephyr::bot::parseProviderToken(namedLine, named));
+    LUM_CHECK_EQ(named.provider.platform, std::string("4"));
+}
+
+LUM_TEST(ProviderToken, detectPlatformMacosAndMobile) {
+    const std::string token(100, 'G');
+    const std::string rid = "000000000000000018DD01C91ED13830";
+    const std::string mac = "02:64:B9:9F:89:D6";
+    // Compact, NONE0 + real MAC -> macOS (2); NONE0 + mobile MAC -> Android (4).
+    zephyr::bot::BotCredentials creds;
+    LUM_CHECK(zephyr::bot::parseProviderToken(mac + ":" + rid + ":NONE0:" + token, creds));
+    LUM_CHECK_EQ(creds.provider.platform, std::string("2"));
+    zephyr::bot::BotCredentials mobile;
+    LUM_CHECK(zephyr::bot::parseProviderToken(
+        "02:00:00:00:00:00:" + rid + ":NONE0:" + token, mobile));
+    LUM_CHECK_EQ(mobile.provider.platform, std::string("4"));
+    // Compact with a real wk still detects windows (0): the Kaep identity.
+    zephyr::bot::BotCredentials kaep;
+    const std::string wk = "0123456789abcdef0123456789abcdef";
+    LUM_CHECK(zephyr::bot::parseProviderToken(mac + ":" + rid + ":" + wk + ":" + token, kaep));
+    LUM_CHECK_EQ(kaep.provider.platform, std::string("0"));
+}
+
+LUM_TEST(ProviderToken, tokenCleaningExtractsAndDecodes) {
+    // ?token= extraction plus %2B decode plus base64 re-pad (98 + %2B = 99
+    // chars, %4 == 3, so one '=' is appended).
+    const std::string rid = "000000000000000018DD01C91ED13830";
+    const std::string mac = "02:64:B9:9F:89:D6";
+    zephyr::bot::BotCredentials creds;
+    const std::string raw = std::string(98, 'A') + "%2B";
+    const std::string line =
+        "token:https://login.example/?x=1&token=" + raw + "|rid:" + rid + "|mac:" + mac + "|wk:NONE0";
+    LUM_CHECK(zephyr::bot::parseProviderToken(line, creds));
+    LUM_CHECK_EQ(creds.provider.token, std::string(98, 'A') + "+=");
+    // Lowercase escapes decode too, and %3D becomes the padding itself.
+    zephyr::bot::BotCredentials lower;
+    const std::string rawLower = std::string(97, 'B') + "%2f%3d";
+    const std::string lineLower =
+        "token:" + rawLower + "|rid:" + rid + "|mac:" + mac + "|wk:NONE0";
+    LUM_CHECK(zephyr::bot::parseProviderToken(lineLower, lower));
+    // 97 + '/' + '=' = 99 chars, %4 == 3 -> one more '='.
+    LUM_CHECK_EQ(lower.provider.token, std::string(97, 'B') + "/==");
+}
+
+LUM_TEST(ProviderToken, nothVidSurvivesNormalize) {
+    const std::string token(100, 'H');
+    const std::string rid = "000000000000000018DD01C91ED13830";
+    const std::string mac = "02:64:B9:9F:89:D6";
+    zephyr::bot::BotCredentials creds;
+    creds.ltoken = "code|" + token + "|" + mac + "|" + rid + "|2|VID123";
+    std::string note;
+    LUM_CHECK(zephyr::bot::normalizeProviderToken(creds, &note));
+    LUM_CHECK_EQ(creds.provider.vid, std::string("VID123"));
+    LUM_CHECK_EQ(creds.provider.platform, std::string("2"));
+    const std::string canonical = creds.ltoken;
+    LUM_CHECK(canonical.find("|vid:VID123") != std::string::npos);
+    // Idempotent: normalizing the canonical form changes nothing.
+    std::string note2;
+    LUM_CHECK(zephyr::bot::normalizeProviderToken(creds, &note2));
+    LUM_CHECK_EQ(creds.ltoken, canonical);
+    LUM_CHECK_EQ(note2, std::string("already canonical"));
 }
 
 // Builds the byte shape a phone writes for one field: the name, the flag bytes,

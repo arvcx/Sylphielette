@@ -198,8 +198,8 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                 if (!aboveGiveUpLogged_) {
                     aboveGiveUpLogged_ = true;
                     LUM_INFO(kSubsystem,
-                             "%s above tile %d,%d would not break, continuing with PnB",
-                             bot.name().c_str(), ax, ay);
+                             "%s above tile %d,%d would not break (health %d), continuing with PnB",
+                             bot.name().c_str(), ax, ay, world.tileHealth(ax, ay));
                 }
             } else {
                 aboveSeenForeground_ = fg;
@@ -328,8 +328,8 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                 if (cell.punchesLeft == 0) {
                     LUM_INFO(kSubsystem,
                              "%s leaving tile %d,%d alone: its block would not break after "
-                             "the punch budget ran out",
-                             bot.name().c_str(), x, y);
+                             "the punch budget ran out (health %d)",
+                             bot.name().c_str(), x, y, world.tileHealth(x, y));
                 }
             }
             if (status.isOk()) {

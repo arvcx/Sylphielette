@@ -83,6 +83,7 @@ public:
     // Query state.
     SocketState state() const { return socket_.state(); }
     bool connected() const { return socket_.connected(); }
+    uint32_t peerRttMs() const noexcept { return socket_.peerRttMs(); }
     std::string peerDescription() const { return socket_.peerDescription(); }
     std::string lastError() const { return socket_.lastError(); }
 

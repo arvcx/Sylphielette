@@ -76,6 +76,10 @@ uint64_t EnetSocket::transportBytesSent() const noexcept {
     return impl_->host != nullptr ? impl_->host->totalSentData : 0;
 }
 
+uint32_t EnetSocket::peerRttMs() const noexcept {
+    return impl_->peer != nullptr ? impl_->peer->roundTripTime : 0;
+}
+
 Status EnetSocket::connect(const Endpoint& endpoint, const SocketOptions& options) {
     close();
     options_.connectTimeoutMs = options.connectTimeoutMs == 0 ? 10000 : options.connectTimeoutMs;

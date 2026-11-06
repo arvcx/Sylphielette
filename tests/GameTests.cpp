@@ -12,6 +12,7 @@
 #include "Scripting/LuaEvents.hpp"
 #include "Scripting/LuaManager.hpp"
 #include "Bot/Automation/Presets.hpp"
+#include "Bot/Automation/AutoBuyWlTask.hpp"
 #include "Bot/Automation/PlaceBreakTask.hpp"
 #include "Bot/Automation/TutorialTask.hpp"
 #include "Bot/Farming/FarmingEngine.hpp"
@@ -1151,7 +1152,7 @@ LUM_TEST(World, damageAccumulatesUntilTheBlockHealthIsSpent) {
     WorldBuilder::tile(builder.writer, 2, 0, 0, 0);                     // dirt at (0,0)
     WorldBuilder::tile(builder.writer, 2, 4, 0, 0);                     // dirt over a background
     WorldBuilder::tile(builder.writer, 242, 0, 0, 0, tileExtra::kLock); // a lock at (0,1)
-    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+    WorldBuilder::tile(builder.writer, 2, 0, 2, tileFlags::kHasParent);
     World world;
     LUM_CHECK(world.parse(builder.finish()).isOk());
     world.setItems(&database);
@@ -1179,6 +1180,12 @@ LUM_TEST(World, damageAccumulatesUntilTheBlockHealthIsSpent) {
     // inventing one would clear a tile the server never said was gone.
     LUM_CHECK(!world.applyTileDamage(0, 1, 999));
     LUM_CHECK_EQ(world.tileAt(0, 1).foreground, uint16_t{242});
+    // A lock protects a region from unauthorized actions, but a type-8 damage
+    // packet proves the server accepted this punch inside that region.
+    LUM_CHECK(world.applyTileDamage(1, 1, 18));
+    LUM_CHECK_EQ(world.tileAt(1, 1).foreground, uint16_t{0});
+    LUM_CHECK(world.tileAt(1, 1).hasParent());
+    LUM_CHECK_EQ(world.tileAt(1, 1).parent, uint16_t{2});
     world.setItems(nullptr);
     LUM_CHECK(!world.applyTileDamage(1, 0, 6));
     LUM_CHECK_EQ(world.tileHealth(1, 0), int32_t{0});
@@ -3183,6 +3190,46 @@ LUM_TEST(Bot, endsTheSessionOnTheServersBanBroadcast) {
     LUM_CHECK(!fixture.bot.start().isOk());
 }
 
+LUM_TEST(Bot, ignoresAGlobalBanBroadcastAboutAnotherPlayer) {
+    // Global ban broadcasts name ANOTHER player and reach every session in
+    // the world. They must not end this bot: only an own-ban shape
+    // ("You've been BANNED", "this account is banned", or a line naming
+    // this bot) is a session ender.
+    CollectingBot fixture;
+    LUM_CHECK(fixture.bot.hasWorld());
+
+    for (const char* line : {"** Dana AUTO-BANNED BY SYSTEM **",
+                             "The Ancients have used Ban on Dana",
+                             "(Ban` mod added, 60 days` left)"}) {
+        fixture.bot.dispatchPacket(
+            callFunctionText(protocol::callFunction::kOnConsoleMessage, line));
+        fixture.bot.tick(1000);
+        LUM_CHECK(fixture.bot.snapshot().loginHoldKind.empty());
+        LUM_CHECK_EQ(static_cast<int>(fixture.bot.state()),
+                     static_cast<int>(bot::BotState::InWorld));
+        LUM_CHECK(fixture.bot.hasWorld());
+    }
+}
+
+LUM_TEST(Bot, endsTheSessionWhenTheBroadcastNamesThisBot) {
+    // A broadcast that names THIS bot is its own ban. GrowID arrives via
+    // SetHasGrowID (see recordsTheGrowIdTheServerReports); the fixture's
+    // username is "picker", so name the broadcast "picker".
+    CollectingBot fixture;
+    LUM_CHECK(fixture.bot.hasWorld());
+    fixture.bot.dispatchPacket(setHasGrowIdPacket("picker"));
+    LUM_CHECK_EQ(fixture.bot.growId(), std::string("picker"));
+
+    fixture.bot.dispatchPacket(callFunctionText(protocol::callFunction::kOnConsoleMessage,
+                                                "** picker AUTO-BANNED BY SYSTEM **"));
+    fixture.bot.tick(1000);
+
+    const bot::BotSnapshot banned = fixture.bot.snapshot();
+    LUM_CHECK_EQ(banned.loginHoldKind, std::string("banned"));
+    LUM_CHECK_EQ(static_cast<int>(fixture.bot.state()), static_cast<int>(bot::BotState::Banned));
+    LUM_CHECK(!fixture.bot.hasWorld());
+}
+
 LUM_TEST(Bot, readsAndAnswersADialog) {
     // A dialog is the only way the server asks a question -- a door's passcode,
     // a lock's access grant, a vending machine's price -- and before this the
@@ -3875,6 +3922,7 @@ LUM_TEST(PresetLibrary, exposesTheThreePresetsPlusNoTileFarm) {
     LUM_CHECK(bot::PresetLibrary::find("auto-warp-loop") != nullptr);
     LUM_CHECK(bot::PresetLibrary::find("no-tile-farm") != nullptr);
     LUM_CHECK(bot::PresetLibrary::find("place-break") != nullptr);
+    LUM_CHECK(bot::PresetLibrary::find("auto-buy-wl") != nullptr);
     LUM_CHECK(bot::PresetLibrary::find("does-not-exist") == nullptr);
 }
 
@@ -3885,7 +3933,8 @@ LUM_TEST(PresetLibrary, buildsAQueuePerPreset) {
         // never been configured: auto-fish needs a bait id and a water tile,
         // place-break needs a block id and at least one selected tile. Their own
         // cases pin both the refusal and the configured build.
-        if (name == "auto-fish" || name == "place-break") {
+        // auto-buy-wl needs its switch on and a vending world: same shape.
+        if (name == "auto-fish" || name == "place-break" || name == "auto-buy-wl") {
             continue;
         }
         const auto built = bot::PresetLibrary::build(name, fixture.bot);
@@ -3962,6 +4011,70 @@ LUM_TEST(PresetLibrary, placeBreakNeedsABlockAndATile) {
     LUM_CHECK(!built.hasError());
     LUM_CHECK_EQ(built.value().size(), size_t{1});
     LUM_CHECK_EQ(std::string(built.value()[0]->name()), std::string("place-break"));
+}
+
+// Auto-buy world lock: the gems gate, the dialog answer, and the preset's
+// refusal shape. The live vending purchase needs an unbanned account and a
+// captured dialog, so what is pinned here is the decisions, not the wire.
+// ---------------------------------------------------------------------------
+
+LUM_TEST(AutoBuyWl, theGemsGateKeepsTheBotOutOfTheVendingWorldWhenShort) {
+    // Unknown balance and a short balance both mean "do nothing", and nothing
+    // includes warping: the check runs before any world load.
+    LUM_CHECK(!bot::AutoBuyWlTask::gemsSufficient(false, 999999, 2000));
+    LUM_CHECK(!bot::AutoBuyWlTask::gemsSufficient(true, 1999, 2000));
+    LUM_CHECK(bot::AutoBuyWlTask::gemsSufficient(true, 2000, 2000));
+    LUM_CHECK(bot::AutoBuyWlTask::gemsSufficient(true, 5000, 2000));
+}
+
+LUM_TEST(AutoBuyWl, answersTheDialogsOwnBuyButton) {
+    bot::DialogRequest dialog;
+    dialog.name = "vending";
+    dialog.buttons = {{"1", "Cancel"}, {"2", "Buy World Lock"}};
+    LUM_CHECK_EQ(bot::AutoBuyWlTask::findBuyButton(dialog), std::string("Buy World Lock"));
+
+    // No button in the dialog says "buy": the task logs and waits rather than
+    // guessing an answer (or inventing Mori's pack id for `action|buy`).
+    dialog.buttons = {{"1", "Close"}};
+    LUM_CHECK_EQ(bot::AutoBuyWlTask::findBuyButton(dialog), std::string(""));
+    dialog.buttons.clear();
+    LUM_CHECK_EQ(bot::AutoBuyWlTask::findBuyButton(dialog), std::string(""));
+}
+
+LUM_TEST(AutoBuyWl, thePresetRefusesWhenOffOrUnconfigured) {
+    ItemDatabase items;
+    items.loadBuiltIn();
+    bot::BotConfig config;
+    config.name = "buyer";
+    config.username = "buyer";
+    bot::Bot bot{3, config, nullptr, &items};
+
+    // Off by default: nothing is queued.
+    const auto off = bot::PresetLibrary::build("auto-buy-wl", bot);
+    LUM_CHECK(off.hasError());
+    LUM_CHECK_EQ(off.error().contextValue("enabled"), std::string("0"));
+
+    // The task's own start refuses the same way, for a caller that did not
+    // come through the preset.
+    bot::AutoBuyWlTask task;
+    LUM_CHECK(!task.start(bot).isOk());
+
+    // On but with no vending world: no world load is queued either.
+    config.autoBuyWl = true;
+    bot::Bot buyer{4, config, nullptr, &items};
+    const auto noWorld = bot::PresetLibrary::build("auto-buy-wl", buyer);
+    LUM_CHECK(noWorld.hasError());
+    LUM_CHECK_EQ(noWorld.error().contextValue("vending_world"), std::string(""));
+
+    config.autoBuyWlVendingWorld = "VENDING";
+    config.autoBuyWlDrop = "SHOP|2";
+    bot::Bot ready{5, config, nullptr, &items};
+    const auto built = bot::PresetLibrary::build("auto-buy-wl", ready);
+    LUM_CHECK(!built.hasError());
+    LUM_CHECK_EQ(built.value().size(), size_t{1});
+    LUM_CHECK_EQ(std::string(built.value()[0]->name()), std::string("auto-buy-wl"));
+    LUM_CHECK(!built.value()[0]->restartable());
+    LUM_CHECK(built.value()[0]->start(ready).isOk());
 }
 
 // Place and break: the 3x3 grid, the block, and the rules that keep the loop
@@ -4123,6 +4236,9 @@ LUM_TEST(PlaceBreak, aForeignAboveBlockDoesNotStallTheLoopAndEachCyclePlacesAgai
     // to PnB instead of spending every tick on it), and once a placed block is
     // broken the next pass places again on the freed tile.
     CollectingBot fixture;
+    LUM_CHECK(fixture.items->loadFromBuffer(makeItemsDat({
+                  {.id = 2, .name = "Dirt", .blockHealth = 18},
+                  {.id = 12, .name = "Stone"}})).isOk());
     fixture.bot.inventory().applyUpdate(0, 2, 50); // a stack of Dirt
 
     game::Tile stone;
@@ -4153,14 +4269,25 @@ LUM_TEST(PlaceBreak, aForeignAboveBlockDoesNotStallTheLoopAndEachCyclePlacesAgai
     // punch-forever.
     game::Tile dirt;
     dirt.foreground = 2;
+    dirt.parent = 1;
+    dirt.flags = game::tileFlags::kHasParent;
     static_cast<void>(fixture.bot.world().world().applyTileUpdate(4, 4, dirt));
     static_cast<void>(task.update(fixture.bot, now));
     LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Punch);
     LUM_CHECK_EQ(task.lastTileX(), int32_t{4});
     now += 200;
 
-    game::Tile empty;
-    static_cast<void>(fixture.bot.world().world().applyTileUpdate(4, 4, empty));
+    // The server confirms each landed hit with type-8 damage. The protected
+    // tile must clear locally when its health reaches zero, then PnB can place.
+    LUM_CHECK(!fixture.bot.world().world().applyTileDamage(4, 4, 6));
+    static_cast<void>(task.update(fixture.bot, now));
+    LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Punch);
+    now += 200;
+    LUM_CHECK(!fixture.bot.world().world().applyTileDamage(4, 4, 6));
+    static_cast<void>(task.update(fixture.bot, now));
+    LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Punch);
+    now += 200;
+    LUM_CHECK(fixture.bot.world().world().applyTileDamage(4, 4, 6));
     static_cast<void>(task.update(fixture.bot, now));
     LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Place);
     LUM_CHECK_EQ(task.lastTileX(), int32_t{4});
@@ -5850,6 +5977,36 @@ LUM_TEST(ProfileMigration, neverTouchesAnExplicitRootOrOverwritesALiveProfile) {
     }
 
     LUM_CHECK(fs::is_directory(legacy, error));
+}
+
+LUM_TEST(AutoBuyWl, theConfigRoundTripsThroughBotsJson) {
+    TempTree tree("auto-buy-wl-config");
+    const ScopedEnv home("ZEPHYR_HOME", tree.path.string());
+    ItemDatabase items;
+    items.loadBuiltIn();
+
+    bot::BotConfig config;
+    config.name = "buyer";
+    config.username = "buyer";
+    config.autoBuyWl = true;
+    config.autoBuyWlGems = 5000;
+    config.autoBuyWlVendingWorld = "VENDING";
+    config.autoBuyWlDrop = "SHOP|2";
+    {
+        bot::BotManager manager(nullptr, nullptr, &items);
+        LUM_CHECK(!manager.create(config).hasError());
+        LUM_CHECK(manager.save().isOk());
+    }
+    {
+        bot::BotManager manager(nullptr, nullptr, &items);
+        LUM_CHECK(manager.load().isOk());
+        const bot::Bot* bot = manager.find(std::string_view("buyer"));
+        LUM_CHECK(bot != nullptr);
+        LUM_CHECK(bot->config().autoBuyWl);
+        LUM_CHECK_EQ(bot->config().autoBuyWlGems, uint64_t{5000});
+        LUM_CHECK_EQ(bot->config().autoBuyWlVendingWorld, std::string("VENDING"));
+        LUM_CHECK_EQ(bot->config().autoBuyWlDrop, std::string("SHOP|2"));
+    }
 }
 
 LUM_TEST_MAIN()

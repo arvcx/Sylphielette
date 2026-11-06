@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "Bot/Bot.hpp"
+#include "Bot/Automation/AutoBuyWlTask.hpp"
 #include "Bot/Automation/PlaceBreakTask.hpp"
 #include "Bot/Farming/FarmingEngine.hpp"
 #include "Bot/Farming/NoTileFarming.hpp"
@@ -522,6 +523,24 @@ Result<std::vector<TaskPtr>> buildAutoFish(const Bot& bot) {
     return std::vector<TaskPtr>{std::make_shared<AutoFishTask>(settings)};
 }
 
+Result<std::vector<TaskPtr>> buildAutoBuyWl(const Bot& bot) {
+    // The user's own switch and vending world, refusing here as well as at
+    // start() so the button can say what is missing before a queue slot is
+    // spent (the place-break shape).
+    const BotConfig& config = bot.config();
+    if (!config.autoBuyWl) {
+        return Error(ErrorCode::INVALID_ARGUMENT,
+                     "auto-buy-wl needs auto_buy_wl enabled in this bot's settings")
+            .with("enabled", "0");
+    }
+    if (config.autoBuyWlVendingWorld.empty()) {
+        return Error(ErrorCode::INVALID_ARGUMENT,
+                     "auto-buy-wl needs a vending world in this bot's settings")
+            .with("vending_world", "");
+    }
+    return std::vector<TaskPtr>{std::make_shared<AutoBuyWlTask>()};
+}
+
 Result<std::vector<TaskPtr>> buildPlaceBreak(const Bot& bot) {
     // The user's own mask and block, refusing here as well as at start() so the
     // card can say what is missing before a queue slot is spent.
@@ -553,6 +572,7 @@ const std::vector<PresetLibrary::Preset>& PresetLibrary::all() {
          buildAutoFish},
         {"place-break", "place the chosen block on the selected tiles and break it again",
          buildPlaceBreak},
+        {"auto-buy-wl", "buy a world lock from the vending world and drop it", buildAutoBuyWl},
     };
     return presets;
 }

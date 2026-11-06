@@ -68,6 +68,12 @@ private:
     /// lookup ships the address to a third party.
     void lookupMissingCountries(core::AppContext& app);
 
+    /// Removes every checked entry matching one bulk rule (dead, or
+    /// shadowbanned) and saves. Never removes an unprobed entry: unknown is
+    /// not dead. Bots keep their setProxy config; their next connect fails
+    /// closed (F-24), visible on the Session card.
+    void removeMatching(core::AppContext& app, bool shadowbanned);
+
     /// The stored password for an entry, loaded from SecureStorage on first use
     /// and cached. Reading the OS keyring once per row per frame is a keyring
     /// read per frame, and the value cannot change except through this page.
@@ -107,7 +113,7 @@ private:
         std::string detail;
     };
     std::vector<RowProbe> probes_;
-    std::mutex probeMutex_;
+    mutable std::mutex probeMutex_;
 
     /// host:port of the entries whose country lookup is still running, plus why
     /// the last one failed. Kept apart from `probes_` because the two are
@@ -118,6 +124,13 @@ private:
     std::atomic<int> geoFailed_{0};
     std::string geoMessage_;
 
+    /// Runs the full GT probe for every entry that is not already testing.
+    /// One press, same ceiling as pressing Test in every row.
+    void testAll(core::AppContext& app);
+    /// True while this entry's probe is still running.
+    [[nodiscard]] bool isTesting(const std::string& key) const;
+    /// How many entries are currently testing (Test All's disabled state).
+    [[nodiscard]] size_t testingCount() const;
     [[nodiscard]] RowProbe* probeFor(const std::string& key);
     void setProbe(const std::string& key, bool pending, bool done, bool reachable,
                   const std::string& detail);

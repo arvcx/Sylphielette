@@ -238,6 +238,12 @@ public:
     /// Records a latency sample, smoothed so the readout does not flicker.
     void recordPingSample(uint32_t milliseconds) noexcept;
 
+    /// Mean ENet round trip in ms (Mori parity: host.peer_rtt). 0 = not
+    /// measured. Reactor/pump thread only -- same thread as service().
+    [[nodiscard]] uint32_t peerRttMs() const noexcept {
+        return gameSocket_.underlying().peerRttMs();
+    }
+
     [[nodiscard]] net::Reactor& reactor() { return reactor_; }
 
     /// A pending `OnSendToServer` redirect. The server sends one instead of

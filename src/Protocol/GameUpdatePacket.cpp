@@ -261,7 +261,8 @@ std::string GameUpdatePacket::describe() const {
 // ---------------------------------------------------------------------------
 
 GameUpdatePacket GameUpdatePacket::tileChangeRequest(float playerX, float playerY, int32_t tileX,
-                                                     int32_t tileY, int32_t itemId) {
+                                                     int32_t tileY, int32_t itemId,
+                                                     bool facingLeft) {
     GameUpdatePacket packet;
     packet.setPacketType(packetType::kTileChangeRequest);
     packet.setVectorX(playerX);
@@ -269,10 +270,12 @@ GameUpdatePacket GameUpdatePacket::tileChangeRequest(float playerX, float player
     packet.setIntX(tileX);
     packet.setIntY(tileY);
     packet.setValue(static_cast<uint32_t>(itemId < 0 ? 0 : itemId));
-    // The flags on this packet are deliberately left clear. GrowNest leaves them
-    // at their default and puts PUNCH/PLACE/STANDING on the State packet that
-    // follows, which is the half that makes the action happen.
-    packet.setFlags(updateFlags::kNone);
+    // No PUNCH/PLACE/STANDING here: those live on the State packet that
+    // follows (GrowNest leaves them at default too). The facing bit is the one
+    // flag the retail client does set on this packet (0x10 when facing left,
+    // observed on every placement in both live captures), so it is set here
+    // rather than left clear.
+    packet.setFlags(facingLeft ? updateFlags::kFacingLeft : updateFlags::kNone);
     return packet;
 }
 
@@ -303,11 +306,13 @@ std::vector<GameUpdatePacket> GameUpdatePacket::tileAction(float playerX, float 
                                                          int32_t itemId, bool punch) {
     std::vector<GameUpdatePacket> packets;
     packets.reserve(3);
-    packets.push_back(tileChangeRequest(playerX, playerY, tileX, tileY, itemId));
     // The facing is derived by comparing the target tile against the player's
     // own tile, which is why this needs both and not just the world position.
+    // All three packets carry the same facing so the trio never claims two
+    // directions at once.
     const int32_t baseX = static_cast<int32_t>(std::floor(playerX / 32.0f));
     const bool facingLeft = baseX > tileX;
+    packets.push_back(tileChangeRequest(playerX, playerY, tileX, tileY, itemId, facingLeft));
     packets.push_back(tileActionState(playerX, playerY, tileX, tileY, itemId, punch, facingLeft));
     if (!punch) {
         // The retail 5.61 client (trace-20261030-145534, this server era) closes

@@ -57,6 +57,15 @@ struct ProxyCheckOutcome {
     /// from `httpOk` precisely because the two disagree in the case users hit
     /// most -- a shadowbanned exit.
     bool gtOk = false;
+    /// Growtopia host that answered server_data ("www.growtopia1.com" or
+    /// "www.growtopia2.com"), empty when gtOk is false. Carried so the panel's
+    /// Test can reuse the body checkOne already paid for instead of fetching
+    /// server_data again.
+    std::string gtHost;
+    /// Server/port parsed from that same server_data body (via parseServerData).
+    /// Empty/0 when gtOk is false.
+    std::string gtServer;
+    uint16_t gtPort = 0;
     uint32_t latencyMs = 0;
     std::string detail;
 };

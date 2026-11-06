@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <thread>
@@ -86,6 +87,24 @@ std::string lastCheckText(const ProxyEntry& entry, int64_t nowUnix) {
     return std::to_string(delta / 3600) + "h ago";
 }
 
+/// A filled yellow circle in the warning colour: the GT column's "not
+/// confirmed" mark. The red X (StatusKind::Error) read as a hard failure for
+/// what is often just "not asked yet / did not answer this time", so the
+/// column only ever uses green, yellow-circle and grey from here.
+void warningCircle(const std::string& tooltip) {
+    const Palette p = palette();
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const float centreY = pos.y + ImGui::GetTextLineHeight() * 0.5f;
+    constexpr float kRadius = 4.0f;
+    ImGui::GetWindowDrawList()->AddCircleFilled(
+        ImVec2(pos.x + kRadius + 1.0f, centreY), kRadius,
+        ImGui::ColorConvertFloat4ToU32(ImVec4(p.warning[0], p.warning[1], p.warning[2], 1.0f)), 16);
+    ImGui::Dummy(ImVec2(kRadius * 2.0f + 3.0f, ImGui::GetTextLineHeight()));
+    if (!tooltip.empty()) {
+        setTooltip(tooltip);
+    }
+}
+
 int64_t unixSecondsNow() {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -118,6 +137,27 @@ void ProxyPanel::setProbe(const std::string& key, bool pending, bool done, bool 
         }
     }
     probes_.push_back(RowProbe{key, pending, done, reachable, detail});
+}
+
+bool ProxyPanel::isTesting(const std::string& key) const {
+    const std::lock_guard lock(probeMutex_);
+    for (const RowProbe& row : probes_) {
+        if (row.key == key) {
+            return row.pending;
+        }
+    }
+    return false;
+}
+
+size_t ProxyPanel::testingCount() const {
+    const std::lock_guard lock(probeMutex_);
+    size_t count = 0;
+    for (const RowProbe& row : probes_) {
+        if (row.pending) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 void ProxyPanel::draw(PanelContext& context) {
@@ -156,6 +196,34 @@ void ProxyPanel::draw(PanelContext& context) {
                          "this page is imported the same way.",
                          0, 0.0f)) {
             importFileDialog(app);
+        }
+        ImGui::SameLine();
+        if (actionButton(icon::Delete, "Remove dead", true,
+                         "Remove checked proxies that are down (failed checks or a "
+                         "failed SOCKS5 handshake). Unprobed entries are kept.",
+                         0, 0.0f)) {
+            removeMatching(app, false);
+        }
+        ImGui::SameLine();
+        if (actionButton(icon::Delete, "Remove shadowbanned", true,
+                         "Remove checked proxies that carry HTTP but whose exit IP "
+                         "Growtopia does not answer (GT unreachable). Unprobed "
+                         "entries are kept.",
+                         0, 0.0f)) {
+            removeMatching(app, true);
+        }
+        ImGui::SameLine();
+        const size_t testing = testingCount();
+        if (actionButton(icon::Refresh, "Test all", testing == 0 && !app.bots->proxyPool().empty(),
+                         "Run the game through every proxy in the pool (server_data, "
+                         "UDP association, ServerHello). One press, the same check "
+                         "as Test in every row.",
+                         0, 0.0f)) {
+            testAll(app);
+        }
+        if (testing > 0) {
+            setTooltip("Testing " + countLabel(static_cast<uint64_t>(testing), "proxy") +
+                       " — the Test buttons stay disabled until each one finishes.");
         }
     }
     endToolbarRow();
@@ -542,9 +610,12 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                 if (probe != nullptr && probe->pending) {
                     statusDotSmall(StatusKind::Warning, "testing...");
                 } else if (probe != nullptr && probe->done) {
-                    statusDotSmall(probe->reachable ? StatusKind::Success : StatusKind::Error,
-                                   probe->detail.empty() ? "GT test did not confirm a response"
-                                                         : probe->detail);
+                    if (probe->reachable) {
+                        statusDotSmall(StatusKind::Success, probe->detail);
+                    } else {
+                        warningCircle(probe->detail.empty() ? "GT test did not confirm a response"
+                                                            : probe->detail);
+                    }
                 } else if (!entry.probed) {
                     statusDotSmall(StatusKind::Running, "not checked yet");
                 } else if (entry.gtReachableNow) {
@@ -555,7 +626,7 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                                    "A timeout, host block, or proxy restriction can cause this; "
                                    "press Test for a detailed check.");
                 } else {
-                    statusDotSmall(StatusKind::Error, "not checked yet");
+                    warningCircle("not checked yet");
                 }
             }
 
@@ -576,7 +647,12 @@ void ProxyPanel::drawTable(core::AppContext& app) {
             // are asked in one press, so there is no second button whose only
             // state is disabled-because-already-known.
             (void)table.nextColumn(cActions);
-            if (ImGui::SmallButton(("Test##" + key).c_str())) {
+            const bool testingNow = isTesting(key);
+            ImGui::BeginDisabled(testingNow);
+            // While testing the label is hidden: only the spinner arc below
+            // shows, so the button reads as one clean loading mark.
+            if (ImGui::SmallButton(testingNow ? ("##" + key).c_str()
+                                              : ("Test##" + key).c_str())) {
                 const std::string password =
                     entry.credentialKey.empty() ? std::string() : passwordFor(app, entry);
                 setProbe(key, true, false, false, "testing");
@@ -584,6 +660,25 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                 if (entry.country.empty()) {
                     startCountryLookup(app, entry);
                 }
+            }
+            ImGui::EndDisabled();
+            if (testingNow) {
+                // A rotating arc over the button, the same shape LoginView's
+                // busy button draws: a faint full track plus a phase-driven
+                // arc. The button is disabled above, so the spin is the only
+                // thing that moves while the probe runs.
+                const ImVec2 itemMin = ImGui::GetItemRectMin();
+                const ImVec2 itemMax = ImGui::GetItemRectMax();
+                const ImVec2 center{ (itemMin.x + itemMax.x) * 0.5f, (itemMin.y + itemMax.y) * 0.5f };
+                constexpr float kTwoPi = 6.2831855f;
+                const float phase = std::fmod(static_cast<float>(ImGui::GetTime()) * 3.5f, kTwoPi);
+                ImDrawList* draw = ImGui::GetWindowDrawList();
+                const ImU32 track =
+                    ImGui::ColorConvertFloat4ToU32(ImGui::GetStyleColorVec4(ImGuiCol_Text));
+                draw->PathArcTo(center, 6.0f, 0.0f, kTwoPi, 24);
+                draw->PathStroke((track & 0x00FFFFFFu) | (0x40u << 24), 0, 1.5f);
+                draw->PathArcTo(center, 6.0f, phase, phase + 2.8f, 16);
+                draw->PathStroke(track, 0, 2.0f);
             }
             setTooltip("Run the game through this proxy (server_data, a UDP association, then "
                        "the server's own ServerHello) and look its country up if it is not "
@@ -864,23 +959,34 @@ void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
         // shadowbanned exit can still 403 the login later, so this goes further.
         // On demand only: doing it for a whole pool on a timer is the burst-login
         // pattern the login gate (5.11) exists to avoid.
-        zephyr::bot::GrowtopiaAuthenticator auth;
-        auth.setProxy(options);
-        const auto server = auth.fetchServerDataWithFallback();
-        if (server.hasError()) {
-            setProbe(key, false, true, false, "no server_data: " + server.error().toString());
-            return;
-        }
-        if (!server.value().usable()) {
-            setProbe(key, false, true, false, "server_data named no usable server");
-            return;
+        // checkOne already paid for server_data (gtServer/gtPort); reuse it
+        // instead of fetching again (saves ~15-30 s). Fall back to a fresh
+        // fetch only when checkOne did not carry a parsed server/port.
+        std::string gtServer = health.gtServer;
+        uint16_t gtPort = health.gtPort;
+        if (gtServer.empty() || gtPort == 0) {
+            zephyr::bot::GrowtopiaAuthenticator auth;
+            auth.setProxy(options);
+            const auto server = auth.fetchServerDataWithFallback();
+            if (server.hasError()) {
+                setProbe(key, false, true, false, "no server_data: " + server.error().toString());
+                return;
+            }
+            if (!server.value().usable()) {
+                setProbe(key, false, true, false, "server_data named no usable server");
+                return;
+            }
+            gtServer = server.value().server;
+            gtPort = server.value().port;
         }
 
-        const net::Endpoint destination{server.value().server, server.value().port};
+        const net::Endpoint destination{gtServer, gtPort};
         net::EnetSocket game;
         game.setSocks5Proxy(options);
         net::SocketOptions socketOptions;
-        socketOptions.connectTimeoutMs = 10000;
+        // ServerHello arrives ~1-2 s after connect on a healthy exit; 6 s
+        // connect + 8 s hello wait is generous and caps this leg at ~14 s.
+        socketOptions.connectTimeoutMs = 6000;
         const core::Status connected = game.connect(destination, socketOptions);
         if (!connected.isOk()) {
             setProbe(key, false, true, false, "enet connect: " + connected.error().toString());
@@ -891,7 +997,7 @@ void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
         // inside service(); the ServerHello is the first application datagram.
         bool hello = false;
         std::array<uint8_t, 2048> buffer{};
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
         while (std::chrono::steady_clock::now() < deadline) {
             game.service();
             for (;;) {
@@ -918,10 +1024,10 @@ void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
             pool->recordCheck(entry.host, entry.port, entry.user, true, true,
                               health.latencyMs, unixSecondsNow(), true, true);
             setProbe(key, false, true, true,
-                     "server greeted the proxy (ServerHello from " + server.value().server + ")");
+                     "server greeted the proxy (ServerHello from " + gtServer + ")");
         } else {
             setProbe(key, false, true, false,
-                     "no ServerHello via " + server.value().server +
+                     "no ServerHello via " + gtServer +
                          " (UDP may be filtered, or the game server did not answer)");
         }
     });
@@ -997,6 +1103,62 @@ void ProxyPanel::lookupMissingCountries(core::AppContext& app) {
         if (entry.country.empty()) {
             startCountryLookup(app, entry);
         }
+    }
+}
+
+void ProxyPanel::testAll(core::AppContext& app) {
+    const std::vector<bot::ProxyEntry> entries = app.bots->proxyPool().entries();
+    size_t started = 0;
+    for (const bot::ProxyEntry& entry : entries) {
+        const std::string key = keyOf(entry);
+        if (isTesting(key)) {
+            continue; // already running from a row press; never double-schedule
+        }
+        const std::string password =
+            entry.credentialKey.empty() ? std::string() : passwordFor(app, entry);
+        setProbe(key, true, false, false, "testing");
+        startGtProbe(app, entry, password);
+        if (entry.country.empty()) {
+            startCountryLookup(app, entry);
+        }
+        ++started;
+    }
+    if (started > 0) {
+        notify("Testing " + countLabel(static_cast<uint64_t>(started), "proxy"), StatusKind::Success);
+    }
+}
+
+void ProxyPanel::removeMatching(core::AppContext& app, bool shadowbanned) {
+    bot::ProxyPool& pool = app.bots->proxyPool();
+    const auto matches = [&](const ProxyEntry& entry) {
+        if (entry.lastCheckUnix == 0) {
+            return false; // ponytail: unprobed is unknown, not dead
+        }
+        if (shadowbanned) {
+            return entry.probed && entry.httpOk && !entry.gtReachableNow;
+        }
+        return entry.isDown() || (!entry.tcpOk && entry.probed);
+    };
+    std::vector<ProxyEntry> doomed;
+    for (const ProxyEntry& entry : pool.entries()) {
+        if (matches(entry)) {
+            doomed.push_back(entry);
+        }
+    }
+    for (const ProxyEntry& entry : doomed) {
+        pool.remove(entry.host, entry.port, entry.user);
+        passwords_.erase(entry.credentialKey);
+    }
+    if (!doomed.empty()) {
+        static_cast<void>(app.bots->saveProxyPool());
+        static_cast<void>(app.saveAll());
+    }
+    const std::string word = shadowbanned ? "shadowbanned" : "dead";
+    if (doomed.empty()) {
+        notify("No " + word + " proxies found");
+    } else {
+        notify("Removed " + std::to_string(doomed.size()) + " " + word + " proxies",
+               StatusKind::Success);
     }
 }
 

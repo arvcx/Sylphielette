@@ -1,5 +1,6 @@
 #include "UI/Panels/ItemPanel.hpp"
 #include "UI/UIChrome.hpp"
+#include "UI/UITheme.hpp"
 #include "UI/UIIcons.hpp"
 #include "UI/UINotify.hpp"
 #include "UI/UIWidgets.hpp"
@@ -15,9 +16,90 @@
 
 #include "Core/Application.hpp"
 #include "UI/Components/DataTable.hpp"
+#include "UI/Render/AtlasTextures.hpp"
 #include "UI/Render/EmbeddedAtlases.hpp"
 
 namespace zephyr::ui {
+
+/// The selected item's sprite on a checkerboard tile, iOS-specimen style: a
+/// big tile first, the name underneath. The checkerboard is what makes
+/// transparency read as transparency instead of "the palette is broken".
+/// The sprite comes from the same texture cache the world renderer uses
+/// (context.atlas); when it is not resident yet the honest fallback is the
+/// flat placeholder block carrying the real id.
+static void drawItemSpecimen(AtlasTextures* atlas, const game::ItemDefinition* definition,
+                             float size) {
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const float avail = ImGui::GetContentRegionAvail().x;
+    const ImVec2 origin{pos.x + std::max(0.0f, (avail - size) * 0.5f), pos.y};
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const Palette p = palette();
+    // Checkerboard: two near-identical surfaces alternating, like every
+    // product tile behind a transparent asset.
+    constexpr int kCells = 4;
+    const float cell = size / static_cast<float>(kCells);
+    const ImU32 dark = ImGui::ColorConvertFloat4ToU32(
+        ImVec4(p.surface[0], p.surface[1], p.surface[2], 1.0f));
+    const ImU32 light = ImGui::ColorConvertFloat4ToU32(
+        ImVec4(p.surfaceRaised[0], p.surfaceRaised[1], p.surfaceRaised[2], 1.0f));
+    for (int y = 0; y < kCells; ++y) {
+        for (int x = 0; x < kCells; ++x) {
+            draw->AddRectFilled(ImVec2(origin.x + x * cell, origin.y + y * cell),
+                                ImVec2(origin.x + (x + 1) * cell, origin.y + (y + 1) * cell),
+                                ((x + y) % 2 == 0) ? light : dark);
+        }
+    }
+    draw->AddRect(origin, ImVec2(origin.x + size, origin.y + size),
+                  ImGui::ColorConvertFloat4ToU32(ImVec4(p.border[0], p.border[1], p.border[2], 1.0f)),
+                  8.0f, 0, 1.0f);
+    const float pad = cell * 0.5f;
+    const ImVec2 spriteOrigin{origin.x + pad, origin.y + pad};
+    const float spriteSize = size - pad * 2.0f;
+    AtlasTextures::EntryState state = AtlasTextures::EntryState::Missing;
+    const AtlasRef ref = atlas != nullptr ? atlas->acquireSprite(*definition, state) : AtlasRef{};
+    if (ref.ready()) {
+        // Nearest sampling, same callback pair the world canvas installs:
+        // pixel art must not be filtered. The cache holds the sprite already
+        // cropped, so the quad is the whole texture (UV 0..1).
+        const ImGuiPlatformIO& platform = ImGui::GetPlatformIO();
+        if (platform.DrawCallback_SetSamplerNearest != nullptr) {
+            draw->AddCallback(platform.DrawCallback_SetSamplerNearest);
+        }
+        draw->AddImage(ImTextureRef(ref.texture), spriteOrigin,
+                       ImVec2(spriteOrigin.x + spriteSize, spriteOrigin.y + spriteSize),
+                       ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f));
+        if (platform.DrawCallback_SetSamplerLinear != nullptr) {
+            draw->AddCallback(platform.DrawCallback_SetSamplerLinear);
+        }
+    } else {
+        // Honest fallback when the sprite is not resident: a flat block
+        // carrying the real id, so the tile never reads as empty.
+        const uint32_t hash = static_cast<uint32_t>(definition->id) * 2654435761u;
+        const float hue = static_cast<float>((hash >> 8) & 0xFF) / 255.0f;
+        const float sector = hue * 6.0f;
+        const int index = static_cast<int>(sector);
+        const float fraction = sector - static_cast<float>(index);
+        float rgb[3] = {0.55f, 0.55f * 0.65f, 0.0f};
+        switch (index % 6) {
+        case 0: rgb[0] = 0.55f; rgb[1] = 0.55f * (1.0f - 0.35f * fraction); break;
+        case 1: rgb[0] = 0.55f * (1.0f - 0.35f * fraction); rgb[1] = 0.55f; break;
+        case 2: rgb[1] = 0.55f; rgb[2] = 0.55f * (1.0f - 0.35f * fraction); break;
+        case 3: rgb[1] = 0.55f * (1.0f - 0.35f * fraction); rgb[2] = 0.55f; break;
+        case 4: rgb[0] = 0.55f * (1.0f - 0.35f * fraction); rgb[2] = 0.55f; break;
+        default: rgb[0] = 0.55f; rgb[2] = 0.55f * (1.0f - 0.35f * fraction); break;
+        }
+        draw->AddRectFilled(spriteOrigin,
+                            ImVec2(spriteOrigin.x + spriteSize, spriteOrigin.y + spriteSize),
+                            ImGui::ColorConvertFloat4ToU32(ImVec4(rgb[0], rgb[1], rgb[2], 1.0f)));
+        const std::string idText = std::to_string(definition->id);
+        const ImVec2 textSize = ImGui::CalcTextSize(idText.c_str());
+        draw->AddText(ImVec2(spriteOrigin.x + (spriteSize - textSize.x) * 0.5f,
+                             spriteOrigin.y + (spriteSize - textSize.y) * 0.5f),
+                      ImGui::ColorConvertFloat4ToU32(ImVec4(1.0f, 1.0f, 1.0f, 0.9f)),
+                      idText.c_str());
+    }
+    ImGui::Dummy(ImVec2(0.0f, size));
+}
 
 void ItemPanel::drawAssets(PanelContext& context) {
     core::AppContext& app = *context.app;
@@ -58,6 +140,16 @@ void ItemPanel::draw(PanelContext& context) {
         emptyState("item database not loaded", "place data/items.dat in the storage data directory");
         endPanelPage();
         return;
+    }
+
+    // The specimen's sprite is decoded off the render path: acquireSprite only
+    // queues it. Without a pump here it stays Pending forever and the detail
+    // pane shows the placeholder block (WorldPage pumps inside its canvas
+    // draw; this page has no canvas, so it pumps itself).
+    if (context.atlas != nullptr) {
+        const size_t budget =
+            static_cast<size_t>(std::max<int64_t>(1, app.config.getInt("assets.atlas_load_budget", 2)));
+        context.atlas->pump(budget);
     }
 
     searchInput("items_query", query_, "Search by name or ID");
@@ -223,7 +315,16 @@ void ItemPanel::draw(PanelContext& context) {
                                definition->category == zephyr::game::ItemCategory::Platform ||
                                definition->category == zephyr::game::ItemCategory::Ladder;
 
-            sectionHeader(definition->name, "#" + std::to_string(definition->id));
+            // Specimen first, then the name: the item reads as a product tile
+            // (sprite, name, id) instead of a text row. What the table on the
+            // left selects is now answered mainly by what is on the right.
+            drawItemSpecimen(context.atlas, definition, 96.0f);
+            const std::string heading = definition->name + "  #" + std::to_string(definition->id);
+            const ImVec2 headingSize = ImGui::CalcTextSize(heading.c_str());
+            ImGui::SetCursorPosX(
+                ImGui::GetCursorPosX() + std::max(0.0f, (ImGui::GetContentRegionAvail().x -
+                                                        headingSize.x) * 0.5f));
+            ImGui::TextUnformatted(heading.c_str());
             if (ImGui::Button("Copy ID", ImVec2(90.0f, 0.0f))) {
                 const std::string idText = std::to_string(definition->id);
                 ImGui::SetClipboardText(idText.c_str());

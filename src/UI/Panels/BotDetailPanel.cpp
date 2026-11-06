@@ -866,6 +866,76 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
 
             static_cast<void>(
                 toggleSwitch("bd_proxy_use", "Use a SOCKS5 proxy", proxyUse_));
+
+            // Pick from verified proxies: only all-green entries (probed,
+            // TCP+UDP, GT answered, not down). Selecting fills the form below;
+            // Apply still saves. Manual typing still works.
+            {
+                std::vector<zephyr::bot::ProxyEntry> verified;
+                for (const zephyr::bot::ProxyEntry& entry :
+                     context.app->bots->proxyPool().entries()) {
+                    if (entry.probed && entry.tcpOk && entry.udpCapable &&
+                        entry.gtReachableNow && !entry.isDown()) {
+                        verified.push_back(entry);
+                    }
+                }
+                const auto entryLabel = [](const zephyr::bot::ProxyEntry& entry) {
+                    std::string label = entry.host + ":" + std::to_string(entry.port);
+                    if (!entry.user.empty()) {
+                        label += " " + entry.user;
+                    }
+                    return label + " (" + std::to_string(entry.latencyMs) + " ms)";
+                };
+                std::string currentLabel = "Pick a proxy...";
+                if (!proxyUse_) {
+                    currentLabel = "Direct (no proxy)";
+                } else {
+                    for (const zephyr::bot::ProxyEntry& entry : verified) {
+                        if (entry.host == proxyHost_ &&
+                            std::to_string(entry.port) == proxyPort_ &&
+                            entry.user == proxyUser_) {
+                            currentLabel = entryLabel(entry);
+                            break;
+                        }
+                    }
+                }
+                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+                if (ImGui::BeginCombo("##bd_proxy_pick", currentLabel.c_str())) {
+                    if (ImGui::Selectable("Direct (no proxy)", !proxyUse_)) {
+                        proxyUse_ = false;
+                    }
+                    for (const zephyr::bot::ProxyEntry& entry : verified) {
+                        ImGui::PushID(
+                            (entry.host + ":" + std::to_string(entry.port) + ":" + entry.user)
+                                .c_str());
+                        const bool selected = proxyUse_ && entry.host == proxyHost_ &&
+                                              std::to_string(entry.port) == proxyPort_ &&
+                                              entry.user == proxyUser_;
+                        if (ImGui::Selectable(entryLabel(entry).c_str(), selected)) {
+                            proxyUse_ = true;
+                            proxyHost_ = entry.host;
+                            proxyPort_ = std::to_string(entry.port);
+                            proxyUser_ = entry.user;
+                            proxyPass_.clear();
+                            if (!entry.credentialKey.empty()) {
+                                const auto stored =
+                                    context.app->secrets.load(entry.credentialKey);
+                                if (stored.hasValue()) {
+                                    proxyPass_ = stored.value();
+                                }
+                            }
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::EndCombo();
+                }
+                if (verified.empty()) {
+                    mutedText("No verified proxies yet \xE2\x80\x94 use Test on the Proxy "
+                              "tab first (GT must answer)",
+                              true);
+                }
+            }
+
             if (proxyUse_) {
                 // Host and port share a row -- the port needs four digits,
                 // nothing more -- and the two credentials share the next.
@@ -1677,6 +1747,126 @@ void BotDetailPanel::drawPnB(zephyr::bot::Bot& bot, PanelContext& context) {
     }
     endCard();
     } // Auto Farm + AutoCollect card
+
+    // -- Auto Buy World Lock ---------------------------------------------------
+    // ponytail: the "auto-buy-wl" preset is owned by the engine lane; until it
+    // registers, PresetLibrary::build refuses and the card shows that refusal
+    // instead of a fake running state. The config write below is the durable
+    // half either way (auto_buy_wl* in bots.json).
+    {
+        if (autoBuyWlBotId_ != bot.id()) {
+            autoBuyWlBotId_ = bot.id();
+            const zephyr::bot::BotConfig savedConfig = bot.config();
+            autoBuyWlGems_ = static_cast<int>(
+                std::clamp<uint64_t>(savedConfig.autoBuyWlGems, 0, 100000));
+            autoBuyWlVendingWorld_ = savedConfig.autoBuyWlVendingWorld;
+            autoBuyWlDrop_ = savedConfig.autoBuyWlDrop;
+            autoBuyWlStatus_.clear();
+        }
+        const bool wlRunning = bot.automation() != nullptr &&
+                               bot.automation()->hasTaskNamed("auto-buy-wl");
+        const bool wlConfigured = !autoBuyWlVendingWorld_.empty();
+        const auto saveWl = [&](bool enabled) {
+            zephyr::bot::BotConfig config = bot.config();
+            config.autoBuyWl = enabled;
+            config.autoBuyWlGems =
+                static_cast<uint64_t>(std::clamp(autoBuyWlGems_, 0, 100000));
+            config.autoBuyWlVendingWorld = autoBuyWlVendingWorld_;
+            config.autoBuyWlDrop = autoBuyWlDrop_;
+            bot.updateConfig(config);
+            if (context.app != nullptr && context.app->bots != nullptr) {
+                static_cast<void>(context.app->bots->save());
+            }
+        };
+
+        if (beginCard("auto_buy_wl", icon::label(icon::Wrench, "Auto Buy World Lock"), 0.0f)) {
+            // Running is derived from the task queue like the AutoCollect
+            // switch: a task started from a preset or a script shows on.
+            bool enabled = wlRunning;
+            if (toggleSwitch("auto_buy_wl_enabled", "Auto Buy WL", enabled) &&
+                bot.automation() != nullptr) {
+                if (enabled) {
+                    if (!wlConfigured) {
+                        autoBuyWlStatus_ = "Set the vending world first";
+                        autoBuyWlStatusKind_ = StatusKind::Warning;
+                    } else {
+                        saveWl(true);
+                        // This card never cancels other tasks; it only
+                        // enqueues or cancels "auto-buy-wl" itself.
+                        const auto built =
+                            zephyr::bot::PresetLibrary::build("auto-buy-wl", bot);
+                        if (built.hasError()) {
+                            autoBuyWlStatus_ = built.error().toString();
+                            autoBuyWlStatusKind_ = StatusKind::Error;
+                        } else {
+                            const core::Status queued =
+                                bot.automation()->enqueue(built.value().front());
+                            autoBuyWlStatus_ =
+                                queued.isOk() ? "Running" : queued.error().toString();
+                            autoBuyWlStatusKind_ =
+                                queued.isOk() ? StatusKind::Success : StatusKind::Error;
+                        }
+                    }
+                } else {
+                    const core::Status cancelled =
+                        bot.automation()->cancelTaskNamed("auto-buy-wl");
+                    if (cancelled.isOk()) {
+                        autoBuyWlStatus_ = "Stopped";
+                        autoBuyWlStatusKind_ = StatusKind::Idle;
+                    } else {
+                        // "No automation task named auto-buy-wl" is exactly the
+                        // state the switch asked for, so only a real refusal
+                        // is worth printing.
+                        autoBuyWlStatus_ = cancelled.error().toString();
+                        autoBuyWlStatusKind_ = StatusKind::Error;
+                    }
+                    saveWl(false);
+                }
+            }
+            setTooltip("Buy a world lock from a vending machine and drop it. Turning "
+                       "this on queues the task; turning it off cancels it.");
+
+            int gems = autoBuyWlGems_;
+            ImGui::SetNextItemWidth(180.0f);
+            if (ImGui::SliderInt("Gems threshold", &gems, 0, 100000, "%d")) {
+                autoBuyWlGems_ = std::clamp(gems, 0, 100000);
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                saveWl(enabled);
+            }
+            setTooltip("Do not warp to the vending world while the balance is below "
+                       "this. Default is 2000 gems.");
+            mutedText(countLabel(static_cast<uint64_t>(autoBuyWlGems_), "gem") +
+                          " minimum before buying",
+                      true);
+
+            static_cast<void>(textField("auto_buy_wl_vending", autoBuyWlVendingWorld_,
+                                        "World to buy in"));
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                saveWl(enabled);
+            }
+            setTooltip("The world holding the vending machine. Required before the "
+                       "task can run.");
+            static_cast<void>(textField("auto_buy_wl_drop", autoBuyWlDrop_,
+                                        "Drop target (optional)"));
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                saveWl(enabled);
+            }
+            setTooltip("Where the lock is dropped: WORLD, or WORLD|DOOR - the warp "
+                       "goes through the door. Empty drops it where it was bought.");
+
+            if (enabled && !wlConfigured) {
+                coloredText("Set the vending world first", StatusKind::Warning, true);
+            }
+            if (!autoBuyWlStatus_.empty()) {
+                coloredText(autoBuyWlStatus_, autoBuyWlStatusKind_);
+            }
+            mutedText("Warps to the vending world, buys a world lock, then drops it "
+                      "at the drop target.",
+                      true);
+        }
+        endCard();
+    } // Auto Buy World Lock card
 
     // Pacing (PRD2 F-34). A user whose bot moves too fast needs to be able to
     // slow it down, and the effective numbers include the jitter they cannot see

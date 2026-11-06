@@ -867,7 +867,9 @@ bool World::applyTileDamage(int32_t x, int32_t y, int32_t damage) {
     }
     const int32_t tileIndex = index(x, y);
     Tile& found = tiles_[static_cast<size_t>(tileIndex)];
-    if (found.foreground == 0 || found.isLock() || found.hasParent()) {
+    // A damage packet is the server's confirmation that this hit landed.
+    // Parent marks a lock region, not an indestructible block inside it.
+    if (found.foreground == 0 || found.isLock()) {
         return false;
     }
     const ItemDefinition* item = items_ != nullptr ? items_->find(found.foreground) : nullptr;
@@ -893,6 +895,8 @@ bool World::applyTileDamage(int32_t x, int32_t y, int32_t damage) {
     // which is what the client draws for a dug tile.
     Tile cleared;
     cleared.background = found.background;
+    cleared.parent = found.parent;
+    cleared.flags = static_cast<uint16_t>(found.flags & tileFlags::kHasParent);
     found = std::move(cleared);
     revision_.fetch_add(1, std::memory_order_relaxed);
     return true;

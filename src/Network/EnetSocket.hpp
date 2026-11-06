@@ -66,6 +66,11 @@ public:
     [[nodiscard]] uint64_t transportPacketsReceived() const noexcept;
     [[nodiscard]] uint64_t transportBytesSent() const noexcept;
 
+    /// Mean ENet round trip in ms for the game peer (enet.h roundTripTime);
+    /// 0 = no ack yet, i.e. not measured. Read on the reactor/pump thread only
+    /// (the same thread that runs service()), never from Bot::tick/UI.
+    [[nodiscard]] uint32_t peerRttMs() const noexcept;
+
     /// Attaches the socket to a reactor; service() is then driven automatically.
     void attach(Reactor* reactor);
     void detach();
