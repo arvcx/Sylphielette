@@ -3918,6 +3918,27 @@ LUM_TEST(ProxyPool, aProbeMarksTheEntryAndOnlyCapableOnesAreListed) {
     LUM_CHECK_EQ(capable[0].latencyMs, uint32_t{40});
 }
 
+LUM_TEST(ProxyPool, webReachabilityDoesNotClaimTheGameServerAnswered) {
+    bot::ProxyPool pool;
+    static_cast<void>(pool.importText("proxy.example:1080:alice\n"));
+    pool.recordCheck("proxy.example", 1080, "alice", true, true, 45, 100, true, true);
+    auto entry = pool.find("proxy.example", 1080);
+    LUM_CHECK(entry.hasValue());
+    LUM_CHECK(entry.value().gtReachableNow);
+    LUM_CHECK(!entry.value().gtProbed);
+    LUM_CHECK(!entry.value().gtReachable);
+
+    pool.recordGtProbe("proxy.example", 1080, "alice", true);
+    entry = pool.find("proxy.example", 1080);
+    LUM_CHECK(entry.value().gtProbed);
+    LUM_CHECK(entry.value().gtReachable);
+
+    pool.recordCheck("proxy.example", 1080, "alice", true, false, 50, 101, true, true);
+    entry = pool.find("proxy.example", 1080);
+    LUM_CHECK(!entry.value().gtReachable);
+    LUM_CHECK(!entry.value().gtProbed);
+}
+
 LUM_TEST(ProxyPool, roundTripsThroughJsonWithoutAPassword) {
     bot::ProxyPool pool;
     pool.setMode(bot::ProxyAssignment::RoundRobin);
@@ -5937,6 +5958,28 @@ LUM_TEST(Bot, aModeratorSpawnIsRecognisedButLeavingIsOptIn) {
     LUM_CHECK(enabled.autoLeaveOnMod);
 }
 
+LUM_TEST(Bot, modDisconnectThresholdSurvivesWorldLeaveAndRunsOnTick) {
+    CollectingBot fixture;
+    bot::BotConfig config = fixture.bot.config();
+    config.autoLeaveOnMod = true;
+    config.autoDisconnectModThreshold = 2;
+    fixture.bot.updateConfig(config);
+
+    fixture.bot.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnSpawn,
+        {{"netID", "91"}, {"name", "moderator-one"}, {"mstate", "1"}}));
+    LUM_CHECK(fixture.bot.snapshot().state == bot::BotState::Connected);
+
+    WorldBuilder builder;
+    builder.begin("NEXT", 1, 1, 1);
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+    LUM_CHECK(fixture.bot.loadWorldData(builder.finish()).isOk());
+    fixture.bot.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnSpawn,
+        {{"netID", "92"}, {"name", "moderator-two"}, {"mstate", "1"}}));
+    LUM_CHECK(fixture.bot.snapshot().state != bot::BotState::Disconnected);
+    fixture.bot.tick(1000);
+    LUM_CHECK(fixture.bot.snapshot().state == bot::BotState::Disconnected);
+}
+
 LUM_TEST(BotManager, refusesAFleetStartThatWouldUseOneAddress) {
     // 2026-10-22: eight accounts were auto-banned from one IP with
     // `proxy.pool.routing` "none", each within 0.4-2 s of spawning. A fleet start
@@ -6183,6 +6226,34 @@ LUM_TEST(AutoBuyWl, theConfigRoundTripsThroughBotsJson) {
         LUM_CHECK_EQ(bot->config().autoBuyWlDrop, std::string("SHOP|2"));
         LUM_CHECK_EQ(bot->config().pnbPunchMs, uint32_t{250});
         LUM_CHECK_EQ(bot->config().pnbPlaceMs, uint32_t{175});
+    }
+}
+
+LUM_TEST(ChatSpam, randomIntervalRoundTripsThroughBotsJson) {
+    TempTree tree("chat-spam-random-interval");
+    const ScopedEnv home("ZEPHYR_HOME", tree.path.string());
+    ItemDatabase items;
+    items.loadBuiltIn();
+
+    bot::BotConfig config;
+    config.name = "spammer";
+    config.username = "spammer";
+    config.chatSpam.intervalMs = 2200;
+    config.chatSpam.randomInterval = true;
+    config.chatSpam.messages = {"hello"};
+    {
+        bot::BotManager manager(nullptr, nullptr, &items);
+        LUM_CHECK(!manager.create(config).hasError());
+        LUM_CHECK(manager.save().isOk());
+    }
+    {
+        bot::BotManager manager(nullptr, nullptr, &items);
+        LUM_CHECK(manager.load().isOk());
+        const bot::Bot* saved = manager.find(std::string_view("spammer"));
+        LUM_CHECK(saved != nullptr);
+        LUM_CHECK(saved->config().chatSpam.randomInterval);
+        LUM_CHECK_EQ(saved->config().chatSpam.intervalMs, uint32_t{2200});
+        LUM_CHECK_EQ(saved->config().chatSpam.messages[0], std::string("hello"));
     }
 }
 

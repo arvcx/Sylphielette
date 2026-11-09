@@ -66,6 +66,13 @@ struct BotConfig {
     /// is not a moderator) would end a farm for nothing. Mori's
     /// `auto_leave_on_mod` is the reference.
     bool autoLeaveOnMod = false;
+    /// Threshold that turns "leave the world" into "disconnect the session"
+    /// when Auto Disconnect on Mod is on: the count of moderator spawns
+    /// observed during this session at which the socket itself is dropped.
+    /// 1 = any mod disconnects; 2+ = earlier encounters leave the world.
+    /// 0 = feature off, and
+    /// `autoLeaveOnMod` then means plain leave-world (the old behaviour).
+    uint32_t autoDisconnectModThreshold = 0;
     uint32_t tickRateMs = 50;
     uint32_t maxBots = 16;
 
@@ -112,6 +119,8 @@ struct BotConfig {
         /// Paced by the per-bot Chat clock too (`Bot::gate(ActionKind::Chat)`),
         /// so this is an extra floor, not the only rate limit.
         uint32_t intervalMs = 3000;
+        /// When enabled, add up to half the interval after each sent line.
+        bool randomInterval = false;
         /// One chat line per entry. Empty lines are skipped on send.
         std::vector<std::string> messages;
     };
@@ -197,9 +206,9 @@ struct BotConfig {
     /// One per bot, edited on the PnB card, with the same value repeated. The
     /// floor over both is the Tile pacer (the server counts tile requests, and
     /// a slower loop cannot outrun it); a zero value falls back to the task's
-    /// own 110 ms floor.
-    uint32_t pnbPunchMs = 110;
-    uint32_t pnbPlaceMs = 110;
+    /// own 150 ms floor.
+    uint32_t pnbPunchMs = 150;
+    uint32_t pnbPlaceMs = 150;
     /// Auto-buy a world lock (9640) from a vending machine and drop it.
     ///
     /// Whether the task is *running* is session state, the same rule as the
@@ -874,6 +883,10 @@ private:
     /// until the server reports one.
     std::atomic<int32_t> buildRange_{0};
     std::atomic<int32_t> punchRange_{0};
+    /// Values from SetCharacterState, echoed only in an in-world ping reply.
+    std::atomic<int32_t> characterState_{0};
+    std::atomic<float> characterVelocity_{0.0f};
+    std::atomic<float> characterGravity_{0.0f};
     /// Tutorial state, driven by CallFunction handlers on the reactor thread and
     /// consumed by TutorialTask on the tick thread.
     std::atomic<bool> ftueActive_{false};
@@ -914,6 +927,10 @@ private:
     /// How many times the world join has been re-sent while waiting for the map
     /// data. Reset whenever the bot enters a world or starts a fresh session.
     uint32_t worldRetryCount_ = 0;
+    /// OnSpawn runs on the connection reactor; tick owns disconnect because
+    /// stopping the connection from its own callback would join that thread.
+    std::atomic<uint32_t> modSpawnsThisSession_{0};
+    std::atomic<bool> pendingModDisconnect_{false};
     /// The world the user asked for, and the only world a session will join on
     /// its own. Nothing else answers the world-select menu: a client that logs
     /// in and immediately requests a world is behaving unlike a player, and an
@@ -974,7 +991,7 @@ private:
     /// The block the walk is digging at, and how many punches have gone at it.
     /// A punch only reaches the wire, so the tile staying solid is the only
     /// signal that it is not going to break (someone else's world, a permission
-    /// tile). Without the cap this would punch every 110 ms forever, which is
+    /// tile). Without the cap this would punch every 150 ms forever, which is
     /// the packet pattern the pacer exists to avoid.
     int32_t walkDigX_ = -1;
     int32_t walkDigY_ = -1;

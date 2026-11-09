@@ -49,7 +49,7 @@ class ActionPacer {
 public:
     struct Settings {
         uint32_t walkMs = 500;        ///< GTBot-JS walk_ms default
-        uint32_t tileMs = 110;        ///< matches FarmProfile::actionDelayMs
+        uint32_t tileMs = 150;        ///< Lucifer-style default pacing
         uint32_t chatMs = 900;
         uint32_t inventoryMs = 300;
         /// World transitions. Deliberately the slowest clock: each one is a

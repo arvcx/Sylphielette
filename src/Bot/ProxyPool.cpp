@@ -362,6 +362,10 @@ void ProxyPool::recordCheck(const std::string& host, uint16_t port, const std::s
             entry.udpCapable = udpOk;
             entry.httpOk = httpOk;
             entry.gtReachableNow = gtOk;
+            if (!tcpOk || !udpOk || !gtOk) {
+                entry.gtReachable = false;
+                entry.gtProbed = false;
+            }
             entry.lastCheckUnix = unixSeconds;
             if (tcpOk) {
                 // It answered, so it is not down. A TCP-only proxy is incapable,
@@ -371,6 +375,18 @@ void ProxyPool::recordCheck(const std::string& host, uint16_t port, const std::s
             } else {
                 ++entry.consecutiveFailures;
             }
+            return;
+        }
+    }
+}
+
+void ProxyPool::recordGtProbe(const std::string& host, uint16_t port,
+                              const std::string& user, bool reachable) {
+    std::lock_guard lock(mutex_);
+    for (ProxyEntry& entry : entries_) {
+        if (entry.host == host && entry.port == port && entry.user == user) {
+            entry.gtReachable = reachable;
+            entry.gtProbed = true;
             return;
         }
     }

@@ -118,6 +118,7 @@ private:
     /// reuse another bot's task for Stop, nor rewrite the text area mid-typing.
     uint32_t chatSpamBotId_ = 0;
     int chatSpamIntervalMs_ = 3000;
+    bool chatSpamRandomInterval_ = false;
     /// The lines, one per row, as typed. Split on start; kept raw so the text
     /// area's own buffer sync is the only thing writing it.
     std::string chatSpamMessages_;

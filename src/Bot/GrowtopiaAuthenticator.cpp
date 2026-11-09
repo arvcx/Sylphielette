@@ -1,9 +1,13 @@
 #include "Bot/GrowtopiaAuthenticator.hpp"
 
+#include <atomic>
 #include <cctype>
 #include <chrono>
+#include <concepts>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -165,6 +169,25 @@ std::string GrowtopiaAuthenticator::serverDataFailureReport(const std::string& p
 }
 
 core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerDataWithFallback() {
+    // Cache per proxy lane (60s TTL): server_data changes rarely, and refetch
+    // on every reconnect costs ~1-3s of web round trips. Faster reconnects
+    // without changing the wire — stale entry falls back to fresh fetch.
+    namespace chrono = std::chrono;
+    static std::mutex cacheMutex;
+    static std::unordered_map<std::string, std::pair<game::ServerData, chrono::steady_clock::time_point>> serverCache;
+    const std::string cacheKey = proxy_.has_value()
+        ? proxy_->host + ":" + std::to_string(proxy_->port) + ":" + proxy_->username
+        : std::string("direct");
+    {
+        std::lock_guard lock(cacheMutex);
+        auto it = serverCache.find(cacheKey);
+        if (it != serverCache.end() &&
+            chrono::steady_clock::now() - it->second.second < chrono::seconds(60) &&
+            it->second.first.usable()) {
+            LUM_DEBUG(kSubsystem, "server_data cache hit for %s", cacheKey.c_str());
+            return it->second.first;
+        }
+    }
     // Which host answered last is remembered process-wide. A proxy whose exit
     // cannot reach growtopia1 (measured 2026-10-30 on the owner's proxy: the
     // primary timed out at 20 s while the alternate answered 200) would
@@ -179,6 +202,10 @@ core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerDataWithFallba
     if (alternateFirst) {
         alternate = fetchServerData(true);
         if (!alternate->hasError()) {
+            {
+                std::lock_guard lock(cacheMutex);
+                serverCache[cacheKey] = {alternate->value(), chrono::steady_clock::now()};
+            }
             return std::move(*alternate);
         }
         LUM_DEBUG(kSubsystem, "alternate server_data failed (%s), trying the primary",
@@ -186,11 +213,19 @@ core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerDataWithFallba
         primary = fetchServerData(false);
         if (!primary->hasError()) {
             preferredAlternate.store(0);
+            {
+                std::lock_guard lock(cacheMutex);
+                serverCache[cacheKey] = {primary->value(), chrono::steady_clock::now()};
+            }
             return std::move(*primary);
         }
     } else {
         primary = fetchServerData(false);
         if (!primary->hasError()) {
+            {
+                std::lock_guard lock(cacheMutex);
+                serverCache[cacheKey] = {primary->value(), chrono::steady_clock::now()};
+            }
             return std::move(*primary);
         }
         // The alternate host is the documented fallback, not a guess: the
@@ -202,6 +237,10 @@ core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerDataWithFallba
         alternate = fetchServerData(true);
         if (!alternate->hasError()) {
             preferredAlternate.store(1);
+            {
+                std::lock_guard lock(cacheMutex);
+                serverCache[cacheKey] = {alternate->value(), chrono::steady_clock::now()};
+            }
             return std::move(*alternate);
         }
     }

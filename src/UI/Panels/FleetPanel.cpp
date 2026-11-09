@@ -127,16 +127,13 @@ void FleetPanel::draw(PanelContext& context) {
     // Overview starts with the one piece of context the fleet table cannot
     // provide on its own: what the selected bot is doing right now. The card
     // deliberately uses live Bot state for gems and configuration state for
-    // automation; level and malady are not decoded by this build, so they stay
-    // explicit instead of becoming invented dashboard numbers.
+    // automation; undecoded level and malady are omitted.
     if (beginCard("overview_hero", "Selected bot")) {
         bot::Bot* selectedBot = context.selectedBotId == 0
                                     ? nullptr
                                     : app.bots->find(context.selectedBotId);
         if (selectedBot == nullptr) {
-            sectionLabel("Choose a bot to see its live overview", {}, SectionLevel::Inline);
-            mutedText("Select a row below to bring its session, gems and automation state here.",
-                      true);
+            sectionLabel("No bot selected", {}, SectionLevel::Inline);
         } else {
             const bot::BotSnapshot selected = selectedBot->snapshot();
             const bool selectedOnline = countedOnline(selected);
@@ -180,12 +177,9 @@ void FleetPanel::draw(PanelContext& context) {
                                          : "not reported";
             const std::string automation =
                 selected.taskName.empty() ? "idle" : selected.taskName;
-            mutedText("Gems " + gems + "  ·  Level not reported  ·  Malady not tracked  ·  "
-                      "Automation " + automation);
+            mutedText("Gems " + gems + "  ·  Automation " + automation);
             if (ImGui::IsItemHovered()) {
-                setTooltip("Gems: the last balance reported by the game server. "
-                           "Level and malady are not present in the packets decoded by this build. "
-                           "Automation: the active automation task, when one is running");
+                setTooltip("Gems: last server balance. Automation: active task.");
             }
         }
         endCard();
@@ -224,10 +218,9 @@ void FleetPanel::draw(PanelContext& context) {
     // --- table ----------------------------------------------------------- //
     if (rows.empty()) {
         if (total == 0) {
-            emptyState("no bots yet", "use Add bot on the Bots page to create one");
+            emptyState("No bots yet");
         } else {
-            emptyState("no bots match the filter",
-                       "clear the search box to see all " + std::to_string(total) + " bots");
+            emptyState("No bots match the filter");
         }
         endPanelPage();
         return;

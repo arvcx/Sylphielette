@@ -326,6 +326,9 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
     //    This replaces the old flow, which opened a raw TCP socket to a guessed
     //    login port and posted an invented user/pass/mac packet that the real
     //    server refuses.
+    if (owner_ != nullptr && !stopRequested_.load()) {
+        owner_->setState(BotState::GettingServerAddress);
+    }
     console("Getting Server Address...");
     GrowtopiaAuthenticator authenticator;
     authenticator.setProgress([this](const std::string& step) {
@@ -512,6 +515,9 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
     //    The SOCKS5 path wraps datagrams inside ENet, using the Growtopia ENet
     //    transport adapted from zKevz/enet-socks5. The TCP association remains
     //    open for the lifetime of the ENet socket.
+    if (owner_ != nullptr && !stopRequested_.load()) {
+        owner_->setState(BotState::ConnectingGameServer);
+    }
     console("Located server, connecting...");
     net::Endpoint gameEndpoint{session_.serverHost, session_.serverPort};
     if (!settings_.useSocks5) {
@@ -550,6 +556,9 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
 
     // 3. The login packet, which carries the ltoken and nothing else the server
     //    cannot verify. The old packet carried a locally hashed password.
+    if (owner_ != nullptr && !stopRequested_.load()) {
+        owner_->setState(BotState::Authenticating);
+    }
     core::Status loginStatus = core::Status::ok();
     try {
         loginStatus = performLogin(mutableCredentials);
@@ -1327,7 +1336,15 @@ void BotConnection::pumpOnce() {
 
     gameSocket_.service();
     const net::SocketState socketState = gameSocket_.state();
+    // A subserver redirect replaces the socket asynchronously. Connecting is
+    // expected here, not a lost session to replay after the new world loads.
+    if (socketState == net::SocketState::Connecting) {
+        return;
+    }
     if (socketState == net::SocketState::Connected) {
+        // ENet measures the game peer's round trip on this socket. With SOCKS5
+        // this includes the UDP relay, unlike the proxy handshake latency.
+        pingMs_.store(gameSocket_.underlying().peerRttMs());
         onGameReadable();
         return;
     }

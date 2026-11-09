@@ -302,7 +302,7 @@ void ItemPanel::draw(PanelContext& context) {
             "##item_detail", ImVec2(ImGui::GetContentRegionAvail().x, splitHeight),
             ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_AlwaysVerticalScrollbar);
         if (detailVisible && definition == nullptr) {
-            emptyState("select an item", "its details will appear here");
+            emptyState("Select an item");
         } else if (detailVisible) {
             const bool wearable =
                 definition->category == zephyr::game::ItemCategory::Clothing ||

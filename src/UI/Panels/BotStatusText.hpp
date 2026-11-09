@@ -44,6 +44,9 @@ namespace zephyr::ui {
     case BotState::Banned:
         return StatusKind::Error;
     case BotState::Connecting:
+    case BotState::GettingServerAddress:
+    case BotState::ConnectingGameServer:
+    case BotState::ChangingSubserver:
     case BotState::Authenticating:
     case BotState::JoiningServer:
     case BotState::EnteringWorld:

@@ -20,15 +20,15 @@ namespace zephyr::ui {
 namespace {
 
 const PageDescriptor kPages[] = {
-    {Page::Bots, "Bots", icon::Bots, "", "Fleet and accounts"},
-    {Page::List, "Overview", icon::List, "", "Fleet health and selected bot"},
-    {Page::Executor, "Executor", icon::Executor, "", "Lua script editor"},
-    {Page::Console, "Console", icon::Console, "", "Every bot's log"},
-    {Page::World, "World", icon::World, "", "Loaded map"},
-    {Page::Proxy, "Proxy", icon::Proxy, "", "SOCKS5 proxy pool"},
-    {Page::Switch, "Switch", icon::Switch, "", "Quick bot switching"},
-    {Page::Database, "Database", icon::Database, "", "Item catalogue"},
-    {Page::GrowScan, "GrowScan", icon::ViewError, "", "World contents"},
+    {Page::Bots, "Bots", icon::Bots, "", ""},
+    {Page::List, "Overview", icon::List, "", ""},
+    {Page::Executor, "Executor", icon::Executor, "", ""},
+    {Page::Console, "Console", icon::Console, "", ""},
+    {Page::World, "World", icon::World, "", ""},
+    {Page::Proxy, "Proxy", icon::Proxy, "", ""},
+    {Page::Switch, "Switch", icon::Switch, "", ""},
+    {Page::Database, "Database", icon::Database, "", ""},
+    {Page::GrowScan, "GrowScan", icon::ViewError, "", ""},
 };
 
 constexpr int kPageCount = static_cast<int>(sizeof(kPages) / sizeof(kPages[0]));
@@ -301,8 +301,7 @@ NavResult drawTopNavigation(Page current, const NavFooter& footer,
     const float navWidth = std::max(1.0f, availableWidth - brandWidth - accountWidth - space(3));
     float neededWidth = 0.0f;
     for (const PageDescriptor& page : kPages) {
-        const std::string label = std::string(page.glyph) + "  " + page.label;
-        neededWidth += ImGui::CalcTextSize(label.c_str()).x + space(7);
+        neededWidth += ImGui::CalcTextSize(page.label).x + space(3);
     }
     const bool wrapped = neededWidth > navWidth;
     const float kBarHeight = wrapped ? itemHeight * 2.0f + space(2) : itemHeight + space(2);
@@ -380,20 +379,20 @@ NavResult drawTopNavigation(Page current, const NavFooter& footer,
     int row = 0;
     for (int i = 0; i < kPageCount; ++i) {
         const PageDescriptor& descriptor = kPages[i];
-        const std::string navLabel = std::string(descriptor.glyph) + "  " + descriptor.label;
+        const char* navLabel = descriptor.label;
         const int rowCount = i < firstRowCount ? firstRowCount : kPageCount - firstRowCount;
         const float itemWidth = wrapped
             ? (navWidth - gap * static_cast<float>(rowCount - 1)) / static_cast<float>(rowCount)
-            : ImGui::CalcTextSize(navLabel.c_str()).x + space(6);
+            : ImGui::CalcTextSize(navLabel).x + space(3);
         if (wrapped && i == firstRowCount) {
             nextX = 0.0f;
             ++row;
         }
         ImGui::SetCursorPos(ImVec2(nextX, row * kItemHeight));
-        if (drawLink(descriptor.label, navLabel.c_str(), descriptor.page == current, itemWidth)) {
+        if (drawLink(descriptor.label, navLabel, descriptor.page == current, itemWidth)) {
             result.page = descriptor.page;
         }
-        // No tooltip here. Every nav item already carries a clear glyph + text
+        // No tooltip here. Every nav item already carries a clear text
         // label, and the old tooltip repeated the page's subtitle beside it,
         // which obscured neighbouring labels on hover. The account button
         // below is icon-only and keeps its tooltip via setTooltip (DelayShort).

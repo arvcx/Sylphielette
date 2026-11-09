@@ -172,6 +172,9 @@ public:
                      bool tcpOk, bool udpOk,
                      uint32_t latencyMs, int64_t unixSeconds, bool httpOk = false,
                      bool gtOk = false);
+    /// Only a game ServerHello may mark GT reachable. Web checks cannot do so.
+    void recordGtProbe(const std::string& host, uint16_t port, const std::string& user,
+                       bool reachable);
     /// Records the on-demand GT reachability result.
     /// code is ignored rather than stored, so a failed lookup never erases a
     /// country that was already known.

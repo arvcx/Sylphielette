@@ -404,15 +404,21 @@ GameUpdatePacket GameUpdatePacket::playerUpdate(int32_t actorNetId, float x, flo
     return packet;
 }
 
-GameUpdatePacket GameUpdatePacket::pingReply(int32_t actorNetId, uint32_t stamp, float x, float y) {
+GameUpdatePacket GameUpdatePacket::pingReply(uint32_t challenge, uint32_t stamp,
+                                            float buildRangePixels, float punchRangePixels) {
+    // Capture 20261030-145534: challenge 223 -> 0xAAAB791D, 477 ->
+    // 0xAAAB81C1. Unlike the login hash, this excludes the NUL terminator.
+    uint32_t hash = 0x55555555u;
+    for (const char digit : std::to_string(challenge)) {
+        hash = ((hash << 5) | (hash >> 27)) + static_cast<uint8_t>(digit);
+    }
     GameUpdatePacket packet;
     packet.setPacketType(packetType::kPingReply);
-    packet.setInnerNetId(actorNetId);
-    packet.setTargetNetId(actorNetId);
+    packet.setTargetNetId(static_cast<int32_t>(hash));
     packet.setValue(stamp);
-    packet.setVectorX(x);
-    packet.setVectorY(y);
-    packet.setFlags(updateFlags::kSync);
+    packet.setVectorX(buildRangePixels);
+    packet.setVectorY(punchRangePixels);
+    packet.setFlags(updateFlags::kNone);
     return packet;
 }
 
@@ -455,9 +461,14 @@ void GameUpdatePacket::serialize(ByteWriter& writer) const {
 GamePacket GameUpdatePacket::toPacket() const {
     ByteWriter writer;
     serialize(writer);
-    const auto& buffer = writer.buffer();
-    return GamePacket(netid::GameUpdatePacket,
-                      std::vector<uint8_t>(buffer.begin(), buffer.end()));
+    // All observed client GameUpdatePackets without extended data in the retail
+    // 2026-10-30 capture have a 57-byte payload: the 56-byte header and one
+    // trailing zero. The declared extraDataSize remains zero. Keep that wire
+    // shape for empty updates; real extended data already follows the header.
+    if (extraData_.empty() && (flags_ & updateFlags::kExtended) == 0) {
+        writer.writeU8(0);
+    }
+    return GamePacket(netid::GameUpdatePacket, writer.take());
 }
 
 Result<GameUpdatePacket> GameUpdatePacket::fromPacket(const GamePacket& packet) {

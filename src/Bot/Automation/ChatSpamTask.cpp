@@ -17,8 +17,11 @@ constexpr const char* kSubsystem = "bot.spam";
 constexpr uint64_t kRefusedBackoffMs = 1000;
 } // namespace
 
-ChatSpamTask::ChatSpamTask(std::vector<std::string> messages, uint32_t intervalMs)
-    : messages_(std::move(messages)), intervalMs_(intervalMs) {
+ChatSpamTask::ChatSpamTask(std::vector<std::string> messages, uint32_t intervalMs,
+                           bool randomInterval)
+    : messages_(std::move(messages)),
+      intervalMs_(std::clamp(intervalMs, uint32_t{500}, uint32_t{60000})),
+      randomInterval_(randomInterval) {
     // A blank line is a chat message the server will not carry, and it would
     // silently consume a turn in the rotation. Dropped once here rather than
     // checked on every send.
@@ -79,7 +82,10 @@ TaskState ChatSpamTask::update(Bot& bot, uint64_t now) {
 
     index_.store((idx + 1) % messages_.size(), std::memory_order_relaxed);
     sent_.fetch_add(1, std::memory_order_relaxed);
-    nextSendAtMs_.store(now + intervalMs_, std::memory_order_relaxed);
+    const uint32_t extra = randomInterval_
+                               ? std::uniform_int_distribution<uint32_t>(0, intervalMs_ / 2)(random_)
+                               : 0;
+    nextSendAtMs_.store(now + intervalMs_ + extra, std::memory_order_relaxed);
     return TaskState::Waiting;
 }
 

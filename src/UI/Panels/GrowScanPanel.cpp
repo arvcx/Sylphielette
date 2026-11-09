@@ -108,31 +108,21 @@ void GrowScanPanel::draw(PanelContext& context) {
         };
         if (bot == nullptr) {
             if (app.bots == nullptr || app.bots->count() == 0) {
-                emptyState("no bots",
-                           "GrowScan reads the world a bot is standing in, and there is no bot "
-                           "yet. Create one on the Bots page, start it, and enter a world.");
+                emptyState("No bots");
                 goToPage(icon::Bots, "Open Bots page", Page::Bots,
                          "Go to the Bots page to create a bot");
             } else {
-                emptyState("no bot selected",
-                           "Pick a bot on the Bots page and GrowScan shows what is in its "
-                           "world.");
+                emptyState("No bot selected");
                 goToPage(icon::Bots, "Open Bots page", Page::Bots,
                          "Go to the Bots page to pick a bot");
             }
         } else if (!bot->hasWorld()) {
             if (!zephyr::bot::isOnline(bot->state())) {
-                emptyState("the bot is not connected",
-                           std::string(bot->name()) +
-                               " is not connected, so there is no world to scan. Start it from "
-                               "the Bots page, then enter a world.");
+                emptyState("Bot is not connected");
                 goToPage(icon::Bots, "Open Bots page", Page::Bots,
                          "Go to the Bots page to start the bot");
             } else {
-                emptyState("no world loaded yet",
-                           std::string(bot->name()) +
-                               " is connected but has not entered a world. Join a world from "
-                               "the World page, then come back here.");
+                emptyState("No world loaded yet");
                 goToPage(icon::World, "Open World page", Page::World,
                          "Go to the World page to warp into a world");
             }
@@ -463,7 +453,7 @@ void GrowScanPanel::drawBlocks(zephyr::bot::Bot& bot) {
                 notify(blockName(*row) + " (ID " + idText + ") copied", StatusKind::Success);
             }
         } else {
-            mutedText("Select a block on the left to see its details", true);
+            mutedText("Select a block");
         }
         ImGui::EndTable();
     }
@@ -498,7 +488,7 @@ void GrowScanPanel::drawFloating(zephyr::bot::Bot& bot) {
 
     if (groups.empty()) {
         if (scan_.drops.empty()) {
-            emptyState("nothing on the floor", "this world has no dropped items right now");
+            emptyState("Nothing on the floor");
         } else {
             mutedText("No drops match the filter");
         }

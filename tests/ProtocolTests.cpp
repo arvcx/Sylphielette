@@ -661,4 +661,51 @@ LUM_TEST(GameUpdate, recognisesPlayerChatInsideAConsoleMessage) {
     LUM_CHECK(message.empty());
 }
 
+LUM_TEST(GameUpdate, pingReplyMatchesCapturedChallengeAndReach) {
+    // Retail capture trace-20261030-145534, lines 136-139. The outer
+    // message id and trailing transport NUL are excluded from this header.
+    ByteWriter writer;
+    GameUpdatePacket::pingReply(223, 121178, 64.0f, 64.0f).serialize(writer);
+    std::string hex;
+    constexpr char digits[] = "0123456789ABCDEF";
+    for (const uint8_t byte : writer.buffer()) {
+        hex += digits[byte >> 4];
+        hex += digits[byte & 15];
+    }
+    LUM_CHECK_EQ(hex, std::string(
+        "15000000000000001D79ABAA00000000000000005AD90100"
+        "0000804200008042000000000000000000000000000000000000000000000000"));
+    // Independent capture challenges also reject accidentally hashing a NUL
+    // (the login hash has one; this protocol field does not).
+    LUM_CHECK_EQ(static_cast<uint32_t>(GameUpdatePacket::pingReply(477, 127723, 64, 64).targetNetId()),
+                 0xAAAB81C1u);
+    LUM_CHECK_EQ(static_cast<uint32_t>(GameUpdatePacket::pingReply(1299, 398769, 64, 64).targetNetId()),
+                 0x556EA4AEu);
+
+    // In-world reply from growtrace-2026-10-18.log: the server character
+    // state was 0x8002, velocity 1000, gravity 250. This is a second form.
+    GameUpdatePacket inWorld = GameUpdatePacket::pingReply(339, 523039, 64, 64);
+    inWorld.setJumpCount(1);
+    inWorld.setInnerNetId(0x8002);
+    inWorld.setVectorX2(1000.0f);
+    inWorld.setVectorY2(250.0f);
+    writer.clear();
+    inWorld.serialize(writer);
+    hex.clear();
+    for (const uint8_t byte : writer.buffer()) {
+        hex += digits[byte >> 4];
+        hex += digits[byte & 15];
+    }
+    LUM_CHECK_EQ(hex, std::string(
+        "1500010002800000437DABAA00000000000000001FFB0700"
+        "000080420000804200007A4400007A4300000000000000000000000000000000"));
+
+    const std::vector<uint8_t> frame = inWorld.toPacket().serialize();
+    LUM_CHECK_EQ(frame.size(), size_t{61});
+    LUM_CHECK_EQ(frame.front(), uint8_t{4});
+    LUM_CHECK_EQ(frame.back(), uint8_t{0});
+    LUM_CHECK_EQ(std::vector<uint8_t>(frame.begin() + 4, frame.begin() + 60),
+                 writer.buffer());
+}
+
 LUM_TEST_MAIN()

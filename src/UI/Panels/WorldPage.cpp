@@ -81,18 +81,16 @@ void WorldPage::draw(PanelContext& context) {
         // reason rather than showing an empty frame.
         if (bot == nullptr) {
             if (app.bots == nullptr || app.bots->count() == 0) {
-                emptyState("no bots", "create a bot on the Bots page to inspect its world");
+                emptyState("No bots");
             } else {
-                emptyState("no bot selected",
-                           "select a bot on the Bots page and its world appears here");
+                emptyState("No bot selected");
             }
             drawAssetStatus(context);
         } else {
             drawToolbar(context, *bot);
 
             if (!bot->hasWorld()) {
-                emptyState("the bot is not in a world",
-                           std::string(bot->name()) + " has not received a world; use the Warp field above to enter one");
+                emptyState("Bot is not in a world");
                 drawAssetStatus(context);
             } else {
                 const float available = ImGui::GetContentRegionAvail().x;
@@ -142,7 +140,7 @@ void WorldPage::draw(PanelContext& context) {
                     WorldCanvas canvas;
                     canvas.draw(*bot, state_, *context.atlas, budget);
                 } else {
-                    emptyState("no sprite cache", "the renderer did not start, so nothing can be drawn");
+                    emptyState("Sprite cache unavailable");
                 }
 
                 // The gestures are not discoverable from a bare map: a click, a
@@ -367,7 +365,7 @@ void WorldPage::drawInspector(zephyr::bot::Bot& bot) {
     }
 
     if (!world.inBounds(x, y)) {
-        emptyState("no tile", "move the pointer over the map to inspect a tile");
+        emptyState("No tile selected");
         return;
     }
 

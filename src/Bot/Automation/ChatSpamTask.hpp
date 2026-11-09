@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,8 @@ class Bot;
 
 class ChatSpamTask final : public AutomationTask {
 public:
-    ChatSpamTask(std::vector<std::string> messages, uint32_t intervalMs);
+    ChatSpamTask(std::vector<std::string> messages, uint32_t intervalMs,
+                 bool randomInterval = false);
 
     [[nodiscard]] const char* name() const override { return "chat-spam"; }
     core::Status start(Bot& bot) override;
@@ -43,6 +45,8 @@ public:
 private:
     std::vector<std::string> messages_;
     uint32_t intervalMs_;
+    bool randomInterval_;
+    std::minstd_rand random_{std::random_device{}()};
     std::atomic<size_t> index_{0};
     std::atomic<uint64_t> nextSendAtMs_{0};
     std::atomic<uint64_t> sent_{0};

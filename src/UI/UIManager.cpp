@@ -120,6 +120,7 @@ constexpr float kCompactNavigationHeight = 600.0f;
 /// of one. Input wakes the wait immediately, so this is a ceiling on idle work,
 /// not a floor on responsiveness.
 constexpr double kIdleFrameSeconds = 0.1;
+constexpr double kRemoteFrameSeconds = 1.0 / 30.0;
 
 /// Where the license server lives when nothing is configured. Overridable with
 /// license.activation_url; a released build should point that at a host the
@@ -149,6 +150,9 @@ StatusKind statusKindFor(const bot::BotState state) {
     }
     switch (state) {
     case bot::BotState::Connecting:
+    case bot::BotState::GettingServerAddress:
+    case bot::BotState::ConnectingGameServer:
+    case bot::BotState::ChangingSubserver:
     case bot::BotState::Authenticating:
     case bot::BotState::JoiningServer:
     case bot::BotState::EnteringWorld:
@@ -165,6 +169,7 @@ WorkspaceStatus workspaceStatusFor(const PanelContext& context) {
         const bot::BotManager& bots = *context.app->bots;
         size_t online = 0;
         size_t inWorld = 0;
+        size_t banned = 0;
         size_t proxied = 0;
         size_t direct = 0;
         size_t proxyDown = 0;
@@ -175,6 +180,9 @@ WorkspaceStatus workspaceStatusFor(const PanelContext& context) {
             }
             if (snapshot.state == bot::BotState::InWorld) {
                 ++inWorld;
+            }
+            if (snapshot.state == bot::BotState::Banned) {
+                ++banned;
             }
             // Live proxy state, via the same resolver the Switch table uses.
             // The old segment read proxy.pool.routing from config, so a bot
@@ -207,8 +215,15 @@ WorkspaceStatus workspaceStatusFor(const PanelContext& context) {
         const std::string botCount = bots.count() == 1
                                          ? "1 bot"
                                          : std::to_string(bots.count()) + " bots";
+        const size_t total = bots.count();
+        const double banRate = total > 0 ? static_cast<double>(banned) * 100.0 /
+                                              static_cast<double>(total)
+                                         : 0.0;
+        char banRateText[16] = {};
+        std::snprintf(banRateText, sizeof(banRateText), "%.2f", banRate);
         status.fleet = botCount + " · " + std::to_string(online) + " online · " +
-                       std::to_string(inWorld) + " in world";
+                       std::to_string(inWorld) + " in world · Local online: " +
+                       std::to_string(online) + " · Ban rate: " + banRateText + "%";
         if (const bot::Bot* selected = bots.find(context.selectedBotId); selected != nullptr) {
             const bot::BotSnapshot snapshot = selected->snapshot();
             status.botKind = statusKindFor(snapshot.state);
@@ -1308,7 +1323,20 @@ bool UIManager::processInput() {
     // the process sleeps instead of burning a core, and input still wakes it
     // immediately, so a click to focus the window costs nothing.
     if (glfwGetWindowAttrib(window_, GLFW_FOCUSED) == GLFW_TRUE) {
-        glfwPollEvents();
+        if (GetSystemMetrics(SM_REMOTESESSION) != 0) {
+            // On RDP, Present may not wait for a display refresh. Bound focused
+            // rendering too; GLFW still processes clicks while waiting.
+            double elapsed = std::chrono::duration<double>(
+                std::chrono::steady_clock::now().time_since_epoch()).count() - lastFrameTime_;
+            while (elapsed < kRemoteFrameSeconds && !glfwWindowShouldClose(window_)) {
+                glfwWaitEventsTimeout(kRemoteFrameSeconds - elapsed);
+                elapsed = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count() - lastFrameTime_;
+            }
+            glfwPollEvents();
+        } else {
+            glfwPollEvents();
+        }
     } else {
         glfwWaitEventsTimeout(kIdleFrameSeconds);
     }

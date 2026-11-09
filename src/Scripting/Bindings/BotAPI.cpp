@@ -56,6 +56,9 @@ const char* botStatusName(bot::BotState state) noexcept {
     case bot::BotState::Authenticating:
     case bot::BotState::JoiningServer:
     case bot::BotState::Reconnecting:
+    case bot::BotState::GettingServerAddress:
+    case bot::BotState::ConnectingGameServer:
+    case bot::BotState::ChangingSubserver:
         return "connecting";
     case bot::BotState::Connected:
     case bot::BotState::EnteringWorld:

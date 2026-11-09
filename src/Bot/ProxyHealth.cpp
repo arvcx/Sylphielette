@@ -70,6 +70,12 @@ void probeHttpAndGrowtopia(const net::Socks5Options& options, ProxyCheckOutcome&
     LegResult httpResult;
     LegResult gtResults[2];
     const char* gtHosts[2] = {"www.growtopia1.com", "www.growtopia2.com"};
+    // TLS legs (Lucifer-style, capture manual-cap.pcapng): parallel ClientHello
+    // to login.growtopiagame.com and www.growtopia2.com through the same SOCKS5
+    // tunnel. gtOk = at least one TLS handshake succeeds. The server_data POST
+    // legs below stay only as a fallback to resolve gtServer/gtPort.
+    LegResult tlsResults[2];
+    const char* tlsHosts[2] = {"login.growtopiagame.com", "www.growtopia2.com"};
 
     // HTTP + both GT hosts concurrently, each on its own HttpClient. Options
     // are copied by value into each thread; results land in per-leg slots and
@@ -123,9 +129,36 @@ void probeHttpAndGrowtopia(const net::Socks5Options& options, ProxyCheckOutcome&
                 }
             });
     }
+    std::thread tlsThreads[2];
+    for (int index = 0; index < 2; ++index) {
+        const std::string host = tlsHosts[index];
+        tlsThreads[index] = std::thread(
+            [options, host, index, &tlsResults] {
+                net::HttpClient client;
+                client.setProxy(options);
+                net::HttpRequest request;
+                request.method = net::HttpRequest::Method::Get;
+                request.url = "https://" + host + "/";
+                request.timeoutMs = kGtProbeTimeoutMs;
+                // No body/UA checks: TLS handshake success is the signal.
+                // hasValue (any HTTP status) means ClientHello completed.
+                const core::Result<net::HttpResponse> response = client.perform(request);
+                LegResult& result = tlsResults[index];
+                if (response.hasValue()) {
+                    result.hasValue = true;
+                    result.ok = response.value().ok();
+                    result.statusCode = response.value().statusCode;
+                    result.body = response.value().body;
+                } else {
+                    result.error = response.error().toString();
+                }
+            });
+    }
     httpThread.join();
     gtThreads[0].join();
     gtThreads[1].join();
+    tlsThreads[0].join();
+    tlsThreads[1].join();
 
     // 1. Neutral host: proves the tunnel forwards HTTP(S), independent of
     //    anything Growtopia does with the exit IP.
@@ -136,10 +169,33 @@ void probeHttpAndGrowtopia(const net::Socks5Options& options, ProxyCheckOutcome&
                              : "http: " + httpResult.error;
     }
 
-    // 2. Growtopia server_data. A usable exit answers the pipe-delimited server
-    //    list; a shadowbanned one gets a 403 from the edge, which is exactly the
-    //    case this check exists to expose -- so a 403 is named, not left as a
-    //    bare status number.
+    // 2. TLS legs first (Lucifer-style): gtOk as soon as one TLS handshake
+    // succeeds with a non-403 status (403 = Akamai edge-block/shadowban).
+    // server_data below only resolves gtServer/gtPort and never gates gtOk.
+    bool tlsOk = false;
+    std::string tlsDetail;
+    for (int index = 0; index < 2; ++index) {
+        const LegResult& result = tlsResults[index];
+        const char* host = tlsHosts[index];
+        if (result.hasValue && result.statusCode != 403) {
+            tlsOk = true;
+            outcome.gtOk = true;
+            outcome.gtHost = host;
+            break;
+        }
+        tlsDetail = result.hasValue
+            ? std::string(host) + ": status " + std::to_string(result.statusCode)
+            : std::string(host) + ": " + result.error;
+    }
+    if (tlsOk) {
+        tlsDetail.clear();
+    }
+
+    // 3. Growtopia server_data fallback: a usable exit answers the pipe-delimited
+    //    server list; a shadowbanned one gets a 403 from the edge, which is exactly
+    //    the case this check exists to expose -- so a 403 is named, not left as a
+    //    bare status number. Parse success fills gtServer/gtPort. Failure here
+    //    does not clear gtOk set by the TLS legs.
     //
     //    Which Growtopia host answered last, process-wide. The edge block is per
     //    host AND exit IP (2026-10-27c): many exit IPs reach growtopia2 while
@@ -157,7 +213,7 @@ void probeHttpAndGrowtopia(const net::Socks5Options& options, ProxyCheckOutcome&
             const core::Result<game::ServerData> parsed = game::parseServerData(result.body);
             if (parsed.hasValue() && parsed.value().usable()) {
                 outcome.gtOk = true;
-                outcome.gtHost = host;
+                if (!tlsOk) outcome.gtHost = host;
                 outcome.gtServer = parsed.value().server;
                 outcome.gtPort = parsed.value().port;
                 preferredGtHost.store(index, std::memory_order_relaxed);
@@ -167,7 +223,7 @@ void probeHttpAndGrowtopia(const net::Socks5Options& options, ProxyCheckOutcome&
             if (result.body.find("server|") != std::string::npos &&
                 result.body.find("port|") != std::string::npos) {
                 outcome.gtOk = true;
-                outcome.gtHost = host;
+                if (!tlsOk) outcome.gtHost = host;
                 preferredGtHost.store(index, std::memory_order_relaxed);
                 growtopiaDetail.clear();
                 break;
@@ -184,6 +240,8 @@ void probeHttpAndGrowtopia(const net::Socks5Options& options, ProxyCheckOutcome&
     }
     if (!outcome.gtOk && !growtopiaDetail.empty()) {
         outcome.detail = "growtopia " + growtopiaDetail;
+    } else if (!outcome.gtOk && !tlsDetail.empty()) {
+        outcome.detail = "growtopia " + tlsDetail;
     }
 }
 } // namespace

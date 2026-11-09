@@ -1,5 +1,34 @@
 # AGENTS.md
 
+## 2026-11-09: world-entry disconnect and ping audit (ban cause unconfirmed)
+
+The local log records an AUTO-BANNED BY SYSTEM message about 0.45 seconds
+after world data arrived. This is timing evidence, not proof of which packet
+caused it. Do not claim an anti-ban fix without live evidence.
+
+- `BotConnection::pumpOnce` must not flag `SocketState::Connecting` as session
+  loss: a subserver redirect creates an asynchronous ENet connection. A stale
+  loss flag could otherwise be consumed after the new world is loaded.
+- Ping replies previously used player net IDs and position, plus `kSync`.
+  `GrowTrace/captures/trace-20261030-145534.log` lines 136-139 and 251-254
+  instead show a decimal challenge hash in target_net_id, reach in pixels
+  (64/64 in these captures), and flags zero. The hash rotates left by five
+  from 0x55555555 and adds each decimal character, **without a NUL**. Do not
+  reuse the login hash, which includes a NUL. These fields are corrected and
+  pinned by `GameUpdate.pingReplyMatchesCapturedChallengeAndReach`.
+- The later in-world reply carries jc=1 and echoes the server's
+  SetCharacterState value and movement speed/gravity. Both 2026-10-18 and
+  2026-10-30 captures show this second form; Zephyr now sends it only when
+  the world is loaded. An early reply stays in the pre-world form.
+- `GrowTrace/captures/trace-20261030-181823.log` records every outgoing
+  non-extended GameUpdatePacket as 61 bytes: 4-byte outer message ID, 56-byte
+  update header, then one zero byte despite extraDataSize=0. Zephyr sent 60.
+  `GameUpdatePacket::toPacket()` now adds the observed trailing byte for an
+  empty update. `serialize()` still represents the 56-byte header, and real
+  extended payloads are not padded. The protocol test pins both lengths.
+- No live login was spent during this audit. The server's ban decision and
+  whether these corrections resolve it remain unverified.
+
 Guidance for coding agents working in this repository. `README.md` covers
 usage, `CONTRIBUTING.md` covers style and commit rules, `docs/` covers design.
 This file only records what you cannot infer from those.

@@ -4,24 +4,28 @@ namespace zephyr::bot {
 
 const char* toString(BotState state) noexcept {
     switch (state) {
-    case BotState::Created: return "created";
-    case BotState::Connecting: return "connecting";
-    case BotState::Authenticating: return "authenticating";
-    case BotState::JoiningServer: return "joining server";
-    case BotState::Connected: return "connected";
-    case BotState::EnteringWorld: return "entering world";
-    case BotState::InWorld: return "in world";
-    case BotState::Reconnecting: return "reconnecting";
-    case BotState::Disconnecting: return "disconnecting";
-    case BotState::Disconnected: return "disconnected";
-    case BotState::Error: return "error";
-    case BotState::Banned: return "banned";
+    case BotState::Created: return "Offline";
+    case BotState::Connecting: return "Connecting";
+    case BotState::Authenticating: return "Authenticating";
+    case BotState::JoiningServer: return "Joining Server";
+    case BotState::Connected: return "Connected";
+    case BotState::EnteringWorld: return "Entering World";
+    case BotState::InWorld: return "In World";
+    case BotState::Reconnecting: return "Reconnecting";
+    case BotState::Disconnecting: return "Disconnecting";
+    case BotState::Disconnected: return "Disconnected";
+    case BotState::Error: return "Error";
+    case BotState::Banned: return "Banned";
+    case BotState::GettingServerAddress: return "Getting Server Address";
+    case BotState::ConnectingGameServer: return "Connecting Game Server";
+    case BotState::ChangingSubserver: return "Changing Subserver";
     }
     return "unknown";
 }
 
 bool isOnline(BotState state) noexcept {
-    return state == BotState::Connected || state == BotState::EnteringWorld || state == BotState::InWorld;
+    return state == BotState::Connected || state == BotState::EnteringWorld ||
+           state == BotState::InWorld || state == BotState::ChangingSubserver;
 }
 
 const char* toString(DisconnectReason reason) noexcept {

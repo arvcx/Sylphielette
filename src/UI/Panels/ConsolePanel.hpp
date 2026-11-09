@@ -52,6 +52,7 @@ private:
     void removeRecord(uint64_t seq);
 
     std::string filter_;
+    int subTab_ = 0;
     int severity_ = 0;
     std::string source_;
     bool autoScroll_ = true;

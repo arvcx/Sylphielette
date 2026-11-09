@@ -668,6 +668,8 @@ core::Status Bot::start() {
     // "nothing has answered the logon yet".
     logonHandled_.store(false);
     worldRetryCount_ = 0;
+    modSpawnsThisSession_.store(0);
+    pendingModDisconnect_.store(false);
     {
         // A fresh session joins nothing on its own: a world the previous session
         // asked for must not be picked up again by this one.
@@ -678,6 +680,9 @@ core::Status Bot::start() {
     // neither the recorded refusal nor a token request belongs to this login.
     tokenRefreshUsed_.store(false);
     tokenRefreshRequested_.store(false);
+    characterState_.store(0);
+    characterVelocity_.store(0.0f);
+    characterGravity_.store(0.0f);
     {
         const std::lock_guard lock(serverTextMutex_);
         pendingRefusal_.reset();
@@ -749,7 +754,6 @@ core::Status Bot::start() {
 
     startedAtMs_.store(nowMs());
     setState(BotState::Connecting);
-    setState(BotState::Authenticating);
 
     // Here, and only here: a stop aimed at the previous session must not outlive
     // it, and a stop pressed from this point on must survive into the gate wait
@@ -2586,6 +2590,11 @@ void Bot::dispatchGameUpdate(const protocol::GameUpdatePacket& update) {
         // thing the server ever says about it, so the reach check reads them here.
         const int32_t buildRange = static_cast<int32_t>(update.jumpCount()) - kRangeBias;
         const int32_t punchRange = static_cast<int32_t>(update.animationType()) - kRangeBias;
+        characterState_.store(static_cast<int32_t>(update.value()));
+        // Server vector_y2 is movement speed and vector_x2 is gravity in the
+        // captured character-state packet; the reply echoes them in reverse.
+        characterVelocity_.store(update.vectorY2());
+        characterGravity_.store(update.vectorX2());
         if (buildRange > 0) {
             buildRange_.store(buildRange);
         }
@@ -2607,14 +2616,23 @@ void Bot::answerPingRequest(const protocol::GameUpdatePacket& update) {
     if (stamp == 0) {
         return;
     }
-    float x = 0.0f;
-    float y = 0.0f;
-    if (const game::Player* local = players_.local(); local != nullptr) {
-        x = static_cast<float>(local->x) * 32.0f;
-        y = static_cast<float>(local->y) * 32.0f;
+    // The capture reports reach (64 px before character state arrives), not
+    // the player's position. Moving must never change the ping reply's reach.
+    const int32_t build = buildRange_.load();
+    const int32_t punch = punchRange_.load();
+    protocol::GameUpdatePacket reply = protocol::GameUpdatePacket::pingReply(
+        update.value(), stamp,
+        static_cast<float>(build > 0 ? build : 2) * 32.0f,
+        static_cast<float>(punch > 0 ? punch : 2) * 32.0f);
+    if (hasWorld()) {
+        // Both captured retail world sessions carry jump_count 1. Before a
+        // world, including after SetCharacterState, the reply carries zero.
+        reply.setJumpCount(1);
+        reply.setInnerNetId(characterState_.load());
+        reply.setVectorX2(characterVelocity_.load());
+        reply.setVectorY2(characterGravity_.load());
     }
-    static_cast<void>(connection_.sendUpdate(
-        protocol::GameUpdatePacket::pingReply(localPlayerNetId(), stamp, x, y)));
+    static_cast<void>(connection_.sendUpdate(reply));
 
     // ENet RTT is the real ack round trip (Mori parity: host.peer_rtt). The
     // old stamp-minus-challenge compared two different epochs (our session
@@ -2623,7 +2641,6 @@ void Bot::answerPingRequest(const protocol::GameUpdatePacket& update) {
     // no ack yet = not measured. This runs on the reactor/pump thread, the
     // same thread as EnetSocket::service(), so reading peer->roundTripTime
     // here is safe; do not read it from Bot::tick/UI.
-    static_cast<void>(update);
     const uint32_t rtt = connection_.peerRttMs();
     if (rtt > 0) {
         connection_.recordPingSample(rtt);
@@ -2645,7 +2662,7 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         log(core::LogLevel::Info, "bot %u: server redirected the session, following", id_);
         world_.reset("");
         players_.clear();
-        setState(BotState::Authenticating);
+        setState(BotState::ChangingSubserver);
         const core::Status followed = connection_.followRedirect(update.objectData());
         if (!followed.isOk()) {
             log(core::LogLevel::Error, "bot %u: redirect failed: %s", id_,
@@ -2718,9 +2735,21 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
             // false positive is diagnosable: `invis` is also set for the game's
             // own hidden players, and `mstate`/`smstate` are the real tiers.
             log(core::LogLevel::Warn,
-                "bot %u: moderator '%s' spawned (mstate=%u smstate=%u invis=%d), leaving %s", id_,
+                "bot %u: moderator '%s' spawned (mstate=%u smstate=%u invis=%d) in %s", id_,
                 player.name.c_str(), player.modState, player.superModState,
                 player.invisible ? 1 : 0, world_.name().c_str());
+            // Count across world changes: leaving on the first spawn makes a
+            // per-world threshold unreachable.
+            if (config_.autoDisconnectModThreshold > 0) {
+                const uint32_t spawned = modSpawnsThisSession_.fetch_add(1) + 1;
+                if (spawned >= config_.autoDisconnectModThreshold) {
+                    logGame("Mod wave threshold reached (" + std::to_string(spawned) +
+                            " >= " + std::to_string(config_.autoDisconnectModThreshold) +
+                            ") -- disconnecting.");
+                    pendingModDisconnect_.store(true);
+                    return;
+                }
+            }
             logGame("Moderator detected: " + player.name + " -- leaving the world.");
             static_cast<void>(leaveWorld());
         }
@@ -3580,6 +3609,10 @@ void Bot::applyServerRefusals(uint64_t now) {
 }
 
 void Bot::tick(uint64_t now) {
+    if (pendingModDisconnect_.exchange(false)) {
+        static_cast<void>(stop(DisconnectReason::UserRequest));
+        return;
+    }
     // The world-entry timeout runs even for a paused bot: it is a connection
     // health check, not automation, and a paused session must not be able to
     // sit in EnteringWorld forever either.
@@ -3616,6 +3649,24 @@ void Bot::tick(uint64_t now) {
             // disconnect does not change the state, so the bot would keep
             // logging the timeout and re-disconnecting until something else
             // stopped it. The old code did exactly that, once per tick.
+            setState(BotState::Error);
+            return;
+        }
+    }
+
+    // World-entry redirect (OnSendToServer) is stuck if the new subserver never
+    // greets: Connecting early-return keeps it from being called session loss,
+    // so without this timeout it would sit in ChangingSubserver forever
+    // (observed 2026-11-09: redirect to 177:17135, socket closed 31 s later).
+    constexpr uint64_t kChangingSubserverTimeoutMs = 10000;
+    if (state_.load() == BotState::ChangingSubserver) {
+        const uint64_t startedAt = stateEnteredAtMs_.load();
+        if (startedAt != 0 && now > startedAt && now - startedAt > kChangingSubserverTimeoutMs) {
+            log(core::LogLevel::Warn, "bot %u timed out waiting for subserver (%.1f s)", id_,
+                (now - startedAt) / 1000.0);
+            connection_.disconnect(DisconnectReason::NetworkError,
+                                   "timeout waiting for subserver");
+            disconnectReason_.store(DisconnectReason::NetworkError);
             setState(BotState::Error);
             return;
         }
@@ -3828,7 +3879,7 @@ BotSnapshot Bot::snapshot() const {
         out.y = player->y;
     }
     const ConnectionStats stats = connection_.stats();
-    out.pingMs = stats.pingMs;
+    out.pingMs = isOnline(out.state) ? stats.pingMs : 0;
     out.packetsSent = stats.packetsSent;
     out.packetsReceived = stats.packetsReceived;
     out.uptimeMs = uptimeMs();

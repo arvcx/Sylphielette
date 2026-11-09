@@ -267,16 +267,15 @@ void ProxyPanel::draw(PanelContext& context) {
         ImGui::EndPopup();
     }
     drawTable(app);
-    ImGui::Separator();
     drawHealthSettings(app);
-
+    mutedText("Total: " + std::to_string(app.bots->proxyPool().entries().size()) + " proxy");
     endPanelPage();
 }
 
 void ProxyPanel::drawMode(core::AppContext& app) {
     bot::ProxyPool& pool = app.bots->proxyPool();
 
-    sectionHeader("Proxy mode", "· How bots reach the network");
+    sectionHeader("Proxy mode");
     ProxyMode mode = pool.routing();
 
     // One row at the 1100x700 target: the three modes inline with Save
@@ -295,8 +294,6 @@ void ProxyPanel::drawMode(core::AppContext& app) {
     if (ImGui::RadioButton("One per bot", &selected, static_cast<int>(ProxyMode::PerBot))) {
         pool.setRouting(ProxyMode::PerBot);
     }
-    setTooltip("None: every bot connects directly. Single: all bots share the "
-               "first pool entry. One per bot: each bot draws its own entry.");
     const float saveWidth = 88.0f;
     const float rightEdge = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - saveWidth;
     if (rightEdge > ImGui::GetCursorPosX()) {
@@ -320,9 +317,7 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     const std::vector<bot::BotSnapshot> bots = app.bots->snapshots();
     const int64_t nowUnix = unixSecondsNow();
 
-    sectionHeader("Proxy pool",
-                  "· " + std::to_string(entries.size()) + " entr" +
-                      (entries.size() == 1 ? "y" : "ies"));
+    sectionHeader("Proxy pool");
 
     if (!entries.empty()) {
         searchInput("proxy_filter", poolFilter_, "Filter host, user or country");
@@ -334,9 +329,7 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     }
 
     if (entries.empty()) {
-        emptyState("no proxies configured",
-                   "Add one below, drop a .txt list here, or switch the mode to None",
-                   icon::Wrench);
+        emptyState("No proxies configured", {}, icon::Wrench);
         return;
     }
 
@@ -622,9 +615,8 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                 statusDotSmall(StatusKind::Warning, "UDP round-trip not confirmed; use Test for GT");
             }
 
-            // GT: Growtopia reachability. Green only when the server actually
-            // answered this exit IP (server_data for the periodic check, a
-            // ServerHello for the on-demand test); red when blocked or silent.
+            // GT is green only after a game ServerHello. The periodic web check
+            // cannot prove that the UDP game route works.
             {
                 const std::lock_guard lock(probeMutex_);
                 const RowProbe* probe = nullptr;
@@ -646,8 +638,13 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                     }
                 } else if (!entry.probed) {
                     statusDotSmall(StatusKind::Running, "not checked yet");
+                } else if (entry.gtProbed && entry.gtReachable) {
+                    statusDotSmall(StatusKind::Success, "game server answered (ServerHello)");
+                } else if (entry.gtProbed) {
+                    warningCircle("game server did not answer through this proxy");
                 } else if (entry.gtReachableNow) {
-                    statusDotSmall(StatusKind::Success, "Growtopia answered this exit IP");
+                    statusDotSmall(StatusKind::Warning,
+                                   "Growtopia web reached; game UDP untested. Press Test.");
                 } else if (entry.httpOk) {
                     statusDotSmall(StatusKind::Warning,
                                    "HTTP works, but GT server_data was not confirmed. "
@@ -770,7 +767,6 @@ void ProxyPanel::drawAdd(core::AppContext& app) {
     ImGui::SameLine();
     textField("proxy_quick_entry", quickEntry_, "host:port:user:password or socks5://...", 0,
               ImGui::GetContentRegionAvail().x);
-    mutedText("host:port:user:password or socks5://user:password@host:port", true);
     ImGui::BeginDisabled(quickEntry_.empty());
     if (ImGui::Button("Add from line", ImVec2(-1.0f, 0.0f))) {
         if (importPoolText(app, quickEntry_, importMessage_)) quickEntry_.clear();
@@ -913,7 +909,7 @@ void ProxyPanel::importFileDialog(core::AppContext& app) {
 }
 
 void ProxyPanel::drawHealthSettings(core::AppContext& app) {
-    sectionHeader("Health check", "· Periodic reachability probe");
+    sectionHeader("Health check");
 
     bool enabled = app.config.getBool("proxy.health_check_enabled", true);
     if (toggleSwitch("proxy_health_enabled", "Check proxies periodically", enabled)) {
@@ -941,12 +937,6 @@ void ProxyPanel::drawHealthSettings(core::AppContext& app) {
     if (toggleSwitch("proxy_failover", "Fail over to a healthy proxy when one goes down",
                      failoverChoice)) {
         app.config.setString("proxy.failover", failoverChoice ? "failover" : "stop");
-    }
-    mutedText("Off: a down proxy stops the bot. On: it moves to a healthy one. "
-              "Never falls back to direct.", true);
-
-    if (app.proxyHealth == nullptr || !app.proxyHealth->enabled()) {
-        mutedText("Health checking is off; the columns above show the last known state.");
     }
 }
 
@@ -977,6 +967,7 @@ void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
         // otherwise usable proxies block. A failed STUN round-trip must not
         // prevent the definitive Growtopia ENet test below.
         if (!health.tcpOk || !health.gtOk) {
+            pool->recordGtProbe(entry.host, entry.port, entry.user, false);
             setProbe(key, false, true, false,
                      health.detail.empty() ? "Proxy path did not pass every check" : health.detail);
             return;
@@ -1000,10 +991,12 @@ void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
             auth.setProxy(options);
             const auto server = auth.fetchServerDataWithFallback();
             if (server.hasError()) {
+                pool->recordGtProbe(entry.host, entry.port, entry.user, false);
                 setProbe(key, false, true, false, "no server_data: " + server.error().toString());
                 return;
             }
             if (!server.value().usable()) {
+                pool->recordGtProbe(entry.host, entry.port, entry.user, false);
                 setProbe(key, false, true, false, "server_data named no usable server");
                 return;
             }
@@ -1020,6 +1013,7 @@ void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
         socketOptions.connectTimeoutMs = 3000;
         const core::Status connected = game.connect(destination, socketOptions);
         if (!connected.isOk()) {
+            pool->recordGtProbe(entry.host, entry.port, entry.user, false);
             setProbe(key, false, true, false, "enet connect: " + connected.error().toString());
             return;
         }
@@ -1054,9 +1048,11 @@ void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
             // the separate public STUN probe was filtered.
             pool->recordCheck(entry.host, entry.port, entry.user, true, true,
                               health.latencyMs, unixSecondsNow(), true, true);
+            pool->recordGtProbe(entry.host, entry.port, entry.user, true);
             setProbe(key, false, true, true,
                      "server greeted the proxy (ServerHello from " + gtServer + ")");
         } else {
+            pool->recordGtProbe(entry.host, entry.port, entry.user, false);
             setProbe(key, false, true, false,
                      "no ServerHello via " + gtServer +
                          " (UDP may be filtered, or the game server did not answer)");

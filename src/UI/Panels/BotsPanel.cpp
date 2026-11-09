@@ -149,8 +149,8 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
     bool openAddBot = false;
     const auto sidebar = [&] {
         const bool noBots = all.empty();
-        sectionLabel("Bot list", std::to_string(all.size()), SectionLevel::Card);
-        searchInput("bots_filter", filter_, "Search bots");
+        sectionLabel("Bots", std::to_string(all.size()), SectionLevel::Card);
+        searchInput("bots_filter", filter_, "Search");
         ImGui::BeginDisabled(noBots);
         if (ImGui::SmallButton(!all.empty() && batchSelection_.size() == all.size()
                                    ? "Clear selection" : "Select all")) {
@@ -205,9 +205,6 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
             }
         }
         ImGui::EndDisabled();
-        if (running) mutedText("Reconnecting " + std::to_string(completed) + "/" + std::to_string(total));
-        else if (total > 0) mutedText("Finished " + std::to_string(completed) + "/" +
-                                      std::to_string(total) + (failed ? " - " + std::to_string(failed) + " failed" : ""));
         ImGui::Separator();
         if (ImGui::BeginChild("##bot_rows", ImVec2(0, -132.0f))) {
             for (const auto& row : all) {
@@ -275,7 +272,7 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
                 ImGui::PopID();
             }
             if (noBots) {
-                emptyState("No bots yet", "Add a bot to get started");
+                emptyState("No bots yet");
                 // The single primary in the empty sidebar: a full-width Add bot
                 // inside the empty area, so the first thing a new user sees is
                 // the onboarding action. Hidden once bots exist, where Add bot

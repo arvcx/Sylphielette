@@ -31,9 +31,9 @@ namespace {
 /// Log column geometry, in unscaled pixels, for the monospace face.
 /// These are the widths the timestamp, level, subsystem and message sit at, so
 /// the columns stay aligned as you scroll (PRD C-6).
-constexpr float kTimeColumn = 118.0f;
-constexpr float kLevelColumn = 72.0f;
-constexpr float kSubsystemColumn = 120.0f;
+constexpr float kTimeColumn = 104.0f;
+constexpr float kLevelColumn = 64.0f;
+constexpr float kSubsystemColumn = 152.0f;
 /// The bot tag, "[#12 lamla]". Wide enough for a two digit id and a short name;
 /// longer names are ellipsised by the reader rather than shifting the columns.
 constexpr float kBotColumn = 124.0f;
@@ -160,6 +160,9 @@ void ConsolePanel::draw(PanelContext& context) {
     // what "the lines you can see" means. It is defined before the toolbar
     // because Export runs from that row.
     const auto passesRecord = [this](const core::LogRecord& record) {
+        if (subTab_ == 1 && record.subsystem.rfind("bot", 0) != 0 && record.botId == 0) return false;
+        if (subTab_ == 2 && record.subsystem.rfind("ui", 0) != 0) return false;
+        if (subTab_ == 3 && record.subsystem.rfind("bot", 0) == 0) return false;
         if (botFilter_ != 0 && record.botId != botFilter_) {
             return false;
         }
@@ -179,17 +182,45 @@ void ConsolePanel::draw(PanelContext& context) {
         return true;
     };
 
-    // Row 1 narrows, row 2 acts. Max lines sits on row 1 between Source and
-    // Search, so Search — the only elastic control — absorbs the squeeze:
-    // searchInput() sizes itself to the room left (clamped 80..240, floor 80),
-    // which is what keeps row 1 inside the 720x480 minimum without a third
-    // row. The old split put the bot filter (a filter) on the actions row and
-    // hid Copy/Export/Auto scroll/Timestamps in a More menu; nothing here
-    // needs hiding.
+    if (beginToolbarRow("console_tabs")) {
+        static const char* kTabs[] = {"All", "World", "Private", "System"};
+        for (int i = 0; i < 4; ++i) {
+            const bool active = subTab_ == i;
+            if (active) {
+                ImGui::PushStyleColor(ImGuiCol_Button,
+                                      ImVec4(palette().accent[0], palette().accent[1],
+                                             palette().accent[2], 0.85f));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.06f, 1.0f));
+            }
+            if (ImGui::SmallButton(kTabs[i])) subTab_ = i;
+            if (active) ImGui::PopStyleColor(2);
+            ImGui::SameLine();
+        }
+        toggleSwitch("console_autoscroll_top", "Auto scroll", autoScroll_,
+                     toggleSwitchWidth("Auto scroll"));
+        ImGui::SameLine();
+        toggleSwitch("console_timestamps_top", "Timestamps", timestamps_,
+                     toggleSwitchWidth("Timestamps"));
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(84.0f);
+        int lineLimit = static_cast<int>(maxRecords_);
+        if (ImGui::InputInt("Max lines", &lineLimit, 0, 0)) {
+            // Clamped rather than trusted: zero would mean "keep everything",
+            // which is how a chatty subsystem turns into a slow death.
+            const int clamped = std::clamp(lineLimit, 100, 200000);
+            if (clamped != lineLimit) {
+                lineLimit = clamped;
+            }
+            maxRecords_ = static_cast<size_t>(lineLimit);
+            app.config.setInt("logging.ui_capacity", clamped);
+        }
+        if (ImGui::IsItemHovered()) {
+            setTooltip("Max lines kept in memory (minimum 100). Older lines are dropped once it is full.");
+        }
+    }
+    endToolbarRow();
     if (beginToolbarRow("console_filters")) {
-        // Bot filter first (PRD C-2): it changes what everything else filters,
-        // so it belongs at the front where its effect is visible.
-        ImGui::SetNextItemWidth(150.0f);
+        ImGui::SetNextItemWidth(112.0f);
         if (botFilter_ == 0) {
             if (ImGui::BeginCombo("##bot_filter", "All bots")) {
                 for (const zephyr::bot::BotSnapshot& candidate : app.bots->snapshots()) {
@@ -225,37 +256,16 @@ void ConsolePanel::draw(PanelContext& context) {
 
         ImGui::SameLine();
         const char* kSeverities[] = {"All", "Trace", "Debug", "Info", "Warn", "Error", "Fatal"};
-        ImGui::SetNextItemWidth(90.0f);
+        ImGui::SetNextItemWidth(80.0f);
         ImGui::Combo("##severity", &severity_, kSeverities, 7);
         setTooltip("Show only lines of this severity; All shows every level");
         ImGui::SameLine();
-        textField("console_source", source_, "Source", 0, 120.0f);
+        textField("console_source", source_, "Source", 0, 140.0f);
         if (ImGui::IsItemHovered()) {
             setTooltip("Show only lines from this source (subsystem), e.g. bot or ui");
         }
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(80.0f);
-        int lineLimit = static_cast<int>(maxRecords_);
-        if (ImGui::InputInt("Max lines", &lineLimit, 0, 0)) {
-            // Clamped rather than trusted: zero would mean "keep everything",
-            // which is how a chatty subsystem turns into a slow death.
-            const int clamped = std::clamp(lineLimit, 100, 200000);
-            if (clamped != lineLimit) {
-                lineLimit = clamped;
-            }
-            maxRecords_ = static_cast<size_t>(lineLimit);
-            app.config.setInt("logging.ui_capacity", clamped);
-        }
-        if (ImGui::IsItemHovered()) {
-            setTooltip("Max lines kept in memory (minimum 100). Older lines are dropped once it is full.");
-        }
-        ImGui::SameLine();
-        searchInput("console_filter", filter_, "Search messages");
-    }
-    endToolbarRow();
-
-    if (beginToolbarRow("console_toolbar")) {
-        if (ImGui::Button(paused_ ? "Resume" : "Pause", ImVec2(80.0f, 0.0f))) {
+        if (ImGui::Button(paused_ ? "Resume" : "Pause")) {
             paused_ = !paused_;
             {
                 // Freeze what is on screen: records keep arriving in the
@@ -272,7 +282,7 @@ void ConsolePanel::draw(PanelContext& context) {
             }
         }
         ImGui::SameLine();
-        if (ImGui::Button("Clear", ImVec2(88.0f, 0.0f))) {
+        if (ImGui::Button("Clear")) {
             std::lock_guard lock(mutex_);
             // Clear what is on screen. Clearing the whole ring while a bot filter
             // is active would throw away every other bot's history on the way to
@@ -288,7 +298,7 @@ void ConsolePanel::draw(PanelContext& context) {
             atBottom_ = true;
         }
         ImGui::SameLine();
-        if (ImGui::Button("Copy", ImVec2(64.0f, 0.0f))) {
+        if (ImGui::Button("Copy")) {
             copyVisible();
             notify("Copied the visible lines", StatusKind::Success);
         }
@@ -296,7 +306,7 @@ void ConsolePanel::draw(PanelContext& context) {
             setTooltip("Copy the lines currently shown (after the filters above)");
         }
         ImGui::SameLine();
-        if (ImGui::Button("Export", ImVec2(72.0f, 0.0f))) {
+        if (ImGui::Button("Export")) {
             const std::string path = app.storage.path("logs/console-export.txt");
             std::ofstream stream(path);
             size_t written = 0;
@@ -323,11 +333,7 @@ void ConsolePanel::draw(PanelContext& context) {
             setTooltip("Save the lines currently shown to logs/console-export.txt");
         }
         ImGui::SameLine();
-        toggleSwitch("console_autoscroll", "Auto scroll", autoScroll_,
-                     toggleSwitchWidth("Auto scroll"));
-        ImGui::SameLine();
-        toggleSwitch("console_timestamps", "Timestamps", timestamps_,
-                     toggleSwitchWidth("Timestamps"));
+        searchInput("console_filter", filter_, "Search messages");
     }
     endToolbarRow();
 
@@ -471,6 +477,23 @@ void ConsolePanel::draw(PanelContext& context) {
                 // over each other on every line. Wide enough to end just short of
                 // the remove button rather than run underneath it.
                 const float removeX = ImGui::GetWindowWidth() - 30.0f;
+
+                ImGui::SameLine(cursor + kLevelColumn + kSubsystemColumn);
+                // The game's own colour codes, painted in the game's own
+                // palette, exactly as the bot Logs view paints them: a chat or
+                // console line arrives as `` `4``-style markup, and showing the
+                // backtick is showing the player a character they never typed.
+                // `maxWidth` keeps one record on one row, which is what the
+                // column grid above needs; on a cut the full text stays
+                // reachable through the tooltip, which is this console's rule
+                // for every truncated cell (PRD G-6). Drawn before the remove
+                // button: after it, SameLine would sit the message past the
+                // button and clip it mid-text.
+                const bool cut = growtopiaText(record.message, ImGui::GetColorU32(statusColor(kind)),
+                                               removeX - cursor - kLevelColumn - kSubsystemColumn - 12.0f);
+                if (cut && ImGui::IsItemHovered()) {
+                    setTooltip(game::colorStripped(record.message));
+                }
                 ImGui::PushID(static_cast<int>(visible_[static_cast<size_t>(index)]));
                 ImGui::SameLine(removeX);
                 if (ImGui::SmallButton("x")) {
@@ -483,21 +506,6 @@ void ConsolePanel::draw(PanelContext& context) {
                     setTooltip("Remove this line");
                 }
                 ImGui::PopID();
-
-                ImGui::SameLine(cursor + kLevelColumn + kSubsystemColumn);
-                // The game's own colour codes, painted in the game's own
-                // palette, exactly as the bot Logs view paints them: a chat or
-                // console line arrives as `` `4``-style markup, and showing the
-                // backtick is showing the player a character they never typed.
-                // `maxWidth` keeps one record on one row, which is what the
-                // column grid above needs; on a cut the full text stays
-                // reachable through the tooltip, which is this console's rule
-                // for every truncated cell (PRD G-6).
-                const bool cut = growtopiaText(record.message, ImGui::GetColorU32(statusColor(kind)),
-                                               removeX - cursor - kLevelColumn - kSubsystemColumn - 12.0f);
-                if (cut && ImGui::IsItemHovered()) {
-                    setTooltip(game::colorStripped(record.message));
-                }
             }
         }
         popFont();
@@ -522,21 +530,7 @@ void ConsolePanel::draw(PanelContext& context) {
     }
     ImGui::PopStyleColor();
     if (total == 0) {
-        // A filter that matches nothing used to leave an unexplained black box
-        // under a "0 record(s)" line; say which state this is and what to do.
-        const bool unfiltered =
-            filter_.empty() && source_.empty() && severity_ == 0 && botFilter_ == 0;
-        if (paused_ && !unfiltered) {
-            emptyState("no lines to show",
-                       "the view is paused and no paused line matches the current filters. "
-                       "Resume, or clear the search or widen the filters");
-        } else if (unfiltered) {
-            emptyState("no lines to show",
-                       "nothing has been logged yet. Lines appear here as the app and bots log");
-        } else {
-            emptyState("no lines to show",
-                       "no lines match the current filters. Clear the search or widen the filters");
-        }
+        emptyState("No lines to show");
     }
 
     endPanelPage();

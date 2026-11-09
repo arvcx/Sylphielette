@@ -748,7 +748,8 @@ core::Status BotManager::save() const {
         entry.set("auto_reconnect", config.autoReconnect);
         entry.set("auto_reconnect_delay_seconds", config.autoReconnectDelaySeconds);
         entry.set("start_paused", config.startPaused);
-    entry.set("auto_leave_on_mod", config.autoLeaveOnMod);
+        entry.set("auto_leave_on_mod", config.autoLeaveOnMod);
+        entry.set("auto_disconnect_mod_threshold", config.autoDisconnectModThreshold);
         // Play the tutorial when the server puts a fresh session in one. A
         // setting, not a task: whether it is running is session state, the same
         // rule as the farm and the chat spammer.
@@ -775,6 +776,7 @@ core::Status BotManager::save() const {
         {
             core::JsonValue spam = core::JsonValue::object();
             spam.set("interval_ms", static_cast<int64_t>(config.chatSpam.intervalMs));
+            spam.set("random_interval", config.chatSpam.randomInterval);
             core::JsonValue lines = core::JsonValue::array();
             for (const std::string& line : config.chatSpam.messages) {
                 lines.push(line);
@@ -916,7 +918,9 @@ core::Status BotManager::load() {
         config.autoReconnectDelaySeconds = static_cast<uint32_t>(std::clamp<int64_t>(
             entry.getInt("auto_reconnect_delay_seconds", 10), 5, 300));
         config.startPaused = entry.getBool("start_paused", false);
-    config.autoLeaveOnMod = entry.getBool("auto_leave_on_mod", false);
+        config.autoLeaveOnMod = entry.getBool("auto_leave_on_mod", false);
+        config.autoDisconnectModThreshold = static_cast<uint32_t>(std::clamp<int64_t>(
+            entry.getInt("auto_disconnect_mod_threshold", 0), 0, 64));
         config.autoTutorial = entry.getBool("auto_tutorial", false);
         config.pacing = ActionPacer::settingsFromJson(entry["pacing"]);
         // The chat spammer. A missing object keeps the defaults, so an old
@@ -926,6 +930,7 @@ core::Status BotManager::load() {
             const int64_t interval =
                 spam.getInt("interval_ms", static_cast<int64_t>(config.chatSpam.intervalMs));
             config.chatSpam.intervalMs = static_cast<uint32_t>(std::clamp<int64_t>(interval, 500, 60000));
+            config.chatSpam.randomInterval = spam.getBool("random_interval", false);
             config.chatSpam.messages.clear();
             if (const core::JsonValue& lines = spam["messages"]; lines.isArray()) {
                 for (const core::JsonValue& line : lines.asArray()) {

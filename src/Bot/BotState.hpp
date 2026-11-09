@@ -25,6 +25,9 @@ enum class BotState : uint8_t {
     /// for every later one until the credentials change; distinct from `Error`
     /// because "the account is banned" is not a fault the user can retry away.
     Banned,
+    GettingServerAddress, ///< server_data lookup through the selected route
+    ConnectingGameServer, ///< ENet connection to the reported game server
+    ChangingSubserver,    ///< following a server redirect
 };
 
 const char* toString(BotState state) noexcept;

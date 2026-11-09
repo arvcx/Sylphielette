@@ -194,8 +194,7 @@ void SwitchPanel::draw(PanelContext& context) {
     endToolbarRow();
 
     if (rows.empty()) {
-        emptyState("no bots yet",
-                   "Create one on the Bots page, or drop a .txt of accounts here");
+        emptyState("No bots yet");
         endPanelPage();
         return;
     }
@@ -216,9 +215,7 @@ void SwitchPanel::draw(PanelContext& context) {
     }
 
     if (visible.empty()) {
-        emptyState("no bots match the filter",
-                   proxyFilter_ == 1 ? "no bot is currently proxied"
-                                     : "no bot is currently direct");
+        emptyState("No bots match the filter");
         if (!status_.empty()) {
             ImGui::Separator();
             coloredText(status_, StatusKind::Idle);

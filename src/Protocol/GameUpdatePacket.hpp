@@ -265,8 +265,10 @@ public:
     static GameUpdatePacket consoleMessage(std::string_view message, int32_t actorNetId = 0);
     /// Position update for the local player, in world pixels.
     static GameUpdatePacket playerUpdate(int32_t actorNetId, float x, float y, int32_t movingFrame);
-    /// Reply to a PingRequest. `stamp` is our own elapsed millisecond counter.
-    static GameUpdatePacket pingReply(int32_t actorNetId, uint32_t stamp, float x, float y);
+    /// Reply to the server challenge; ranges are pixels, not player coordinates.
+    /// `stamp` is our own elapsed millisecond counter.
+    static GameUpdatePacket pingReply(uint32_t challenge, uint32_t stamp,
+                                      float buildRangePixels, float punchRangePixels);
     /// Equip / unequip an item. This is a packet, not a text action: the game
     /// reads it as an ItemActivateRequest, so there is no `action|equip` verb.
     static GameUpdatePacket itemActivate(int32_t itemId);

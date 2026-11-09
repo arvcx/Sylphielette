@@ -19,7 +19,7 @@ void PlayerPanel::draw(PanelContext& context) {
     beginPanelPage("players");
 
     if (app.bots == nullptr || app.bots->count() == 0) {
-        emptyState("no bots", "players appear once a bot joins a world");
+        emptyState("No bots");
         endPanelPage();
         return;
     }
@@ -56,11 +56,11 @@ void PlayerPanel::draw(PanelContext& context) {
 
     if (rows.empty()) {
         if (!needle.empty()) {
-            emptyState("no players match the filter", "clear the filter to see everyone");
+            emptyState("No players match the filter");
         } else if (anyPlayer) {
-            emptyState("no local players", "turn off Local only to see everyone in the world");
+            emptyState("No local players");
         } else {
-            emptyState("no players in a world", "players appear after a bot enters a world");
+            emptyState("No players in a world");
         }
         endPanelPage();
         return;
