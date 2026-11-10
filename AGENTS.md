@@ -1,5 +1,29 @@
 # AGENTS.md
 
+## 2026-11-10 (c): the Lua API answered properties with functions
+
+The owner's scripts kept dying with `attempt to perform arithmetic on a
+function value (field 'x')` and `attempt to compare function with number`.
+The cause is in the object model: **a bot object answers both methods and
+properties, and the methods table was consulted first** — so `bot.x`, `bot.y`,
+`bot.name` and `bot.ping` handed the script the *function* instead of the
+value. The same defect was on the world object (`world.name`, `world.width`,
+`world.height`, `world.version`).
+
+**A property wins over a method of the same name.** The reference clients push
+these as plain fields (`SylphieJS/engine/lua/LuaAPI.js` sets `x`, `y`,
+`netid`, `name` as values), and the method spellings (`bot:getX()`,
+`bot:getY()`, `bot:getPing()`) still answer. The bot object's index is
+`botIndex`, the world's is `worldIndex`, and each answers its properties first
+and its methods second.
+
+The global **`bot`** is new: the same object `getBot()` hands out, for the
+scripts that use it directly. It is a proxy table, not a copy, because the bot
+a script is bound to can change while the script runs; a script with no bot
+bound reads `nil` from it instead of dying on the proxy.
+
+Pinned by `BotApi.botPropertiesAreValuesAndTheGlobalBotIsTheBoundOne`.
+
 ## 2026-11-10 (b): two live bugs found and fixed
 
 - **Place & Break never broke the block it placed.** The live log said

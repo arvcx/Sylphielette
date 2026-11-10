@@ -624,28 +624,13 @@ const luaL_Reg kWorldMethods[] = {
 
 /// Property read for `world.name`, `world.x`, `world.tile_count`, `world.public`
 /// and the live collections, falling through to the method table.
-int worldIndex(lua_State* lua) {
-    if (lua_type(lua, 2) != LUA_TSTRING) {
-        lua_pushnil(lua);
-        return 1;
-    }
-    const std::string key = lua_tostring(lua, 2);
-    lua_getmetatable(lua, 1);
-    lua_getfield(lua, -1, "methods");
-    if (lua_istable(lua, -1)) {
-        lua_getfield(lua, -1, key.c_str());
-        if (lua_isfunction(lua, -1)) {
-            return 1;
-        }
-    }
-    lua_pop(lua, 3);
-
-    bot::Bot* bot = worldBot(lua);
-    if (bot == nullptr || !bot->hasWorld()) {
-        lua_pushnil(lua);
-        return 1;
-    }
-    const game::World& world = bot->world().world();
+/// Pushes the value of a world property and returns true when `key` is one.
+///
+/// The property wins over a method of the same name, exactly as it does on the
+/// bot object: the methods table carries "name", "width", "height" and
+/// "version" as well, and looking there first handed every property read a
+/// *function value* -- `world.name` was a function, not the world's name.
+bool pushWorldProperty(lua_State* lua, const game::World& world, const std::string& key) {
     if (key == "name") {
         lua_pushstring(lua, world.name().c_str());
     } else if (key == "x" || key == "width") {
@@ -656,7 +641,41 @@ int worldIndex(lua_State* lua) {
         lua_pushinteger(lua, static_cast<lua_Integer>(world.tileCount()));
     } else if (key == "version") {
         lua_pushinteger(lua, world.version());
-    } else if (key == "objects") {
+    } else {
+        return false;
+    }
+    return true;
+}
+
+int worldIndex(lua_State* lua) {
+    if (lua_type(lua, 2) != LUA_TSTRING) {
+        lua_pushnil(lua);
+        return 1;
+    }
+    const std::string key = lua_tostring(lua, 2);
+
+    bot::Bot* bot = worldBot(lua);
+    if (bot != nullptr && bot->hasWorld() &&
+        pushWorldProperty(lua, bot->world().world(), key)) {
+        return 1;
+    }
+
+    lua_getmetatable(lua, 1);
+    lua_getfield(lua, -1, "methods");
+    if (lua_istable(lua, -1)) {
+        lua_getfield(lua, -1, key.c_str());
+        if (lua_isfunction(lua, -1)) {
+            return 1;
+        }
+    }
+    lua_pop(lua, 3);
+
+    bot::Bot* owner = worldBot(lua);
+    if (owner == nullptr || !owner->hasWorld()) {
+        lua_pushnil(lua);
+        return 1;
+    }
+    if (key == "objects") {
         return getObjects(lua);
     } else if (key == "players") {
         return getPlayers(lua);

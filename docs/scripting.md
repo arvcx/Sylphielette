@@ -243,9 +243,23 @@ Enum tables are plain name → string, so `Platform.macos == "macos"` holds:
 bot, and any argument other than a known name falls back to that same bot.
 `getBots()` returns every bot the manager owns.
 
-A bot object answers both methods (`bot:say(...)`) and properties (`bot.name`). A
-name resolves as a method first, then as a live field. A script may set its own
-fields on the bot object; they are stored in a side table and do not error.
+The global **`bot`** is the same object `getBot()` hands out, for the scripts
+that use it directly. It is a proxy, not a copy: the bot a script is bound to
+can change while the script runs, and the proxy resolves the current one on
+every read. A script with no bot bound reads `nil` from it rather than dying.
+
+A bot object answers both methods (`bot:say(...)`) and properties (`bot.name`).
+
+**A property wins over a method of the same name.** `bot.x` is the tile the bot
+stands on — a number you can do arithmetic on — not the function that answers
+it; `bot:getX()` is the method spelling and still works. The same goes for
+`bot.y` / `bot:getY()`, `bot.name` and `bot.ping` / `bot:getPing()`. This is
+what the reference clients do: they push these as plain fields. Reading them
+the other way round was a live bug (`bot.x + 1` died with "attempt to perform
+arithmetic on a function value").
+
+A script may set its own fields on the bot object; they are stored in a side
+table and do not error.
 
 **Properties:** `name`, `growid`/`username`, `status`, `world`, `netid`/`netId`,
 `x`, `y`, `ping`, `gem_count`, `auto_collect`, `collect_range`, `auto_farm`,
@@ -254,7 +268,7 @@ fields on the bot object; they are stored in a side table and do not error.
 `bot.status` answers the SylphieJS/Lucifer vocabulary — `offline`, `connecting`,
 `online`, `error`, `suspended` — so `bot.status == BotStatus.online` is the test
 those scripts write. `bot:state()` keeps the engine's exact state name
-(`connected`, `in world`, `entering world`, …) for anything that needs it.
+(`created`, `in world`, `entering world`, …) for anything that needs it.
 
 `bot:findPath(x, y)` walks the bot to that tile and returns `true` only once it
 has arrived (or already stood there), `false, message` otherwise. The call

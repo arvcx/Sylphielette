@@ -1365,34 +1365,21 @@ int botAutoCollect(lua_State* lua) {
     return pushStatus(lua, Status::ok());
 }
 
-int botIndex(lua_State* lua) {
-    // Stack: self, key.
-    if (lua_type(lua, 2) != LUA_TSTRING) {
-        lua_pushnil(lua);
-        return 1;
-    }
-    const std::string key = lua_tostring(lua, 2);
-    bot::Bot* bot = resolveBot(lua, 1);
-
-    // Methods live in the metatable's `methods` table; look there first for a
-    // matching name so a field is never shadowed by a function entry.
-    lua_getmetatable(lua, 1);
-    lua_getfield(lua, -1, "methods");
-    if (!lua_istable(lua, -1)) {
-        lua_pop(lua, 2);
-        lua_pushnil(lua);
-        return 1;
-    }
-    lua_getfield(lua, -1, key.c_str());
-    if (lua_isfunction(lua, -1)) {
-        return 1;
-    }
-    lua_pop(lua, 3);
-
-    // Not a method: answer as a property.
+/// Pushes the value of a bot property and returns true when `key` is one.
+///
+/// The properties are the names a script reads as values (`bot.x`,
+/// `bot.status`, `bot.name`, ...). They are answered here, before the methods
+/// table is consulted, because several of them are spelled like a method as
+/// well: the methods table carries "x", "y", "name" and "ping" for the
+/// `bot:getX()`-style calls, and looking there first turned every property
+/// read into a *function value*. A script doing `bot.x + 1` then died with
+/// "attempt to perform arithmetic on a function value", and one comparing
+/// `bot.x` with a number died with "attempt to compare function with number".
+/// The reference clients push these as plain fields, so the property wins
+/// here too; the method spellings (`getX`, `getY`, `getPing`) still answer.
+bool pushBotProperty(lua_State* lua, bot::Bot* bot, const std::string& key) {
     if (bot == nullptr) {
-        lua_pushnil(lua);
-        return 1;
+        return false;
     }
     if (key == "name") {
         lua_pushstring(lua, bot->name().c_str());
@@ -1416,9 +1403,7 @@ int botIndex(lua_State* lua) {
         lua_setmetatable(lua, -2);
     } else if (key == "world") {
         lua_pushstring(lua, bot->hasWorld() ? bot->world().name().c_str() : "");
-    } else if (key == "netid") {
-        lua_pushinteger(lua, bot->localPlayerNetId());
-    } else if (key == "netId") {
+    } else if (key == "netid" || key == "netId") {
         lua_pushinteger(lua, bot->localPlayerNetId());
     } else if (key == "x") {
         const game::Player* player = bot->localPlayer();
@@ -1446,12 +1431,72 @@ int botIndex(lua_State* lua) {
     } else if (key == "collect_range") {
         lua_pushinteger(lua, static_cast<lua_Integer>(bot->collectRangeTiles()));
     } else {
-        // A field the script set on this object (botNewIndex stored it in the
-        // user value table). An unset one is nil, which is what an unknown key
-        // has always meant.
-        lua_getiuservalue(lua, 1, 1);
-        lua_getfield(lua, -1, key.c_str());
+        return false;
     }
+    return true;
+}
+
+/// The global `bot`: the same object `getBot()` hands out, for the scripts
+/// that use it directly.
+///
+/// It is a proxy table, not the object itself: the bot a script is bound to can
+/// change while the script runs (the Scripts panel binds one when the script
+/// starts), and a proxy resolves the current one on every read. A script that
+/// uses `bot.x` therefore gets the same answer as one that calls
+/// `getBot().x`, and a script with no bot bound reads nil instead of dying on
+/// the proxy itself.
+int botGlobalIndex(lua_State* lua) {
+    // Stack: proxy, key.
+    lua_getglobal(lua, "getBot");
+    lua_pushvalue(lua, 1); // the proxy, as `self`
+    lua_pushvalue(lua, 2); // the key
+    lua_call(lua, 2, 1);
+    if (!lua_istable(lua, -1) && !lua_isuserdata(lua, -1)) {
+        lua_pop(lua, 1);
+        lua_pushnil(lua);
+        return 1;
+    }
+    // The bot object answers the key through its own metatable, so a property
+    // read here is the same read `getBot().x` is.
+    lua_pushvalue(lua, 2);
+    lua_gettable(lua, -2);
+    return 1;
+}
+
+int botIndex(lua_State* lua) {
+    // Stack: self, key.
+    if (lua_type(lua, 2) != LUA_TSTRING) {
+        lua_pushnil(lua);
+        return 1;
+    }
+    const std::string key = lua_tostring(lua, 2);
+    bot::Bot* bot = resolveBot(lua, 1);
+
+    // A property wins over a method of the same name: `bot.x` is the tile the
+    // bot stands on, not the function that answers it.
+    if (pushBotProperty(lua, bot, key)) {
+        return 1;
+    }
+
+    // Not a property: the methods table.
+    lua_getmetatable(lua, 1);
+    lua_getfield(lua, -1, "methods");
+    if (!lua_istable(lua, -1)) {
+        lua_pop(lua, 2);
+        lua_pushnil(lua);
+        return 1;
+    }
+    lua_getfield(lua, -1, key.c_str());
+    if (lua_isfunction(lua, -1)) {
+        return 1;
+    }
+    lua_pop(lua, 3);
+
+    // A field the script set on this object (botNewIndex stored it in the
+    // user value table). An unset one is nil, which is what an unknown key
+    // has always meant.
+    lua_getiuservalue(lua, 1, 1);
+    lua_getfield(lua, -1, key.c_str());
     return 1;
 }
 
@@ -1633,6 +1678,14 @@ void installBotApi(lua_State* lua) {
         lua_pushcfunction(lua, entry->func);
         lua_setglobal(lua, entry->name);
     }
+
+    // The global `bot`, for the scripts that use it instead of getBot().
+    lua_newtable(lua);
+    lua_newtable(lua);
+    lua_pushcfunction(lua, botGlobalIndex);
+    lua_setfield(lua, -2, "__index");
+    lua_setmetatable(lua, -2);
+    lua_setglobal(lua, "bot");
 
     lua_newtable(lua);               // zephyr
     lua_newtable(lua);               // zephyr.rotation

@@ -1521,11 +1521,15 @@ struct ScriptRun {
     zephyr::scripting::ScriptContext context;
 
     ScriptRun(const char* name, const std::string& source, const zephyr::game::ItemDatabase* items,
-              zephyr::bot::BotManager* bots = nullptr)
+              zephyr::bot::BotManager* bots = nullptr, zephyr::bot::Bot* bot = nullptr)
         : script(name, source, zephyr::scripting::ScriptRuntimeConfig{}) {
         context.scriptName = name;
         context.items = items;
         context.bots = bots;
+        // The bot the script is bound to, the way the Scripts panel binds one
+        // when a script starts from a bot's page. `getBot()` and the global
+        // `bot` both answer this one.
+        context.bot = bot;
         loaded = script.load(context).isOk();
     }
 
@@ -2047,6 +2051,110 @@ LUM_TEST(BotApi, statusSpeaksTheDocumentedVocabularyAndReconnectIsReal) {
     zephyr::bot::Bot* bot = manager.find(created.value());
     LUM_CHECK(bot != nullptr);
     LUM_CHECK(!bot->config().autoReconnect);
+}
+
+LUM_TEST(BotApi, botPropertiesAreValuesAndTheGlobalBotIsTheBoundOne) {
+    // The live failure: a script doing `bot.x + 1` died with "attempt to
+    // perform arithmetic on a function value", and one comparing `bot.x` with
+    // a number died with "attempt to compare function with number". The
+    // methods table carries "x", "y", "name" and "ping" as well, and it was
+    // consulted first, so every property read handed the script a function.
+    TempDir dir("botapi-properties");
+    core::Storage::setDefaultRoot(dir.path());
+
+    zephyr::game::ItemDatabase items;
+    items.loadBuiltIn();
+    zephyr::bot::BotManager manager(nullptr, nullptr, &items);
+    const auto created = manager.create([] {
+        zephyr::bot::BotConfig config;
+        config.name = "props";
+        config.username = "props";
+        return config;
+    }());
+    LUM_CHECK_MSG(!created.hasError(), created.error().toString().c_str());
+
+    ScriptRun run("botapi-properties", R"(
+        local b = getBots()[1]
+        xKind = type(b.x)
+        yKind = type(b.y)
+        nameKind = type(b.name)
+        statusKind = type(b.status)
+        pingKind = type(b.ping)
+        methodXKind = type(b:getX())
+        methodYKind = type(b:getY())
+        globalKind = type(bot)
+        globalXKind = type(bot.x)
+        globalYKind = type(bot.y)
+        globalNameKind = type(bot.name)
+        sameX = (bot.x == b.x) and (bot.y == b.y) and (bot.name == b.name)
+        -- The arithmetic the live script does: this is what died with
+        -- "attempt to perform arithmetic on a function value".
+        arithmetic = b.x + 1
+        compared = (b.x < 10)
+    )", &items, &manager, manager.find(created.value()));
+    LUM_CHECK(run.loaded);
+
+    lua_State* lua = run.runtime()->state();
+    const auto stringGlobal = [lua](const char* name) -> std::string {
+        lua_getglobal(lua, name);
+        std::string value = lua_tostring(lua, -1) ? lua_tostring(lua, -1) : "<nil>";
+        lua_pop(lua, 1);
+        return value;
+    };
+    const auto boolGlobal = [lua](const char* name) -> bool {
+        lua_getglobal(lua, name);
+        const bool value = lua_toboolean(lua, -1) != 0;
+        lua_pop(lua, 1);
+        return value;
+    };
+
+    // The properties are values, and the methods still answer under their own
+    // names.
+    LUM_CHECK_EQ(stringGlobal("xKind"), std::string("number"));
+    LUM_CHECK_EQ(stringGlobal("yKind"), std::string("number"));
+    LUM_CHECK_EQ(stringGlobal("nameKind"), std::string("string"));
+    LUM_CHECK_EQ(stringGlobal("statusKind"), std::string("string"));
+    LUM_CHECK_EQ(stringGlobal("pingKind"), std::string("number"));
+    LUM_CHECK_EQ(stringGlobal("methodXKind"), std::string("number"));
+    LUM_CHECK_EQ(stringGlobal("methodYKind"), std::string("number"));
+    // The global `bot` is the bound bot, and it reads the same.
+    LUM_CHECK_EQ(stringGlobal("globalKind"), std::string("table"));
+    LUM_CHECK_EQ(stringGlobal("globalXKind"), std::string("number"));
+    LUM_CHECK_EQ(stringGlobal("globalYKind"), std::string("number"));
+    LUM_CHECK_EQ(stringGlobal("globalNameKind"), std::string("string"));
+    LUM_CHECK(boolGlobal("sameX"));
+    LUM_CHECK_EQ(stringGlobal("arithmetic"), std::string("1"));
+    LUM_CHECK(boolGlobal("compared"));
+
+    // The world object had the same defect: its methods table carries "name",
+    // "width", "height" and "version", and it was consulted first, so
+    // `world.name` was a function.
+    zephyr::bot::Bot* bot = manager.find(created.value());
+    LUM_CHECK(bot != nullptr);
+    WorldBuilder builder;
+    builder.begin("START", 24, 24, 24 * 24);
+    for (int32_t y = 0; y < 24; ++y) {
+        for (int32_t x = 0; x < 24; ++x) {
+            WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+        }
+    }
+    LUM_CHECK(bot->loadWorldData(builder.finish()).isOk());
+    const auto worldRun = run.runtime()->run(R"(
+        local w = getWorld()
+        worldNameKind = type(w.name)
+        worldWidthKind = type(w.width)
+        worldHeightKind = type(w.height)
+        worldVersionKind = type(w.version)
+        worldTileCountKind = type(w.tile_count)
+        worldName = w.name
+    )", "botapi-properties-world");
+    LUM_CHECK_MSG(!worldRun.hasError(), worldRun.error().toString().c_str());
+    LUM_CHECK_EQ(stringGlobal("worldNameKind"), std::string("string"));
+    LUM_CHECK_EQ(stringGlobal("worldWidthKind"), std::string("number"));
+    LUM_CHECK_EQ(stringGlobal("worldHeightKind"), std::string("number"));
+    LUM_CHECK_EQ(stringGlobal("worldVersionKind"), std::string("number"));
+    LUM_CHECK_EQ(stringGlobal("worldTileCountKind"), std::string("number"));
+    LUM_CHECK_EQ(stringGlobal("worldName"), std::string("START"));
 }
 
 LUM_TEST(RotationAPI, zephyrPlanAndLuciferWorldManagerShareOneConfig) {
