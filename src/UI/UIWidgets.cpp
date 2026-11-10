@@ -595,6 +595,67 @@ void mutedText(const std::string& text, bool wrap) {
 
 
 
+namespace {
+
+/// One UTF-8 codepoint. Returns the byte count (1 for an invalid byte, which
+/// is reported as U+FFFD so the caller treats it as ordinary text).
+int decodeUtf8(const char* p, const char* end, char32_t& cp) {
+    const auto byte = [](const char* q) { return static_cast<unsigned char>(*q); };
+    const unsigned char b0 = byte(p);
+    if (b0 < 0x80) {
+        cp = b0;
+        return 1;
+    }
+    int len = 0;
+    char32_t value = 0;
+    if ((b0 & 0xE0) == 0xC0) {
+        len = 2;
+        value = b0 & 0x1F;
+    } else if ((b0 & 0xF0) == 0xE0) {
+        len = 3;
+        value = b0 & 0x0F;
+    } else if ((b0 & 0xF8) == 0xF0) {
+        len = 4;
+        value = b0 & 0x07;
+    } else {
+        cp = 0xFFFD;
+        return 1;
+    }
+    if (p + len > end) {
+        cp = 0xFFFD;
+        return 1;
+    }
+    for (int i = 1; i < len; ++i) {
+        const unsigned char b = byte(p + i);
+        if ((b & 0xC0) != 0x80) {
+            cp = 0xFFFD;
+            return 1;
+        }
+        value = (value << 6) | (b & 0x3F);
+    }
+    cp = value;
+    return len;
+}
+
+/// Codepoints the game paints as pictures instead of text: Unicode
+/// pictographs/dingbats, the private-use blocks Growtopia's growmoji live in,
+/// and their supplementary planes.
+bool isEmojiCodepoint(char32_t cp) {
+    return (cp >= 0x1F000 && cp <= 0x1FAFF) || (cp >= 0x2600 && cp <= 0x27BF) ||
+           (cp >= 0xE000 && cp <= 0xF8FF) || (cp >= 0xF0000 && cp <= 0x10FFFD);
+}
+
+/// Texture for an emoji codepoint. ponytail: no emoji atlas is resident yet,
+/// so this is always invalid and the painter leaves the codepoint to the font
+/// (.notdef). Return a texture here once an emoji atlas cache exists and the
+/// AddImage branch below starts drawing.
+ImTextureID emojiTextureFor(char32_t codepoint) {
+    (void)codepoint;
+    return ImTextureID_Invalid;
+}
+
+} // namespace
+
 bool growtopiaText(const std::string& text, ImU32 base, float maxWidth) {
     ImFont* font = ImGui::GetFont();
     const float fontSize = ImGui::GetFontSize();
@@ -626,6 +687,54 @@ bool growtopiaText(const std::string& text, ImU32 base, float maxWidth) {
         y += lineHeight;
     };
 
+    // Draws [begin, end) at (x, y), splitting at emoji codepoints: text goes
+    // through AddText, an emoji with a resident texture through AddImage as a
+    // lineHeight square, and the cursor advances past it. An emoji with no
+    // texture stays in the text (font .notdef) instead of vanishing.
+    const auto drawInline = [&](const char* begin, const char* end, ImU32 colour) {
+        const char* p = begin;
+        while (p < end) {
+            const char* emojiAt = nullptr;
+            const char* emojiEnd = nullptr;
+            ImTextureID emojiTexture = ImTextureID_Invalid;
+            for (const char* q = p; q < end;) {
+                char32_t cp = 0;
+                const int len = decodeUtf8(q, end, cp);
+                if (isEmojiCodepoint(cp)) {
+                    ImTextureID texture = emojiTextureFor(cp);
+                    if (texture != ImTextureID_Invalid) {
+                        emojiAt = q;
+                        emojiEnd = q + len;
+                        // Swallow a following variation selector with the emoji.
+                        if (emojiEnd < end) {
+                            char32_t selector = 0;
+                            const int selectorLen = decodeUtf8(emojiEnd, end, selector);
+                            if (selector == 0xFE0F) {
+                                emojiEnd += selectorLen;
+                            }
+                        }
+                        emojiTexture = texture;
+                        break;
+                    }
+                }
+                q += len;
+            }
+            const char* textEnd = emojiAt != nullptr ? emojiAt : end;
+            if (textEnd > p) {
+                draw->AddText(font, fontSize, ImVec2(x, y), colour, p, textEnd);
+                x += font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, p, textEnd).x;
+            }
+            if (emojiAt == nullptr) {
+                break;
+            }
+            draw->AddImage(ImTextureRef(emojiTexture), ImVec2(x, y),
+                           ImVec2(x + lineHeight, y + lineHeight), ImVec2(0.0f, 0.0f),
+                           ImVec2(1.0f, 1.0f));
+            x += lineHeight;
+            p = emojiEnd;
+        }
+    };
+
     for (const game::ColorRun& run : game::colorRuns(text)) {
         if (cut) {
             break;
@@ -651,8 +760,7 @@ bool growtopiaText(const std::string& text, ImU32 base, float maxWidth) {
                 font->CalcTextSizeA(fontSize, right - x - dotsWidth, 0.0f, cursor, segmentEnd, &fits);
             }
             if (fits > cursor) {
-                draw->AddText(font, fontSize, ImVec2(x, y), colour, cursor, fits);
-                x += font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, cursor, fits).x;
+                drawInline(cursor, fits, colour);
             }
             if (fits < segmentEnd || newline != nullptr) {
                 cut = true;
@@ -677,8 +785,7 @@ bool growtopiaText(const std::string& text, ImU32 base, float maxWidth) {
                     // is what the font's own wrapper does rather than looping.
                     breakAt = segmentEnd;
                 }
-                draw->AddText(font, fontSize, ImVec2(x, y), colour, cursor, breakAt);
-                x += font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, cursor, breakAt).x;
+                drawInline(cursor, breakAt, colour);
                 cursor = breakAt;
                 if (cursor < segmentEnd) {
                     wrap();

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "Bot/Automation/AutomationManager.hpp"
+#include "Bot/Farming/FactoryPlan.hpp"
 #include "Core/Json.hpp"
 
 namespace zephyr::game {
@@ -162,6 +163,44 @@ struct RotationPlan {
 };
 
 [[nodiscard]] RotationPlan rotationPlanFromConfig(const BotConfig& config);
+
+class FactoryTask final : public AutomationTask {
+public:
+    explicit FactoryTask(FactoryPlan plan) : plan_(std::move(plan)) {}
+    [[nodiscard]] const char* name() const override { return "factory"; }
+    core::Status start(Bot& bot) override;
+    TaskState update(Bot& bot, uint64_t now) override;
+    void stop(Bot& bot) override;
+    [[nodiscard]] bool restartable() const override { return false; }
+
+private:
+    enum class Phase { Harvest, Break, Plant, Grind, Store };
+    TaskState fail(std::string_view reason);
+    TaskState step(const core::Status& status);
+    void enter(Phase phase);
+    TaskState grindWheat(Bot& bot, uint64_t now);
+
+    FactoryPlan plan_;
+    GrowthClock growth_;
+    Phase phase_ = Phase::Harvest;
+    uint16_t block_ = 0;
+    uint16_t flour_ = 0;
+    uint16_t grinder_ = 0;
+    uint16_t dropItem_ = 0;
+    uint64_t grinderDialog_ = 0;
+    uint32_t wheatBefore_ = 0;
+    uint32_t flourBefore_ = 0;
+    bool grindSubmitted_ = false;
+    uint64_t warpAt_ = 0;
+    uint64_t deadline_ = 0;
+    int32_t pendingX_ = -1;
+    uint16_t pendingForeground_ = 0;
+    uint32_t collectingUid_ = 0;
+    uint64_t collectUntil_ = 0;
+    uint32_t beforeDrop_ = 0;
+    uint32_t requestedDrop_ = 0;
+    bool breaking_ = false;
+};
 
 class FarmRotationTask final : public AutomationTask {
 public:

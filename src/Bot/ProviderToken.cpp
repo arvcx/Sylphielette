@@ -137,13 +137,21 @@ bool parseCompactColonRecord(std::string_view text, BotCredentials::ProviderToke
     std::string_view payload = text;
     const size_t bar = text.find('|');
     if (bar != std::string_view::npos) {
-        // This compact format has at most one pipe: the optional account label.
-        // More pipes belong to one of the established positional/keyed forms.
-        if (text.find('|', bar + 1) != std::string_view::npos) {
-            return false;
-        }
+        // This compact format has at most two pipes: the optional account label
+        // and a trailing platform (seller exports ship
+        // `email|mac:rid:wk:token|0`). Anything else with more pipes belongs to
+        // one of the established positional/keyed forms.
         provider.name = trim(text.substr(0, bar));
         payload = text.substr(bar + 1);
+        const size_t secondBar = payload.find('|');
+        if (secondBar != std::string_view::npos) {
+            const std::string platform = trim(payload.substr(secondBar + 1));
+            if (!looksLikePlatformId(platform)) {
+                return false;
+            }
+            provider.platform = platform;
+            payload = payload.substr(0, secondBar);
+        }
     }
 
     size_t separators[8]{};
@@ -161,7 +169,9 @@ bool parseCompactColonRecord(std::string_view text, BotCredentials::ProviderToke
                                            separators[6] - separators[5] - 1));
         provider.wk = "NONE0";
         provider.token = cleanTokenValue(payload.substr(separators[6] + 1));
-        provider.platform = detectPlatform(provider.mac, provider.wk);
+        if (provider.platform.empty()) {
+            provider.platform = detectPlatform(provider.mac, provider.wk);
+        }
         return looksLikeMac(provider.mac) && isHex32(provider.rid) &&
                looksLikeToken(provider.token);
     }
@@ -178,7 +188,9 @@ bool parseCompactColonRecord(std::string_view text, BotCredentials::ProviderToke
     // No explicit suffix on a compact record: detect_platform decides. A real
     // wk (the Kaep shape) detects windows (0), which preserves that identity
     // instead of Zephyr's generic provider default (`3,1,1`).
-    provider.platform = detectPlatform(provider.mac, provider.wk);
+    if (provider.platform.empty()) {
+        provider.platform = detectPlatform(provider.mac, provider.wk);
+    }
 
     return looksLikeMac(provider.mac) && isHex32(provider.rid) && validWk(provider.wk) &&
            looksLikeToken(provider.token);

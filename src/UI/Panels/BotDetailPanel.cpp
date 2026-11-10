@@ -11,6 +11,7 @@
 #include "UI/UIFonts.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -103,15 +104,21 @@ int drawTabRow(const char* id, const char* const* glyphs, const char* const* lab
     // The panel is allowed to be as narrow as the documented 720x480 minimum, and
     // seven tabs on one line there leaves every button too narrow to draw its own
     // label: the row then runs past the right edge and the last tabs are not
-    // clickable at all. Wrap into as many rows as the width needs, at a floor of
-    // kMinTabWidth per button.
-    constexpr float kMinTabWidth = 104.0f;
+    // clickable at all. Wrap into as many rows as the width needs, at a floor based on
+    // the widest label.
+    float minTabWidth = 0.0f;
+    for (int i = 0; i < count; ++i) {
+        const char* label = glyphs != nullptr && glyphs[i] != nullptr
+                                ? icon::label(glyphs[i], labels[i]) : labels[i];
+        minTabWidth = std::max(minTabWidth,
+                              ImGui::CalcTextSize(label).x + style.FramePadding.x * 2.0f);
+    }
     const float avail = ImGui::GetContentRegionAvail().x;
     const float singleRow =
         (avail - spacing * static_cast<float>(count - 1)) / static_cast<float>(count);
     int perRow = count;
-    if (singleRow < kMinTabWidth) {
-        perRow = std::clamp(static_cast<int>((avail + spacing) / (kMinTabWidth + spacing)), 1, count);
+    if (singleRow < minTabWidth) {
+        perRow = std::clamp(static_cast<int>((avail + spacing) / (minTabWidth + spacing)), 1, count);
         const int rowCount = (count + perRow - 1) / perRow;
         perRow = (count + rowCount - 1) / rowCount;
     }
@@ -121,7 +128,7 @@ int drawTabRow(const char* id, const char* const* glyphs, const char* const* lab
 
     // BeginChild always pushes a window, so the EndChild below is unconditional.
     // The BeginTable rule is the opposite one and does not apply here.
-    ImGui::BeginChild(id, ImVec2(0.0f, static_cast<float>(rows) * (height + spacing)),
+    ImGui::BeginChild(id, ImVec2(0.0f, rows * height + (rows - 1) * style.ItemSpacing.y),
                       ImGuiChildFlags_None);
 
     const Palette p = palette();
@@ -184,40 +191,33 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
         return;
     }
 
+    const char* tabLabels[] = {"Main", "Session", "World", "Inventory",
+                               "Players", "Automation", "Logs"};
+    constexpr int kLogsTabIndex = 6;
+    const int clickedTab = drawTabRow("##botdetailtabs", nullptr, tabLabels, 7, tab_,
+                                      ImGui::GetFrameHeight());
+    if (clickedTab >= 0) tab_ = clickedTab;
+
     // A header band: the bot's name and a live status chip, so the detail page
     // always answers "whose page is this" at a glance instead of only naming it
     // in a tab far down.
     {
         const bot::BotSnapshot headerSnap = bot->snapshot();
         const Palette p = palette();
-        if (ImGui::BeginChild("##botdetail_header", ImVec2(0.0f, 46.0f), ImGuiChildFlags_None,
+        if (ImGui::BeginChild("##botdetail_header", ImVec2(0.0f, toolbarRowHeight()), ImGuiChildFlags_None,
                               ImGuiWindowFlags_NoScrollbar)) {
             const ImVec2 pos = ImGui::GetCursorScreenPos();
             const float width = ImGui::GetContentRegionAvail().x;
             ImDrawList* dl = ImGui::GetWindowDrawList();
-            dl->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + 42.0f),
+            dl->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + toolbarRowHeight()),
                               ImGui::ColorConvertFloat4ToU32(
                                   ImVec4(p.surfaceRaised[0], p.surfaceRaised[1], p.surfaceRaised[2], 0.55f)),
                               activeTheme().rounding);
-            // Session actions live on the band's right edge, not in a row of
-            // their own, so the sub-tabs get the height back. Widths are the
-            // same content measure actionButton uses, so the right edge is
-            // exact rather than estimated.
             const bool online = bot::isOnline(headerSnap.state);
-            const bool busy = botIsBusy(headerSnap.state);
-            const char* connGlyph = online ? icon::Stop : icon::Run;
-            const char* connLabel = online ? "Disconnect" : "Connect";
-            const auto btnWidth = [](const char* glyph, const char* label) {
-                // Gap must be space(2): motionButton uses it, and a raw 6px
-                // does not scale with DPI, so the pair overran the band's
-                // right edge by ~12px at 150% scale (Leave world clipped).
-                return ImGui::CalcTextSize(glyph).x + space(2) + ImGui::CalcTextSize(label).x +
-                       ImGui::GetStyle().FramePadding.x * 2.0f;
-            };
-            const float actionsW = btnWidth(connGlyph, connLabel) +
-                                   ImGui::GetStyle().ItemSpacing.x +
-                                   btnWidth(icon::SignOut, "Leave world");
-            const float actionsX = pos.x + width - actionsW;
+            const float leaveWidth = ImGui::CalcTextSize(icon::SignOut).x + space(2) +
+                                     ImGui::CalcTextSize("Leave world").x +
+                                     ImGui::GetStyle().FramePadding.x * 2.0f;
+            const float actionsX = pos.x + width - leaveWidth;
             const uint32_t ping = online ? headerSnap.pingMs : 0;
             const std::string pingLabel = "(" + std::to_string(ping) + ")";
             const float reserved = ImGui::CalcTextSize(pingLabel.c_str()).x +
@@ -249,42 +249,12 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
                 setTooltip(headerSnap.loginHoldReason.empty() ? hold : headerSnap.loginHoldReason);
             }
 
-            // World text gives way to the actions at narrow widths.
-            const std::string worldText = headerSnap.worldName.empty()
-                ? "no world"
-                : headerSnap.worldName + "  (" + std::to_string(headerSnap.x) + ", " +
-                      std::to_string(headerSnap.y) + ")";
-            if (ImGui::GetCursorScreenPos().x + ImGui::CalcTextSize(worldText.c_str()).x +
-                    space(1) <
-                actionsX) {
-                ImGui::SameLine();
-                if (headerSnap.worldName.empty()) {
-                    mutedText("no world");
-                } else {
-                    ImGui::TextDisabled("%s  (%d, %d)", headerSnap.worldName.c_str(),
-                                        headerSnap.x, headerSnap.y);
-                }
-            }
-
-            bool actionsHovered = false;
             ImGui::SetCursorScreenPos(ImVec2(actionsX, pos.y));
-            if (actionButton(connGlyph, connLabel, !busy,
-                             online ? "Close this session and stay offline"
-                                    : "Log this bot in; a world is a separate warp",
-                             0, 0.0f, ButtonVariant::Primary)) {
-                if (online) {
-                    static_cast<void>(bot->stop(bot::DisconnectReason::UserRequest));
-                } else {
-                    startBotAsync(*context.app, bot->id());
-                }
-            }
-            actionsHovered = actionsHovered || ImGui::IsItemHovered();
-            ImGui::SameLine();
             if (actionButton(icon::SignOut, "Leave world", bot->hasWorld(),
                              "Leave the current world and stay connected")) {
                 static_cast<void>(bot->leaveWorld());
             }
-            actionsHovered = actionsHovered || ImGui::IsItemHovered();
+            const bool actionsHovered = ImGui::IsItemHovered();
 
             // Hovering the band answers "how long has it been online": the chip
             // says what it is doing, not since when, and the duration is the
@@ -301,21 +271,7 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
         // when the child is clipped or collapsed, so an EndChild inside the `if`
         // is skipped exactly when the window stack most needs balancing.
         ImGui::EndChild();
-        ImGui::Dummy(ImVec2(0.0f, 2.0f));
     }
-
-    const char* tabLabels[] = {"Overview", "Session",    "World", "Inventory",
-                               "Players",  "Automation", "Logs"};
-    constexpr int tabCount = 7;
-    constexpr int kLogsTabIndex = 6;
-
-    const int clickedTab = ImGui::GetContentRegionAvail().x >= 760.0f
-        ? sectionTabs("##botdetailtabs", tab_, tabLabels, tabCount)
-        : drawTabRow("##botdetailtabs", nullptr, tabLabels, tabCount, tab_, 28.0f);
-    if (clickedTab >= 0) {
-        tab_ = clickedTab;
-    }
-    ImGui::Dummy(ImVec2(0.0f, space(1)));
 
     // Keep wire capture alive while its view is up, and only then. It is a
     // formatted line per frame, so the lease is re-armed here every frame and
@@ -328,7 +284,7 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
     // Content
     // Overview and Session both contain stacked cards. At the documented
     // minimum height the Session proxy editor sits below the fold; without a
-    // scrollbar a bot assigned to a dead proxy cannot be returned to Direct
+    // scrollbar a bot assigned to a dead proxy cannot be edited
     // from the UI at all.
     const ImGuiWindowFlags contentFlags =
         (tab_ == 0 || tab_ == 1) ? ImGuiWindowFlags_AlwaysVerticalScrollbar
@@ -432,7 +388,7 @@ void BotDetailPanel::drawWorld(zephyr::bot::Bot& bot, PanelContext& context) {
 void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) {
     const zephyr::bot::BotSnapshot snapshot = bot.snapshot();
     // The sanctioned door, not Bot's own start/stop: BotManager routes through
-    // the login gate, the proxy failover and its own bookkeeping.
+    // the login gate and its own bookkeeping.
     zephyr::bot::BotManager* bots =
         context.app != nullptr && context.app->bots != nullptr ? context.app->bots.get() : nullptr;
     const bool online = zephyr::bot::isOnline(snapshot.state);
@@ -511,6 +467,17 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
     // Zephyr decodes (no `level` pipe, no accountAge, no population count), and
     // a fabricated number on a bot's page is worse than an absent one.
     if (beginCard("overview_info", icon::label(icon::Info, "Bot Information"), cardWidth)) {
+        if (actionButton(online ? icon::Stop : icon::Run, online ? "Disconnect" : "Connect",
+                         bots != nullptr && !botIsBusy(snapshot.state),
+                         online ? "Close this session" : "Connect this bot",
+                         0, 0.0f, ButtonVariant::Primary)) {
+            if (online) {
+                static_cast<void>(bot.stop(bot::DisconnectReason::UserRequest));
+            } else {
+                startBotAsync(*context.app, bot.id());
+            }
+        }
+
         propertyRow("status", zephyr::bot::toString(snapshot.state));
         propertyRow("activity", zephyr::bot::toString(snapshot.activity));
         propertyRow("user", snapshot.hiddenBySignalJammer
@@ -536,8 +503,6 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
 
         ImGui::Separator();
 
-        // Session connect/disconnect stays in the persistent action strip. This
-        // card owns one different job: choose another world and enter it.
         textField("overview_world_name", warpWorld_, "World name", 0, -1.0f);
         setTooltip("The world Join world enters");
         ImGui::BeginDisabled(!online || warpWorld_.empty() || bots == nullptr);
@@ -688,7 +653,7 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
     // an anti-ban mode and the like have no backing feature in this app; a
     // switch that does nothing is the worst kind of dummy data.
     if (beginCard("overview_prefs", icon::label(icon::Settings, "Preferences"), cardWidth)) {
-        zephyr::bot::BotConfig config = bot.config();
+        zephyr::bot::BotConfig config = bot.configSnapshot();
         bool changed = false;
         const float rowLeft = ImGui::GetCursorPosX();
         const float rowWidth = ImGui::GetContentRegionAvail().x;
@@ -696,21 +661,40 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
         ImGui::TextUnformatted("Auto Reconnect");
         ImGui::SameLine();
         const float switchWidth = 34.0f;
-        const float gearWidth = ImGui::GetFrameHeight();
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float gearWidth = ImGui::CalcTextSize(icon::Settings).x + style.FramePadding.x * 2.0f;
+        const float gearX = rowLeft + rowWidth - gearWidth - switchWidth - style.ItemSpacing.x;
+        const auto remaining = bots != nullptr && config.autoReconnect
+            ? bots->reconnectSecondsRemaining(bot.id()) : std::nullopt;
+        const std::string delayLabel = !remaining && config.autoReconnectRandomDelay
+            ? "15–25s" : std::to_string(remaining.value_or(config.autoReconnectDelaySeconds)) + "s";
         ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),
-            rowLeft + rowWidth - gearWidth - switchWidth - ImGui::GetStyle().ItemSpacing.x));
-        if (ImGui::SmallButton(icon::Settings)) ImGui::OpenPopup("##reconnect_delay");
+            gearX - style.ItemSpacing.x - ImGui::CalcTextSize(delayLabel.c_str()).x));
+        ImGui::TextUnformatted(delayLabel.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton(icon::label(icon::Settings, "##auto_reconnect_gear"))) {
+            ImGui::OpenPopup("##reconnect_delay");
+        }
         setTooltip("Set the delay before reconnecting this bot");
         ImGui::SameLine();
         changed |= toggleSwitch("pref_auto_reconnect", "", config.autoReconnect, switchWidth);
         if (ImGui::BeginPopup("##reconnect_delay")) {
             ImGui::TextUnformatted("Reconnect delay");
+            int mode = config.autoReconnectRandomDelay ? 1 : 0;
+            const char* modes[] = {"Fixed", "Random 15–25 s"};
+            ImGui::SetNextItemWidth(190.0f);
+            if (ImGui::Combo("Mode##reconnect_delay_mode", &mode, modes, IM_ARRAYSIZE(modes))) {
+                config.autoReconnectRandomDelay = mode == 1;
+                changed = true;
+            }
+            ImGui::BeginDisabled(config.autoReconnectRandomDelay);
             int seconds = static_cast<int>(config.autoReconnectDelaySeconds);
             ImGui::SetNextItemWidth(190.0f);
             if (ImGui::InputInt("Seconds##reconnect_delay_seconds", &seconds, 1, 10)) {
                 config.autoReconnectDelaySeconds = static_cast<uint32_t>(std::clamp(seconds, 5, 300));
                 changed = true;
             }
+            ImGui::EndDisabled();
             ImGui::EndPopup();
         }
         changed |= toggleSwitch("pref_start_paused", "Start Paused", config.startPaused);
@@ -724,7 +708,9 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
         ImGui::SameLine();
         ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),
             rowLeft + rowWidth - gearWidth - switchWidth - ImGui::GetStyle().ItemSpacing.x));
-        if (ImGui::SmallButton(icon::Settings)) ImGui::OpenPopup("##mod_disconnect_threshold");
+        if (ImGui::SmallButton(icon::label(icon::Settings, "##moderator_gear"))) {
+            ImGui::OpenPopup("##mod_disconnect_threshold");
+        }
         setTooltip("0 = leave the world only; N >= 1 = disconnect after N moderator "
                    "encounters during this session.");
         ImGui::SameLine();
@@ -784,8 +770,8 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
         int range = bot.collectRangeTiles();
         ImGui::SetNextItemWidth(120.0f);
         if (ImGui::InputInt("Range (tiles)", &range, 1, 1,
-                            ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsDecimal)) {
-            const int clamped = std::clamp(range, 1, 5);
+                            ImGuiInputTextFlags_CharsDecimal)) {
+            const int clamped = std::clamp(range, 1, bot::BotConfig::kMaxCollectRangeTiles);
             if (clamped != bot.collectRangeTiles()) {
                 bot.setCollectRangeTiles(clamped);
                 if (context.app != nullptr && context.app->bots != nullptr) {
@@ -793,7 +779,7 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
                 }
             }
         }
-        setTooltip("1..5 tiles. Same value the PnB tab ring edits.");
+        setTooltip("Same range as Automation > Farm.");
         if (settingsChanged) {
             bot.setAutoFarmSettings(settings);
             if (context.app != nullptr && context.app->bots != nullptr) {
@@ -943,7 +929,7 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
                 // config is the right source rather than the snapshot, because
                 // the config is what the *next* connect will use.
                 const zephyr::bot::BotConfig config = bot.config();
-                proxyUse_ = !config.proxyHost.empty();
+                proxyUse_ = config.hasProxy() && !config.proxyFromPool;
                 proxyHost_ = config.proxyHost;
                 proxyPort_ =
                     config.proxyPort == 0 ? std::string() : std::to_string(config.proxyPort);
@@ -957,12 +943,48 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
                           static_cast<unsigned>(config.proxyPort));
             }
 
-            static_cast<void>(
-                toggleSwitch("bd_proxy_use", "Use a SOCKS5 proxy", proxyUse_));
+            // Draft autosave: every committed edit persists the config at once
+            // (no reconnect -- the socket address is fixed until it does, and
+            // Apply below stays the explicit "move the live session" act).
+            // The password goes to SecureStorage under the same key
+            // BotManager::setProxy uses, or save() would leave it in memory
+            // only (bots.json never carries proxy_password).
+            const auto saveProxyDraft = [&] {
+                uint16_t port = 0;
+                if (proxyUse_ && !proxyHost_.empty()) {
+                    const char* first = proxyPort_.data();
+                    const char* last = first + proxyPort_.size();
+                    const std::from_chars_result parsed = std::from_chars(first, last, port);
+                    if (parsed.ec != std::errc() || parsed.ptr != last || port == 0) {
+                        return; // invalid port: config untouched, Apply reports it
+                    }
+                }
+                zephyr::bot::BotConfig config = bot.config();
+                config.proxyFromPool = false;
+                config.proxyHost = proxyUse_ ? proxyHost_ : std::string();
+                config.proxyPort = proxyUse_ ? port : 0;
+                config.proxyUser = proxyUse_ ? proxyUser_ : std::string();
+                config.proxyPassword = proxyUse_ ? proxyPass_ : std::string();
+                if (!config.proxyHost.empty() && !config.proxyPassword.empty()) {
+                    const std::string key =
+                        "proxy." + (config.credentialKey.empty() ? config.name
+                                                                  : config.credentialKey);
+                    static_cast<void>(context.app->secrets.store(key, config.proxyPassword));
+                }
+                bot.updateConfig(config);
+                static_cast<void>(context.app->bots->save());
+                proxyStatus_ = proxyUse_ ? ("Saved: through " + proxyHost_ + " when it starts")
+                                         : "Saved: automatic routing";
+                proxyStatusKind_ = StatusKind::Success;
+            };
+
+            if (toggleSwitch("bd_proxy_use", "Use a custom proxy", proxyUse_)) {
+                saveProxyDraft();
+            }
 
             // Pick from verified proxies: only all-green entries (probed,
-            // TCP+UDP, GT answered, not down). Selecting fills the form below;
-            // Apply still saves. Manual typing still works.
+            // TCP+UDP, GT answered, not down). Selecting fills the form below
+            // and saves it at once. Manual typing still works.
             {
                 std::vector<zephyr::bot::ProxyEntry> verified;
                 for (const zephyr::bot::ProxyEntry& entry :
@@ -981,7 +1003,7 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
                 };
                 std::string currentLabel = "Pick a proxy...";
                 if (!proxyUse_) {
-                    currentLabel = "Direct (no proxy)";
+                    currentLabel = "Automatic";
                 } else {
                     for (const zephyr::bot::ProxyEntry& entry : verified) {
                         if (entry.host == proxyHost_ &&
@@ -994,8 +1016,9 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
                 }
                 ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
                 if (ImGui::BeginCombo("##bd_proxy_pick", currentLabel.c_str())) {
-                    if (ImGui::Selectable("Direct (no proxy)", !proxyUse_)) {
+                    if (ImGui::Selectable("Automatic", !proxyUse_)) {
                         proxyUse_ = false;
+                        saveProxyDraft();
                     }
                     for (const zephyr::bot::ProxyEntry& entry : verified) {
                         ImGui::PushID(
@@ -1017,6 +1040,7 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
                                     proxyPass_ = stored.value();
                                 }
                             }
+                            saveProxyDraft();
                         }
                         ImGui::PopID();
                     }
@@ -1027,26 +1051,39 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
             if (proxyUse_) {
                 // Host and port share a row -- the port needs four digits,
                 // nothing more -- and the two credentials share the next.
+                // Each field commits on blur and the draft save runs once per
+                // frame that ended an edit (the pacing card's shape).
+                bool proxyEdited = false;
                 const float portWidth = 84.0f;
                 const float hostWidth = std::max(
                     120.0f, ImGui::GetContentRegionAvail().x - portWidth - spacing);
                 textField("bd_proxy_host", proxyHost_, "SOCKS5 host", 0, hostWidth);
+                proxyEdited |= ImGui::IsItemDeactivatedAfterEdit();
                 ImGui::SameLine();
                 textField("bd_proxy_port", proxyPort_, "Port", 0, portWidth);
+                proxyEdited |= ImGui::IsItemDeactivatedAfterEdit();
                 const float halfWidth =
                     std::max(120.0f, (ImGui::GetContentRegionAvail().x - spacing) * 0.5f);
                 textField("bd_proxy_user", proxyUser_, "User (optional)", 0, halfWidth);
+                proxyEdited |= ImGui::IsItemDeactivatedAfterEdit();
                 ImGui::SameLine();
                 passwordField("bd_proxy_pass", proxyPass_, "Password (optional)", halfWidth);
+                proxyEdited |= ImGui::IsItemDeactivatedAfterEdit();
+                if (proxyEdited) {
+                    saveProxyDraft();
+                }
             }
 
             const bool online = zephyr::bot::isOnline(snapshot.state);
             ImGui::Separator();
+            // Edits above already saved; this button only pushes a live bot
+            // onto the new address (the socket fixes it when it opens).
             if (actionButton(online ? icon::Refresh : icon::Save,
-                             online ? "Apply and reconnect" : "Apply", true,
-                             online ? "Save and re-connect. The address is fixed when the socket "
-                                      "opens, so a live bot must reconnect for this to take effect."
-                                    : "Save. Takes effect the next time this bot starts.")) {
+                             online ? "Reconnect with proxy" : "Apply proxy now", true,
+                             online ? "Edits save automatically. Re-connect to move the live "
+                                      "session: the address is fixed when the socket opens."
+                                    : "Edits save automatically. This only matters if a field "
+                                      "is still being typed in.")) {
                 applyProxyEdit(bot, context);
             }
             // What the *live session* is doing, read from the connection rather
@@ -1110,7 +1147,9 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
                 ImGui::SameLine();
                 textEllipsizedCurrent(link.host);
             }
-            propertyRow("address", snapshot.proxy.empty() ? "none configured" : snapshot.proxy);
+            propertyRow("GT proxy", snapshot.proxy.empty() ? "Direct" : snapshot.proxy);
+            const std::string discovery = bot.connection().discoveryRoute();
+            propertyRow("Discovery HTTP", discovery.empty() ? "Pending" : discovery);
             if (link.state == ProxyLinkState::ProxyDown && !link.detail.empty()) {
                 coloredText(link.detail, StatusKind::Error, true);
             }
@@ -1141,7 +1180,7 @@ void BotDetailPanel::applyProxyEdit(zephyr::bot::Bot& bot, PanelContext& context
     }
     proxyStatusKind_ = StatusKind::Success;
     if (!proxyUse_) {
-        proxyStatus_ = online ? "Reconnected with no proxy" : "Saved: direct, no proxy";
+        proxyStatus_ = online ? "Reconnected with automatic routing" : "Saved: automatic routing";
     } else {
         proxyStatus_ = online ? "Reconnected through " + proxyHost_
                               : "Saved: through " + proxyHost_ + " when it starts";
@@ -1472,7 +1511,7 @@ void BotDetailPanel::drawAutomation(zephyr::bot::Bot& bot, PanelContext& context
         return;
     }
 
-    // Five sub-tabs in the same toggle style as the row above, without glyphs:
+    // Sub-tabs in the same toggle style as the row above, without glyphs:
     // the row above is the page's navigation and this one is a section of it, and
     // dropping the icons is what makes the difference read at a glance. The row
     // wraps, so a narrow panel puts them on two lines rather than cutting the
@@ -1480,13 +1519,61 @@ void BotDetailPanel::drawAutomation(zephyr::bot::Bot& bot, PanelContext& context
     //
     // Auto Farm tab removed (owner request): farm + AutoCollect live on the
     // PnB tab below the grid card. One PnB tab, one place for the settings.
-    static const char* kAutoLabels[] = {"Farm", "Spam", "Fish", "Plant", "Rotation"};
+    static const char* kAutoLabels[] = {"Farm", "Spam", "Fish", "Plant", "Rotation", "Malady", "Factory"};
+    const auto drawMalady = [&bot, &context] {
+        if (beginCard("active_malady", "Malady")) {
+            const std::string active = bot.activeMalady();
+            propertyRow("Active", active.empty() ? "No malady reported" : active);
+            auto config = bot.configSnapshot();
+            auto& settings = config.malady;
+            auto* automation = bot.automation();
+            const bool running = automation->hasTaskNamed("auto-malady");
+            ImGui::BeginDisabled(running);
+            bool changed = ImGui::Combo("Target", &settings.target, zephyr::bot::kMaladyTargets,
+                                        IM_ARRAYSIZE(zephyr::bot::kMaladyTargets));
+            changed |= textField("malady_world", settings.world, "Preset world");
+            if (settings.target <= 2) {
+                changed |= ImGui::InputInt("Target X", &settings.x);
+                changed |= ImGui::InputInt("Target Y", &settings.y);
+            }
+            if (settings.target == 0) {
+                changed |= ImGui::InputInt("Return X", &settings.otherX);
+                changed |= ImGui::InputInt("Return Y", &settings.otherY);
+            } else if (settings.target == 3) {
+                changed |= textField("malady_chat", settings.chat, "Chat message");
+            } else if (settings.target == 4) {
+                mutedText("Uses the bait and water tile from Fish.");
+            }
+            ImGui::EndDisabled();
+            if (changed) {
+                bot.updateConfig(config);
+                if (context.app != nullptr && context.app->bots != nullptr) {
+                    static_cast<void>(context.app->bots->save());
+                }
+            }
+            const bool supported = settings.target >= 0 &&
+                                   settings.target < zephyr::bot::kAvailableMaladyTargets;
+            if (!supported) mutedText("This activity is not available yet.");
+            bool enable = running;
+            ImGui::BeginDisabled(!running && (!supported || !automation->idle() ||
+                                               !zephyr::bot::isOnline(bot.state())));
+            if (toggleSwitch("enable_auto_malady", "Enable Auto Malady", enable)) {
+                if (enable) {
+                    static_cast<void>(automation->enqueue(std::make_shared<zephyr::bot::MaladyTask>(settings), 1));
+                } else {
+                    static_cast<void>(automation->cancelTaskNamed("auto-malady"));
+                }
+            }
+            ImGui::EndDisabled();
+        }
+        endCard();
+    };
     const float availW = ImGui::GetContentRegionAvail().x;
     const bool side = availW >= 560.0f;
     const float listW = side ? 128.0f : 0.0f;
     if (side) {
         if (ImGui::BeginChild("##auto_list", ImVec2(listW, 0.0f), ImGuiChildFlags_Borders)) {
-            for (int i = 0; i < 5; ++i) {
+            for (int i = 0; i < IM_ARRAYSIZE(kAutoLabels); ++i) {
                 const bool active = automationTab_ == i;
                 if (active) {
                     ImGui::PushStyleColor(ImGuiCol_Button,
@@ -1506,6 +1593,8 @@ void BotDetailPanel::drawAutomation(zephyr::bot::Bot& bot, PanelContext& context
         ImGui::SameLine();
         if (ImGui::BeginChild("##auto_detail", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
             switch (automationTab_) {
+            case 6: drawFactory(bot, context); break;
+            case 5: drawMalady(); break;
             case 4: drawRotation(bot, context); break;
             case 1: drawChatSpam(bot, context); break;
             case 2: drawAutoFishing(bot, context); break;
@@ -1517,10 +1606,12 @@ void BotDetailPanel::drawAutomation(zephyr::bot::Bot& bot, PanelContext& context
         return;
     }
     const int picked =
-        drawTabRow("##botdetail_autotabs", nullptr, kAutoLabels, 5, automationTab_, 30.0f);
+        drawTabRow("##botdetail_autotabs", nullptr, kAutoLabels, IM_ARRAYSIZE(kAutoLabels), automationTab_, 30.0f);
     if (picked >= 0) automationTab_ = picked;
     ImGui::Dummy(ImVec2(0.0f, 4.0f));
     switch (automationTab_) {
+    case 6: drawFactory(bot, context); break;
+    case 5: drawMalady(); break;
     case 4: drawRotation(bot, context); break;
     case 1: drawChatSpam(bot, context); break;
     case 2: drawAutoFishing(bot, context); break;
@@ -1529,6 +1620,65 @@ void BotDetailPanel::drawAutomation(zephyr::bot::Bot& bot, PanelContext& context
     }
     sectionHeader("History");
     for (const std::string& line : bot.automation()->history()) mutedText(line);
+}
+
+void BotDetailPanel::drawFactory(zephyr::bot::Bot& bot, PanelContext& context) {
+    if (beginCard("factory_setup", "Factory")) {
+        auto config = bot.configSnapshot();
+        auto& plan = config.factory;
+        auto* automation = bot.automation();
+        const bool running = automation->hasTaskNamed("factory");
+        bool changed = false;
+        ImGui::BeginDisabled(running);
+        changed |= textField("factory_world", plan.world, "Farm world");
+        changed |= textField("factory_storage", plan.storage, "Storage world");
+        const auto input = [&](const char* label, int32_t& value) {
+            if (ImGui::InputInt(label, &value)) {
+                value = std::clamp(value, 0, 65535);
+                changed = true;
+            }
+        };
+        int32_t seed = plan.seed;
+        input("Seed ID", seed);
+        plan.seed = static_cast<uint16_t>(seed);
+        input("Row left X", plan.left);
+        input("Row right X", plan.right);
+        input("Dirt floor Y", plan.floorY);
+        const auto* crop = bot.items() != nullptr && plan.seed != 0 ? bot.items()->find(plan.seed - 1) : nullptr;
+        if (crop != nullptr && crop->name == "Wheat") {
+            input("Grinder X", plan.grinderX);
+            input("Grinder Y", plan.grinderY);
+        } else {
+            input("PnB X", plan.breakX);
+            input("PnB Y", plan.breakY);
+        }
+        input("Drop X", plan.dropX);
+        input("Drop Y", plan.dropY);
+        int32_t threshold = static_cast<int32_t>(plan.threshold);
+        if (ImGui::SliderInt("Store at", &threshold, 180, 200, "%d seeds")) {
+            plan.threshold = static_cast<uint32_t>(threshold);
+            changed = true;
+        }
+        ImGui::EndDisabled();
+        if (changed) {
+            bot.updateConfig(config);
+            if (context.app != nullptr && context.app->bots != nullptr) {
+                static_cast<void>(context.app->bots->save());
+            }
+        }
+        if (running) {
+            if (ImGui::Button("Stop factory")) {
+                static_cast<void>(automation->cancelTaskNamed("factory"));
+            }
+        } else {
+            ImGui::BeginDisabled(!zephyr::bot::isOnline(bot.state()) || !automation->idle());
+            if (ImGui::Button("Start factory")) {
+                static_cast<void>(automation->enqueue(std::make_shared<zephyr::bot::FactoryTask>(plan), 1));
+            }
+            ImGui::EndDisabled();
+        }
+    }
+    endCard();
 }
 
 void BotDetailPanel::drawRotation(zephyr::bot::Bot& bot, PanelContext& context) {
@@ -1550,20 +1700,32 @@ void BotDetailPanel::drawRotation(zephyr::bot::Bot& bot, PanelContext& context) 
         rotationStatus_.clear();
     }
     if (beginCard("farm_rotation", "Rotation")) {
+        // No Save button: every field commits on blur (IsItemDeactivatedAfterEdit
+        // fires per widget right after it was drawn) and the save below runs
+        // once per card frame that ended an edit, never per keystroke.
+        bool rotationEdited = false;
         textArea("##rotation_farms", rotationFarms_,
                  ImVec2(ImGui::GetContentRegionAvail().x, 72.0f));
+        rotationEdited |= ImGui::IsItemDeactivatedAfterEdit();
         textField("rotation_home", rotationHome_, "Home world (optional)");
+        rotationEdited |= ImGui::IsItemDeactivatedAfterEdit();
         textField("rotation_storage", rotationStorage_, "Seed storage world (optional)");
+        rotationEdited |= ImGui::IsItemDeactivatedAfterEdit();
         ImGui::SetNextItemWidth(130.0f);
         ImGui::InputInt("Seed ID", &rotationSeedId_);
+        rotationEdited |= ImGui::IsItemDeactivatedAfterEdit();
         ImGui::SetNextItemWidth(130.0f);
         ImGui::InputInt("Block ID for home PnB", &rotationBlockId_);
+        rotationEdited |= ImGui::IsItemDeactivatedAfterEdit();
         ImGui::SetNextItemWidth(130.0f);
         ImGui::InputInt("Farm seconds per world", &rotationFarmSeconds_);
+        rotationEdited |= ImGui::IsItemDeactivatedAfterEdit();
         ImGui::SetNextItemWidth(130.0f);
         ImGui::InputInt("Home PnB seconds", &rotationHomeSeconds_);
+        rotationEdited |= ImGui::IsItemDeactivatedAfterEdit();
         ImGui::SetNextItemWidth(130.0f);
         ImGui::InputInt("Store seeds at count", &rotationSeedDropAmount_);
+        rotationEdited |= ImGui::IsItemDeactivatedAfterEdit();
 
         const auto save = [&] {
             zephyr::bot::BotConfig config = bot.config();
@@ -1596,12 +1758,11 @@ void BotDetailPanel::drawRotation(zephyr::bot::Bot& bot, PanelContext& context) 
             }
             return config;
         };
-        if (ImGui::Button("Save rotation")) {
+        if (rotationEdited) {
             save();
-            rotationStatus_ = "Rotation saved";
+            rotationStatus_ = "Rotation saved (automatic)";
             rotationStatusKind_ = StatusKind::Success;
         }
-        ImGui::SameLine();
         const bool running = bot.automation()->hasTaskNamed("farm rotation");
         if (running) {
             if (ImGui::Button("Stop rotation")) {
@@ -1767,37 +1928,16 @@ void BotDetailPanel::drawPnB(zephyr::bot::Bot& bot, PanelContext& context) {
                                         settings.ignoreEssences);
         rowGap();
 
-        // The ring, only when AutoCollect is on: a range for a collector that
-        // does not exist is the dummy control this whole card exists to avoid.
-        // A 9x9 grid, 1..5, exactly Mori's (bot-detail.tsx:346-505): a cell is
-        // lit when chebyshev(row,col) < radius, and a click sets
-        // clamp(chebyshev+1, 1, 5).
         if (settings.autoCollect || collectRunning) {
-            constexpr int kGrid = 9;
-            const float kCell = std::max(20.0f, space(4));
-            const int radius = bot.collectRangeTiles();
-            std::vector<GridCell> cells;
-            cells.reserve(kGrid * kGrid);
-            for (int row = 0; row < kGrid; ++row) {
-                for (int column = 0; column < kGrid; ++column) {
-                    const int chebyshev = std::max(std::abs(row - 4), std::abs(column - 4));
-                    GridCell cell;
-                    cell.value = std::clamp(chebyshev + 1, 1, 5);
-                    cell.lit = chebyshev < radius;
-                    cell.anchor = chebyshev == 0;
-                    cell.enabled = true;
-                    cell.tooltip = cell.value == 1
-                                       ? "the bot's own tile"
-                                       : ("collect within " + std::to_string(cell.value) + " tiles");
-                    cells.push_back(std::move(cell));
-                }
+            int range = bot.collectRangeTiles();
+            ImGui::SetNextItemWidth(space(30));
+            if (ImGui::SliderInt("Collect Range", &range, 1,
+                                 bot::BotConfig::kMaxCollectRangeTiles)) {
+                bot.setCollectRangeTiles(range);
             }
-            int clicked = radius;
-            if (reachGrid("autofarm_range", cells, kGrid, clicked, kCell)) {
-                bot.setCollectRangeTiles(clicked);
-                if (context.app != nullptr && context.app->bots != nullptr) {
-                    static_cast<void>(context.app->bots->save());
-                }
+            if (ImGui::IsItemDeactivatedAfterEdit() &&
+                context.app != nullptr && context.app->bots != nullptr) {
+                static_cast<void>(context.app->bots->save());
             }
         }
 
@@ -2137,7 +2277,7 @@ void BotDetailPanel::drawChatSpam(zephyr::bot::Bot& bot, PanelContext& context) 
 
         // Chat is game text, so a backtick plus one of the game's palette
         // characters is a colour (`` `1 `` red, `` `2 `` green, ...) and a
-        // doubled backtick is a literal one. The field above necessarily holds
+        // doubled backtick ends it. The field above necessarily holds
         // the markup; this box paints it through the same renderer the Logs view
         // uses, so a colour is visible before a bot says it in-world.
         const std::vector<std::string> previewLines = splitChatLines(chatSpamMessages_);
@@ -2463,14 +2603,7 @@ void BotDetailPanel::drawAutoFishing(zephyr::bot::Bot& bot, PanelContext& contex
 
 void BotDetailPanel::drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context,
                                     float cardWidth) {
-    // One 3x3 grid: the nine tiles around the bot, any subset selected.
-    //
-    // This replaces the old pair of widgets -- a 9x9 grid that picked an
-    // auto-collect *radius* and a 3x2 grid that picked a place-and-break
-    // *reach*. A radius is not a position: "reach two tiles up" cannot name the
-    // tile a place-and-break acts on. The collect radius is the ring on the
-    // AutoFarm card now; this grid is the positions, and a click toggles one
-    // cell, so a user can farm a shape rather than a single tile.
+    // Select tile offsets around the bot for placement and punching.
     constexpr int kGrid = 3;
     // The cell follows the spacing scale, so the grid grows with DPI instead of
     // staying a 28px cluster in a 150%-scaled card.

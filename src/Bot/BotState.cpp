@@ -23,6 +23,27 @@ const char* toString(BotState state) noexcept {
     return "unknown";
 }
 
+const char* stateName(BotState state) noexcept {
+    switch (state) {
+    case BotState::Created: return "created";
+    case BotState::Connecting: return "connecting";
+    case BotState::Authenticating: return "authenticating";
+    case BotState::JoiningServer: return "joining server";
+    case BotState::Connected: return "connected";
+    case BotState::EnteringWorld: return "entering world";
+    case BotState::InWorld: return "in world";
+    case BotState::Reconnecting: return "reconnecting";
+    case BotState::Disconnecting: return "disconnecting";
+    case BotState::Disconnected: return "disconnected";
+    case BotState::Error: return "error";
+    case BotState::Banned: return "banned";
+    case BotState::GettingServerAddress: return "getting server address";
+    case BotState::ConnectingGameServer: return "connecting game server";
+    case BotState::ChangingSubserver: return "changing subserver";
+    }
+    return "unknown";
+}
+
 bool isOnline(BotState state) noexcept {
     return state == BotState::Connected || state == BotState::EnteringWorld ||
            state == BotState::InWorld || state == BotState::ChangingSubserver;

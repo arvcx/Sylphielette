@@ -31,7 +31,6 @@
 
 namespace zephyr::bot {
 class BotManager;
-class ProxyHealth;
 }
 namespace zephyr::scripting {
 class LuaManager;
@@ -62,12 +61,6 @@ struct AppContext {
     // the shared pointer keeps the manager alive for that whole window.
     std::shared_ptr<bot::BotManager> bots;
     std::unique_ptr<scripting::LuaManager> scripts;
-
-    /// Periodic proxy health check (PRD2 §7.6). Ticked from the frame loop; the
-    /// probes themselves run on the task pool. Forward-declared and held by
-    /// pointer so Core does not have to include a Bot header (layering: Core is
-    /// the bottom layer). Constructed in createManagers().
-    std::unique_ptr<bot::ProxyHealth> proxyHealth;
 
     explicit AppContext(std::string root = Storage::defaultRoot());
 

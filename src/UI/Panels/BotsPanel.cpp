@@ -149,8 +149,6 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
     bool openAddBot = false;
     const auto sidebar = [&] {
         const bool noBots = all.empty();
-        sectionLabel("Bots", std::to_string(all.size()), SectionLevel::Card);
-        searchInput("bots_filter", filter_, "Search");
         ImGui::BeginDisabled(noBots);
         if (ImGui::SmallButton(!all.empty() && batchSelection_.size() == all.size()
                                    ? "Clear selection" : "Select all")) {
@@ -205,8 +203,8 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
             }
         }
         ImGui::EndDisabled();
-        ImGui::Separator();
-        if (ImGui::BeginChild("##bot_rows", ImVec2(0, -132.0f))) {
+        const float footerHeight = 4.0f * ImGui::GetFrameHeightWithSpacing();
+        if (ImGui::BeginChild("##bot_rows", ImVec2(0, -footerHeight), ImGuiChildFlags_Borders)) {
             for (const auto& row : all) {
                 if (!filter_.empty() &&
                     (botDisplayName(row) + " " + row.worldName).find(filter_) == std::string::npos) continue;
@@ -233,7 +231,7 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
                 }
                 const float selectableWidth = ImGui::GetContentRegionAvail().x;
                 if (ImGui::Selectable(name.c_str(), context.selectedBotId == row.id,
-                                      0, ImVec2(0, 28.0f))) context.selectedBotId = row.id;
+                                      0, ImVec2(0, ImGui::GetFrameHeight()))) context.selectedBotId = row.id;
                 if (online || banned) ImGui::PopStyleColor();
                 // A name wider than the row is clipped by the Selectable itself,
                 // so the full name (with the BANNED suffix) is disclosed on
@@ -271,25 +269,15 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
                 }
                 ImGui::PopID();
             }
-            if (noBots) {
-                emptyState("No bots yet");
-                // The single primary in the empty sidebar: a full-width Add bot
-                // inside the empty area, so the first thing a new user sees is
-                // the onboarding action. Hidden once bots exist, where Add bot
-                // below returns to the plain compact row.
-                if (actionButton(icon::New, "Add bot", true, "Create your first bot",
-                                 0, ImGui::GetContentRegionAvail().x,
-                                 ButtonVariant::Primary)) {
-                    openAddBot = true;
-                }
-            }
+            if (noBots) mutedText("No bots");
         }
         ImGui::EndChild();
-        if (!noBots && ImGui::Button("Add bot", ImVec2(-1, 0))) openAddBot = true;
+        searchInput("bots_filter", filter_, "Search bots");
+        if (ImGui::Button("Add bot", ImVec2(-1, 0))) openAddBot = true;
         const size_t deleteCount = batchSelection_.empty() ? (app.bots->find(context.selectedBotId) ? 1u : 0u)
                                                            : batchSelection_.size();
         ImGui::BeginDisabled(deleteCount == 0 || running);
-        if (ImGui::Button(deleteCount > 1 ? "Delete selected bots" : "Delete bot", ImVec2(-1, 0))) {
+        if (ImGui::Button(deleteCount > 1 ? "Remove selected" : "Remove bot", ImVec2(-1, 0))) {
             pendingDeleteIds_.clear();
             if (batchSelection_.empty()) pendingDeleteIds_.push_back(context.selectedBotId);
             else pendingDeleteIds_.assign(batchSelection_.begin(), batchSelection_.end());
@@ -485,7 +473,7 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
         // Per-bot proxy. Both halves of the game traffic and of the web login
         // go through it, so this is what "one bot, one address" means here.
         ImGui::SeparatorText("Proxy");
-        textField("proxyHost", proxyHost_, "SOCKS5 host (blank = direct)");
+        textField("proxyHost", proxyHost_, "SOCKS5 host (blank = auto)");
         ImGui::SetNextItemWidth(-1.0f);
         char portBuffer[16] = {};
         std::snprintf(portBuffer, sizeof(portBuffer), "%u",
@@ -825,6 +813,9 @@ core::Status BotsPanel::performCreate(core::AppContext& app, PanelContext& conte
     }
     createError_.clear();
     context.selectedBotId = id.value();
+    // create() only registers the bot in memory; persist at once so a new bot
+    // survives a restart without a manual save anywhere (there is none).
+    static_cast<void>(app.bots->save());
     notify("Created bot " + config.name, StatusKind::Success);
     name_.clear();
     username_.clear();
@@ -933,21 +924,21 @@ void BotsPanel::startGoogleSignIn(core::AppContext& app) {
         proxySource = "form";
     } else if (app.bots != nullptr) {
         const bot::ProxyPool& pool = app.bots->proxyPool();
-        core::Result<bot::ProxyEntry> entry = pool.single();
-        if (entry.hasError()) {
-            const std::vector<bot::ProxyEntry> entries = pool.entries();
-            if (!entries.empty()) {
-                entry = core::Result<bot::ProxyEntry>(entries.front());
-            }
+        const auto entries = pool.entries();
+        const auto available = std::find_if(entries.begin(), entries.end(),
+                                            [](const bot::ProxyEntry& entry) { return !entry.isDown(); });
+        if (available == entries.end() && !entries.empty()) {
+            googleStatus_ = "No usable proxy in the pool";
+            return;
         }
-        if (!entry.hasError() && entry.value().valid()) {
+        if (available != entries.end()) {
             net::Socks5Options options;
-            options.host = entry.value().host;
-            options.port = entry.value().port;
-            options.username = entry.value().user;
-            if (!entry.value().credentialKey.empty()) {
+            options.host = available->host;
+            options.port = available->port;
+            options.username = available->user;
+            if (!available->credentialKey.empty()) {
                 const core::Result<std::string> password =
-                    app.secrets.load(entry.value().credentialKey);
+                    app.secrets.load(available->credentialKey);
                 if (!password.hasError()) {
                     options.password = password.value();
                 }

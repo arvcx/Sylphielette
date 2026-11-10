@@ -22,7 +22,6 @@
   <ItemDefinitionGroup>
     <ClCompile>
       <PreprocessorDefinitions>ZEPHYR_SOURCE_DIR=&quot;$(ZephyrRootNoSlash)&quot;;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <ForcedIncludeFiles>$(ZephyrRoot)src\Bot\ProxyHealth.hpp</ForcedIncludeFiles>
       <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
@@ -33,6 +32,11 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="$(ZephyrRoot)tests\ScriptingTests.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The engine is linked by path, so without this reference a build of this
+         project alone happily links a stale ZephyrEngine.lib. -->
+    <ProjectReference Include="ZephyrEngine.vcxproj"><Project>{1537DCD5-6F6A-416B-88C7-C159827D76C4}</Project><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

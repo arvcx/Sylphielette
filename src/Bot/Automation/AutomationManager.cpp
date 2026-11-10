@@ -142,61 +142,75 @@ void AutomationManager::tick(uint64_t now) {
             next = TaskState::Failed;
         }
 
-        std::lock_guard lock(mutex_);
-        // The lock was released across update(), and cancelAll() swaps the queue
-        // empty in that window, so front() here was a read past the end of an
-        // empty deque. Re-find the entry this tick owns rather than trusting
-        // front(): a task queued during the window would otherwise be the one
-        // marked Completed and popped.
-        const auto found =
-            std::find_if(queue_.begin(), queue_.end(), [&](const TaskEntry& candidate) {
-                return candidate.task == running;
-            });
-        if (found == queue_.end()) {
-            return;
-        }
-        TaskEntry& entry = *found;
-        switch (next) {
-        case TaskState::Running:
-            break;
-        case TaskState::Waiting:
-            break;
-        case TaskState::Completed:
-            ++completed_;
-            ++entry.attempts;
-            record(std::string("completed ") + running->name());
-            break;
-        case TaskState::Failed:
-            ++entry.attempts;
-            if (entry.attempts < entry.maxAttempts && running->restartable()) {
-                entry.state = TaskState::Pending;
-                record(std::string("retrying ") + running->name() + " (" +
-                       std::to_string(entry.attempts) + '/' + std::to_string(entry.maxAttempts) + ')');
+        TaskPtr finished;
+        {
+            std::lock_guard lock(mutex_);
+            // The lock was released across update(), and cancelAll() swaps the queue
+            // empty in that window, so front() here was a read past the end of an
+            // empty deque. Re-find the entry this tick owns rather than trusting
+            // front(): a task queued during the window would otherwise be the one
+            // marked Completed and popped.
+            const auto found =
+                std::find_if(queue_.begin(), queue_.end(), [&](const TaskEntry& candidate) {
+                    return candidate.task == running;
+                });
+            if (found == queue_.end()) {
+                return;
+            }
+            TaskEntry& entry = *found;
+            switch (next) {
+            case TaskState::Running:
+                break;
+            case TaskState::Waiting:
+                break;
+            case TaskState::Completed:
+                ++completed_;
+                ++entry.attempts;
+                record(std::string("completed ") + running->name());
+                break;
+            case TaskState::Failed:
+                ++entry.attempts;
+                if (entry.attempts < entry.maxAttempts && running->restartable()) {
+                    entry.state = TaskState::Pending;
+                    record(std::string("retrying ") + running->name() + " (" +
+                           std::to_string(entry.attempts) + '/' +
+                           std::to_string(entry.maxAttempts) + ')');
+                    break;
+                }
+                ++failed_;
+                record(std::string("failed ") + running->name());
+                break;
+            case TaskState::Cancelled:
+                ++cancelled_;
+                record(std::string("cancelled ") + running->name());
+                break;
+            case TaskState::Pending:
                 break;
             }
-            ++failed_;
-            record(std::string("failed ") + running->name());
-            break;
-        case TaskState::Cancelled:
-            ++cancelled_;
-            record(std::string("cancelled ") + running->name());
-            break;
-        case TaskState::Pending:
-            break;
-        }
 
-        if (isTerminal(next) || entry.state == TaskState::Pending) {
-            if (entry.state != TaskState::Pending) {
-                entry.state = next;
-                entry.completedAtMs = now;
-            }
-            if (isTerminal(entry.state)) {
-                if (owner_->eventBus() != nullptr) {
-                    owner_->eventBus()->publish(std::make_shared<core::TaskEvent>(
-                        owner_->id(), running->name(), toString(entry.state)));
+            if (isTerminal(next) || entry.state == TaskState::Pending) {
+                if (entry.state != TaskState::Pending) {
+                    entry.state = next;
+                    entry.completedAtMs = now;
                 }
-                queue_.erase(found);
+                if (isTerminal(entry.state)) {
+                    if (owner_->eventBus() != nullptr) {
+                        owner_->eventBus()->publish(std::make_shared<core::TaskEvent>(
+                            owner_->id(), running->name(), toString(entry.state)));
+                    }
+                    finished = running;
+                    queue_.erase(found);
+                }
             }
+        }
+        // A terminal task gets its stop hook, the same way a cancelled one does.
+        // Without this a task that failed mid-walk left the bot walking to a
+        // coordinate nobody was going to act on -- FactoryTask and MaladyTask
+        // both rely on stop() to call Bot::stopWalk(). Called outside the lock
+        // because stop() reaches into the Bot, and a future task that stops by
+        // cancelling a sibling would deadlock here.
+        if (finished) {
+            finished->stop(*owner_);
         }
     }
 }

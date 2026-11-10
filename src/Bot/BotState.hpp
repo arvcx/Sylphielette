@@ -31,6 +31,15 @@ enum class BotState : uint8_t {
 };
 
 const char* toString(BotState state) noexcept;
+/// The stable machine token for a state, e.g. "created", "in world".
+///
+/// `toString` is display text: it was reworded to Title Case ("Offline",
+/// "In World") for the interface, and display text is free to be reworded.
+/// A script that branches on the state needs a token that does not move, so
+/// the two are deliberately separate — the same split `disconnectReasonName`
+/// makes. `bot:state()` answers this one; `bot.status` answers the six-word
+/// online/offline vocabulary instead.
+const char* stateName(BotState state) noexcept;
 bool isOnline(BotState state) noexcept;
 
 /// Reason a bot left the connected states.

@@ -22,6 +22,7 @@
 #include "Bot/ActionPacer.hpp"
 #include "Bot/BotActions.hpp"
 #include "Bot/BotConnection.hpp"
+#include "Bot/Farming/FactoryPlan.hpp"
 #include "Bot/BotState.hpp"
 #include "Bot/Pathfinding/Pathfinder.hpp"
 #include "Bot/World/BotWorld.hpp"
@@ -60,6 +61,7 @@ struct BotConfig {
     bool autoReconnect = true;
     /// Delay after an unexpected session loss before one automatic login retry.
     uint32_t autoReconnectDelaySeconds = 10;
+    bool autoReconnectRandomDelay = false;
     bool startPaused = false;
     /// Leave the world as soon as a moderator spawns in it. Off by default:
     /// leaving is visible behaviour, and a false positive (a hidden player who
@@ -87,6 +89,7 @@ struct BotConfig {
     uint16_t proxyPort = 0;
     std::string proxyUser;
     std::string proxyPassword;
+    bool proxyFromPool = false;
 
     /// SecureStorage key under which this bot's browser-obtained ltoken lives,
     /// when the account was signed in through the Google flow. Empty means the
@@ -148,9 +151,8 @@ struct BotConfig {
     };
     PacketLogSettings packetLog;
 
-    /// Auto-collect radius in tiles (1..5). Mori's `collect_radius_tiles`
-    /// (Mori/src/bot/core.rs:168). 1..5 is Mori's own clamp (core.rs:2210);
-    /// above that the bot starts fighting other players for drops.
+    static constexpr int32_t kMaxCollectRangeTiles = 10;
+    /// Auto-collect radius in tiles.
     int32_t collectRangeTiles = 3;
 
     /// The Automation > AutoFarm switches. Whether the farm is *running* is
@@ -179,6 +181,17 @@ struct BotConfig {
         }
     };
     AutoFishSettings autoFish;
+
+    struct MaladySettings {
+        int target = 0;
+        std::string world;
+        std::string chat;
+        int32_t x = 0;
+        int32_t y = 0;
+        int32_t otherX = 1;
+        int32_t otherY = 0;
+    };
+    MaladySettings malady;
 
     /// Play the tutorial automatically when the server puts this session in one.
     ///
@@ -232,6 +245,7 @@ struct BotConfig {
     /// names compiled into it ("FARM", "BLAZE", "PENJORY"), which warps a bot into
     /// worlds nobody configured. At least two are required: a rotation of one
     /// world asks to join the world the bot is already in.
+    FactoryPlan factory;
     std::vector<std::string> rotationWorlds;
     std::string rotationHomeWorld;
     std::string rotationSeedStorageWorld;
@@ -286,6 +300,7 @@ struct DialogRequest {
     std::vector<std::pair<std::string, std::string>> embedded;
     /// The item `add_label_with_icon` is showing, 0 when the dialog has none.
     uint16_t iconItemId = 0;
+    uint64_t sequence = 0;
 };
 
 struct BotSnapshot {
@@ -363,6 +378,12 @@ public:
     core::Status start();                 ///< connect and enter the world
     core::Status stop(DisconnectReason reason = DisconnectReason::UserRequest);
     core::Status reconnect();
+    [[nodiscard]] DisconnectReason disconnectReason() const noexcept { return disconnectReason_.load(); }
+    /// A missing deadline means login was refused permanently.
+    [[nodiscard]] std::optional<uint64_t> automaticReconnectNotBefore() const noexcept {
+        if (startStopped_.load()) return std::nullopt;
+        return startCooldownUntilMs_.load();
+    }
     void setState(BotState state);
     void setActivity(ActivityState activity);
 
@@ -372,6 +393,10 @@ public:
     [[nodiscard]] const std::string& name() const noexcept { return name_; }
     void setName(std::string value);
     [[nodiscard]] const BotConfig& config() const noexcept { return config_; }
+    [[nodiscard]] BotConfig configSnapshot() const {
+        const std::lock_guard lock(mutex_);
+        return config_;
+    }
     void updateConfig(BotConfig config);
 
     // -- state accessors ----------------------------------------------------
@@ -604,6 +629,7 @@ public:
     /// The last OnDialogRequest the server sent, copied under its own lock: the
     /// network thread writes it and the UI or a script reads it.
     [[nodiscard]] DialogRequest lastDialog() const;
+    [[nodiscard]] std::string activeMalady() const;
 
     /// The last `SendParticleEffect` the server sent, expressed in tiles.
     ///
@@ -853,6 +879,7 @@ private:
     /// has its own mutex rather than riding mutex_ behind a world parse.
     mutable std::mutex dialogMutex_;
     DialogRequest lastDialog_;
+    std::atomic<const char*> activeMalady_{nullptr};
     /// The GrowID the server reported. Written from the network thread by the
     /// SetHasGrowID handler, read by the UI through snapshot(), so it has its own
     /// mutex for the same reason the dialog does.
@@ -1021,6 +1048,7 @@ private:
     /// Set by the first SendInventoryState of a session, cleared on stop. The
     /// packet is sent once per login, so this is "did the server tell us".
     std::atomic<bool> inventoryReceived_{false};
+    std::atomic<bool> factoryResumePending_{false};
     ActionPacer pacer_;
     std::unique_ptr<AutomationManager> automation_;
 

@@ -9,6 +9,7 @@
 #include "Bot/LoginGate.hpp"
 #include "Core/EventBus.hpp"
 #include "Core/Storage.hpp"
+#include "Core/TaskManager.hpp"
 #include "Scripting/LuaEvents.hpp"
 #include "Scripting/LuaManager.hpp"
 #include "Bot/Automation/Presets.hpp"
@@ -38,12 +39,14 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <span>
+#include <thread>
 
 #include <zlib.h>
 #include <string>
@@ -2654,7 +2657,7 @@ LUM_TEST(NoTileFarming, onlyHarvestsBlocksTheCollisionTypeAllows) {
 LUM_TEST(CollectProfile, roundTripsThroughJson) {
     bot::CollectProfile profile;
     profile.name = "gems";
-    profile.range = 5;
+    profile.range = 10;
     profile.maxPerTick = 12;
     profile.cycleDelayMs = 900;
     profile.collectEssences = false;
@@ -2663,7 +2666,7 @@ LUM_TEST(CollectProfile, roundTripsThroughJson) {
     const auto restored = bot::CollectProfile::fromJson(profile.toJson());
     LUM_CHECK(!restored.hasError());
     LUM_CHECK_EQ(restored.value().name, std::string("gems"));
-    LUM_CHECK_EQ(restored.value().range, int32_t{5});
+    LUM_CHECK_EQ(restored.value().range, int32_t{10});
     LUM_CHECK_EQ(restored.value().maxPerTick, uint32_t{12});
     LUM_CHECK_EQ(restored.value().cycleDelayMs, uint32_t{900});
     LUM_CHECK_EQ(restored.value().collectEssences, false);
@@ -2679,10 +2682,7 @@ LUM_TEST(CollectProfile, clampsAHandEditedRange) {
     value.set("max_per_tick", static_cast<int64_t>(0));
     const auto restored = bot::CollectProfile::fromJson(value);
     LUM_CHECK(!restored.hasError());
-    // 5, not 12: the collect ring is a 9x9 grid and radius 5 lights all of it,
-    // the same bound Mori's own slider uses. A larger number would collect from
-    // outside the ring the UI draws.
-    LUM_CHECK_EQ(restored.value().range, int32_t{5});
+    LUM_CHECK_EQ(restored.value().range, int32_t{10});
     LUM_CHECK_EQ(restored.value().maxPerTick, uint32_t{1});
 }
 
@@ -3151,6 +3151,48 @@ LUM_TEST(Bot, endsTheSessionOnTheServersRefusalText) {
     LUM_CHECK(refused.loginHoldReason.find("banned") != std::string::npos);
     LUM_CHECK_EQ(static_cast<int>(fixture.bot.state()), static_cast<int>(bot::BotState::Banned));
     LUM_CHECK(!fixture.bot.start().isOk());
+}
+
+LUM_TEST(Bot, changingProxyDoesNotClearTheServersLoginCooldown) {
+    CollectingBot fixture;
+    fixture.bot.handleServerText(
+        "action|log\nmsg|Fail to login. Please try again in 30 seconds.\n");
+    fixture.bot.handleServerText("action|logon_fail");
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    fixture.bot.tick(static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now).count()));
+    const auto held = fixture.bot.snapshot();
+    LUM_CHECK_EQ(held.loginHoldKind, std::string("rate_limited"));
+    LUM_CHECK(held.loginHoldUntilMs > 0);
+
+    bot::BotConfig config = fixture.bot.configSnapshot();
+    config.proxyHost = "test-proxy.example";
+    config.proxyPort = 1080;
+    fixture.bot.updateConfig(config);
+    const auto blocked = fixture.bot.start();
+    LUM_CHECK(blocked.error().code() == ErrorCode::BOT_ACTION_RATE_LIMITED);
+    LUM_CHECK_EQ(fixture.bot.snapshot().loginHoldUntilMs, held.loginHoldUntilMs);
+}
+
+LUM_TEST(Bot, aReconnectRefusedByTheLoginCooldownLeavesTheBotOffline) {
+    // The automatic reconnect loop reschedules only when the bot is still
+    // offline after the attempt. `reconnect()` puts the bot back into
+    // `Created` before it calls `start()`, and a start refused by the server's
+    // login cooldown used to leave it there: `Created` is not "offline", so the
+    // attempt was dropped and the bot never came back after the cooldown
+    // expired.
+    CollectingBot fixture;
+    fixture.bot.handleServerText(
+        "action|log\nmsg|Fail to login. Please try again in 30 seconds.\n");
+    fixture.bot.handleServerText("action|logon_fail");
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    fixture.bot.tick(static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now).count()));
+    LUM_CHECK_EQ(static_cast<int>(fixture.bot.state()), static_cast<int>(bot::BotState::Error));
+
+    const core::Status refused = fixture.bot.reconnect();
+    LUM_CHECK(refused.error().code() == ErrorCode::BOT_ACTION_RATE_LIMITED);
+    LUM_CHECK_EQ(static_cast<int>(fixture.bot.state()), static_cast<int>(bot::BotState::Error));
 }
 
 LUM_TEST(Bot, endsTheSessionOnTheServersBanBroadcast) {
@@ -3829,10 +3871,6 @@ LUM_TEST(ProxyPool, keepsPasswordsOutOfThePoolAndOutOfItsJson) {
 
 LUM_TEST(ProxyPool, stickyAssignmentIsStableAndSurvivesAReimport) {
     bot::ProxyPool pool;
-    // The default routing mode is None (every bot direct), which is what an
-    // unconfigured install means. These cases are about *which* entry a bot
-    // pulls, so the pool has to be in per-bot mode to hand one out at all.
-    pool.setRouting(bot::ProxyMode::PerBot);
     static_cast<void>(pool.importText("a.example:1080\nb.example:1080\nc.example:1080\n"));
     const auto first = pool.assign(1, bot::ProxyAssignment::Sticky);
     LUM_CHECK(!first.hasError());
@@ -3840,18 +3878,207 @@ LUM_TEST(ProxyPool, stickyAssignmentIsStableAndSurvivesAReimport) {
     // what invalidates the server's session for that address.
     LUM_CHECK_EQ(pool.assign(1, bot::ProxyAssignment::Sticky).value().host, first.value().host);
 
-    // Different bots get different entries, which is the entire point of a pool.
-    LUM_CHECK(pool.assign(2, bot::ProxyAssignment::Sticky).value().host != first.value().host);
+    // Sticky assignment fills the first proxy before taking the next.
+    LUM_CHECK_EQ(pool.assign(2, bot::ProxyAssignment::Sticky).value().host, first.value().host);
 
-    // Chosen by bot id, so the pairing survives the file being re-imported in a
-    // different order.
+    // Reimporting known endpoints preserves existing assignments.
     static_cast<void>(pool.importText("c.example:1080\nb.example:1080\na.example:1080\n"));
     LUM_CHECK_EQ(pool.assign(1, bot::ProxyAssignment::Sticky).value().host, first.value().host);
 }
 
+LUM_TEST(ProxyPool, fillsFiveSlotsPerEndpointAndPersistsTheLimit) {
+    bot::ProxyPool pool;
+    LUM_CHECK(pool.loadFromJson(core::JsonValue::parse(
+        R"({"routing":"none","entries":[{"host":"a.example","port":1080},{"host":"b.example","port":1080}]})").value()).isOk());
+    for (uint32_t id = 1; id <= 5; ++id) {
+        LUM_CHECK_EQ(pool.assign(id, bot::ProxyAssignment::Sticky).value().host, std::string("a.example"));
+    }
+    LUM_CHECK_EQ(pool.assign(6, bot::ProxyAssignment::Sticky).value().host, std::string("b.example"));
+    pool.setBotsPerProxy(1);
+    LUM_CHECK(pool.assign(7, bot::ProxyAssignment::Sticky).error().code() == ErrorCode::PROXY_LIMIT_EXCEEDED);
+    pool.remove("a.example", 1080, "");
+    LUM_CHECK_EQ(pool.assignedTo(6).value().host, std::string("b.example"));
+    bot::ProxyPool restored;
+    LUM_CHECK(restored.loadFromJson(pool.toJson()).isOk());
+    LUM_CHECK_EQ(restored.botsPerProxy(), 1);
+}
+
+LUM_TEST(ProxyPool, aSavedPairingIsCountedAgainstThePerProxyLimitAfterARestart) {
+    // On launch the assignment table is empty, and a bot whose saved config
+    // already names its pool entry never calls assign(). Without reserve() that
+    // pairing is invisible to the capacity check, so a fresh batch can push one
+    // endpoint past bots_per_proxy.
+    bot::ProxyPool pool;
+    LUM_CHECK(pool.loadFromJson(core::JsonValue::parse(
+        R"({"entries":[{"host":"a.example","port":1080},{"host":"b.example","port":1080}]})").value()).isOk());
+    pool.setBotsPerProxy(2);
+    LUM_CHECK(pool.reserve(7, "a.example", 1080, "").hasValue());
+    LUM_CHECK_EQ(pool.assignedTo(7).value().host, std::string("a.example"));
+    LUM_CHECK_EQ(pool.assign(8, bot::ProxyAssignment::Sticky).value().host, std::string("a.example"));
+    LUM_CHECK_EQ(pool.assign(9, bot::ProxyAssignment::Sticky).value().host, std::string("b.example"));
+    LUM_CHECK_EQ(pool.assign(10, bot::ProxyAssignment::Sticky).value().host, std::string("b.example"));
+    LUM_CHECK(pool.assign(11, bot::ProxyAssignment::Sticky).error().code() ==
+              ErrorCode::PROXY_LIMIT_EXCEEDED);
+    // Reserving the same pairing again must not consume a second slot.
+    LUM_CHECK(pool.reserve(7, "a.example", 1080, "").hasValue());
+    LUM_CHECK_EQ(pool.assignedTo(7).value().host, std::string("a.example"));
+    // An endpoint that left the pool is reported rather than silently reserving
+    // nothing.
+    LUM_CHECK(pool.reserve(12, "gone.example", 1080, "").hasError());
+}
+
+LUM_TEST(BotManager, reconnectCountdownRunsAfterNetworkLossAndRespectsManualStop) {
+    core::TaskManager tasks(1);
+    tasks.start();
+    bot::BotManager bots(nullptr, nullptr, nullptr);
+    bots.setTaskManager(&tasks);
+    bot::BotConfig config;
+    config.autoReconnectDelaySeconds = 5;
+    const auto id = bots.create(config);
+    LUM_CHECK(id.hasValue());
+    bot::Bot* client = bots.find(id.value());
+
+    LUM_CHECK(client->stop(bot::DisconnectReason::NetworkError).isOk());
+    bots.tickOnce();
+    LUM_CHECK_EQ(bots.reconnectSecondsRemaining(id.value()).value_or(0), 5u);
+    LUM_CHECK(client->stop().isOk());
+    bots.tickOnce();
+    LUM_CHECK(!bots.reconnectSecondsRemaining(id.value()).has_value());
+
+    LUM_CHECK(bots.proxyPool().importText("offline.example:1080").hasValue());
+    bots.proxyPool().noteFailure("offline.example", 1080);
+    bots.proxyPool().noteFailure("offline.example", 1080);
+    LUM_CHECK(client->stop(bot::DisconnectReason::ServerClosed).isOk());
+    bots.tickOnce();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    const auto remaining = bots.reconnectSecondsRemaining(id.value());
+    LUM_CHECK(remaining.has_value() && *remaining <= 4u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(4000));
+    bots.tickOnce();
+    tasks.drain();
+    // The unusable pool makes the first attempt fail before login.
+    LUM_CHECK_EQ(tasks.completed(), 1u);
+    LUM_CHECK(bots.reconnectSecondsRemaining(id.value()).value_or(0) > 0);
+    bots.proxyPool().clear();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5100));
+    bots.tickOnce();
+    tasks.drain();
+    LUM_CHECK_EQ(tasks.completed(), 2u);
+    // No credentials were supplied, so the retry reaches start() without
+    // reaching the network. A permanent input error ends this countdown.
+    LUM_CHECK(client->state() == bot::BotState::Error);
+    LUM_CHECK(!bots.reconnectSecondsRemaining(id.value()).has_value());
+}
+
+LUM_TEST(Factory, refusesPnBOnTheCropRow) {
+    bot::Bot client(1, bot::BotConfig{}, nullptr, nullptr);
+    bot::FactoryPlan plan;
+    plan.world = "FACTORY";
+    plan.storage = "STORAGE";
+    plan.left = 2;
+    plan.right = 4;
+    plan.floorY = 3;
+    plan.breakX = 3;
+    plan.breakY = 2;
+    bot::FactoryTask task(plan);
+    const auto status = task.start(client);
+    LUM_CHECK(!status.isOk());
+    LUM_CHECK(status.error().message().find("separate PnB tile") != std::string_view::npos);
+}
+
+LUM_TEST(Bot, detectsMaladyFromOwnConsoleMessages) {
+    bot::Bot client(1, bot::BotConfig{}, nullptr, nullptr);
+    const auto console = [&](std::string line) {
+        client.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnConsoleMessage,
+                                                {{"msg", std::move(line)}}));
+    };
+
+    console("Another player has a Chicken Feet malady.");
+    LUM_CHECK(client.activeMalady().empty());
+    // The exact live wording is unverified, so the name alone is what counts:
+    // requiring the word "malady" ignored a line like this one.
+    console("You have Chicken Feet!");
+    LUM_CHECK_EQ(client.activeMalady(), std::string("Chicken Feet"));
+    // A cure for a different effect must not report this bot healthy while the
+    // one it is farming is still on it.
+    console("You have been cured of your Brainworms malady.");
+    LUM_CHECK_EQ(client.activeMalady(), std::string("Chicken Feet"));
+    // A line that names no effect changes nothing.
+    console("You have 5 gems.");
+    LUM_CHECK_EQ(client.activeMalady(), std::string("Chicken Feet"));
+    console("You've caught Brainworms!");
+    LUM_CHECK_EQ(client.activeMalady(), std::string("Brainworms"));
+    console("You no longer have any malady.");
+    LUM_CHECK(client.activeMalady().empty());
+    for (const char* target : bot::kMaladyTargets) {
+        console(std::string("You have the ") + target + " malady.");
+        LUM_CHECK_EQ(client.activeMalady(), std::string(target));
+        console(std::string("You have been cured of your ") + target + " malady.");
+        LUM_CHECK(client.activeMalady().empty());
+    }
+}
+
+LUM_TEST(BotManager, randomReconnectKeepsOneDeadlineUntilManualStop) {
+    core::TaskManager tasks(1);
+    bot::BotManager bots(nullptr, nullptr, nullptr);
+    bots.setTaskManager(&tasks);
+    bot::BotConfig config;
+    config.autoReconnectRandomDelay = true;
+    const auto id = bots.create(config);
+    LUM_CHECK(id.hasValue());
+    auto* client = bots.find(id.value());
+
+    LUM_CHECK(client->stop(bot::DisconnectReason::NetworkError).isOk());
+    bots.tickOnce();
+    const auto initial = bots.reconnectSecondsRemaining(id.value()).value_or(0);
+    LUM_CHECK(initial >= 15u && initial <= 25u);
+    for (int tick = 0; tick < 30; ++tick) {
+        bots.tickOnce();
+        const auto remaining = bots.reconnectSecondsRemaining(id.value()).value_or(0);
+        LUM_CHECK(remaining <= initial && remaining + 1 >= initial);
+    }
+
+    LUM_CHECK(client->stop().isOk());
+    bots.tickOnce();
+    LUM_CHECK(!bots.reconnectSecondsRemaining(id.value()).has_value());
+}
+
+LUM_TEST(BotManager, assignsExistingBotsOnStartAndNeverUsesDirectWhenPoolIsFull) {
+    bot::BotManager bots(nullptr, nullptr, nullptr);
+    bot::BotConfig automatic;
+    automatic.name = "existing";
+    const auto existing = bots.create(automatic);
+    LUM_CHECK(existing.hasValue());
+
+    LUM_CHECK(bots.proxyPool().importText("a.example:1080\nb.example:1080\n").hasValue());
+    bots.proxyPool().setBotsPerProxy(1);
+    bot::BotConfig manual;
+    manual.name = "manual";
+    manual.proxyHost = "a.example";
+    manual.proxyPort = 1080;
+    LUM_CHECK(bots.create(manual).hasValue());
+
+    // Empty credentials keep this exercise offline.
+    LUM_CHECK(!bots.start(existing.value()).isOk());
+    LUM_CHECK_EQ(bots.find(existing.value())->config().proxyHost, std::string("b.example"));
+    automatic.name = "overflow";
+    const auto overflow = bots.create(automatic);
+    LUM_CHECK(overflow.hasValue());
+    const core::Status full = bots.start(overflow.value());
+    LUM_CHECK(full.error().code() == ErrorCode::PROXY_LIMIT_EXCEEDED);
+    LUM_CHECK(!bots.find(overflow.value())->config().hasProxy());
+
+    bots.proxyPool().clear();
+    LUM_CHECK(!bots.preflightStartAll().isOk());
+    LUM_CHECK(!bots.reconnect(existing.value()).isOk());
+    // An emptied pool must not wipe the saved proxy and push the bot direct:
+    // that leaked the real IP and broke the token/IP binding in the field
+    // (logs 2026-11-09: "connecting direct: no proxy on this session").
+    LUM_CHECK(bots.find(existing.value())->config().hasProxy());
+}
+
 LUM_TEST(ProxyPool, roundRobinAdvancesButAnAlreadyAssignedBotKeepsItsProxy) {
     bot::ProxyPool pool;
-    pool.setRouting(bot::ProxyMode::PerBot);
     static_cast<void>(pool.importText("a.example:1080\nb.example:1080\n"));
 
     LUM_CHECK_EQ(pool.assign(1, bot::ProxyAssignment::RoundRobin).value().host, std::string("a.example"));
@@ -3872,7 +4099,6 @@ LUM_TEST(ProxyPool, anEmptyPoolIsNotAFailureToReportPerBot) {
 
 LUM_TEST(ProxyPool, aFailingProxyIsSkippedRatherThanHandedOutAgain) {
     bot::ProxyPool pool;
-    pool.setRouting(bot::ProxyMode::PerBot);
     static_cast<void>(pool.importText("dead.example:1080\nlive.example:1080\n"));
     // One failure is below the threshold, so a flaky proxy is still offered.
     pool.noteFailure("dead.example", 1080);
@@ -3891,7 +4117,6 @@ LUM_TEST(ProxyPool, aFailingProxyIsSkippedRatherThanHandedOutAgain) {
 
 LUM_TEST(ProxyPool, aPoolWhereEverythingFailedSaysSoRatherThanHandingOutADeadProxy) {
     bot::ProxyPool pool;
-    pool.setRouting(bot::ProxyMode::PerBot);
     static_cast<void>(pool.importText("a.example:1080\n"));
     for (int i = 0; i < 3; ++i) {
         pool.noteFailure("a.example", 1080);
@@ -3958,7 +4183,6 @@ LUM_TEST(ProxyPool, roundTripsThroughJsonWithoutAPassword) {
 
 LUM_TEST(ProxyPool, loadingReplacesTheWholePoolAndDropsStaleAssignments) {
     bot::ProxyPool pool;
-    pool.setRouting(bot::ProxyMode::PerBot);
     static_cast<void>(pool.importText("a.example:1080\nb.example:1080\n"));
     LUM_CHECK(pool.assign(1, bot::ProxyAssignment::Sticky).hasValue());
 
@@ -4822,6 +5046,32 @@ LUM_TEST(ClientIdentity, aRedirectEchoesTheIdentityTheHandshakePresented) {
     LUM_CHECK_EQ(partial.wk, sessionWk);
 }
 
+LUM_TEST(Login, aQuitIsOnlySentBeforeJoinWhenAWorldIsLoaded) {
+    // A fresh login has no world: quit_to_exit first lands it in the exit
+    // state and the join after it is ignored (30 s timeout in live logs
+    // 2026-11-09). World-to-world warps keep the quit.
+    using zephyr::bot::BotConnection;
+    LUM_CHECK(!BotConnection::quitBeforeJoin(false));
+    LUM_CHECK(BotConnection::quitBeforeJoin(true));
+}
+
+LUM_TEST(Login, aDeadTokenRefreshFailsFastAndANetworkOneDoesNot) {
+    // A checktoken answer that is not a new token means the stored token is
+    // dead: sending it on ENet would spend a login and earn a soft-block
+    // strike. A refresh that never reached the server may still mean the
+    // stored token is fresh, so that one falls back to trying it.
+    using zephyr::bot::BotConnection;
+    LUM_CHECK(BotConnection::refreshFailureIsTerminal(
+        "the token refresh reply could not be read"));
+    LUM_CHECK(BotConnection::refreshFailureIsTerminal(
+        "the server declined to refresh the token"));
+    LUM_CHECK(BotConnection::refreshFailureIsTerminal(
+        "the token refresh reply carried no token"));
+    LUM_CHECK(!BotConnection::refreshFailureIsTerminal(
+        "the token could not be refreshed: RESOLVE_FAILED: the host name did not resolve"));
+    LUM_CHECK(!BotConnection::refreshFailureIsTerminal(""));
+}
+
 LUM_TEST(LoginGate, aFailureIsClassifiedBeforeTheGateCountsIt) {
     // Every login path reports to the one process-wide gate, so an outcome that
     // arrives unclassified must cost a backoff slot rather than read as success.
@@ -4955,7 +5205,17 @@ LUM_TEST(Config, theFreshInstallTemplateIsSmallAndParses) {
     LUM_CHECK(config.loadFromString(text).isOk());
     LUM_CHECK_EQ(config.getInt("bots.pathfinding_max_nodes", 0), int64_t{20000});
     LUM_CHECK_EQ(config.getInt("bots.tick_rate_ms", 0), int64_t{50});
-    LUM_CHECK_EQ(config.getBool("proxy.health_check_enabled", false), true);
+    LUM_CHECK(!config.getBool("proxy.health_check_enabled", false));
+}
+
+LUM_TEST(GrowtopiaLogin, discoveryFailoverOnlyRetriesTransportErrors) {
+    using core::ErrorCode;
+    const auto canRetry = bot::GrowtopiaAuthenticator::discoveryTransportFailure;
+    LUM_CHECK(canRetry(ErrorCode::SOCKET_TIMEOUT));
+    LUM_CHECK(canRetry(ErrorCode::PROXY_UNREACHABLE));
+    LUM_CHECK(!canRetry(ErrorCode::BOT_LOGIN_FAILED));
+    LUM_CHECK(!canRetry(ErrorCode::TLS_CERTIFICATE_ERROR));
+    LUM_CHECK(!canRetry(ErrorCode::HTTP_PARSE_ERROR));
 }
 
 LUM_TEST(GrowtopiaLogin, serverDataFailureNamesBothHostsAndFlagsAShadowbannedProxy) {
@@ -5494,8 +5754,8 @@ LUM_TEST(ActionPacer, jitterKeepsTwoIdenticallyConfiguredBotsApart) {
     first.setSeedForTesting(99);
     second.setSeedForTesting(99);
 
-    first.allow(bot::ActionKind::Tile, 0);
-    second.allow(bot::ActionKind::Tile, 0);
+    static_cast<void>(first.allow(bot::ActionKind::Tile, 0));
+    static_cast<void>(second.allow(bot::ActionKind::Tile, 0));
     LUM_CHECK(first.lastDelayMs() >= 110 && first.lastDelayMs() <= 110 + 250);
     LUM_CHECK(second.lastDelayMs() >= 110 && second.lastDelayMs() <= 110 + 250);
 
@@ -5509,8 +5769,8 @@ LUM_TEST(ActionPacer, jitterKeepsTwoIdenticallyConfiguredBotsApart) {
     b.setSeedForTesting(2);
     bool differ = false;
     for (int i = 0; i < 16 && !differ; ++i) {
-        a.allow(bot::ActionKind::Walk, static_cast<uint64_t>(i) * 10000);
-        b.allow(bot::ActionKind::Walk, static_cast<uint64_t>(i) * 10000);
+        static_cast<void>(a.allow(bot::ActionKind::Walk, static_cast<uint64_t>(i) * 10000));
+        static_cast<void>(b.allow(bot::ActionKind::Walk, static_cast<uint64_t>(i) * 10000));
         differ = a.readyAt(bot::ActionKind::Walk) != b.readyAt(bot::ActionKind::Walk);
     }
     LUM_CHECK(differ);
@@ -5888,13 +6148,14 @@ LUM_TEST(ColorCodes, plainTextStaysUncolouredSoTheCallerKeepsItsOwnColour) {
     LUM_CHECK_EQ(runs[0].text, std::string("World START entered."));
 }
 
-LUM_TEST(ColorCodes, aDoubledBacktickIsOneLiteralAndAnUnknownCodeIsText) {
+LUM_TEST(ColorCodes, aDoubledBacktickEndsTheColourAndAnUnknownCodeIsText) {
     const std::vector<ColorRun> runs = colorRuns("a``b `z c");
     LUM_CHECK_EQ(runs.size(), size_t{1});
     LUM_CHECK(!runs[0].colored);
-    // `` collapses to one backtick; `z is not in the palette, so both of its
-    // characters survive rather than one of them being eaten.
-    LUM_CHECK_EQ(runs[0].text, std::string("a`b `z c"));
+    // `` ends the colour (none is active, so it just joins the two halves)
+    // and `z is not in the palette, so both of its characters survive rather
+    // than one of them being eaten.
+    LUM_CHECK_EQ(runs[0].text, std::string("ab `z c"));
 
     // A trailing backtick has no code after it and has to survive too.
     const std::vector<ColorRun> trailing = colorRuns("GM1AL`");
@@ -5902,11 +6163,19 @@ LUM_TEST(ColorCodes, aDoubledBacktickIsOneLiteralAndAnUnknownCodeIsText) {
     LUM_CHECK_EQ(trailing[0].text, std::string("GM1AL`"));
 
     // A player name as the wire sends it: `w<name>`` from a real capture.
+    // The doubled backtick closes the colour, so no backtick is left behind
+    // and the run after it is uncoloured.
     const std::vector<ColorRun> name = colorRuns("`wDIJPUSI``");
-    LUM_CHECK_EQ(name.size(), size_t{1});
+    LUM_CHECK_EQ(name.size(), size_t{2});
     LUM_CHECK(name[0].colored);
     LUM_CHECK_EQ(name[0].rgb, 0xFFFFFFu);
-    LUM_CHECK_EQ(name[0].text, std::string("DIJPUSI`"));
+    LUM_CHECK_EQ(name[0].text, std::string("DIJPUSI"));
+    LUM_CHECK(!name[1].colored);
+    LUM_CHECK(name[1].text.empty());
+
+    // A backtick before a capital the palette does not know is player text,
+    // not markup: "`Trade" at the start of a chat line survives whole.
+    LUM_CHECK_EQ(colorStripped("`Trade"), std::string("`Trade"));
 }
 
 LUM_TEST(ColorCodes, strippedIsWhatTheViewShowsAndWhatAFilterMustMatch) {
@@ -5916,10 +6185,38 @@ LUM_TEST(ColorCodes, strippedIsWhatTheViewShowsAndWhatAFilterMustMatch) {
     // Text with no code is unchanged, which is what makes it safe to run the
     // filter through this unconditionally.
     LUM_CHECK_EQ(colorStripped("no codes here"), std::string("no codes here"));
-    // The escapes keep their characters: a doubled backtick is one backtick, and
-    // a backtick before an unknown character is literal.
-    LUM_CHECK_EQ(colorStripped("a``b `z c"), std::string("a`b `z c"));
+    // The escapes keep their characters: a doubled backtick closes the
+    // colour, and a backtick before an unknown character is literal.
+    LUM_CHECK_EQ(colorStripped("a``b `z c"), std::string("ab `z c"));
     LUM_CHECK_EQ(colorStripped(""), std::string(""));
+}
+
+LUM_TEST(ColorCodes, theWireColourCloseLeavesNoStrayBacktick) {
+    // The three log lines from the screenshots, exactly as the server sends
+    // them: the coloured span ends in ``. The view must show the words and
+    // nothing else, and the text after the close must be uncoloured again.
+    LUM_CHECK_EQ(colorStripped("World `wGM1ALIAKBAR`` entered."),
+                 std::string("World GM1ALIAKBAR entered."));
+    LUM_CHECK_EQ(colorStripped("Collected `w1 Earth Essence``."),
+                 std::string("Collected 1 Earth Essence."));
+    LUM_CHECK_EQ(colorStripped("`w44,716`` online."), std::string("44,716 online."));
+
+    const std::vector<ColorRun> runs = colorRuns("World `wGM1ALIAKBAR`` entered.");
+    LUM_CHECK_EQ(runs.size(), size_t{3});
+    LUM_CHECK(!runs[0].colored);
+    LUM_CHECK_EQ(runs[0].text, std::string("World "));
+    LUM_CHECK(runs[1].colored);
+    LUM_CHECK_EQ(runs[1].rgb, 0xFFFFFFu);
+    LUM_CHECK_EQ(runs[1].text, std::string("GM1ALIAKBAR"));
+    LUM_CHECK(!runs[2].colored);
+    LUM_CHECK_EQ(runs[2].text, std::string(" entered."));
+
+    // A close directly followed by a new code (the ``[```w`` shape in a
+    // lock message): the same join, no empty run in the way.
+    LUM_CHECK_EQ(colorStripped("`5[```wADAS``"), std::string("[ADAS"));
+
+    // Intentional player text is untouched: unknown codes stay literal.
+    LUM_CHECK_EQ(colorStripped("`xxx`"), std::string("`xxx`"));
 }
 
 // A moderator spawning in the world is the one event that should end a session

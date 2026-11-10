@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -154,6 +155,7 @@ public:
     void startTicking();
     void stopTicking();
     void tickOnce();
+    [[nodiscard]] std::optional<uint32_t> reconnectSecondsRemaining(uint32_t botId) const;
 
     [[nodiscard]] std::vector<BotSnapshot> snapshots() const;
     [[nodiscard]] ManagerStats stats() const;
@@ -172,11 +174,9 @@ public:
 
 private:
     void attach(Bot& bot);
-
-    /// Moves a bot to a healthy pool proxy when the failover policy is on and
-    /// its current proxy is down (PRD2 §7.6). A no-op under the default "stop"
-    /// policy.
-    void failoverIfNeeded(Bot& bot);
+    core::Result<BotPtr> prepareProxy(uint32_t botId, bool reconnecting = false);
+    void tickReconnect(const BotPtr& bot, uint64_t now);
+    void finishAutoReconnect(const BotPtr& bot);
 
     core::EventBus* bus_ = nullptr;
     core::Config* config_ = nullptr;
@@ -187,10 +187,11 @@ private:
     core::TaskManager* tasks_ = nullptr;
 
     struct ReconnectAttempt {
+        uint64_t delayUntilMs = 0;
         uint64_t dueMs = 0;
         bool submitted = false;
     };
-    /// Owned by the tick thread. Cleared when a bot is online or stopped.
+    mutable std::mutex reconnectMutex_;
     std::unordered_map<uint32_t, ReconnectAttempt> reconnectAttempts_;
 
     ProxyPool proxyPool_;

@@ -1,5 +1,54 @@
 # AGENTS.md
 
+## 2026-11-10: Random Reconnect, Auto Malady, Factory, proxy failover, UI rework
+
+Codex wrote these; the tree was uncommitted when this block was written. Read
+this before touching any of it.
+
+- **Random Reconnect** (`BotConfig::autoReconnect`,
+  `autoReconnectDelaySeconds`, `auto_reconnect_random_delay`): a bot that lost
+  its session reconnects on its own after a delay. The **first** refused login
+  is never retried automatically — hammering a refused login is what gets an
+  account locked (§5.11), so the retry loop only arms after a session was lost.
+  `BotManager::tickReconnect` schedules the attempt and
+  `finishAutoReconnect` reschedules it, but only while the bot is **still
+  offline** afterwards. A refusal that leaves the bot in `Created` (which
+  `Bot::reconnect()` sets before it calls `start()`) reads as a successful
+  retry, so `Bot::start()` now sets `BotState::Error` when the server's login
+  cooldown refuses the attempt. Pinned by
+  `Bot.aReconnectRefusedByTheLoginCooldownLeavesTheBotOffline`.
+- **Auto Malady** is **partial**: 5 of the 11 activities are implemented
+  (Chicken Feet, Torn Punching Muscle, Gem Cuts, Grumbleteeth, Brainworms).
+  The other six — Broken Heart, Ecto-Bones, Lupus, Fatty Liver, Chaos
+  Infection, Moldy Guts — are disabled in `kAvailableMaladyTargets` because
+  **no real capture of their console messages or their cure flow exists**.
+  Do not guess their wording; a capture from the real client is the only thing
+  that unlocks them.
+- The malady detector is **name-based**: `Bot::updateMaladyFromConsole` reads a
+  server line that starts with "you"/"you've" and names a `kMaladyTargets`
+  entry. It does not require the word "malady", because the real wording is
+  unverified. A cure only clears the active malady when the line names *that*
+  malady.
+- **Factory** (`Bot/Farming/FactoryPlan.hpp`, `FactoryTask`) plants and
+  harvests on a plan. It is implemented but **not verified live**.
+- **Proxy failover** is **HTTP-discovery only**. When `server_data.php` fails
+  with a *transport* error, discovery retries through the other pool entries
+  and then directly; a 429 or an HTTP refusal is the server's answer and is
+  never retried that way. UDP and the game session always stay on the bot's own
+  proxy — a bot whose proxy fails to connect still fails closed (§5.10, F-24).
+  The routing modes (`none`/`single`/`per-bot`) are **gone**; `bots_per_proxy`
+  (default 5) is the only knob.
+- The proxy health check is **on demand** (the panel's Test / Test all
+  buttons), never periodic: a scheduled GT check is a scheduled game session
+  per proxy, which is the burst-login pattern the login gate exists to prevent.
+  `ProxyPool::reserve` counts a *saved* `proxy_from_pool` pairing against the
+  per-proxy limit, because the assignment table is empty after a restart and an
+  unrecorded pairing is invisible to the capacity check.
+- **The UI was reworked**: the left navigation rail and its footer are gone,
+  replaced by a top navigation bar plus a **Settings page**. See §4.
+- `BotConfig::kMaxCollectRangeTiles` is **10** (was 5). The old "5, not 12"
+  rationale no longer holds; the UI drives it.
+
 ## 2026-11-09: world-entry disconnect and ping audit (ban cause unconfirmed)
 
 The local log records an AUTO-BANNED BY SYSTEM message about 0.45 seconds
@@ -56,21 +105,25 @@ If a change touches those files, read the corresponding block in git history (gi
 0. CURRENT STATE — READ THIS BEFORE BUILDING
 =====================================================================
 
-**The tree compiles. Every suite passes on this machine, 2026-10-21: UITests 17,
-GameTests 156, ProtocolTests 29, SmokeTests 34, CoreTests 40, LicenseTests 23 —
-0 failed in each.**
+**The tree compiles. Every suite passes on this machine, 2026-11-10: UITests 29,
+GameTests 242, ProtocolTests 33, SmokeTests 58, CoreTests 45, LicenseTests 25 —
+0 failed in each.** All six suites have a runner in `vs\` as of 2026-11-10
+(`CoreTests` and `LicenseTests` used to need a throwaway project; `vs\CoreTests.vcxproj`
+and `vs\LicenseTests.vcxproj` exist now).
 
-**2026-10-22:** `LicenseTests` is 24/24 with
-`License.aRetiredFeatureNameDoesNotInvalidateTheLicense`, which pins that a
-signed payload carrying `proxy`, `packet_inspector` or `mitm` still activates;
-those names were retired on 2026-10-21. The other five suites were not re-run.
-
-**2026-10-22 (later the same day): the four suites that have a runner are green
-after the `World::parse` change — UITests 17, GameTests 158, ProtocolTests 29,
-SmokeTests 34, 0 failed in each, and GameTests was run four consecutive times
-because the crash it fixed looked intermittent. GameTests gained two cases with
-the AutoFarm card. CoreTests and LicenseTests were not re-run, and no code they
-cover changed.**
+**2026-11-10: `SmokeTests` was red before this pass, and none of it was
+Codex's fault.** It had been failing since 2026-11-05: commit
+`23a3a20` deleted `examples/lua/*.lua` and the three `Examples` cases still
+asked for them. The examples are **restored** (and `all-api.lua` now says
+`zephyrVersion()`, not the `sylphieVersion()` the rename removed). The fourth
+failure was `BotApi.statusSpeaksTheDocumentedVocabularyAndReconnectIsReal`:
+commit `69feba4` reworded `toString(BotState)` to Title Case ("Offline",
+"In World") for the interface, and `bot:state()` handed that display text to
+scripts. `toString` is display text and is free to be reworded, so the stable
+token is a **separate** function now: `bot::stateName(BotState)` answers
+"created", "in world", ... and `bot:state()` uses it. `bot.status` still
+answers the six-word online/offline vocabulary. This is the same split
+`disconnectReasonName()` makes — do not fold them back together.
 
 **2026-10-27: LicenseTests is 25/25** (the new
 `License.aHeartbeatWithoutARestoreStillAsksTheServer` pins the heartbeat that
@@ -254,19 +307,24 @@ before rebuilding** — the link fails on the locked exe.
 Two things that surprise people in this tree:
 
 - The test runners are `vs\GameTests.vcxproj`, `vs\ProtocolTests.vcxproj`,
-  `vs\UITests.vcxproj`, `vs\SmokeTests.vcxproj` and `vs\WorldViewTest.vcxproj`.
-  There is no CMake tree and no `build/bin/*Tests.exe` any more.
+  `vs\UITests.vcxproj`, `vs\SmokeTests.vcxproj`, `vs\CoreTests.vcxproj`,
+  `vs\LicenseTests.vcxproj` and `vs\WorldViewTest.vcxproj`. There is no CMake
+  tree and no `build/bin/*Tests.exe` any more. None of them is in
+  `Zephyr.sln`, so build each one by path.
 - `vs\ZephyrTests.vcxproj` is `ConfigurationType=Utility`: it lists the test
   sources but builds **no** test binary, so you cannot run `tests/*.cpp` from the
-  solution as-is. To run one suite under the VS toolchain, build a throwaway
-  `Application` vcxproj that `ClCompile`s that single test `.cpp`, defines
-  `ZEPHYR_SOURCE_DIR` (some suites read files in the source tree), and links
-  `ZephyrUI.lib`, `ZephyrEngine.lib`, `imgui.lib`, `glfw3.lib`,
-  `d3d11.lib;dxgi.lib;gdi32.lib` plus the vcpkg libs (`lua libssl libcrypto zs`
-  under `vcpkg_installed\x64-windows-static\lib`) and the system libs copied
-  from `vs\Zephyr.vcxproj`. Cloning `vs\ProtocolTests.vcxproj` and swapping its
-  one `ClCompile` is the fastest way; that is how CoreTests (40/40) and
-  LicenseTests (23/23) were run on 2026-10-21.
+  solution as-is. `CoreTests` and `LicenseTests` used to need a throwaway
+  `Application` vcxproj for that; `vs\CoreTests.vcxproj` and
+  `vs\LicenseTests.vcxproj` exist now (2026-11-10) and are built the same way as
+  the rest.
+- **Every test project must carry a `ProjectReference` to
+  `ZephyrEngine.vcxproj` (and to `ZephyrUI.vcxproj` for the UI suite).** They
+  link `ZephyrEngine.lib` by path, so a project without the reference builds
+  and links happily against a **stale** engine library and the suite then
+  measures code that is not in the tree. `vs\SmokeTests.vcxproj` was missing the
+  reference on 2026-11-10 and ran the pre-fix engine; that is how a fixed
+  `bot:state()` still read "Offline". If a suite behaves as if your change had
+  no effect, check the reference first, then the `.obj` timestamps.
 - **`ZEPHYR_SOURCE_DIR` must not end in a backslash** in any of them. It is
   defined as `ZEPHYR_SOURCE_DIR="$(ZephyrRootNoSlash)"` with
   `<ZephyrRootNoSlash>$(ZephyrRoot.TrimEnd('\').Replace('\','/'))</ZephyrRootNoSlash>`,
@@ -485,38 +543,55 @@ Use `EventBus::publishDeferred` for anything that reaches UI or a script.
 ### UI structure
 
 There is **no dynamic tab registry**. `const PageDescriptor kPages[]` lives in
-`UIChrome.cpp:20` and the enum in `UIChrome.hpp:22`; the two must stay index
+`UIChrome.cpp:23` and the enum in `UIChrome.hpp:21`; the two must stay index
 aligned because `pageDescriptor()` and `pageFromIndex()` index the array by enum
-value. Dispatch is a `switch` in `UIManager::drawPage`. Adding a tab means
-touching **seven** places, not five: the enum, `kPages`, the forward
-declaration, the member, `drawPage`, `kShortcutPages` (the Ctrl+digit count) and
-any hard coded page count in a log line. The last two break silently: the
-startup log now uses `pageCount()`, which is derived from the enum, so it cannot
-drift. A glyph needs a constant in `UIIcons.hpp` **and** a codepoint run in
-`kRanges` in `UIIcons.cpp`, or it renders as nothing — and the codepoint should
-be checked against `assets/fonts/fa-solid-900.ttf` rather than trusted from
-memory. (`map` is U+F279 and is present; the UTF-8 is `EF 89 B9`.)
+value. Dispatch is a `switch` in `UIManager::drawPage`. Adding a page means
+touching **four** places: the enum, `kPages`, the `drawPage` switch, and the
+navigation list in `drawTopNavigation` (the page has to be reachable from the
+top bar or the Tools popup). The startup log uses `pageCount()`, which is
+derived from the enum, so a hard coded count cannot drift. A glyph needs a
+constant in `UIIcons.hpp` **and** a codepoint run in `kRanges` in
+`UIIcons.cpp`, or it renders as nothing — and the codepoint should be checked
+against `assets/fonts/fa-solid-900.ttf` rather than trusted from memory. (`map`
+is U+F279 and is present; the UTF-8 is `EF 89 B9`.)
 
 Panels never call `ImGui::Begin`; they call `beginPanelPage()` once.
 
-**There is no Settings page, by design.** PRD v0.1 §5 and §12 removed it, and
-Console was promoted out of the Executor's second tab to become a page of its
-own, so there are **eight** pages and the whole number row is `Ctrl+1..8` in
-navigation order. `kShortcutPages` is 8 and must track the enum. The settings
-that were on that page were *relocated*, not dropped: license information and
-sign out went to the navigation rail's footer (clicking the license line opens
-the `LicenseDialog` popup, which is how a signed-in user redeems a different
-code or pastes an offline envelope), and `assets.game_asset_root` went to the
-Database page. Everything else is a `config.json` key now.
+**The top navigation is a bar, not a rail (2026-11-10).** The old left rail and
+its footer are gone. `drawTopNavigation` draws a single row of buttons above the
+content region:
 
-The footer is drawn from a `NavFooter` struct that `UIManager::buildNavFooter()`
-fills from live state each frame; the rail only lays it out and reports clicks
-back through `NavResult`. Two things it does that are easy to get wrong:
-`signedIn_` is re-derived from `AppContext::license.isActive()` every frame
-rather than read from the gate's flag, because a redeem or a sign out from the
-popup never passes through `LoginController`; and long strings are ellipsised,
-because the rail is a fixed 168px and a licensee name can be arbitrarily long
-(G-6).
+- six main pages as buttons: Bots, List, Executor, Proxy, Switch, Database;
+- a **Tools** popup holding World, Console and GrowScan;
+- a **Settings** button at the end.
+
+`Page::Count` is the sentinel (value 10) and `pageCount()` returns it, so there
+are **ten** pages. `kPages` holds all ten in enum order even though the bar
+shows only six of them directly — the Tools popup carries three more and the
+Settings button the tenth. The `PageDescriptor::shortcut` and `::subtitle`
+fields are **unused** (the bar has no room for them); leave them at `""` rather
+than inventing a use.
+
+**The Settings page replaced the navigation rail's footer.** It holds what the
+footer used to draw, plus the preferences that used to be scattered:
+
+- Appearance: `appearance.compact_rows`, `appearance.animate`;
+- Startup: `bots.auto_start`;
+- License: the license line, **Manage license** (opens the same
+  `LicenseDialog` popup the footer line used to open) and **Sign out**;
+- Updates: version, update state and **Check for updates**;
+- Links: Community and Hub.
+
+`UIManager::drawSettings` is the only place these live now. `NavFooter`,
+`NavResult`, `WorkspaceStatus` and `setWorkspaceStatus` were **deleted** — do
+not reintroduce them. `UIManager::settingsStatus()` assembles the live state
+the page draws, and `signedIn_` is still re-derived from
+`AppContext::license.isActive()` every frame rather than read from the gate's
+flag, because a redeem or a sign out from the popup never passes through
+`LoginController`. `assets.game_asset_root` stays on the Database page.
+
+**There are no Ctrl+digit page shortcuts.** `Ctrl+/` opens the command palette
+and `Esc` closes it. The old `kShortcutPages` count is gone with the rail.
 
 =====================================================================
 5. WORLD RENDERER — REFERENCE FILES AND VERIFIED FORMATS
@@ -1242,7 +1317,8 @@ live body is in `GameTests` as `GrowtopiaLogin.parsesALiveServerDataBody`.
 | seed-cycle farming, world rotation, replant | `src/Bot/Farming/FarmingEngine.{hpp,cpp}` |
 | no-tile farming (break a block, never place one) | `src/Bot/Farming/NoTileFarming.{hpp,cpp}` |
 | theme / palette | `src/UI/UITheme.{hpp,cpp}` |
-| tabs, forms, chrome, the nav rail and its footer | `src/UI/UIChrome.{hpp,cpp}` |
+| the top navigation bar, page helpers, forms | `src/UI/UIChrome.{hpp,cpp}` |
+| the Settings page (license, updates, preferences) | `src/UI/UIManager.cpp` (`drawSettings`) |
 | shared widgets (cards, chips, badges, empty states) | `src/UI/UIWidgets.{hpp,cpp}` |
 | the World page and its inspector | `src/UI/Panels/WorldPage.{hpp,cpp}` |
 | license payload parsing, signature verification, bot cap | `src/Core/License.{hpp,cpp}` |
@@ -1815,18 +1891,22 @@ engine behind it (`ProxyManager`, `HttpProxy`, …) was **deleted** on 2026-10-2
 page is about **outbound SOCKS5 proxying for bots**, which is the half the app
 actually uses.
 
-Three top-level modes, `proxy.pool.routing`: `none` (direct), `single` (one proxy
-for the whole fleet, the pool's first entry), `per-bot` (each bot draws its own).
-This is a different axis from `ProxyAssignment` (`sticky`/`round-robin`), which
-says *which* entry a bot pulls from the pool.
+There is no routing mode any more. A bot that names its own proxy keeps it; a
+bot that does not takes one from the pool, and an empty pool means every bot
+runs **direct**. Capacity is per endpoint: `bots_per_proxy` (default **5**,
+`ProxyPool::kDefaultBotsPerProxy`) says how many bots may share one entry.
+`ProxyAssignment` (`sticky`/`round-robin`) still says *which* entry a bot pulls
+from the pool; sticky is the default because moving a bot's address between
+reconnects invalidates the server's session for that address.
 
-`Bot/ProxyHealth.{hpp,cpp}` is the periodic check. It runs a
-`probeProxyUdp` per entry — a SOCKS5 TCP handshake plus a UDP ASSOCIATE — on the
-task pool, capped at `proxy.health_max_concurrent` (default 8) in flight, and
-writes the outcome through `ProxyPool::recordCheck`. Default cadence 15 s,
-**floored at 5 s** (`setIntervalSeconds`), driven from `Application::frame`.
-An entry is treated as down after 2 consecutive failures (`ProxyEntry::isDown`),
-and a down entry is not handed out by `assign`.
+**The health check is on demand, not periodic.** `ProxyHealth` lost its timer on
+2026-11-10: `Application::frame` no longer drives it, and the
+`proxy.health_check_enabled` / `proxy.health_interval_seconds` keys are gone.
+The panel's per-row **Test** button runs `checkProxy`, **Test all** submits
+`checkAllParallel` to the task pool (never the frame thread — it joins its own
+threads) with `proxy.health_max_concurrent` in flight, and both write through
+`ProxyPool::recordCheck`. An entry is treated as down after 2 consecutive
+failures (`ProxyEntry::isDown`), and a down entry is not handed out by `assign`.
 
 The table's columns are the point: **TCP** (alive), **UDP** (can carry the game
 — a proxy that passes TCP but refuses the association is tagged `No UDP`, not
@@ -1835,17 +1915,31 @@ assigned bots, last check.
 
 **The GT column is deliberately not periodic.** It runs `GrowtopiaAuthenticator::
 fetchServerData` through the proxy and then opens a `Socks5UdpRelay` to the
-server `server_data` named. Doing that for a whole pool every 15 s is the
+server `server_data` named. Doing that for a whole pool on a timer is the
 burst-login pattern the login gate (§5.11) exists to prevent — a hundred proxies
-each opening a game session on a timer. The panel's per-row **Test** button runs
-it; the scheduler never does. Documented as the ceiling: add a scheduled GT check
-only if a game session per proxy per interval is acceptable.
+each opening a game session on a timer. The panel's **Test** button runs it; the
+scheduler never does. Documented as the ceiling: add a scheduled GT check only
+if a game session per proxy per interval is acceptable.
 
-Failover (`proxy.failover`, default `stop`) is enforced in
-`BotManager::failoverIfNeeded`, called before `start`/`reconnect`. Under `stop`
-a bot keeps its proxy and the connect fails closed. Under `failover`, if the
-bot's current proxy is down, a healthy entry is assigned and pushed through
-`Bot::updateConfig`. **Neither path falls back to a direct connection** (F-24).
+**Failover is HTTP-discovery only** (`GrowtopiaAuthenticator::setDiscoveryFallbacks`,
+`BotConnection::discoveryFailover_`). UDP and every game packet stay on the
+bot's own proxy for the whole session. When `server_data.php` fails with a
+transport error, discovery tries the other pool entries, then goes **direct**
+from the machine's own route; a `429`/HTTP refusal is never retried that way,
+because it is the server's answer rather than a broken exit. A bot whose own
+proxy fails to connect still fails closed — **no path silently downgrades the
+game session to direct** (F-24). The bot detail page shows the two routes
+separately ("GT proxy" and "Discovery HTTP").
+
+A fallback entry only has to be alive and not known to be HTTP-broken. It does
+**not** have to have been tested: with no periodic checker, `httpOk` is set only
+by a manual Test, so requiring it left a fresh pool with no fallback at all.
+Tested-green entries are tried first, then the never-checked ones.
+
+`BotManager::prepareProxy` keeps a saved `proxy_from_pool` pairing rather than
+redrawing it, and records it through `ProxyPool::reserve` — after a restart the
+assignment table is empty, and an unrecorded pairing is invisible to the
+capacity check, which is how a fresh batch could overfill one endpoint.
 
 Passwords never enter the pool file (`proxy.pool` in config holds host/port/user
 and a credential *key*); they live in `SecureStorage` (F-4).
@@ -1902,7 +1996,7 @@ code  ->  POST <activation_url>/v1/activate  ->  envelope  ->  verify  ->  store
 
 1. `AppContext::restoreLicense()` runs inside `Application::startup`, once, before
    anything reads the license. That is the only place a restore happens: the
-   gate, the `license` command and the footer popup all read that one answer.
+   gate, the `license` command and the Settings page all read that one answer.
    Two independent restores is how a windowed run and a headless run end up
    disagreeing. It performs no network I/O — a machine that cannot reach the
    server still starts, it just reports the license it already has.
@@ -2043,7 +2137,9 @@ virtual only so a test could replace it would be the wrong trade.
 - `toString(DisconnectReason)` is display text (`"server closed"`) and may be
   reworded. Scripts branch on `disconnectReasonName()` (`"ServerClosed"`), which
   is the stable enum spelling. Same for the other Bot enums: display string and
-  machine token are separate on purpose.
+  machine token are separate on purpose. `toString(BotState)` is the same case:
+  it is Title Case for the interface ("Offline", "In World"), and the stable
+  token a script needs is `stateName(BotState)` ("created", "in world").
 - `getaddrinfo` blocks with no timeout of its own, and neither `SO_RCVTIMEO` nor a
   socket timeout covers it. On an unreachable resolver it blocks for the
   resolver's whole retry schedule — over two minutes, so a login looks hung.
@@ -2194,6 +2290,6 @@ reply consumed → CLOSE. Then the probe name was reverted and the real
 **To turn it on:** create the application at discord.com/developers, upload an
 asset whose key matches `discord.large_image` (default `zephyr`), and set
 `discord.app_id` to the numeric Application ID. `discord.invite_url` defaults to
-`bit.ly/LuminousHub`, the same link the footer uses.
+`bit.ly/LuminousHub`, the same link the Settings page uses.
 
 `Core/Version.hpp` holds the version constant that appears in the presence.

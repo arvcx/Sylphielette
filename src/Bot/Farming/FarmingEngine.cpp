@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 
 #include "Bot/Automation/PlaceBreakTask.hpp"
 #include "Bot/Automation/Presets.hpp"
@@ -458,6 +459,314 @@ std::string worldPart(std::string_view name) {
 }
 } // namespace
 
+core::Status FactoryTask::start(Bot& bot) {
+    if (worldPart(plan_.world).empty() || worldPart(plan_.storage).empty() ||
+        plan_.left < 0 || plan_.right < plan_.left || plan_.right > 65535 ||
+        plan_.right - plan_.left >= 200 || plan_.floorY < 1 || plan_.floorY > 65535 ||
+        plan_.breakX < 0 || plan_.breakX > 65535 || plan_.breakY < 0 || plan_.breakY > 65535 ||
+        plan_.dropX < 0 || plan_.dropX > 65535 || plan_.dropY < 0 || plan_.dropY > 65535) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "factory needs a valid row, separate PnB tile and storage");
+    }
+    const auto* crop = plan_.seed != 0 && bot.items() != nullptr
+        ? bot.items()->find(plan_.seed - 1) : nullptr;
+    if ((crop == nullptr || crop->name != "Wheat") &&
+        (plan_.breakY == plan_.floorY - 1 || plan_.breakY == plan_.floorY) &&
+        plan_.breakX >= plan_.left && plan_.breakX <= plan_.right) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "factory needs a separate PnB tile");
+    }
+    if (!isSeed(bot.items(), plan_.seed)) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "factory needs a valid seed ID");
+    }
+    block_ = plan_.seed - 1;
+    const auto* block = crop;
+    if (block != nullptr && block->name == "Wheat") {
+        const auto* flour = bot.items()->find("Flour");
+        const auto* grinder = bot.items()->find("Food Grinder");
+        if (flour == nullptr || grinder == nullptr || flour->id > 65535 || grinder->id > 65535) {
+            return Error(ErrorCode::ITEM_NOT_FOUND, "Wheat factory requires Flour and Food Grinder in the item catalogue");
+        }
+        flour_ = static_cast<uint16_t>(flour->id);
+        grinder_ = static_cast<uint16_t>(grinder->id);
+    } else if (block == nullptr || block->actionType != game::itemType::kForegroundBlock) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "factory requires Wheat or a crop producing a placeable foreground block");
+    }
+    if (worldPart(plan_.world) == worldPart(plan_.storage) &&
+        ((plan_.dropX >= plan_.left && plan_.dropX <= plan_.right &&
+          std::abs(plan_.dropY - (plan_.floorY - 1)) <= 1) ||
+         (std::abs(plan_.dropX - plan_.breakX) <= 1 &&
+          std::abs(plan_.dropY - plan_.breakY) <= 1))) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "storage must be outside factory collection range");
+    }
+    plan_.threshold = std::clamp(plan_.threshold, 180u, 200u);
+    if (static_cast<uint32_t>(plan_.right - plan_.left + 1) >= plan_.threshold) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "factory row must leave room for surplus seeds");
+    }
+    growth_.clear();
+    enter(Phase::Harvest);
+    return Status::ok();
+}
+
+void FactoryTask::enter(Phase phase) {
+    phase_ = phase;
+    warpAt_ = 0;
+    deadline_ = 0;
+    pendingX_ = -1;
+    pendingForeground_ = 0;
+    requestedDrop_ = 0;
+    collectingUid_ = 0;
+    collectUntil_ = 0;
+    grindSubmitted_ = false;
+    breaking_ = false;
+}
+
+TaskState FactoryTask::fail(std::string_view reason) {
+    LUM_WARN(kSubsystem, "factory paused: %.*s", static_cast<int>(reason.size()), reason.data());
+    return TaskState::Failed;
+}
+
+TaskState FactoryTask::step(const core::Status& status) {
+    if (status.isOk() || pacedOut(status)) return TaskState::Waiting;
+    return fail(status.error().message());
+}
+
+TaskState FactoryTask::update(Bot& bot, uint64_t now) {
+    if (!isOnline(bot.state())) {
+        enter(Phase::Harvest);
+        growth_.clear();
+        return TaskState::Waiting;
+    }
+    const std::string& target = phase_ == Phase::Store ? plan_.storage : plan_.world;
+    if (!bot.hasWorld() || worldPart(bot.world().name()) != worldPart(target)) {
+        if (warpAt_ != 0) {
+            return now - warpAt_ > 45000 ? fail("world entry timed out") : TaskState::Waiting;
+        }
+        if (bot.state() == BotState::EnteringWorld) return TaskState::Waiting;
+        const auto status = bot.warpForAutomation(target);
+        if (status.isOk()) warpAt_ = now;
+        return step(status);
+    }
+    warpAt_ = 0;
+    if (!bot.inventoryReceived()) return TaskState::Waiting;
+
+    const uint32_t seeds = bot.inventory().countOf(plan_.seed);
+    const auto reserve = static_cast<uint32_t>(plan_.right - plan_.left + 1);
+    if (phase_ == Phase::Store) {
+        if (requestedDrop_ != 0) {
+            // `beforeDrop_ - requestedDrop_` is unsigned: the guard keeps a
+            // shorter-than-expected bag from wrapping to a huge number and
+            // reading as "confirmed" for the rest of the session.
+            const uint32_t have = bot.inventory().countOf(dropItem_);
+            if (beforeDrop_ >= requestedDrop_ && have == beforeDrop_ - requestedDrop_) {
+                requestedDrop_ = 0;
+                deadline_ = 0;
+            } else if (now >= deadline_) {
+                return fail("storage drop was not confirmed");
+            }
+            return TaskState::Waiting;
+        }
+        const uint32_t flour = flour_ != 0 ? bot.inventory().countOf(flour_) : 0;
+        if (seeds <= reserve && flour == 0) {
+            enter(Phase::Harvest);
+            return TaskState::Waiting;
+        }
+        const auto* player = bot.localPlayer();
+        if (player == nullptr) return TaskState::Waiting;
+        if (player->x != plan_.dropX || player->y != plan_.dropY) {
+            if (deadline_ == 0) deadline_ = now + 30000;
+            if (now >= deadline_) {
+                bot.stopWalk();
+                return fail("storage tile could not be reached");
+            }
+            if (bot.walking()) return TaskState::Waiting;
+            return step(bot.walkPath(plan_.dropX, plan_.dropY));
+        }
+        dropItem_ = seeds > reserve ? plan_.seed : flour_;
+        const uint32_t amount = seeds > reserve ? seeds - reserve : flour;
+        const uint32_t before = bot.inventory().countOf(dropItem_);
+        const auto status = bot.drop(dropItem_, amount);
+        if (status.isOk()) {
+            beforeDrop_ = before;
+            requestedDrop_ = amount;
+            deadline_ = now + 10000;
+        }
+        return step(status);
+    }
+
+    if (phase_ == Phase::Grind) return grindWheat(bot, now);
+
+    const int32_t y = plan_.floorY - 1;
+    int32_t selected = -1;
+    bool growing = false;
+    uint16_t breakTile = 0;
+    {
+        const auto lock = bot.world().world().readGuard();
+        const auto* pnb = bot.world().world().tile(plan_.breakX, plan_.breakY);
+        if (flour_ == 0) {
+            if (pnb == nullptr || (pnb->foreground != 0 && pnb->foreground != block_)) {
+                return fail("PnB tile must be empty or contain the selected crop block");
+            }
+            breakTile = pnb->foreground;
+        }
+        for (int32_t x = plan_.left; x <= plan_.right; ++x) {
+            const auto* floor = bot.world().world().tile(x, plan_.floorY);
+            const auto* crop = bot.world().world().tile(x, y);
+            const auto* floorItem = floor != nullptr ? bot.items()->find(floor->foreground) : nullptr;
+            if (floorItem == nullptr || floorItem->name != "Dirt" || crop == nullptr ||
+                (crop->foreground != 0 && crop->foreground != plan_.seed)) {
+                return fail("row requires dirt and room for the selected seed");
+            }
+            if (x == pendingX_) pendingForeground_ = crop->foreground;
+            if (crop->foreground == 0) {
+                if (phase_ == Phase::Plant && selected < 0) selected = x;
+            } else {
+                if (phase_ == Phase::Harvest) {
+                    const bool ready = growth_.cropReady(*crop, bot.items(), x, y, now);
+                    growing |= !ready;
+                    if (ready && selected < 0) selected = x;
+                }
+            }
+        }
+    }
+
+    if (pendingX_ >= 0) {
+        const uint16_t expected = phase_ == Phase::Plant ? plan_.seed : 0;
+        if (pendingForeground_ == expected) {
+            if (phase_ == Phase::Plant) growth_.markPlanted(pendingX_, y, now);
+            pendingX_ = -1;
+            deadline_ = 0;
+            return TaskState::Waiting;
+        }
+        if (now >= deadline_) return fail("row update was not confirmed");
+        return TaskState::Waiting;
+    }
+
+    if (phase_ == Phase::Harvest || phase_ == Phase::Break) {
+        for (const auto& item : bot.world().world().droppedItems()) {
+            if (item.itemId != block_ && item.itemId != plan_.seed) continue;
+            const bool onRow = item.tileX() >= plan_.left && item.tileX() <= plan_.right &&
+                               std::abs(item.tileY() - y) <= 1;
+            const bool byBreakTile = flour_ == 0 && std::abs(item.tileX() - plan_.breakX) <= 1 &&
+                                     std::abs(item.tileY() - plan_.breakY) <= 1;
+            if (!onRow && !byBreakTile) continue;
+            if (collectUntil_ == 0 || collectingUid_ != item.uid) {
+                collectingUid_ = item.uid;
+                collectUntil_ = now + 15000;
+            } else if (now >= collectUntil_) {
+                bot.stopWalk();
+                return fail("pickup was not confirmed");
+            }
+            const auto* player = bot.localPlayer();
+            if (player == nullptr) return TaskState::Waiting;
+            const bool nearby = std::abs(player->x - item.tileX()) <= 2 &&
+                                std::abs(player->y - item.tileY()) <= 2;
+            if (nearby) {
+                const auto status = bot.collectObject(item.x, item.y, item.uid);
+                if (status.isOk() || pacedOut(status)) return TaskState::Waiting;
+                return fail(status.error().message());
+            }
+            if (bot.walking()) return TaskState::Waiting;
+            return step(bot.walkPath(item.tileX(), item.tileY()));
+        }
+    }
+
+    if (phase_ == Phase::Break) {
+        if (breakTile != 0) {
+            if (!breaking_) deadline_ = now + 20000;
+            if (now >= deadline_) return fail("PnB block did not break");
+            breaking_ = true;
+            return step(bot.punch(plan_.breakX, plan_.breakY));
+        }
+        if (breaking_) {
+            breaking_ = false;
+            deadline_ = 0;
+        } else if (deadline_ != 0) {
+            return now >= deadline_ ? fail("PnB placement was not confirmed") : TaskState::Waiting;
+        }
+        if (bot.inventory().countOf(block_) == 0) {
+            enter(Phase::Plant);
+            return TaskState::Waiting;
+        }
+        const auto status = bot.place(plan_.breakX, plan_.breakY, block_);
+        if (status.isOk()) deadline_ = now + 8000;
+        return step(status);
+    }
+
+    if (selected >= 0) {
+        if (phase_ == Phase::Plant && seeds == 0) return fail("not enough seeds to replant the row");
+        const auto status = phase_ == Phase::Plant ? bot.place(selected, y, plan_.seed)
+                                                  : bot.punch(selected, y);
+        if (status.isOk()) {
+            pendingX_ = selected;
+            deadline_ = now + 8000;
+        }
+        return step(status);
+    }
+    if (phase_ == Phase::Harvest) {
+        if (!growing) enter(flour_ != 0 ? Phase::Plant : Phase::Break);
+    } else {
+        if (flour_ != 0) enter(Phase::Grind);
+        else enter(seeds >= plan_.threshold && seeds > reserve ? Phase::Store : Phase::Harvest);
+    }
+    return TaskState::Waiting;
+}
+
+TaskState FactoryTask::grindWheat(Bot& bot, uint64_t now) {
+    const uint32_t wheat = bot.inventory().countOf(block_);
+    const uint32_t flour = bot.inventory().countOf(flour_);
+    if (grindSubmitted_) {
+        if (wheat <= wheatBefore_ - 50 && flour > flourBefore_) {
+            grindSubmitted_ = false;
+            deadline_ = 0;
+        } else if (now >= deadline_) {
+            return fail("Wheat grind was not confirmed");
+        }
+        return TaskState::Waiting;
+    }
+    if (wheat < 50) {
+        const auto seeds = bot.inventory().countOf(plan_.seed);
+        enter(seeds >= plan_.threshold ? Phase::Store : Phase::Harvest);
+        return TaskState::Waiting;
+    }
+    if (deadline_ == 0) {
+        {
+            const auto lock = bot.world().world().readGuard();
+            const auto* tile = bot.world().world().tile(plan_.grinderX, plan_.grinderY);
+            if (tile == nullptr || tile->foreground != grinder_) return fail("Food Grinder tile not found");
+        }
+        grinderDialog_ = bot.lastDialog().sequence;
+        const auto status = bot.place(plan_.grinderX, plan_.grinderY, block_);
+        if (status.isOk()) deadline_ = now + 10000;
+        return step(status);
+    }
+    if (now >= deadline_) return fail("Food Grinder dialog did not arrive");
+    const auto dialog = bot.lastDialog();
+    if (dialog.sequence == grinderDialog_ || dialog.name != "grinder") return TaskState::Waiting;
+    const std::string x = std::to_string(plan_.grinderX);
+    const std::string y = std::to_string(plan_.grinderY);
+    const std::string item = std::to_string(block_);
+    const auto hasValue = [&](const std::string& name, const std::string& value) {
+        return std::find(dialog.embedded.begin(), dialog.embedded.end(), std::pair{name, value}) !=
+               dialog.embedded.end();
+    };
+    if (!hasValue("x", x) || !hasValue("y", y) || !hasValue("itemID", item) ||
+        std::none_of(dialog.inputs.begin(), dialog.inputs.end(),
+                     [](const auto& input) { return input.callback == "amount"; })) {
+        return fail("Food Grinder dialog did not match Wheat and the preset");
+    }
+    const auto status = bot.dialogReturn("grinder", "x|" + x + "\ny|" + y +
+                                                    "\nitemID|" + item + "\namount|1\n");
+    if (status.isOk()) {
+        wheatBefore_ = wheat;
+        flourBefore_ = flour;
+        grindSubmitted_ = true;
+        deadline_ = now + 10000;
+    }
+    return step(status);
+}
+
+void FactoryTask::stop(Bot& bot) {
+    bot.stopWalk();
+}
 core::Status FarmRotationTask::start(Bot& bot) {
     if (plan_.farms.empty()) {
         return Error(ErrorCode::INVALID_ARGUMENT, "rotation needs at least one farm world");

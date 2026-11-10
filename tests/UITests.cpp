@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <vector>
 
+#include "UI/UIChrome.hpp"
 #include "UI/UIIcons.hpp"
 #include "UI/UITheme.hpp"
 
@@ -24,6 +25,7 @@
 #include "Network/HttpClient.hpp"
 #include "Network/LicenseService.hpp"
 #include "Protocol/GameUpdatePacket.hpp"
+#include "UI/Components/DataTable.hpp"
 #include "UI/Components/WorldCanvas.hpp"
 #include "UI/Login/GrowIdGenerator.hpp"
 #include "UI/Login/LoginController.hpp"
@@ -134,6 +136,58 @@ std::function<void()> focusing(Draw draw) {
 }
 
 } // namespace
+
+LUM_TEST(Navigation, settingsOpensAsAPageAtBothWidths) {
+    for (const float width : {1120.0f, 560.0f}) {
+        ImGuiFixture imgui;
+        ImGui::GetIO().DisplaySize.x = width;
+        Page page = Page::Bots;
+        ImVec2 settingsCenter;
+        const auto draw = [&] {
+            page = drawTopNavigation(page);
+            const ImVec2 min = ImGui::GetItemRectMin();
+            const ImVec2 max = ImGui::GetItemRectMax();
+            settingsCenter = ImVec2((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f);
+        };
+        imgui.run(draw, 2);
+        auto& io = ImGui::GetIO();
+        io.AddMousePosEvent(settingsCenter.x, settingsCenter.y);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        imgui.run(draw);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        imgui.run(draw);
+
+        LUM_CHECK(page == Page::Settings);
+    }
+}
+
+LUM_TEST(DataTable, fixedColumnsKeepTheirWidthsAtBothViewportSizes) {
+    ImGuiFixture imgui;
+    float portWidth = 0.0f;
+    float actionsWidth = 0.0f;
+    const auto draw = [&] {
+        DataTable table("##fixed",
+                        {{"Address", 0.0f, true}, {"Port", 64.0f}, {"Actions", 144.0f}},
+                        ImGuiTableFlags_ScrollY, DataTable::ColumnLayout::Fixed);
+        if (table.begin(ImVec2(0.0f, 180.0f))) {
+            LUM_CHECK(table.nextRow());
+            portWidth = table.nextColumn(1);
+            actionsWidth = table.nextColumn(2);
+        }
+        table.end();
+    };
+
+    imgui.run(draw, 2);
+    const float initialPortWidth = portWidth;
+    const float initialActionsWidth = actionsWidth;
+    LUM_CHECK(initialPortWidth > 40.0f);
+    LUM_CHECK(initialActionsWidth > 110.0f);
+
+    ImGui::GetIO().DisplaySize.x = 720.0f;
+    imgui.run(draw, 2);
+    LUM_CHECK_EQ(portWidth, initialPortWidth);
+    LUM_CHECK_EQ(actionsWidth, initialActionsWidth);
+}
 
 LUM_TEST(TextField, typedTextReachesTheString) {
     ImGuiFixture imgui;

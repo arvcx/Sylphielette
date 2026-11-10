@@ -115,7 +115,14 @@ void FleetPanel::draw(PanelContext& context) {
     std::vector<bot::BotSnapshot> rows = app.bots->snapshots();
     std::size_t online = 0;
     std::size_t offline = 0;
+    uint64_t totalGems = 0;
+    bool hasGemBalance = false;
     for (const bot::BotSnapshot& snapshot : rows) {
+        const bot::Bot* liveBot = app.bots->find(snapshot.id);
+        if (liveBot != nullptr && liveBot->hasBalance()) {
+            totalGems += liveBot->gems();
+            hasGemBalance = true;
+        }
         if (countedOnline(snapshot)) {
             ++online;
         } else {
@@ -124,74 +131,13 @@ void FleetPanel::draw(PanelContext& context) {
     }
     const std::size_t total = rows.size();
 
-    // Overview starts with the one piece of context the fleet table cannot
-    // provide on its own: what the selected bot is doing right now. The card
-    // deliberately uses live Bot state for gems and configuration state for
-    // automation; undecoded level and malady are omitted.
-    if (beginCard("overview_hero", "Selected bot")) {
-        bot::Bot* selectedBot = context.selectedBotId == 0
-                                    ? nullptr
-                                    : app.bots->find(context.selectedBotId);
-        if (selectedBot == nullptr) {
-            sectionLabel("No bot selected", {}, SectionLevel::Inline);
-        } else {
-            const bot::BotSnapshot selected = selectedBot->snapshot();
-            const bool selectedOnline = countedOnline(selected);
-            const StatusKind stateKind = botStateKind(selected.state);
-            // The name gets the leftover width and the full name stays on the
-            // tooltip when it still does not fit (PRD 3.2 #4).
-            const float nameAvail =
-                std::max(ImGui::GetContentRegionAvail().x - 260.0f, 60.0f);
-            const std::string shownName = ellipsize(selected.name, nameAvail);
-            ImGui::PushStyleColor(ImGuiCol_Text, statusColor(stateKind));
-            ImGui::TextUnformatted(shownName.c_str());
-            ImGui::PopStyleColor();
-            if (shownName != selected.name && ImGui::IsItemHovered()) {
-                setTooltip(selected.name);
-            }
-            ImGui::SameLine();
-            badge(selectedOnline ? "Online" : "Offline", selectedOnline ? StatusKind::Success
-                                                                            : StatusKind::Idle);
-            if (!selected.worldName.empty()) {
-                ImGui::SameLine();
-                mutedText("in " + selected.worldName);
-            }
-
-            ImGui::SameLine(ImGui::GetContentRegionAvail().x - 172.0f);
-            if (selectedOnline) {
-                if (actionButton(icon::Stop, "Stop", true, "Stop this bot",
-                                 0, 78.0f, ButtonVariant::Secondary)) {
-                    static_cast<void>(app.bots->stop(selected.id));
-                }
-            } else if (actionButton(icon::Run, "Start", true, "Start this bot",
-                                    0, 78.0f, ButtonVariant::Primary)) {
-                static_cast<void>(startBotAsync(app, selected.id));
-            }
-
-            ImGui::Separator();
-            // One inline summary line instead of four 54px child cards: the
-            // same four facts (gems, level, malady, automation) at one text
-            // row tall, so the table below keeps the page's height.
-            const std::string gems = selectedBot->hasBalance()
-                                         ? std::to_string(selectedBot->gems())
-                                         : "not reported";
-            const std::string automation =
-                selected.taskName.empty() ? "idle" : selected.taskName;
-            mutedText("Gems " + gems + "  ·  Automation " + automation);
-            if (ImGui::IsItemHovered()) {
-                setTooltip("Gems: last server balance. Automation: active task.");
-            }
-        }
-        endCard();
-    }
-
     // The bulk maintenance actions moved to the bottom of the page, below the
     // table and the statistics strip (PRD 3.2 #4): fleet-wide cleanup must not
     // compete with the table for the top of the page. See the end of draw().
     const ImGuiStyle& style = ImGui::GetStyle();
 
     // --- filter ---------------------------------------------------------- //
-    searchInput("fleet_filter", filter_, "Search for bots...");
+    searchInput("fleet_filter", filter_, "Search bots");
     ImGui::SameLine();
     static_cast<void>(toggleSwitch("fleet_online_only", "Online only", onlyOnline_,
                                    toggleSwitchWidth("Online only")));
@@ -395,10 +341,12 @@ void FleetPanel::draw(PanelContext& context) {
                                                      std::to_string(snapshot.y));
                 }
 
-                // Gems: only when the bot has actually reported a balance. A
-                // synthesised 0 would read as "no gems" for a bot that is simply
-                // not connected, which is a different fact.
-                table.emptyCell(kColGems, "-");
+                const bot::Bot* liveBot = app.bots->find(snapshot.id);
+                if (liveBot != nullptr && liveBot->hasBalance()) {
+                    table.textCell(kColGems, std::to_string(liveBot->gems()));
+                } else {
+                    table.emptyCell(kColGems, "-");
+                }
 
                 if (menuBotId_ == snapshot.id && ImGui::BeginPopup("##fleet_row_menu")) {
                     drawRowMenu(context, snapshot.id);
@@ -472,9 +420,8 @@ void FleetPanel::draw(PanelContext& context) {
              "not connected");
         tile("fleet_total", "Total", std::to_string(total), StatusKind::Neutral,
              "every bot in the fleet");
-        // A dash is a fact ("not known"), not a zero: this build has no per-item
-        // gem value to sum.
-        tile("fleet_gems", "Gems", "-", StatusKind::Idle, "not tracked by this build");
+        tile("fleet_gems", "Gems", hasGemBalance ? std::to_string(totalGems) : "-",
+             StatusKind::Idle, "Total of reported balances");
 
         // The tile layout moves the cursor with SetCursorScreenPos. When the
         // strip wraps to a second row, the last move points at empty space, and
@@ -507,6 +454,11 @@ void FleetPanel::draw(PanelContext& context) {
         }
         for (const uint32_t id : doomed) {
             static_cast<void>(app.bots->remove(id));
+        }
+        // remove() only drops the in-memory entry; persist so the cleanup
+        // survives a restart without a manual save anywhere (there is none).
+        if (!doomed.empty()) {
+            static_cast<void>(app.bots->save());
         }
     }
     ImGui::SameLine();

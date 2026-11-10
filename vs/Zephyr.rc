@@ -11,6 +11,9 @@ GLFW_ICON ICON "Zephyr.ico"
 // it by name, so the casing here and there must match.
 LOGO_ZEPHYR_PNG  RCDATA "Organic White Z Logo on Charcoal Circle.png"
 
+PROXY_FLAGS_PNG RCDATA "proxy-flags.png"
+PROXY_FLAGS_LICENSE RCDATA "proxy-flags.LICENSE.txt"
+
 // Fonts: embedded as raw data so the shipped artifact is a single .exe with no
 // assets/fonts folder next to it. UIFonts.cpp reads these by name, so the casing
 // here and there must match.

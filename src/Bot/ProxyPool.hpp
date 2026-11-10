@@ -23,6 +23,7 @@
 #include <mutex>
 #include <string_view>
 #include <utility>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -58,16 +59,14 @@ struct ProxyEntry {
     /// Set by the proxy check: a neutral HTTPS request went through. Tells a
     /// proxy that forwards data from one that only completes the handshake.
     bool httpOk = false;
-    /// Set by the periodic check: Growtopia's `server_data.php` answered through
+    /// Set by a manual test: Growtopia's `server_data.php` answered through
     /// the proxy. False with `httpOk` true is exactly a shadowbanned exit IP.
     bool gtReachableNow = false;
     /// Unix seconds of the last completed check, or 0 when never checked. The
     /// table's "Last check" column reads this.
     int64_t lastCheckUnix = 0;
     /// Set only by the on-demand GT reachability test: an ENet handshake to the
-    /// game server through the relay. Not run on the periodic health check,
-    /// because doing so for a whole pool every 15 s is the burst login pattern
-    /// the login gate (5.11) exists to avoid.
+    /// game server through the relay.
     bool gtReachable = false;
     bool gtProbed = false;
 
@@ -108,18 +107,7 @@ enum class ProxyAssignment : uint8_t {
 const char* toString(ProxyAssignment mode) noexcept;
 Result<ProxyAssignment> proxyAssignmentFromString(std::string_view value);
 
-/// The three top-level routing modes (PRD2 §7.6). This is a different axis from
-/// ProxyAssignment: ProxyAssignment says *which* entry a bot pulls from the
-/// pool, this says *whether* there is a pool to pull from at all.
-enum class ProxyMode : uint8_t {
-    None = 0,    ///< every bot connects directly
-    Single,      ///< one proxy shared by the whole fleet
-    PerBot,      ///< one proxy per bot from the pool
-};
-
-const char* toString(ProxyMode mode) noexcept;
-Result<ProxyMode> proxyModeFromString(std::string_view value);
-
+/// Shared pool of upstream SOCKS5 endpoints.
 class ProxyPool {
 public:
     ProxyPool() = default;
@@ -136,6 +124,8 @@ public:
     void clear() {
         std::lock_guard lock(mutex_);
         entries_.clear();
+        assignments_.clear();
+        cursor_ = 0;
     }
     void remove(const std::string& host, uint16_t port, const std::string& user);
 
@@ -149,13 +139,24 @@ public:
     /// calls.
     [[nodiscard]] std::vector<ProxyEntry> udpCapable() const;
 
-    /// Picks a proxy for a bot. `botId` makes sticky assignment stable across
-    /// restarts: the same bot gets the same address again, which is what keeps
-    /// a server session alive.
-    [[nodiscard]] Result<ProxyEntry> assign(uint32_t botId, ProxyAssignment mode);
+    /// Reserves an available proxy. Configured endpoints include persisted and
+    /// manually configured routes, in credential-key format with an empty user.
+    [[nodiscard]] Result<ProxyEntry> assign(
+        uint32_t botId, ProxyAssignment mode, std::span<const std::string> configuredEndpoints = {});
     /// The proxy a bot was given, or an error when it has none.
     [[nodiscard]] Result<ProxyEntry> assignedTo(uint32_t botId) const;
     void release(uint32_t botId);
+
+    /// Records a pairing that already exists in a bot's saved config.
+    ///
+    /// A bot whose `proxy_from_pool` entry is still in the pool skips
+    /// `assign()` on restart, because the saved host/port is already the answer.
+    /// Without this the assignment table stays empty after a restart, so the
+    /// per-proxy capacity check cannot see those bots and a fresh batch can push
+    /// one endpoint past `bots_per_proxy`. Returns the entry it matched, or an
+    /// error when the endpoint is not in the pool.
+    [[nodiscard]] Result<ProxyEntry> reserve(uint32_t botId, const std::string& host, uint16_t port,
+                                             const std::string& user);
 
     /// Records a probe result.
     void noteProbe(const std::string& host, uint16_t port, bool udpCapable, uint32_t latencyMs);
@@ -186,13 +187,10 @@ public:
     void setMode(ProxyAssignment mode) { mode_ = mode; }
     [[nodiscard]] ProxyAssignment mode() const noexcept { return mode_; }
 
-    /// The top-level routing mode (PRD2 §7.6). Persisted with the pool.
-    void setRouting(ProxyMode mode) { routing_ = mode; }
-    [[nodiscard]] ProxyMode routing() const noexcept { return routing_; }
-
-    /// The one proxy shared by the fleet in `ProxyMode::Single`, stored as the
-    /// first entry. Empty when none is set.
-    [[nodiscard]] Result<ProxyEntry> single() const;
+    static constexpr int kDefaultBotsPerProxy = 5;
+    static constexpr int kMaxBotsPerProxy = 1000;
+    void setBotsPerProxy(int limit);
+    [[nodiscard]] int botsPerProxy() const;
 
     [[nodiscard]] core::JsonValue toJson() const;
     /// Loads the pool into `out`, replacing its contents. An out-parameter
@@ -202,13 +200,11 @@ public:
     core::Status loadFromJson(const core::JsonValue& value);
 
 private:
-    [[nodiscard]] Result<ProxyEntry> assignLocked(uint32_t botId, ProxyAssignment mode) const;
-
     mutable std::mutex mutex_;
     std::vector<ProxyEntry> entries_;
     std::vector<std::pair<uint32_t, size_t>> assignments_;  ///< botId, index
     ProxyAssignment mode_ = ProxyAssignment::Sticky;
-    ProxyMode routing_ = ProxyMode::None;
+    int botsPerProxy_ = kDefaultBotsPerProxy;
     uint32_t cursor_ = 0;
 };
 

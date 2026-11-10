@@ -23,7 +23,6 @@
 #include "Bot/BotConnection.hpp"
 #include "Bot/BotManager.hpp"
 #include "Bot/BotState.hpp"
-#include "Bot/ProxyHealth.hpp"
 #include "Core/CrashHandler.hpp"
 #include "Core/DiscordConstants.hpp"
 #include "Core/LicenseEndpoint.hpp"
@@ -423,19 +422,6 @@ void Application::tick(double deltaSeconds) {
     // 3b. Discord Rich Presence. Reads a snapshot and compares it to the last
     //     value sent, so an idle application does no work and sends nothing.
     updateDiscordPresence();
-
-    // 3c. Proxy health check (PRD2 §7.6). The scheduler decides from the clock
-    //     whether it is time; the probes themselves run on the task pool. Both
-    //     the pool and the health object are owned here, so this is the only
-    //     place that can reach both.
-    if (context_.bots != nullptr && context_.proxyHealth != nullptr) {
-        context_.proxyHealth->tick(
-            context_.bots->proxyPool(), context_.tasks, context_.runtime.uptimeMs(),
-            [this](const std::string& key) {
-                const auto stored = context_.secrets.load(key);
-                return stored.hasValue() ? stored.value() : std::string();
-            });
-    }
 
     // 4. Bookkeeping.
     context_.runtime.countFrame();

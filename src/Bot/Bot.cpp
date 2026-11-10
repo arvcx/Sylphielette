@@ -10,9 +10,11 @@
 
 #include "Bot/Automation/AutomationManager.hpp"
 #include "Bot/Automation/FleetModule.hpp"
+#include "Bot/Automation/Presets.hpp"
 #include "Bot/Automation/TutorialTask.hpp"
 #include "Bot/BotEvents.hpp"
 #include "Bot/FleetState.hpp"
+#include "Bot/Farming/FarmingEngine.hpp"
 #include "Bot/ProviderToken.hpp"
 #include "Core/Logger.hpp"
 #include "Core/Storage.hpp"
@@ -108,6 +110,44 @@ bool isOwnBanText(const std::string& strippedText, const std::string& ownName) {
         return true;
     }
     return false;
+}
+
+void updateMaladyFromConsole(std::atomic<const char*>& active, std::string_view message) {
+    const std::string plain = lower(game::colorStripped(message));
+    // Server lines about this player. Player chat is parsed out before this is
+    // called, so a line beginning "you ..." here is the server talking about
+    // this bot, not somebody else in the world.
+    if (!plain.starts_with("you ") && !plain.starts_with("you've ")) {
+        return;
+    }
+    // The name is looked for whether or not the line says the word "malady":
+    // the exact live wording is unverified, and a line naming one of the eleven
+    // effects is the only thing this can act on anyway. Requiring "malady"
+    // would ignore a line like "You have Chicken Feet!" and leave the panel
+    // reporting no effect while the bot carries one.
+    const char* named = nullptr;
+    for (const char* name : kMaladyTargets) {
+        if (plain.find(lower(name)) != std::string::npos) {
+            named = name;
+            break;
+        }
+    }
+    const bool cured = plain.find("cured") != std::string::npos ||
+                       plain.find("no longer") != std::string::npos ||
+                       plain.find("no active malady") != std::string::npos;
+    if (cured) {
+        // A cure line names its own effect. Clearing on a cure for a different
+        // one would report the bot healthy while the effect it is farming is
+        // still on it.
+        const char* current = active.load();
+        if (named == nullptr || current == nullptr || current == named) {
+            active.store(nullptr);
+        }
+        return;
+    }
+    if (named != nullptr) {
+        active.store(named);
+    }
 }
 
 /// Action identifiers the server understands for tile interactions.
@@ -246,12 +286,9 @@ void Bot::updateConfig(BotConfig config) {
         config.name = name_;
         config_ = std::move(config);
     }
-    // The user changed something: clear a permanent login stop so the fix can be
-    // tried, and drop any cooldown. A wrong password corrected here must not
-    // leave the bot stuck refusing to start.
+    // A config edit can fix a permanent refusal, such as a wrong password.
+    // A timed refusal still applies to the bot, including after a proxy change.
     startStopped_.store(false);
-    startCooldownUntilMs_.store(0);
-    startFailures_.store(0);
     applyConfiguration();
 }
 
@@ -262,7 +299,7 @@ void Bot::setName(std::string value) {
 }
 
 int32_t Bot::collectRangeTiles() const noexcept {
-    return std::clamp(config_.collectRangeTiles, int32_t{1}, int32_t{5});
+    return std::clamp(config_.collectRangeTiles, int32_t{1}, BotConfig::kMaxCollectRangeTiles);
 }
 
 void Bot::setPacing(const ActionPacer::Settings& settings) {
@@ -275,7 +312,7 @@ void Bot::setPacing(const ActionPacer::Settings& settings) {
 
 void Bot::setCollectRangeTiles(int32_t tiles) {
     const std::lock_guard lock(mutex_);
-    config_.collectRangeTiles = std::clamp(tiles, int32_t{1}, int32_t{5});
+    config_.collectRangeTiles = std::clamp(tiles, int32_t{1}, BotConfig::kMaxCollectRangeTiles);
 }
 
 void Bot::setAutoFarmSettings(const BotConfig::AutoFarmSettings& settings) {
@@ -667,6 +704,7 @@ core::Status Bot::start() {
     // A fresh session: whatever the previous logon did, this one starts from
     // "nothing has answered the logon yet".
     logonHandled_.store(false);
+    activeMalady_.store(nullptr);
     worldRetryCount_ = 0;
     modSpawnsThisSession_.store(0);
     pendingModDisconnect_.store(false);
@@ -729,6 +767,12 @@ core::Status Bot::start() {
             std::lock_guard lock(mutex_);
             lastError_ = "wait " + std::to_string(secondsLeft) + "s before trying to log in again";
         }
+        // The automatic reconnect loop keys off the state: `finishAutoReconnect`
+        // reschedules only when the bot is still offline afterwards. A refusal
+        // that left `Created` (set by `reconnect()`) or `Disconnected`/requested
+        // behind would read as "the retry worked" and the attempt would be
+        // dropped, so the bot never came back after its cooldown expired.
+        setState(BotState::Error);
         return Error(ErrorCode::BOT_ACTION_RATE_LIMITED, "login is cooling down")
             .with("retry_after_ms", std::to_string(allowedAt - now))
             .with("bot", name_)
@@ -789,7 +833,18 @@ core::Status Bot::start() {
         // maintenance 600 s, and an update / wrong password stops the bot
         // outright. Otherwise the wait grows on each consecutive failure up to a
         // cap, which is the generic backoff for an unnamed failure.
-        const game::LoginCooldown refusal = connection_.refusalCooldown();
+        game::LoginCooldown refusal = connection_.refusalCooldown();
+        if (refusal.kind.empty() && status.error().code() == ErrorCode::BOT_ACTION_RATE_LIMITED) {
+            for (const auto& [key, value] : status.error().context()) {
+                if (key != "retry_after_seconds") continue;
+                uint32_t seconds = 0;
+                const auto parsed = std::from_chars(value.data(), value.data() + value.size(), seconds);
+                if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() && seconds != 0) {
+                    refusal = {"rate_limited", seconds, false, "the web login server asked us to slow down", {}};
+                }
+                break;
+            }
+        }
         // The kind shown in the UI. A named game-server refusal carries its own;
         // an unnamed failure is classified from the error text so a dead proxy
         // reads as "proxy" rather than a bare "error".
@@ -913,10 +968,12 @@ core::Status Bot::start() {
 }
 
 core::Status Bot::stop(DisconnectReason reason) {
+    factoryResumePending_.store(false);
     if (automation_) {
         automation_->cancelAll();
     }
     connection_.disconnect(reason);
+    activeMalady_.store(nullptr);
     world_.reset("");
     players_.clear();
     // The bag belongs to the session that carried it. Keeping it after a
@@ -931,7 +988,10 @@ core::Status Bot::stop(DisconnectReason reason) {
 
 core::Status Bot::reconnect() {
     const BotState previous = state_.load();
+    const bool resumeFactory = factoryResumePending_.load() ||
+        (automation_ && automation_->hasTaskNamed("factory"));
     stop(DisconnectReason::UserRequest);
+    if (resumeFactory) factoryResumePending_.store(true);
     // The pacing deadlines belong to the session that just died. Carrying them
     // over would make the first action after a reconnect refused for a delay
     // that has no reason to still apply.
@@ -1836,6 +1896,11 @@ core::Status Bot::dialogReturn(std::string_view name, std::string_view fields) {
     return connection_.sendText(protocol::netid::GameMessage, dialogReturnText(name, fields));
 }
 
+std::string Bot::activeMalady() const {
+    const char* name = activeMalady_.load();
+    return name == nullptr ? std::string{} : std::string{name};
+}
+
 DialogRequest Bot::lastDialog() const {
     const std::lock_guard lock(dialogMutex_);
     return lastDialog_;
@@ -2035,6 +2100,7 @@ void Bot::recordDialog(const protocol::PipeMap& payload) {
 
     {
         const std::lock_guard lock(dialogMutex_);
+        dialog.sequence = lastDialog_.sequence + 1;
         lastDialog_ = dialog;
     }
     if (bus_ != nullptr) {
@@ -2146,7 +2212,7 @@ core::Status Bot::joinWorld(std::string_view worldName) {
     }
     log(core::LogLevel::Info, "bot %u: sending join_request for world '%.*s'", id_,
         static_cast<int>(worldName.size()), worldName.data());
-    core::Status status = connection_.joinWorld(worldName);
+    core::Status status = connection_.joinWorld(worldName, hasWorld());
     if (!status.isOk()) {
         log(core::LogLevel::Error, "bot %u: join_request failed: %s", id_,
             status.error().toString().c_str());
@@ -2951,6 +3017,7 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
                 }
             } else {
                 logGame(text);
+                updateMaladyFromConsole(activeMalady_, text);
                 // Server lines also carry tutorial progress ("Congratulations,
                 // You have completed the task: X"), which is what the
                 // TutorialTask stage machine reads. Chat was parsed out above,
@@ -3633,7 +3700,7 @@ void Bot::tick(uint64_t now) {
             const uint64_t elapsed = now > enteredAt ? now - enteredAt : 0;
             const uint64_t attempt = elapsed / 6000;  // one retry window per 6 s
             if (!requested.empty() && attempt > worldRetryCount_ && attempt <= 3) {
-                worldRetryCount_ = attempt;
+                worldRetryCount_ = static_cast<uint32_t>(attempt);
                 log(core::LogLevel::Info, "bot %u: re-sending join_request for '%s' (attempt %llu)",
                     id_, requested.c_str(), static_cast<unsigned long long>(attempt + 1));
                 static_cast<void>(joinWorld(requested));
@@ -3687,6 +3754,7 @@ void Bot::tick(uint64_t now) {
     if (connection_.consumeSessionLoss() && isOnline(state_.load())) {
         log(core::LogLevel::Warn, "bot %u: the game session is gone (the socket closed)", id_);
         if (automation_) {
+            factoryResumePending_.store(automation_->hasTaskNamed("factory"));
             automation_->cancelAll();
         }
         world_.reset("");
@@ -3755,6 +3823,11 @@ void Bot::tick(uint64_t now) {
         static_cast<void>(automation_->enqueue(std::make_shared<TutorialTask>(), 1));
     }
     if (automation_) {
+        if (factoryResumePending_.load() && isOnline(state_.load()) &&
+            inventoryReceived() && automation_->idle() && factoryResumePending_.exchange(false)) {
+            static_cast<void>(automation_->enqueue(
+                std::make_shared<FactoryTask>(configSnapshot().factory), 1));
+        }
         automation_->tick(now);
     }
 

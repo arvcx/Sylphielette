@@ -35,29 +35,6 @@ Result<ProxyAssignment> proxyAssignmentFromString(std::string_view value) {
         .with("expected", "sticky, round-robin");
 }
 
-const char* toString(ProxyMode mode) noexcept {
-    switch (mode) {
-    case ProxyMode::None: return "none";
-    case ProxyMode::Single: return "single";
-    case ProxyMode::PerBot: return "per-bot";
-    }
-    return "none";
-}
-
-Result<ProxyMode> proxyModeFromString(std::string_view value) {
-    if (value == "none") {
-        return ProxyMode::None;
-    }
-    if (value == "single") {
-        return ProxyMode::Single;
-    }
-    if (value == "per-bot" || value == "perbot") {
-        return ProxyMode::PerBot;
-    }
-    return Error(ErrorCode::INVALID_ARGUMENT, "unknown proxy mode: " + std::string(value))
-        .with("expected", "none, single, per-bot");
-}
-
 std::string ProxyEntry::makeCredentialKey(const std::string& host, uint16_t port,
                                           const std::string& user) {
     // Not hashed: this is a key, not a secret, and an operator reading
@@ -213,12 +190,16 @@ bool ProxyPool::add(ProxyEntry entry) {
 
 void ProxyPool::remove(const std::string& host, uint16_t port, const std::string& user) {
     std::lock_guard lock(mutex_);
-    entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
-                                  [&](const ProxyEntry& entry) {
-                                      return entry.host == host && entry.port == port &&
-                                             entry.user == user;
-                                  }),
-                   entries_.end());
+    const auto found = std::find_if(entries_.begin(), entries_.end(), [&](const ProxyEntry& entry) {
+        return entry.host == host && entry.port == port && entry.user == user;
+    });
+    if (found == entries_.end()) return;
+    const size_t removed = static_cast<size_t>(found - entries_.begin());
+    entries_.erase(found);
+    std::erase_if(assignments_, [&](const auto& assignment) { return assignment.second == removed; });
+    for (auto& assignment : assignments_) {
+        if (assignment.second > removed) --assignment.second;
+    }
 }
 
 size_t ProxyPool::size() const {
@@ -242,38 +223,14 @@ std::vector<ProxyEntry> ProxyPool::udpCapable() const {
     return usable;
 }
 
-Result<ProxyEntry> ProxyPool::assignLocked(uint32_t botId, ProxyAssignment mode) const {
-    if (entries_.empty()) {
-        return Error(ErrorCode::INVALID_ARGUMENT, "the proxy pool is empty");
-    }
-    if (mode == ProxyAssignment::Sticky) {
-        // The same bot gets the same entry, chosen by its id rather than by
-        // insertion order, so it survives the pool being re-imported in a
-        // different order.
-        const size_t index = botId % entries_.size();
-        return entries_[index];
-    }
-    return entries_[cursor_ % entries_.size()];
-}
-
-Result<ProxyEntry> ProxyPool::assign(uint32_t botId, ProxyAssignment mode) {
+Result<ProxyEntry> ProxyPool::assign(uint32_t botId, ProxyAssignment mode,
+                                    std::span<const std::string> configuredEndpoints) {
     std::lock_guard lock(mutex_);
-
-    // The routing mode decides whether there is a pool to draw from at all
-    // (PRD2 §7.6). None means direct; Single hands every bot the same entry.
-    if (routing_ == ProxyMode::None) {
-        return Error(ErrorCode::INVALID_ARGUMENT, "proxy mode is 'none'");
-    }
     if (entries_.empty()) {
         // Not a failure for the caller to handle per bot: "no pool configured"
         // means every bot runs direct, and BotManager decides that once rather
         // than treating it as an error twenty times.
         return Error(ErrorCode::INVALID_ARGUMENT, "the proxy pool is empty");
-    }
-
-    if (routing_ == ProxyMode::Single) {
-        // The fleet shares one address. Sticky by definition: there is only one.
-        return entries_.front();
     }
 
     // A bot that already has one keeps it. Re-assigning on every reconnect is
@@ -287,25 +244,33 @@ Result<ProxyEntry> ProxyPool::assign(uint32_t botId, ProxyAssignment mode) {
     // Prefer something that has not just failed. A proxy that is down should be
     // skipped rather than handed out again on the next bot.
     const size_t total = entries_.size();
+    bool hasReachable = false;
     for (size_t attempt = 0; attempt < total; ++attempt) {
-        const size_t index =
-            mode == ProxyAssignment::Sticky ? (botId + attempt) % total
-                                            : (cursor_ + attempt) % total;
-        if (!entries_[index].isDown()) {
-            if (mode == ProxyAssignment::RoundRobin) {
-                cursor_ = static_cast<uint32_t>((index + 1) % total);
-            }
-            assignments_.emplace_back(botId, index);
-            return entries_[index];
+        const size_t index = mode == ProxyAssignment::Sticky ? attempt : (cursor_ + attempt) % total;
+        const ProxyEntry& entry = entries_[index];
+        if (entry.isDown()) continue;
+        hasReachable = true;
+        const std::string endpoint = ProxyEntry::makeCredentialKey(entry.host, entry.port, "");
+        const auto reserved = std::count_if(assignments_.begin(), assignments_.end(),
+            [&](const auto& assignment) {
+                const ProxyEntry& used = entries_[assignment.second];
+                return ProxyEntry::makeCredentialKey(used.host, used.port, "") == endpoint;
+            });
+        const auto configured = std::count(configuredEndpoints.begin(), configuredEndpoints.end(), endpoint);
+        if (std::max(reserved, configured) >= botsPerProxy_) continue;
+
+        if (mode == ProxyAssignment::RoundRobin) {
+            cursor_ = static_cast<uint32_t>((index + 1) % total);
         }
+        assignments_.emplace_back(botId, index);
+        return entry;
     }
 
-    // Everything in the pool has failed repeatedly. Say so: handing out a known
-    // dead proxy with the usual fail-closed behaviour would fail on connect
-    // anyway, twenty times, with a worse message.
-    return Error(ErrorCode::PROXY_UNREACHABLE,
-                 "every proxy in the pool has failed repeatedly")
-        .with("pool_size", std::to_string(total));
+    return hasReachable
+        ? Error(ErrorCode::PROXY_LIMIT_EXCEEDED, "All usable proxies are full")
+              .with("bots_per_proxy", std::to_string(botsPerProxy_))
+        : Error(ErrorCode::PROXY_UNREACHABLE, "every proxy in the pool has failed repeatedly")
+              .with("pool_size", std::to_string(total));
 }
 
 Result<ProxyEntry> ProxyPool::assignedTo(uint32_t botId) const {
@@ -326,6 +291,30 @@ void ProxyPool::release(uint32_t botId) {
     assignments_.erase(std::remove_if(assignments_.begin(), assignments_.end(),
                                       [&](const auto& pair) { return pair.first == botId; }),
                        assignments_.end());
+}
+
+Result<ProxyEntry> ProxyPool::reserve(uint32_t botId, const std::string& host, uint16_t port,
+                                      const std::string& user) {
+    std::lock_guard lock(mutex_);
+    const auto already = std::find_if(assignments_.begin(), assignments_.end(),
+                                      [botId](const auto& pair) { return pair.first == botId; });
+    if (already != assignments_.end()) {
+        if (already->second < entries_.size()) {
+            return entries_[already->second];
+        }
+        assignments_.erase(already);
+    }
+    const auto found = std::find_if(entries_.begin(), entries_.end(),
+                                    [&](const ProxyEntry& entry) {
+                                        return entry.host == host && entry.port == port &&
+                                               entry.user == user;
+                                    });
+    if (found == entries_.end()) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "the saved proxy is no longer in the pool")
+            .with("proxy", ProxyEntry::makeCredentialKey(host, port, user));
+    }
+    assignments_.emplace_back(botId, static_cast<size_t>(found - entries_.begin()));
+    return *found;
 }
 
 void ProxyPool::noteProbe(const std::string& host, uint16_t port, bool udpCapable,
@@ -420,12 +409,14 @@ Result<ProxyEntry> ProxyPool::find(const std::string& host, uint16_t port) const
                                                                                    std::to_string(port));
 }
 
-Result<ProxyEntry> ProxyPool::single() const {
+void ProxyPool::setBotsPerProxy(int limit) {
     std::lock_guard lock(mutex_);
-    if (entries_.empty() || routing_ != ProxyMode::Single) {
-        return Error(ErrorCode::INVALID_ARGUMENT, "no single proxy is configured");
-    }
-    return entries_.front();
+    botsPerProxy_ = std::clamp(limit, 1, kMaxBotsPerProxy);
+}
+
+int ProxyPool::botsPerProxy() const {
+    std::lock_guard lock(mutex_);
+    return botsPerProxy_;
 }
 
 core::JsonValue ProxyPool::toJson() const {
@@ -450,7 +441,7 @@ core::JsonValue ProxyPool::toJson() const {
     }
     core::JsonValue root = core::JsonValue::object();
     root.set("mode", std::string(toString(mode_)));
-    root.set("routing", std::string(toString(routing_)));
+    root.set("bots_per_proxy", static_cast<int64_t>(botsPerProxy_));
     root.set("entries", std::move(list));
     return root;
 }
@@ -465,14 +456,8 @@ core::Status ProxyPool::loadFromJson(const core::JsonValue& value) {
         mode = chosen.value();
     }
 
-    ProxyMode routing = routing_;
-    if (const core::JsonValue& parsed = value["routing"]; parsed.isString()) {
-        const auto chosen = proxyModeFromString(parsed.asString());
-        if (chosen.hasError()) {
-            return chosen.error();
-        }
-        routing = chosen.value();
-    }
+    const int64_t limit = std::clamp<int64_t>(
+        value.getInt("bots_per_proxy", kDefaultBotsPerProxy), 1, kMaxBotsPerProxy);
 
     std::vector<ProxyEntry> loaded;
     if (const core::JsonValue& entries = value["entries"]; entries.isArray()) {
@@ -498,7 +483,7 @@ core::Status ProxyPool::loadFromJson(const core::JsonValue& value) {
         assignments_.clear();
         cursor_ = 0;
         mode_ = mode;
-        routing_ = routing;
+        botsPerProxy_ = static_cast<int>(limit);
     }
     return Status::ok();
 }

@@ -213,6 +213,10 @@ void ConsolePanel::draw(PanelContext& context) {
             }
             maxRecords_ = static_cast<size_t>(lineLimit);
             app.config.setInt("logging.ui_capacity", clamped);
+            const core::Status saved = app.config.save(app.configPath());
+            if (!saved.isOk()) {
+                notify(saved.error().toString(), StatusKind::Error);
+            }
         }
         if (ImGui::IsItemHovered()) {
             setTooltip("Max lines kept in memory (minimum 100). Older lines are dropped once it is full.");

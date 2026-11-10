@@ -36,7 +36,8 @@ int DataTable::forbiddenFlags() noexcept {
     return ImGuiTableFlags_ScrollX | ImGuiTableFlags_Hideable;
 }
 
-DataTable::DataTable(const char* id, std::vector<TableColumn> columns, ImGuiTableFlags flags)
+DataTable::DataTable(const char* id, std::vector<TableColumn> columns, ImGuiTableFlags flags,
+                     ColumnLayout layout)
     : id_(id != nullptr ? id : "##table"), columns_(std::move(columns)) {
     assert(!columns_.empty() && "a table with no columns cannot be laid out");
 
@@ -72,9 +73,11 @@ DataTable::DataTable(const char* id, std::vector<TableColumn> columns, ImGuiTabl
     // forbidden flags are stripped here so the shared layout stays contained.
     // NoSavedSettings prevents stale widths/order from an older responsive
     // column set from being restored on a later launch.
-    flags_ = (flags & ~forbiddenFlags()) | ImGuiTableFlags_Resizable |
-             ImGuiTableFlags_Reorderable | ImGuiTableFlags_SizingStretchProp |
+    flags_ = (flags & ~forbiddenFlags()) | ImGuiTableFlags_SizingStretchProp |
              ImGuiTableFlags_NoSavedSettings;
+    if (layout == ColumnLayout::Adjustable) {
+        flags_ |= ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable;
+    }
     // The body scrolls, and only the body. ScrollY is not forced on, so
     // a caller embedding a table inside its own scrolling child wants a table
     // that grows with its rows — but ScrollX is, because a data table is never

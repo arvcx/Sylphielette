@@ -146,7 +146,6 @@ void SwitchPanel::draw(PanelContext& context) {
         };
         const char* connectLabel = icon::label(icon::RunCircle, "Connect all");
         const char* disconnectLabel = icon::label(icon::StopCircle, "Disconnect all");
-        const char* saveLabel = icon::label(icon::Save, "Save bots");
 
         if (ImGui::Button(connectLabel, ImVec2(buttonWidth(connectLabel), 0.0f))) {
             // The fleet start can be refused before it spends a login (no proxy
@@ -159,11 +158,8 @@ void SwitchPanel::draw(PanelContext& context) {
         if (ImGui::Button(disconnectLabel, ImVec2(buttonWidth(disconnectLabel), 0.0f))) {
             static_cast<void>(app.bots->stopAll());
         }
-        ImGui::SameLine();
-        if (ImGui::Button(saveLabel, ImVec2(buttonWidth(saveLabel), 0.0f))) {
-            const core::Status status = app.bots->save();
-            status_ = status.isOk() ? "Bot definitions saved" : status.error().toString();
-        }
+        // No manual Save: imports save on import (below), and every Bot
+        // Manager mutation in the panels saves right after it runs.
         ImGui::SameLine();
         // Imported here rather than on a separate screen because this page is
         // the fleet a user switches between: a dropped list should land where
@@ -308,7 +304,7 @@ void SwitchPanel::draw(PanelContext& context) {
             ImGui::PushID(static_cast<int>(snapshot.id));
             if (table.nextRow()) {
                 // Active: a radio, centred and small.
-                table.nextColumn(columnIndex[kColActive]);
+                static_cast<void>(table.nextColumn(columnIndex[kColActive]));
                 // The radio shows the *shared* selection, not a second one of
                 // its own: it used to read focusBotId, which nothing else set, so
                 // the Bots page and this page could disagree about "active".
@@ -428,7 +424,7 @@ void SwitchPanel::draw(PanelContext& context) {
                 }
 
                 // Actions: connect/disconnect/reconnect, one per row.
-                table.nextColumn(columnIndex[kColActions]);
+                static_cast<void>(table.nextColumn(columnIndex[kColActions]));
                 if (online(snapshot.state)) {
                     if (ImGui::SmallButton(icon::Stop)) {
                         setTooltip("Disconnect this bot");

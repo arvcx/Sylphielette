@@ -147,6 +147,8 @@ public:
     /// the whole point.
     void armPacketCapture(std::chrono::milliseconds lease);
     void applySettings(const ConnectionSettings& settings);
+    void setDiscoveryFallbacks(std::vector<net::Socks5Options> routes);
+    [[nodiscard]] std::string discoveryRoute() const;
     [[nodiscard]] const ConnectionSettings& settings() const noexcept { return settings_; }
 
     /// Performs login + game connect. Blocks until the session is established
@@ -194,7 +196,10 @@ public:
     core::Status sendUpdate(const protocol::GameUpdatePacket& update);
 
     /// Requests a world join. The world payload arrives asynchronously.
-    core::Status joinWorld(std::string_view worldName);
+    core::Status joinWorld(std::string_view worldName, bool alreadyInWorld);
+    // A quit is only meaningful when a world is loaded. A fresh login with no
+    // world that quits first ends in the exit state and its join is ignored.
+    [[nodiscard]] static bool quitBeforeJoin(bool alreadyInWorld) noexcept { return alreadyInWorld; }
     /// Asks the server to resend the item data (`action|refresh_item_data`).
     /// The Inventory tab calls this when the bag has not arrived; the server
     /// answers with SEND_ITEM_DATABASE and, on 2026-10-31 sessions, the bag.
@@ -314,6 +319,13 @@ public:
                                                               std::string_view sessionWk,
                                                               int32_t sessionHash2);
 
+    /// True when a checktoken refresh failure means the token itself is dead
+    /// (the server answered but not with a new token), so sending the stale
+    /// token on ENet would only spend a login and earn a soft-block strike.
+    /// Network errors are false: a fresh token may still work. Static and pure
+    /// so the split is pinned by a test with no socket.
+    [[nodiscard]] static bool refreshFailureIsTerminal(std::string_view errorText);
+
     /// Applies `redirectIdentityFor` to `redirect` and fills the rest of the
     /// redirect from the session (ltoken, meta, country, platform identity).
     void applyRedirectIdentity(PendingRedirect& redirect) const;
@@ -397,6 +409,10 @@ private:
     ServerTextHandler serverTextHandler_;
 
     ConnectionSettings settings_;
+    mutable std::mutex discoveryMutex_;
+    std::vector<net::Socks5Options> discoveryFallbacks_;
+    bool discoveryFailover_ = false;
+    std::string discoveryRoute_;
     Session session_;
     /// The id the server assigns in its ServerHello; the session is keyed on it.
     core::Error lastError_;

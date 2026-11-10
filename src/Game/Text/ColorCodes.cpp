@@ -1,5 +1,7 @@
 #include "Game/Text/ColorCodes.hpp"
 
+#include <utility>
+
 namespace zephyr::game {
 namespace {
 
@@ -42,6 +44,35 @@ std::optional<std::uint32_t> lookup(char code) {
     }
 }
 
+/// Decodes the UTF-8 codepoint starting at `pos`. Returns the codepoint and
+/// its byte length, or `std::nullopt` when the bytes there are not valid
+/// UTF-8 (truncated, overlong, a surrogate, or past U+10FFFF). The caller
+/// treats a failure as one opaque byte, never as a reason to stop.
+std::optional<std::pair<std::uint32_t, std::size_t>> decodeUtf8(std::string_view text, std::size_t pos) {
+    const auto byteAt = [&](std::size_t i) -> std::uint32_t {
+        return static_cast<unsigned char>(text[i]);
+    };
+    const std::uint32_t first = byteAt(pos);
+    if (first < 0x80) return std::pair{first, std::size_t{1}};
+
+    std::size_t len = 0;
+    std::uint32_t cp = 0;
+    std::uint32_t minCp = 0;
+    if ((first & 0xE0) == 0xC0) { len = 2; cp = first & 0x1F; minCp = 0x80; }
+    else if ((first & 0xF0) == 0xE0) { len = 3; cp = first & 0x0F; minCp = 0x800; }
+    else if ((first & 0xF8) == 0xF0) { len = 4; cp = first & 0x07; minCp = 0x10000; }
+    else return std::nullopt;
+
+    if (pos + len > text.size()) return std::nullopt;
+    for (std::size_t k = 1; k < len; ++k) {
+        const std::uint32_t cont = byteAt(pos + k);
+        if ((cont & 0xC0) != 0x80) return std::nullopt;
+        cp = (cp << 6) | (cont & 0x3F);
+    }
+    if (cp < minCp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return std::nullopt;
+    return std::pair{cp, len};
+}
+
 } // namespace
 
 std::optional<std::uint32_t> colorCodeRgb(char code) { return lookup(code); }
@@ -68,8 +99,25 @@ std::vector<ColorRun> colorRuns(std::string_view text) {
 
         const char code = text[i + 1];
         if (code == '`') {
-            // An escaped backtick: one literal, both consumed.
-            runs.back().text.push_back('`');
+            // A doubled backtick closes the colour: everything after it is
+            // uncoloured until a new `` `x `` code. The wire sends it at the
+            // end of every coloured span (`` `wADAS`` ``, `` `w1 Dirt Seed``. ``),
+            // so rendering it as a literal backtick is the stray "`" the log
+            // shows after a word or a number. Only this — a backtick before an
+            // unknown character stays literal below, so player text like
+            // "`Trade" or "`xxx`" is untouched.
+            if (runs.back().colored) {
+                if (runs.back().text.empty()) {
+                    // A code immediately closed: reuse the still-empty run
+                    // instead of emitting a zero-length coloured one.
+                    runs.back().colored = false;
+                    runs.back().rgb = 0;
+                } else {
+                    runs.push_back(ColorRun{});
+                }
+            }
+            // Already uncoloured (plain text, or a second `` in a row): both
+            // backticks are markup, not text.
             ++i;
             continue;
         }
@@ -106,6 +154,48 @@ std::string colorStripped(std::string_view text) {
         out += run.text;
     }
     return out;
+}
+
+bool isEmojiCodepoint(std::uint32_t codepoint) {
+    if (codepoint >= 0x1F000 && codepoint <= 0x1FAFF) return true;
+    if (codepoint >= 0x2600 && codepoint <= 0x27BF) return true;
+    if (codepoint >= 0x2300 && codepoint <= 0x23FF) return true;
+    if (codepoint >= 0x2B00 && codepoint <= 0x2BFF) return true;
+    switch (codepoint) {
+    case 0x00A9: case 0x00AE: // (c), (r)
+    case 0x203C: case 0x2049: case 0x2122: case 0x2139:
+    case 0x2194: case 0x2195: case 0x2196: case 0x2197: case 0x2198: case 0x2199:
+    case 0x21A9: case 0x21AA: case 0x24C2: case 0x3030: case 0x303D:
+    case 0x3297: case 0x3299:
+    case 0x200D: case 0xFE0F: case 0x20E3: // ZWJ, VS16, keycap combiner
+        return true;
+    default:
+        return false;
+    }
+}
+
+std::vector<EmojiToken> splitEmojiTokens(std::string_view text) {
+    std::vector<EmojiToken> tokens;
+    std::size_t runStart = 0; // start of the pending ordinary-text run
+    std::size_t i = 0;
+    const auto flushRun = [&](std::size_t end) {
+        if (end > runStart) tokens.push_back(EmojiToken{text.substr(runStart, end - runStart), false, 0});
+    };
+    while (i < text.size()) {
+        const std::optional<std::pair<std::uint32_t, std::size_t>> decoded = decodeUtf8(text, i);
+        if (decoded.has_value() && isEmojiCodepoint(decoded->first)) {
+            flushRun(i);
+            tokens.push_back(EmojiToken{text.substr(i, decoded->second), true, decoded->first});
+            i += decoded->second;
+            runStart = i;
+            continue;
+        }
+        // Ordinary character, or a byte that is not valid UTF-8: keep it in
+        // the text run and move on by one codepoint (or one byte on failure).
+        i += decoded.has_value() ? decoded->second : std::size_t{1};
+    }
+    flushRun(text.size());
+    return tokens;
 }
 
 } // namespace zephyr::game

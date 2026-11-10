@@ -1258,6 +1258,28 @@ LUM_TEST(ProviderToken, mascononKeyedSemicolonParses) {
     LUM_CHECK_EQ(creds.provider.wk, wk);
 }
 
+LUM_TEST(ProviderToken, compactEmailPipePlatformParses) {
+    // Seller export: email|mac:rid:wk:token|0. The trailing pipe carries the
+    // platform. Using the email as the refresh token is what drew the HTML
+    // support page ("the token refresh reply could not be read") instead of
+    // a provider login.
+    const std::string token(200, 'F');
+    const std::string rid = "1282AA0012FFF9D14F324846FC9B43CF";
+    const std::string wk = "C38C5B190AE54D1FAE584C3EACA219E5";
+    const std::string mac = "85:30:07:11:4B:37";
+    zephyr::bot::BotCredentials creds;
+    const std::string line =
+        "user@example.com|" + mac + ":" + rid + ":" + wk + ":" + token + "|0";
+    LUM_CHECK(zephyr::bot::looksLikeProviderToken(line));
+    LUM_CHECK(zephyr::bot::parseProviderToken(line, creds));
+    LUM_CHECK_EQ(creds.provider.name, std::string("user@example.com"));
+    LUM_CHECK_EQ(creds.provider.mac, mac);
+    LUM_CHECK_EQ(creds.provider.rid, rid);
+    LUM_CHECK_EQ(creds.provider.wk, wk);
+    LUM_CHECK_EQ(creds.provider.token, token);
+    LUM_CHECK_EQ(creds.provider.platform, std::string("0"));
+}
+
 LUM_TEST(ProviderToken, mascononColonFullParsesWithWk) {
     const std::string token(100, 'B');
     const std::string rid = "000000000000000018DD01C91ED13830";

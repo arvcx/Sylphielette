@@ -210,6 +210,30 @@ private:
     uint32_t failed_ = 0;
 };
 
+inline constexpr const char* kMaladyTargets[] = {
+    "Chicken Feet", "Torn Punching Muscle", "Gem Cuts", "Grumbleteeth", "Brainworms",
+    "Broken Heart", "Ecto-Bones", "Lupus", "Fatty Liver", "Chaos Infection", "Moldy Guts"
+};
+inline constexpr int kAvailableMaladyTargets = 5;
+
+class MaladyTask final : public AutomationTask {
+public:
+    explicit MaladyTask(BotConfig::MaladySettings settings) : settings_(std::move(settings)) {}
+    [[nodiscard]] const char* name() const override { return "auto-malady"; }
+    [[nodiscard]] bool restartable() const override { return false; }
+    core::Status start(Bot& bot) override;
+    TaskState update(Bot& bot, uint64_t now) override;
+    void stop(Bot& bot) override;
+
+private:
+    BotConfig::MaladySettings settings_;
+    std::string activeWorld_;
+    std::unique_ptr<AutoFishTask> fishing_;
+    uint64_t startedAt_ = 0;
+    uint64_t nextActionAt_ = 0;
+    bool secondPoint_ = false;
+};
+
 class PresetLibrary {
 public:
     struct Preset {

@@ -43,6 +43,7 @@ private:
     void drawAutoPlant(zephyr::bot::Bot& bot);
     void drawAutoFishing(zephyr::bot::Bot& bot, PanelContext& context);
     void drawRotation(zephyr::bot::Bot& bot, PanelContext& context);
+    void drawFactory(zephyr::bot::Bot& bot, PanelContext& context);
     /// The chat spammer, its own sub-tab since 2026-10-30.
     void drawChatSpam(zephyr::bot::Bot& bot, PanelContext& context);
     /// The reach grid card: the 3x3 positions, the block to place, and the

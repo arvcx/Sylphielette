@@ -121,17 +121,10 @@ LUM_TEST(Json, missingKeyIsNotFatal) {
 LUM_TEST(Config, defaultsAndOverrides) {
     Config config;
     config.resetToDefaults();
-    // What is probed here has to be a key that actually exists. The local MITM
-    // listener keys (`proxy.http_port` and friends) are gone with the subsystem;
-    // the outbound SOCKS5 pool's health check is what `proxy.*` holds now.
-    LUM_CHECK_EQ(config.getInt("proxy.health_interval_seconds", 0), int64_t{15});
-    LUM_CHECK(config.getBool("proxy.health_check_enabled", false));
-
-    LUM_CHECK(
-        config
-            .applyOverrides({{"proxy.health_interval_seconds", "30"}, {"app.theme", "dark"}})
-            .isOk());
-    LUM_CHECK_EQ(config.getInt("proxy.health_interval_seconds", 0), int64_t{30});
+    LUM_CHECK_EQ(config.getInt("network.connect_timeout_ms", 0), int64_t{10000});
+    LUM_CHECK(config.applyOverrides({{"network.connect_timeout_ms", "30000"},
+                                     {"app.theme", "dark"}}).isOk());
+    LUM_CHECK_EQ(config.getInt("network.connect_timeout_ms", 0), int64_t{30000});
     LUM_CHECK_EQ(config.getString("app.theme", ""), std::string("dark"));
 }
 

@@ -110,6 +110,17 @@ BotConnection::BotConnection(Bot* owner, uint32_t botId)
 
 BotConnection::~BotConnection() { stop(); }
 
+void BotConnection::setDiscoveryFallbacks(std::vector<net::Socks5Options> routes) {
+    const std::lock_guard lock(discoveryMutex_);
+    discoveryFallbacks_ = std::move(routes);
+    discoveryFailover_ = true;
+}
+
+std::string BotConnection::discoveryRoute() const {
+    const std::lock_guard lock(discoveryMutex_);
+    return discoveryRoute_;
+}
+
 void BotConnection::applySettings(const ConnectionSettings& settings) {
     settings_ = settings;
     reconnectDelayMs_.store(settings.reconnectDelayMs);
@@ -340,6 +351,15 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
     if (settings_.useSocks5) {
         authenticator.setProxy(settings_.socks5);
     }
+    {
+        const std::lock_guard lock(discoveryMutex_);
+        discoveryRoute_.clear();
+        if (discoveryFailover_) authenticator.setDiscoveryFallbacks(discoveryFallbacks_);
+    }
+    authenticator.setDiscoveryRouteSink([this](std::string route) {
+        const std::lock_guard lock(discoveryMutex_);
+        discoveryRoute_ = std::move(route);
+    });
     // This bot's own device identity, when it has one. The dashboard, the
     // checktoken form and the logon all echo rid/mac/wk and the server compares
     // them across a session, so a bot that reuses one identity is the client it
@@ -446,20 +466,26 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
 
         // A stored ltoken goes stale: Growtopia hands out short-lived,
         // effectively single-use tokens, so reusing one draws "Login token is
-        // invalid" from the game server. Try a checktoken refresh first and
-        // only fall back to the stored token when the server will not renew it
-        // (an expired refresh token, or an account type the endpoint does not
-        // renew). A refresh that fails is not fatal here -- it just means this
-        // attempt uses the old token, and the login refusal, if it comes, is
-        // reported plainly.
+        // invalid" from the game server. Try a checktoken refresh first. A
+        // refresh the server answered without a new token means this token is
+        // dead and the attempt fails fast below; only a refresh that never
+        // reached the server falls back to the stored token.
         Result<std::string> refreshed = authenticator.refreshToken(bareToken, serverData.value().meta);
         if (refreshed.hasValue() && !refreshed.value().empty()) {
             handshake.ltoken = refreshed.value();
             log(core::LogLevel::Info, "bot %u refreshed the stored ltoken", botId_);
+        } else if (refreshed.hasError() &&
+                   refreshFailureIsTerminal(refreshed.error().toString())) {
+            // The server answered and still gave back no new token: this token
+            // is dead. Sending it on ENet earns a refusal and a strike for
+            // nothing, so the attempt ends here and the user is told to get a
+            // fresh token instead of spending another login.
+            connecting_.store(false);
+            publishError(refreshed.error());
+            return refreshed.error();
         } else {
-            // The server would not renew it. Use the bare token unchanged: if the
-            // token was already fresh this still works, and if it was stale the
-            // server's refusal is reported plainly rather than masked.
+            // The refresh never reached the server (network error). The stored
+            // token may still be fresh, so try it rather than giving up.
             handshake.ltoken = bareToken;
             log(core::LogLevel::Debug, "bot %u could not refresh the stored ltoken: %s", botId_,
                 refreshed.hasError() ? refreshed.error().toString().c_str() : "empty reply");
@@ -651,6 +677,12 @@ bool isRefusalText(std::string_view text) {
 }
 
 } // namespace
+
+bool BotConnection::refreshFailureIsTerminal(std::string_view errorText) {
+    return errorText.find("could not be read") != std::string_view::npos ||
+           errorText.find("declined to refresh") != std::string_view::npos ||
+           errorText.find("carried no token") != std::string_view::npos;
+}
 
 BotConnection::RedirectIdentity BotConnection::redirectIdentityFor(std::string_view ltoken,
                                                                    std::string_view sessionRid,
@@ -1614,7 +1646,7 @@ core::Status BotConnection::requestItemData() {
     return sendText(protocol::netid::Text, "action|refresh_item_data\n");
 }
 
-core::Status BotConnection::joinWorld(std::string_view worldName) {
+core::Status BotConnection::joinWorld(std::string_view worldName, bool alreadyInWorld) {
     if (worldName.empty()) {
         return Error(ErrorCode::INVALID_ARGUMENT, "world name is empty");
     }
@@ -1647,12 +1679,15 @@ core::Status BotConnection::joinWorld(std::string_view worldName) {
     //     drew the same silence, while the capture's netid-3 join is answered.
     //
     // The capture also shows the client sending `quit_to_exit` (GameMessage)
-    // immediately before the join, with no world behind it -- quit, then join,
-    // answered by OnSendToServer to the world's subserver. Mirror that order.
-    const core::Status quit =
-        sendText(protocol::netid::GameMessage, "action|quit_to_exit\n");
-    if (!quit.isOk()) {
-        return quit;
+    // immediately before the join. Only quit when a world is loaded: a fresh
+    // login with no world whose first action is a quit lands in the exit
+    // state, and the join that follows is ignored (30 s timeout).
+    if (quitBeforeJoin(alreadyInWorld)) {
+        const core::Status quit =
+            sendText(protocol::netid::GameMessage, "action|quit_to_exit\n");
+        if (!quit.isOk()) {
+            return quit;
+        }
     }
     return sendPacket(makeJoinRequest(worldName));
 }

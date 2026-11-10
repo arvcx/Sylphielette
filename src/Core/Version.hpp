@@ -15,8 +15,8 @@
 
 namespace zephyr::core {
 
-/// The community hub, drawn in the navigation rail's footer. The label is what
-/// the row shows; the full URL goes in its tooltip (PRD V-6), the same shape the
+/// The community hub, drawn on the Settings page. The label is what the row
+/// shows; the full URL goes in its tooltip (PRD V-6), the same shape the
 /// Discord row uses.
 inline constexpr const char* kHubLabel = "bit.ly/LuminousHub";
 inline constexpr const char* kHubUrl = "https://bit.ly/LuminousHub";

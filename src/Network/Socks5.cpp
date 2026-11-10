@@ -17,7 +17,7 @@ Status writeAll(Socket& socket, std::span<const uint8_t> data, uint32_t timeoutM
     size_t written = 0;
     while (written < data.size()) {
         if (std::chrono::steady_clock::now() > deadline) {
-            return Error(ErrorCode::SOCKS5_FAILED, "timed out while sending the SOCKS5 greeting");
+            return Error(ErrorCode::SOCKET_TIMEOUT, "timed out while sending the SOCKS5 greeting");
         }
         Result<size_t> sent = socket.sendBlocking(data.subspan(written), 200);
         if (sent.hasError()) {
@@ -31,7 +31,7 @@ Status writeAll(Socket& socket, std::span<const uint8_t> data, uint32_t timeoutM
             return sent.error();
         }
         if (sent.value() == 0) {
-            return Error(ErrorCode::SOCKS5_FAILED, "SOCKS5 proxy closed the connection while writing");
+            return Error(ErrorCode::SOCKET_CLOSED, "SOCKS5 proxy closed the connection while writing");
         }
         written += sent.value();
     }
@@ -44,7 +44,7 @@ Status readExact(Socket& socket, std::span<uint8_t> buffer, uint32_t timeoutMs) 
     while (read < buffer.size()) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
-            return Error(ErrorCode::SOCKS5_FAILED, "timed out while reading from the SOCKS5 proxy");
+            return Error(ErrorCode::SOCKET_TIMEOUT, "timed out while reading from the SOCKS5 proxy");
         }
         // receiveBlocking, not receive. The non blocking receive returns 0 both
         // for "nothing yet" and for a closed peer, and the handshake has to tell
@@ -69,7 +69,7 @@ Status readExact(Socket& socket, std::span<uint8_t> buffer, uint32_t timeoutMs) 
             if (got.error().code() == ErrorCode::SOCKET_TIMEOUT) {
                 continue;
             }
-            return Error(ErrorCode::SOCKS5_FAILED,
+            return Error(got.error().code(),
                          "SOCKS5 proxy closed the connection mid-handshake: " +
                              got.error().toString());
         }
@@ -77,7 +77,7 @@ Status readExact(Socket& socket, std::span<uint8_t> buffer, uint32_t timeoutMs) 
             // Only reachable as a real close: receiveBlocking distinguishes
             // "nothing yet" (SOCKET_TIMEOUT error) from an empty read.
             if (read == 0) {
-                return Error(ErrorCode::SOCKS5_FAILED, "SOCKS5 proxy closed the connection");
+                return Error(ErrorCode::SOCKET_CLOSED, "SOCKS5 proxy closed the connection");
             }
             return Error(ErrorCode::SOCKS5_FAILED, "SOCKS5 proxy sent a short reply");
         }
@@ -225,7 +225,8 @@ Status socks5Handshake(Socket& socket, const Endpoint& target, const Socks5Optio
                                          "connection refused", "TTL expired", "command not supported",
                                          "address type not supported"};
         const size_t index = replyHeader[1] < 9 ? replyHeader[1] : 0;
-        return Error(ErrorCode::SOCKS5_FAILED,
+        const bool unreachable = index >= 3 && index <= 6;
+        return Error(unreachable ? ErrorCode::PROXY_UNREACHABLE : ErrorCode::SOCKS5_FAILED,
                      std::string("SOCKS5 connect failed: ") + kReasons[index]);
     }
 

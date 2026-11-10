@@ -9,7 +9,7 @@
 // What the page shows, and why each column exists:
 //   * Password -- the stored secret for the entry, read from SecureStorage (once
 //             per entry, not per frame). It is never in the pool file.
-//   * Country -- from an on-demand geo lookup, cached in the pool file. Third
+//   * Region -- from an on-demand geo lookup, cached in the pool file. Third
 //             party data, so never refreshed on a timer.
 //   * Socks5 -- did the SOCKS5 handshake answer. "Is the proxy alive."
 //   * HTTP  -- did an HTTPS request through the proxy actually return.
@@ -17,8 +17,6 @@
 //             and a proxy that fails it cannot carry Growtopia at all, so it is
 //             tagged "No UDP" and cannot be assigned.
 //   * GT    -- on-demand ENet reachability to the game server through the relay.
-//             Not periodic: doing this for a whole pool on the health interval
-//             is the burst-login pattern the login gate exists to prevent.
 //   * Latency, Count (bots using it), Last check.
 
 #include <atomic>
@@ -28,20 +26,21 @@
 #include <unordered_map>
 #include <vector>
 
+#include <imgui.h>
+
 #include "Bot/ProxyHealth.hpp"
+#include "Bot/ProxyPool.hpp"
 #include "UI/PanelContext.hpp"
 
 namespace zephyr::ui {
 
 class ProxyPanel {
 public:
-    void draw(PanelContext& context);
+    void draw(PanelContext& context, ImTextureID flags);
 
 private:
-    void drawMode(core::AppContext& app);
-    void drawTable(core::AppContext& app);
+    void drawTable(core::AppContext& app, ImTextureID flags);
     void drawAdd(core::AppContext& app);
-    void drawHealthSettings(core::AppContext& app);
 
     /// Imports host:port[:user[:password]] lines, stores the passwords and saves
     /// the pool. `message` is one sentence for the modal or the toast; returns
@@ -57,6 +56,12 @@ private:
     /// result in the row's slot. Async: the probe opens a game session, so it
     /// must not run on the frame thread.
     void startGtProbe(core::AppContext& app, const bot::ProxyEntry& entry, const std::string& password);
+
+    /// Records a finished `checkProxy` outcome and, when the web legs passed,
+    /// runs the ENet ServerHello leg. Runs on a worker thread (single test or
+    /// bulk Test All); the pool and probe writes it makes are mutex-guarded.
+    void finishGtProbe(bot::ProxyPool& pool, const bot::ProxyEntry& entry,
+                       const bot::ProxyCheckOutcome& health, const std::string& password);
 
     /// Kicks off the geo lookup for one entry. Async: it resolves a name and
     /// makes an HTTPS request, so it must not run on the frame thread. The

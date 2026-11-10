@@ -266,10 +266,11 @@ void applyTheme(const Theme& theme) {
     // card's exact radius was making the command palette and every dropdown
     // read as "another card" instead of something that floats above the page.
     style.PopupRounding = theme.rounding + 2.0f;
-    style.FrameRounding = theme.rounding;
+    // Compact controls use tighter corners than the panels around them.
+    style.FrameRounding = std::clamp(theme.rounding, 0.0f, 3.0f);
     style.ScrollbarRounding = theme.rounding + 1.0f;
     style.GrabRounding = theme.rounding - 1.0f;
-    style.TabRounding = theme.rounding;
+    style.TabRounding = style.FrameRounding;
     style.MenuItemRounding = theme.rounding - 1.0f;
 
     // Compact rows tightens the vertical rhythm only. Widths are left alone so

@@ -16,6 +16,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "Core/Error.hpp"
 #include "Bot/BotCredentials.hpp"
@@ -58,6 +59,17 @@ public:
     void setProxy(net::Socks5Options options) { proxy_ = std::move(options); }
     void clearProxy() { proxy_.reset(); }
     [[nodiscard]] bool hasProxy() const noexcept { return proxy_.has_value(); }
+
+    // Only credential-free server discovery may use a different egress.
+    using DiscoveryRoutes = std::vector<net::Socks5Options>;
+    void setDiscoveryFallbacks(DiscoveryRoutes routes) {
+        discoveryFallbacks_ = std::move(routes);
+        discoveryFailover_ = true;
+    }
+    void setDiscoveryRouteSink(std::function<void(std::string)> sink) {
+        discoveryRouteSink_ = std::move(sink);
+    }
+    [[nodiscard]] static bool discoveryTransportFailure(core::ErrorCode code) noexcept;
 
     using ProgressFn = std::function<void(const std::string&)>;
     void setProgress(ProgressFn fn) { progress_ = std::move(fn); }
@@ -186,6 +198,9 @@ private:
     std::string country_ = "us";
     ProgressFn progress_;
     std::optional<net::Socks5Options> proxy_;
+    DiscoveryRoutes discoveryFallbacks_;
+    std::function<void(std::string)> discoveryRouteSink_;
+    bool discoveryFailover_ = false;
     /// server_data's meta, echoed in every login form.
     std::string meta_;
     /// Per session identity, generated once so the dashboard and the checktoken

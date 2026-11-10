@@ -465,6 +465,28 @@ LUM_TEST(GameUpdate, tileActionStateCarriesTheActionFlags) {
     LUM_CHECK_EQ(punch.value(), 0u);
 }
 
+LUM_TEST(GameUpdate, placeAndPunchFieldsMatchTheLuciferPnbCapture) {
+    const auto place = GameUpdatePacket::tileAction(550.0f, 738.0f, 16, 23, 880, false);
+    LUM_CHECK(place.size() >= 2);
+    LUM_CHECK_EQ(place[0].packetType(), packetType::kTileChangeRequest);
+    LUM_CHECK_EQ(place[0].flags(), 16u);
+    LUM_CHECK_EQ(place[0].value(), 880u);
+    LUM_CHECK_EQ(place[0].intX(), 16);
+    LUM_CHECK_EQ(place[0].intY(), 23);
+    LUM_CHECK_EQ(place[1].packetType(), packetType::kState);
+    LUM_CHECK_EQ(place[1].flags(), 3120u);
+    LUM_CHECK_EQ(place[1].value(), 880u);
+
+    const auto punch = GameUpdatePacket::tileAction(550.0f, 738.0f, 18, 22, 18, true);
+    LUM_CHECK_EQ(punch.size(), size_t{2});
+    LUM_CHECK_EQ(punch[0].packetType(), packetType::kTileChangeRequest);
+    LUM_CHECK_EQ(punch[0].flags(), 0u);
+    LUM_CHECK_EQ(punch[0].value(), 18u);
+    LUM_CHECK_EQ(punch[1].packetType(), packetType::kState);
+    LUM_CHECK_EQ(punch[1].flags(), 2592u);
+    LUM_CHECK_EQ(punch[1].value(), 0u);
+}
+
 LUM_TEST(GameUpdate, tileActionIsTwoPacketsInOrder) {
     const std::vector<GameUpdatePacket> packets =
         GameUpdatePacket::tileAction(320.0f, 640.0f, 10, 20, 18, true);

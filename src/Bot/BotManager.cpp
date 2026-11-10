@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <limits>
+#include <random>
 
 #include "Bot/ActionPacer.hpp"
 #include "Bot/Automation/AutomationManager.hpp"
@@ -20,6 +21,11 @@ namespace zephyr::bot {
 namespace {
 
 constexpr const char* kSubsystem = "bot.manager";
+
+bool isUnexpectedDisconnect(DisconnectReason reason) {
+    return reason == DisconnectReason::NetworkError || reason == DisconnectReason::ServerClosed ||
+           reason == DisconnectReason::SessionExpired;
+}
 
 uint64_t nowMs() {
     return static_cast<uint64_t>(
@@ -112,40 +118,6 @@ core::Result<uint32_t> BotManager::create(const BotConfig& config) {
     // save, and so a second login of the same bot reuses it.
     ensureClientIdentity(effective);
 
-    // A bot that names no proxy takes one from the pool (PRD2 F-23). An empty
-    // pool is not a failure: it means no proxies are configured and the bot runs
-    // direct, which is the normal case for a single-user install.
-    //
-    // Routing "none" is also not a failure: it says "do not hand out proxies",
-    // and asking assign() under it is what used to make every direct bot
-    // uncreatable when the pool happened to hold an entry (the assign refusal
-    // "proxy mode is 'none'" was returned as the create error). Only an explicit
-    // per-bot or single routing pulls from the pool.
-    if (!effective.hasProxy() && !proxyPool_.empty() &&
-        proxyPool_.routing() != ProxyMode::None) {
-        const auto assigned = proxyPool_.assign(id, proxyPool_.mode());
-        if (assigned.hasError()) {
-            // Every proxy in the pool has failed repeatedly. Fail-closed
-            // (F-24) means the bot does not silently go direct here.
-            return assigned.error();
-        }
-        effective.proxyHost = assigned.value().host;
-        effective.proxyPort = assigned.value().port;
-        effective.proxyUser = assigned.value().user;
-        if (secureStorage_ != nullptr && !assigned.value().credentialKey.empty()) {
-            const auto password = secureStorage_->load(assigned.value().credentialKey);
-            if (password.hasValue()) {
-                effective.proxyPassword = password.value();
-            } else {
-                LUM_WARN(kSubsystem,
-                         "bot %u was given %s but there is no stored password for it; it will "
-                         "fail to authenticate",
-                         id, assigned.value().describe().c_str());
-            }
-        }
-        LUM_INFO(kSubsystem, "bot %u assigned proxy %s from the pool", id,
-                 assigned.value().describe().c_str());
-    }
     if (config_ != nullptr) {
         effective.autoReconnect = config_->getBool("bots.auto_reconnect", effective.autoReconnect);
         effective.tickRateMs = static_cast<uint32_t>(
@@ -256,7 +228,12 @@ core::Status BotManager::remove(uint32_t botId) {
             return Error(ErrorCode::BOT_NOT_FOUND, "no bot with that id").with("id", std::to_string(botId));
         }
         removed = *it;
+        proxyPool_.release(botId);
         bots_.erase(it);
+    }
+    {
+        const std::lock_guard lock(reconnectMutex_);
+        reconnectAttempts_.erase(botId);
     }
     removed->stop(DisconnectReason::UserRequest);
     fleet_->erase(botId);
@@ -269,6 +246,11 @@ core::Status BotManager::removeAll() {
     {
         std::lock_guard lock(mutex_);
         bots.swap(bots_);
+        for (const auto& bot : bots) proxyPool_.release(bot->id());
+    }
+    {
+        const std::lock_guard lock(reconnectMutex_);
+        for (const auto& bot : bots) reconnectAttempts_.erase(bot->id());
     }
     for (const auto& bot : bots) {
         bot->stop(DisconnectReason::UserRequest);
@@ -331,64 +313,112 @@ size_t BotManager::count() const {
     return bots_.size();
 }
 
-core::Status BotManager::start(uint32_t botId) {
-    Bot* bot = find(botId);
-    if (bot == nullptr) {
+core::Result<BotPtr> BotManager::prepareProxy(uint32_t botId, bool reconnecting) {
+    const std::lock_guard lock(mutex_);
+    const auto found = std::find_if(bots_.begin(), bots_.end(),
+                                    [botId](const BotPtr& bot) { return bot->id() == botId; });
+    if (found == bots_.end()) {
         return Error(ErrorCode::BOT_NOT_FOUND, "no bot with that id").with("id", std::to_string(botId));
     }
-    // Failover (PRD2 §7.6): if the policy is "failover" and this bot's proxy is
-    // known to be down, hand it a healthy entry before connecting. The default
-    // policy is "stop", under which the bot keeps its proxy and the connect
-    // fails closed -- there is no silent fallback to a direct connection either
-    // way.
-    failoverIfNeeded(*bot);
-    return bot->start();
-}
+    const BotPtr& bot = *found;
+    BotConfig config = bot->configSnapshot();
+    if (!reconnecting && bot->connection().connected()) return bot;
 
-void BotManager::failoverIfNeeded(Bot& bot) {
-    if (config_ == nullptr) {
-        return;
+    const auto entries = proxyPool_.entries();
+    const auto configureDiscovery = [&] {
+        // HTTP discovery may fall back to another proxy when the primary one
+        // cannot reach growtopia1/growtopia2. A fallback has to be alive and not
+        // known to be HTTP-broken; it does NOT have to have been tested, because
+        // the periodic health check is gone and `httpOk` is only set by a manual
+        // Test. Requiring it left a fresh pool with no fallback at all, which is
+        // the opposite of what this exists for. Entries that answered the HTTP
+        // probe are tried first, then the ones nobody has checked yet.
+        std::vector<net::Socks5Options> tested;
+        std::vector<net::Socks5Options> untested;
+        for (const auto& entry : entries) {
+            if (!entry.valid() || entry.isDown() ||
+                (entry.host == config.proxyHost && entry.port == config.proxyPort &&
+                 entry.user == config.proxyUser)) continue;
+            if (entry.lastCheckUnix != 0 && !entry.httpOk) continue;
+            net::Socks5Options route;
+            route.host = entry.host;
+            route.port = entry.port;
+            route.username = entry.user;
+            if (!route.username.empty()) {
+                if (secureStorage_ == nullptr || entry.credentialKey.empty()) continue;
+                const auto password = secureStorage_->load(entry.credentialKey);
+                if (password.hasError()) continue;
+                route.password = password.value();
+            }
+            if (entry.httpOk) {
+                tested.push_back(std::move(route));
+            } else {
+                untested.push_back(std::move(route));
+            }
+        }
+        for (auto& route : untested) {
+            tested.push_back(std::move(route));
+        }
+        bot->connection().setDiscoveryFallbacks(std::move(tested));
+    };
+    if (config.hasProxy() && !config.proxyFromPool) {
+        configureDiscovery();
+        return bot;
     }
-    if (config_->getString("proxy.failover", "stop") != "failover") {
-        return;
+    if (config.proxyFromPool && std::any_of(entries.begin(), entries.end(), [&](const ProxyEntry& entry) {
+            return entry.host == config.proxyHost && entry.port == config.proxyPort &&
+                   entry.user == config.proxyUser;
+        })) {
+        // The saved pairing is still valid, so it is kept rather than redrawn.
+        // It is still recorded as a reservation: after a restart the table is
+        // empty, and an unrecorded pairing is invisible to the capacity check in
+        // assign(), so the next batch could overfill this endpoint.
+        static_cast<void>(
+            proxyPool_.reserve(botId, config.proxyHost, config.proxyPort, config.proxyUser));
+        configureDiscovery();
+        return bot;
     }
-    const BotConfig config = bot.config();
-    if (!config.hasProxy()) {
-        return;
-    }
-    // Only act when the proxy this bot holds is actually down. A healthy proxy
-    // is left alone: moving a bot off a working address invalidates the
-    // server's session for that address for no reason.
-    const auto current = proxyPool_.find(config.proxyHost, config.proxyPort);
-    if (current.hasError() || !current.value().isDown()) {
-        return;
+    if (entries.empty()) {
+        // No pool configured: keep the bot's saved proxy and let it connect.
+        // Clearing it here wiped the saved proxy and pushed the bot direct,
+        // which leaks the real IP and breaks the token/IP binding.
+        configureDiscovery();
+        return bot;
     }
 
-    // Draw a fresh assignment, but only if the pool has one that is not down.
-    proxyPool_.release(bot.id());
-    const auto replacement = proxyPool_.assign(bot.id(), proxyPool_.mode());
-    if (replacement.hasError()) {
-        // Nothing healthy to move to. Leave the bot on its dead proxy so the
-        // connect fails closed and reports "proxy down" rather than going
-        // direct.
-        LUM_WARN(kSubsystem, "bot %u: no healthy proxy to fail over to", bot.id());
-        return;
-    }
-
-    BotConfig updated = config;
-    updated.proxyHost = replacement.value().host;
-    updated.proxyPort = replacement.value().port;
-    updated.proxyUser = replacement.value().user;
-    updated.proxyPassword.clear();
-    if (secureStorage_ != nullptr && !replacement.value().credentialKey.empty()) {
-        const auto password = secureStorage_->load(replacement.value().credentialKey);
-        if (password.hasValue()) {
-            updated.proxyPassword = password.value();
+    std::vector<std::string> endpoints;
+    for (const BotPtr& other : bots_) {
+        if (other == bot) continue;
+        const BotConfig used = other->configSnapshot();
+        if (used.hasProxy()) {
+            endpoints.push_back(ProxyEntry::makeCredentialKey(used.proxyHost, used.proxyPort, ""));
         }
     }
-    bot.updateConfig(std::move(updated));
-    LUM_INFO(kSubsystem, "bot %u failed over from %s to %s", bot.id(),
-             config.proxyHost.c_str(), replacement.value().describe().c_str());
+
+    const auto assigned = proxyPool_.assign(botId, proxyPool_.mode(), endpoints);
+    if (assigned.hasError()) return assigned.error();
+    const ProxyEntry& proxy = assigned.value();
+    config.proxyHost = proxy.host;
+    config.proxyPort = proxy.port;
+    config.proxyUser = proxy.user;
+    config.proxyFromPool = true;
+    config.proxyPassword.clear();
+    if (secureStorage_ != nullptr && !proxy.credentialKey.empty()) {
+        const auto password = secureStorage_->load(proxy.credentialKey);
+        if (password.hasError()) {
+            proxyPool_.release(botId);
+            return password.error();
+        }
+        config.proxyPassword = password.value();
+    }
+    configureDiscovery();
+    bot->updateConfig(std::move(config));
+    return bot;
+}
+
+core::Status BotManager::start(uint32_t botId) {
+    const auto bot = prepareProxy(botId);
+    return bot.hasError() ? core::Status(bot.error()) : bot.value()->start();
 }
 
 core::Status BotManager::setProxy(uint32_t botId, std::string host, std::string portText,
@@ -410,11 +440,10 @@ core::Status BotManager::setProxy(uint32_t botId, std::string host, std::string 
         }
     }
 
-    BotConfig updated = bot->config();
+    BotConfig updated = bot->configSnapshot();
+    updated.proxyFromPool = false;
     updated.proxyHost = std::move(host);
-    // Going direct clears the whole spec, not just the host: a leftover port or
-    // user would be re-applied the moment a host is typed back in, so the saved
-    // "no proxy" state has to be actually empty.
+    // An empty custom proxy returns this bot to automatic routing.
     updated.proxyPort = updated.proxyHost.empty() ? 0 : port;
     updated.proxyUser = updated.proxyHost.empty() ? std::string() : std::move(user);
     updated.proxyPassword = updated.proxyHost.empty() ? std::string() : std::move(password);
@@ -433,11 +462,11 @@ core::Status BotManager::setProxy(uint32_t botId, std::string host, std::string 
     }
 
     const bool wasOnline = isOnline(bot->state());
-    // An explicit choice replaces a pool assignment. Leaving the assignment in
-    // place would let failover hand this bot back the address the user just moved
-    // it off.
-    proxyPool_.release(botId);
-    bot->updateConfig(std::move(updated));
+    {
+        const std::lock_guard lock(mutex_);
+        proxyPool_.release(botId);
+        bot->updateConfig(std::move(updated));
+    }
 
     const core::Status saved = save();
     if (!saved.isOk()) {
@@ -451,7 +480,7 @@ core::Status BotManager::setProxy(uint32_t botId, std::string host, std::string 
         return Status::ok();
     }
     LUM_INFO(kSubsystem, "bot %u: proxy changed, reconnecting so the session moves with it", botId);
-    const core::Status reconnected = bot->reconnect();
+    const core::Status reconnected = reconnect(botId);
     if (!reconnected.isOk()) {
         // The apply itself worked and is on disk; what failed is the session that
         // was supposed to move onto it. Reporting the bare reconnect error would
@@ -487,10 +516,9 @@ core::Status BotManager::preflightStartAll(bool includePaused) const {
     // with `proxy.pool.routing` "none", each within 0.4-2 s of spawning. One
     // message here costs nothing; starting them costs the accounts.
     //
-    // The test is `hasProxy()` and not the routing mode, because the mode is a
-    // setting and the socket is the fact: an existing bot keeps whatever proxy it
-    // was created with, and nothing hands it a pool entry at start time.
-    //
+    // With a pool, start() assigns a proxy or reports why it could not.
+    if (!proxyPool_.empty()) return Status::ok();
+
     // `includePaused` is the caller's own set. `startAll` skips a paused bot and
     // passes false; the UI's Start all starts every bot and passes true, because
     // a paused bot it starts anyway is a login the count must include.
@@ -499,11 +527,12 @@ core::Status BotManager::preflightStartAll(bool includePaused) const {
     // login and never counts.
     size_t direct = 0;
     for (Bot* bot : all()) {
-        if ((!includePaused && bot->config().startPaused) || bot->connection().connected() ||
+        const BotConfig config = bot->configSnapshot();
+        if ((!includePaused && config.startPaused) || bot->connection().connected() ||
             bot->state() == BotState::InWorld) {
             continue;
         }
-        if (!bot->config().hasProxy()) {
+        if (!config.hasProxy() || config.proxyFromPool) {
             ++direct;
         }
     }
@@ -533,7 +562,7 @@ core::Status BotManager::startAll() {
         if (bot->config().startPaused) {
             continue;
         }
-        core::Status status = bot->start();
+        core::Status status = start(bot->id());
         if (!status.isOk()) {
             result = status;
         }
@@ -542,12 +571,8 @@ core::Status BotManager::startAll() {
 }
 
 core::Status BotManager::reconnect(uint32_t botId) {
-    Bot* bot = find(botId);
-    if (bot == nullptr) {
-        return Error(ErrorCode::BOT_NOT_FOUND, "no bot with that id").with("id", std::to_string(botId));
-    }
-    failoverIfNeeded(*bot);
-    return bot->reconnect();
+    const auto bot = prepareProxy(botId, true);
+    return bot.hasError() ? core::Status(bot.error()) : bot.value()->reconnect();
 }
 
 core::Status BotManager::warp(uint32_t botId, std::string_view worldName, bool remember) {
@@ -614,7 +639,12 @@ void BotManager::stopTicking() {
 void BotManager::tickOnce() {
     const uint64_t now = nowMs();
     ticks_.fetch_add(1);
-    for (Bot* bot : all()) {
+    std::vector<BotPtr> bots;
+    {
+        const std::lock_guard lock(mutex_);
+        bots = bots_;
+    }
+    for (const BotPtr& bot : bots) {
         bot->tick(now);
         // A token bot is created under a placeholder ("token_bot", "token_bot2").
         // Once the server reports the account's real GrowID, the bot takes that
@@ -638,53 +668,96 @@ void BotManager::tickOnce() {
                 static_cast<void>(save());
             }
         }
-        const BotState state = bot->state();
-        if (isOnline(state) || state == BotState::Disconnected || state == BotState::Banned) {
-            reconnectAttempts_.erase(bot->id());
-            continue;
-        }
-        if (state != BotState::Error || !bot->config().autoReconnect || tasks_ == nullptr) {
-            continue;
-        }
-        const BotSnapshot snapshot = bot->snapshot();
-        const auto reason = snapshot.disconnectReason;
-        const bool lostSession = reason == DisconnectReason::NetworkError ||
-                                 reason == DisconnectReason::ServerClosed;
-        if (!lostSession && !reconnectAttempts_.contains(bot->id())) continue;
-        ReconnectAttempt& attempt = reconnectAttempts_[bot->id()];
-        if (attempt.dueMs == 0) {
-            const uint32_t seconds = std::clamp(bot->config().autoReconnectDelaySeconds, 5u, 300u);
-            attempt.dueMs = now + static_cast<uint64_t>(seconds) * 1000u;
-        }
-        if (attempt.submitted || now < attempt.dueMs) continue;
-        // Keep a shared owner while the task runs. A removed bot must not be
-        // revived by a retry that was queued just before the removal.
-        BotPtr retained;
-        {
-            const std::lock_guard lock(mutex_);
-            for (const BotPtr& candidate : bots_) {
-                if (candidate->id() == bot->id()) { retained = candidate; break; }
-            }
-        }
-        if (retained == nullptr) continue;
-        attempt.submitted = true;
-        const core::Status queued = tasks_->submit([this, retained] {
-            if (stopTicking_.load() || retained->state() != BotState::Error) return;
-            {
-                const std::lock_guard lock(mutex_);
-                if (std::find(bots_.begin(), bots_.end(), retained) == bots_.end()) return;
-            }
-            const core::Status result = retained->reconnect();
-            if (!result.isOk()) {
-                LUM_WARN(kSubsystem, "automatic reconnect stopped for bot %u: %s",
-                         retained->id(), result.error().toString().c_str());
-            }
-        });
-        if (!queued.isOk()) {
-            attempt.submitted = false;
-            attempt.dueMs = now + 60000;
-        }
+        tickReconnect(bot, now);
     }
+}
+
+namespace {
+
+uint64_t reconnectDelayMs(const BotConfig& config) {
+    if (!config.autoReconnectRandomDelay) {
+        return std::clamp(config.autoReconnectDelaySeconds, 5u, 300u) * 1000ull;
+    }
+    thread_local std::mt19937 generator(std::random_device{}());
+    return std::uniform_int_distribution<uint64_t>(15, 25)(generator) * 1000ull;
+}
+
+} // namespace
+
+std::optional<uint32_t> BotManager::reconnectSecondsRemaining(uint32_t botId) const {
+    const std::lock_guard lock(reconnectMutex_);
+    const auto it = reconnectAttempts_.find(botId);
+    if (it == reconnectAttempts_.end()) return std::nullopt;
+    const uint64_t now = nowMs();
+    const uint64_t remaining = it->second.dueMs > now ? it->second.dueMs - now : 0;
+    return static_cast<uint32_t>((remaining + 999) / 1000);
+}
+
+void BotManager::tickReconnect(const BotPtr& bot, uint64_t now) {
+    const uint32_t id = bot->id();
+    const BotState state = bot->state();
+    const bool lostSession = isUnexpectedDisconnect(bot->disconnectReason());
+    const std::lock_guard lock(reconnectMutex_);
+    const auto existing = reconnectAttempts_.find(id);
+    if (existing != reconnectAttempts_.end() && existing->second.submitted) return;
+    if (tasks_ == nullptr || (state != BotState::Error && state != BotState::Disconnected) ||
+        (!lostSession && (state != BotState::Error || existing == reconnectAttempts_.end()))) {
+        reconnectAttempts_.erase(id);
+        return;
+    }
+    const BotConfig config = bot->configSnapshot();
+    const auto notBefore = bot->automaticReconnectNotBefore();
+    if (!config.autoReconnect || !notBefore) {
+        reconnectAttempts_.erase(id);
+        return;
+    }
+
+    auto [it, inserted] = reconnectAttempts_.try_emplace(id);
+    ReconnectAttempt& attempt = it->second;
+    if (inserted) attempt.delayUntilMs = now + reconnectDelayMs(config);
+    attempt.dueMs = std::max(attempt.delayUntilMs, *notBefore);
+    if (now < attempt.dueMs) return;
+
+    attempt.submitted = true;
+    const core::Status queued = tasks_->submit([this, bot] { finishAutoReconnect(bot); });
+    if (!queued.isOk()) {
+        attempt.submitted = false;
+        attempt.delayUntilMs = now + reconnectDelayMs(config);
+        attempt.dueMs = std::max(attempt.delayUntilMs, *notBefore);
+    }
+}
+
+void BotManager::finishAutoReconnect(const BotPtr& bot) {
+    const uint32_t id = bot->id();
+    const BotState state = bot->state();
+    const bool disconnectedByNetwork =
+        state == BotState::Disconnected && isUnexpectedDisconnect(bot->disconnectReason());
+    if (stopTicking_.load() || !bot->configSnapshot().autoReconnect ||
+        (state != BotState::Error && !disconnectedByNetwork)) {
+        const std::lock_guard lock(reconnectMutex_);
+        reconnectAttempts_.erase(id);
+        return;
+    }
+
+    const core::Status result = reconnect(id);
+    const auto notBefore = bot->automaticReconnectNotBefore();
+    const BotConfig config = bot->configSnapshot();
+    const std::lock_guard lock(reconnectMutex_);
+    const auto it = reconnectAttempts_.find(id);
+    if (it == reconnectAttempts_.end()) return;
+    const BotState after = bot->state();
+    const bool stillOffline = after == BotState::Error ||
+        (after == BotState::Disconnected && isUnexpectedDisconnect(bot->disconnectReason()));
+    if (result.isOk() || !notBefore || !config.autoReconnect || !stillOffline ||
+        result.error().code() == ErrorCode::BOT_CREDENTIALS_MISSING ||
+        result.error().code() == ErrorCode::BOT_NOT_FOUND) {
+        reconnectAttempts_.erase(it);
+        return;
+    }
+    ReconnectAttempt& attempt = it->second;
+    attempt.submitted = false;
+    attempt.delayUntilMs = nowMs() + reconnectDelayMs(config);
+    attempt.dueMs = std::max(attempt.delayUntilMs, *notBefore);
 }
 
 std::vector<BotSnapshot> BotManager::snapshots() const {
@@ -747,6 +820,7 @@ core::Status BotManager::save() const {
         entry.set("server_override", config.serverOverride);
         entry.set("auto_reconnect", config.autoReconnect);
         entry.set("auto_reconnect_delay_seconds", config.autoReconnectDelaySeconds);
+        entry.set("auto_reconnect_random_delay", config.autoReconnectRandomDelay);
         entry.set("start_paused", config.startPaused);
         entry.set("auto_leave_on_mod", config.autoLeaveOnMod);
         entry.set("auto_disconnect_mod_threshold", config.autoDisconnectModThreshold);
@@ -764,6 +838,7 @@ core::Status BotManager::save() const {
         // to SecureStorage under its own key, the same way the bot's grow id
         // password does.
         entry.set("proxy_host", config.proxyHost);
+        entry.set("proxy_from_pool", config.proxyFromPool);
         entry.set("proxy_port", static_cast<int64_t>(config.proxyPort));
         entry.set("proxy_user", config.proxyUser);
         // Pacing is per bot: a user who needs one bot slower must not have to
@@ -842,6 +917,32 @@ core::Status BotManager::save() const {
         entry.set("rotation_farm_seconds", static_cast<int64_t>(config.rotationFarmSeconds));
         entry.set("rotation_home_seconds", static_cast<int64_t>(config.rotationHomeSeconds));
         entry.set("rotation_seed_drop_amount", static_cast<int64_t>(config.rotationSeedDropAmount));
+        const auto& factory = config.factory;
+        core::JsonValue factoryJson = core::JsonValue::object();
+        factoryJson.set("world", factory.world);
+        factoryJson.set("storage", factory.storage);
+        factoryJson.set("seed", static_cast<int64_t>(factory.seed));
+        factoryJson.set("left", factory.left);
+        factoryJson.set("right", factory.right);
+        factoryJson.set("floor_y", factory.floorY);
+        factoryJson.set("break_x", factory.breakX);
+        factoryJson.set("break_y", factory.breakY);
+        factoryJson.set("grinder_x", factory.grinderX);
+        factoryJson.set("grinder_y", factory.grinderY);
+        factoryJson.set("drop_x", factory.dropX);
+        factoryJson.set("drop_y", factory.dropY);
+        factoryJson.set("threshold", static_cast<int64_t>(factory.threshold));
+        entry.set("factory", std::move(factoryJson));
+        const auto& malady = config.malady;
+        core::JsonValue maladyJson = core::JsonValue::object();
+        maladyJson.set("target", malady.target);
+        maladyJson.set("world", malady.world);
+        maladyJson.set("chat", malady.chat);
+        maladyJson.set("x", malady.x);
+        maladyJson.set("y", malady.y);
+        maladyJson.set("other_x", malady.otherX);
+        maladyJson.set("other_y", malady.otherY);
+        entry.set("malady", std::move(maladyJson));
         // Which frames the bot's own wire view keeps. One object so the five
         // gates travel together and a sixth is additive; a missing object means
         // every gate keeps its default.
@@ -912,9 +1013,11 @@ core::Status BotManager::load() {
             identitiesMissing = true;
         }
         config.proxyHost = entry.getString("proxy_host", "");
+        config.proxyFromPool = entry.getBool("proxy_from_pool", false);
         config.proxyPort = static_cast<uint16_t>(entry.getInt("proxy_port", 0));
         config.proxyUser = entry.getString("proxy_user", "");
         config.autoReconnect = entry.getBool("auto_reconnect", true);
+        config.autoReconnectRandomDelay = entry.getBool("auto_reconnect_random_delay", false);
         config.autoReconnectDelaySeconds = static_cast<uint32_t>(std::clamp<int64_t>(
             entry.getInt("auto_reconnect_delay_seconds", 10), 5, 300));
         config.startPaused = entry.getBool("start_paused", false);
@@ -943,10 +1046,8 @@ core::Status BotManager::load() {
                 }
             }
         }
-        // Defaults (3 and 2) apply when the key is absent, so an old bots.json
-        // loads unchanged. A string or null falls back too; the BotConfig clamp
-        // is the backstop against an out-of-range hand-edit.
-        config.collectRangeTiles = static_cast<int32_t>(entry.getInt("collect_range_tiles", 3));
+        config.collectRangeTiles = static_cast<int32_t>(std::clamp<int64_t>(
+            entry.getInt("collect_range_tiles", 3), 1, BotConfig::kMaxCollectRangeTiles));
         // The AutoFarm switches. A missing object keeps the defaults (collect
         // gems and essences, no auto-collect), so every bots.json written
         // before this existed loads unchanged.
@@ -968,6 +1069,40 @@ core::Status BotManager::load() {
         // The auto-warp-loop world list. Missing means empty, which is not an
         // error: the preset then says how many worlds it needs instead of the bot
         // failing to load.
+        const auto factoryJson = entry["factory"];
+        if (factoryJson.isObject()) {
+            auto& factory = config.factory;
+            factory.world = factoryJson.getString("world", "");
+            factory.storage = factoryJson.getString("storage", "");
+            factory.seed = static_cast<uint16_t>(std::clamp<int64_t>(factoryJson.getInt("seed", 0), 0, 65535));
+            const auto coord = [&factoryJson](const char* key, int fallback = 0) {
+                return static_cast<int32_t>(std::clamp<int64_t>(factoryJson.getInt(key, fallback), 0, 65535));
+            };
+            factory.left = coord("left");
+            factory.right = coord("right");
+            factory.floorY = coord("floor_y", 1);
+            factory.breakX = coord("break_x");
+            factory.breakY = coord("break_y");
+            factory.grinderX = coord("grinder_x");
+            factory.grinderY = coord("grinder_y");
+            factory.dropX = coord("drop_x");
+            factory.dropY = coord("drop_y");
+            factory.threshold = static_cast<uint32_t>(std::clamp<int64_t>(factoryJson.getInt("threshold", 180), 180, 200));
+        }
+        const auto& maladyJson = entry["malady"];
+        if (maladyJson.isObject()) {
+            auto& malady = config.malady;
+            malady.target = static_cast<int>(std::clamp<int64_t>(maladyJson.getInt("target", 0), 0, 10));
+            malady.world = maladyJson.getString("world", "");
+            malady.chat = maladyJson.getString("chat", "");
+            const auto coord = [&maladyJson](const char* key, int fallback = 0) {
+                return static_cast<int32_t>(std::clamp<int64_t>(maladyJson.getInt(key, fallback), 0, 65535));
+            };
+            malady.x = coord("x");
+            malady.y = coord("y");
+            malady.otherX = coord("other_x", 1);
+            malady.otherY = coord("other_y");
+        }
         config.rotationWorlds.clear();
         config.rotationHomeWorld = entry.getString("rotation_home_world", "");
         config.rotationSeedStorageWorld = entry.getString("rotation_seed_storage_world", "");

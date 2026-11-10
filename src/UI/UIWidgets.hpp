@@ -125,7 +125,7 @@ void mutedText(const std::string& text, bool wrap = false);
 /// Monospace text, used by the console and the log views.
 
 /// Draws text the way the game draws it: `` `x `` switches to one of
-/// Growtopia's own colours, `` `` `` is a literal backtick, and the text wraps
+/// Growtopia's own colours, `` `` `` ends the colour, and the text wraps
 /// at the content width. `base` is the colour of everything no code coloured,
 /// so a warning line stays warning-coloured where the server said nothing about
 /// a colour.

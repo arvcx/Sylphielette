@@ -8,7 +8,7 @@
 //     SOCKS5 proxy right now -- which is on the BotSnapshot (read from the bot's
 //     own ConnectionSettings, not its config), and
 //   * the health of the proxy that was assigned to the bot, which lives in the
-//     ProxyPool and is written by the periodic health check.
+//     ProxyPool and is written by manual proxy tests.
 //
 // Keeping the combination here, as a pure function over a snapshot and a pool,
 // is deliberate. The Switch column, the toolbar summary, any future filter, and

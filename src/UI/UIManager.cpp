@@ -38,7 +38,6 @@
 
 #include "Commands/CommandRegistry.hpp"
 #include "Bot/BotManager.hpp"
-#include "Bot/BotProxyStatus.hpp"
 #include "Core/Application.hpp"
 #include "Core/DiscordConstants.hpp"
 #include "Core/LicenseEndpoint.hpp"
@@ -106,14 +105,6 @@ constexpr int kMinWindowHeight = 480;
 /// server line under the form.
 constexpr int kGateWindowWidth = 460;
 constexpr int kGateWindowHeight = 360;
-/// The navigation rail falls back to icons on its own below this width, so a
-/// narrow window keeps its page area rather than losing it to the rail.
-// Below either bound the rail collapses to icons instead of shrinking its rows
-// to an unusable 20px. 900x600 is the point where nine labelled rows, the brand
-// block and the footer stop fitting comfortably.
-constexpr float kCompactNavigationWidth = 900.0f;
-constexpr float kCompactNavigationHeight = 600.0f;
-
 /// How long an unfocused window waits for input between frames. Ten frames a
 /// second is enough to keep the UI truthful while nobody is looking at it, and it
 /// is the difference between a VPS running one core flat and running a fraction
@@ -127,118 +118,6 @@ constexpr double kRemoteFrameSeconds = 1.0 / 30.0;
 /// user can actually reach, since the loopback default only works next to a
 /// server running on the same machine. The literal is obfuscated in
 /// Core/LicenseEndpoint.cpp so it does not appear in `strings`.
-
-/// Builds the header's ping readout from real samples only.
-///
-/// `BotSnapshot::pingMs` comes from the game's own exchange: the server sends
-/// packetType 0x16 with its own elapsed counter and the client answers with its
-/// own, and the difference is the estimate. It is not a round trip measurement,
-/// because the two counters start independently, and it reads 0 on a very fast
-/// link. A bot that has not exchanged a ping yet reports 0, which is
-/// indistinguishable from a genuine 0, so a bot only counts once it is online
-/// and has reported a non-zero sample.
-StatusKind statusKindFor(const bot::BotState state) {
-    // Mirrors botStateKind (Panels/BotStatusText.hpp): one mapping for a state
-    // wherever it is drawn. A connected/in-world bot is live (Running/cyan),
-    // a bot mid-login is a wait (Warning), and Success/green stays reserved
-    // for completed outcomes rather than for being online.
-    if (state == bot::BotState::InWorld || state == bot::BotState::Connected) {
-        return StatusKind::Running;
-    }
-    if (state == bot::BotState::Error || state == bot::BotState::Banned) {
-        return StatusKind::Error;
-    }
-    switch (state) {
-    case bot::BotState::Connecting:
-    case bot::BotState::GettingServerAddress:
-    case bot::BotState::ConnectingGameServer:
-    case bot::BotState::ChangingSubserver:
-    case bot::BotState::Authenticating:
-    case bot::BotState::JoiningServer:
-    case bot::BotState::EnteringWorld:
-    case bot::BotState::Reconnecting:
-        return StatusKind::Warning;
-    default:
-        return StatusKind::Idle;
-    }
-}
-
-WorkspaceStatus workspaceStatusFor(const PanelContext& context) {
-    WorkspaceStatus status;
-    if (context.app != nullptr && context.app->bots != nullptr) {
-        const bot::BotManager& bots = *context.app->bots;
-        size_t online = 0;
-        size_t inWorld = 0;
-        size_t banned = 0;
-        size_t proxied = 0;
-        size_t direct = 0;
-        size_t proxyDown = 0;
-        for (const bot::Bot* each : bots.all()) {
-            const bot::BotSnapshot snapshot = each->snapshot();
-            if (bot::isOnline(snapshot.state)) {
-                ++online;
-            }
-            if (snapshot.state == bot::BotState::InWorld) {
-                ++inWorld;
-            }
-            if (snapshot.state == bot::BotState::Banned) {
-                ++banned;
-            }
-            // Live proxy state, via the same resolver the Switch table uses.
-            // The old segment read proxy.pool.routing from config, so a bot
-            // with routing=single but no pool entry reported "proxy single"
-            // while actually connecting direct.
-            const bot::BotProxyStatus proxy = bot::resolveProxyStatus(snapshot, bots.proxyPool());
-            if (proxy.state == bot::ProxyLinkState::Proxied) {
-                ++proxied;
-            } else if (proxy.state == bot::ProxyLinkState::Direct) {
-                ++direct;
-            } else if (proxy.state == bot::ProxyLinkState::ProxyDown) {
-                ++proxyDown;
-            }
-        }
-        if (proxyDown > 0) {
-            status.proxy = "proxy down: " + std::to_string(proxyDown);
-        } else if (proxied > 0) {
-            status.proxy = "proxy: " + std::to_string(proxied) + " proxied";
-            if (direct > 0) {
-                status.proxy += " · " + std::to_string(direct) + " direct";
-            }
-        } else if (direct > 0) {
-            status.proxy = "proxy: " + std::to_string(direct) + " direct";
-        }
-        // Nothing connected and nothing down: no segment. A stopped fleet
-        // with no proxy is idle, not a proxy fault, so it stays blank.
-        // "1 bot(s)" is the kind of jagged text that makes a status bar read as
-        // debug output; the count is the first number a user looks at, so it
-        // gets the right plural.
-        const std::string botCount = bots.count() == 1
-                                         ? "1 bot"
-                                         : std::to_string(bots.count()) + " bots";
-        const size_t total = bots.count();
-        const double banRate = total > 0 ? static_cast<double>(banned) * 100.0 /
-                                              static_cast<double>(total)
-                                         : 0.0;
-        char banRateText[16] = {};
-        std::snprintf(banRateText, sizeof(banRateText), "%.2f", banRate);
-        status.fleet = botCount + " · " + std::to_string(online) + " online · " +
-                       std::to_string(inWorld) + " in world · Local online: " +
-                       std::to_string(online) + " · Ban rate: " + banRateText + "%";
-        if (const bot::Bot* selected = bots.find(context.selectedBotId); selected != nullptr) {
-            const bot::BotSnapshot snapshot = selected->snapshot();
-            status.botKind = statusKindFor(snapshot.state);
-            status.botName = botDisplayName(snapshot);
-            status.botState = bot::toString(snapshot.state);
-            status.world = snapshot.worldName;
-        }
-    }
-
-    // The footer popup owns build/channel details. Repeating the full version,
-    // channel and license allowance along the bottom consumed the workspace and
-    // looked like diagnostic output rather than useful live status.
-    status.version.clear();
-    return status;
-}
 
 } // namespace
 
@@ -273,10 +152,9 @@ Status UIManager::initialize(core::Application& application) {
     // The renderer is D3D11; see createRenderer().
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     glfwWindowHint(GLFW_VISIBLE, GLFW_TRUE);
-    // The OS title bar is dropped: the app paints its own, so the window buttons
-    // and the drag strip match the theme instead of the desktop's. The window is
-    // still resizable, through the grips handleWindowResize() implements.
     glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
+    glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+    glfwWindowHint(GLFW_MAXIMIZED, GLFW_FALSE);
 
     buildTitle();
     // The working size: placed and sized from the monitor's *work area*, not its
@@ -352,15 +230,6 @@ Status UIManager::initialize(core::Application& application) {
         }
     });
 
-    if (gatedLayout_) {
-        // A fixed dialog: min == max == the gate size, so there is nothing to
-        // drag and no resize grips while signing in.
-        glfwSetWindowSizeLimits(window_, gateWidth, gateHeight, gateWidth, gateHeight);
-    } else {
-        glfwSetWindowSizeLimits(window_, kMinWindowWidth, kMinWindowHeight, GLFW_DONT_CARE,
-                                GLFW_DONT_CARE);
-    }
-
     // The renderer presents into the window, so it cannot exist before it.
     const Status renderer = createRenderer();
     if (!renderer.isOk()) {
@@ -369,6 +238,7 @@ Status UIManager::initialize(core::Application& application) {
     // The product mark is uploaded into the freshly created device. A missing or
     // undecodable logo is not fatal: the brand falls back to the glyph.
     brandLogo_.init(d3dDevice_, L"LOGO_ZEPHYR_PNG");
+    proxyFlags_.init(d3dDevice_, L"PROXY_FLAGS_PNG");
 
     IMGUI_CHECKVERSION();
     imguiContext_ = ImGui::CreateContext();
@@ -535,14 +405,9 @@ void UIManager::setGatedLayout(bool gated) {
     if (gated) {
         width = static_cast<int>(static_cast<float>(kGateWindowWidth) * scale);
         height = static_cast<int>(static_cast<float>(kGateWindowHeight) * scale);
-        // A fixed dialog: the min and max agree, so there are no OS grips and
-        // the window cannot be stretched away from the card.
-        glfwSetWindowSizeLimits(window_, width, height, width, height);
     } else {
         width = workingWidth_;
         height = workingHeight_;
-        glfwSetWindowSizeLimits(window_, kMinWindowWidth, kMinWindowHeight, GLFW_DONT_CARE,
-                                GLFW_DONT_CARE);
     }
     int x = 0;
     int y = 0;
@@ -585,156 +450,7 @@ void UIManager::fitGateToCard() {
     int y = 0;
     centerOnWorkArea(width, target, x, y);
     // Limits first: the old min == max would otherwise clamp the new size back.
-    glfwSetWindowSizeLimits(window_, width, target, width, target);
     glfwSetWindowSize(window_, width, target);
-    glfwSetWindowPos(window_, x, y);
-}
-
-void UIManager::toggleMaximize() {
-    if (window_ == nullptr || gatedLayout_) {
-        return;
-    }
-    if (glfwGetWindowAttrib(window_, GLFW_MAXIMIZED) == GLFW_TRUE) {
-        glfwRestoreWindow(window_);
-    } else {
-        glfwMaximizeWindow(window_);
-    }
-}
-
-void UIManager::handleWindowResize() {
-    // The gate is fixed and the maximised window is the monitor's, so neither
-    // has anything to drag.
-    if (window_ == nullptr || gatedLayout_) {
-        return;
-    }
-    if (glfwGetWindowAttrib(window_, GLFW_MAXIMIZED) == GLFW_TRUE) {
-        resizeEdge_ = -1;
-        return;
-    }
-
-    const ImGuiIO& io = ImGui::GetIO();
-    const ImVec2 size = io.DisplaySize;
-    const ImVec2 pos = io.MousePos;
-    const float margin = 5.0f;
-
-    // The edge under the pointer, or -1. Gear order matches the bit values
-    // documented on resizeEdge_: sides first, then corners.
-    int edge = -1;
-    if (pos.x >= 0.0f && pos.y >= 0.0f && pos.x <= size.x && pos.y <= size.y) {
-        const bool left = pos.x <= margin;
-        const bool right = pos.x >= size.x - margin;
-        const bool top = pos.y <= margin;
-        const bool bottom = pos.y >= size.y - margin;
-        if (top && left) {
-            edge = 4;
-        } else if (top && right) {
-            edge = 5;
-        } else if (bottom && left) {
-            edge = 6;
-        } else if (bottom && right) {
-            edge = 7;
-        } else if (left) {
-            edge = 0;
-        } else if (right) {
-            edge = 1;
-        } else if (top) {
-            edge = 2;
-        } else if (bottom) {
-            edge = 3;
-        }
-    }
-
-    switch (edge) {
-    case 0:
-    case 1:
-        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-        break;
-    case 2:
-    case 3:
-        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
-        break;
-    case 4:
-    case 7:
-        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNWSE);
-        break;
-    case 5:
-    case 6:
-        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNESW);
-        break;
-    default:
-        break;
-    }
-
-    if (resizeEdge_ < 0) {
-        if (edge >= 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-            resizeEdge_ = edge;
-            double cursorX = 0.0;
-            double cursorY = 0.0;
-            glfwGetCursorPos(window_, &cursorX, &cursorY);
-            int windowX = 0;
-            int windowY = 0;
-            glfwGetWindowPos(window_, &windowX, &windowY);
-            // Absolute cursor position, which is what stays put as the window
-            // itself moves under it.
-            resizeStartX_ = static_cast<double>(windowX) + cursorX;
-            resizeStartY_ = static_cast<double>(windowY) + cursorY;
-            glfwGetWindowSize(window_, &resizeStartWindowWidth_, &resizeStartWindowHeight_);
-            glfwGetWindowPos(window_, &resizeStartWindowX_, &resizeStartWindowY_);
-        }
-        return;
-    }
-
-    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        resizeEdge_ = -1;
-        return;
-    }
-
-    double cursorX = 0.0;
-    double cursorY = 0.0;
-    glfwGetCursorPos(window_, &cursorX, &cursorY);
-    int windowX = 0;
-    int windowY = 0;
-    glfwGetWindowPos(window_, &windowX, &windowY);
-    const double deltaX = (static_cast<double>(windowX) + cursorX) - resizeStartX_;
-    const double deltaY = (static_cast<double>(windowY) + cursorY) - resizeStartY_;
-
-    int width = resizeStartWindowWidth_;
-    int height = resizeStartWindowHeight_;
-    int x = resizeStartWindowX_;
-    int y = resizeStartWindowY_;
-    const bool left = resizeEdge_ == 0 || resizeEdge_ == 4 || resizeEdge_ == 6;
-    const bool right = resizeEdge_ == 1 || resizeEdge_ == 5 || resizeEdge_ == 7;
-    const bool top = resizeEdge_ == 2 || resizeEdge_ == 4 || resizeEdge_ == 5;
-    const bool bottom = resizeEdge_ == 3 || resizeEdge_ == 6 || resizeEdge_ == 7;
-    if (left) {
-        width = resizeStartWindowWidth_ - static_cast<int>(deltaX);
-        x = resizeStartWindowX_ + static_cast<int>(deltaX);
-    } else if (right) {
-        width = resizeStartWindowWidth_ + static_cast<int>(deltaX);
-    }
-    if (top) {
-        height = resizeStartWindowHeight_ - static_cast<int>(deltaY);
-        y = resizeStartWindowY_ + static_cast<int>(deltaY);
-    } else if (bottom) {
-        height = resizeStartWindowHeight_ + static_cast<int>(deltaY);
-    }
-
-    // Clamp against the minimum by holding the edge that is not moving, so the
-    // window shrinks to the floor rather than jumping once it hits it.
-    if (width < kMinWindowWidth) {
-        if (left) {
-            x -= kMinWindowWidth - width;
-        }
-        width = kMinWindowWidth;
-    }
-    if (height < kMinWindowHeight) {
-        if (top) {
-            y -= kMinWindowHeight - height;
-        }
-        height = kMinWindowHeight;
-    }
-
-    glfwSetWindowSize(window_, width, height);
     glfwSetWindowPos(window_, x, y);
 }
 
@@ -742,10 +458,8 @@ void UIManager::drawTitleBar() {
     if (window_ == nullptr) {
         return;
     }
-    const ImGuiStyle& style = ImGui::GetStyle();
     const Palette p = palette();
-    const float height = style.FontSizeBase + style.FramePadding.y * 2.0f;
-    const bool maximized = glfwGetWindowAttrib(window_, GLFW_MAXIMIZED) == GLFW_TRUE;
+    const float height = ImGui::GetFrameHeight();
 
     ImGui::PushID("titlebar");
     ImGui::BeginChild("##titlebar", ImVec2(0.0f, height), ImGuiChildFlags_None,
@@ -754,7 +468,7 @@ void UIManager::drawTitleBar() {
     const ImVec2 barPos = ImGui::GetWindowPos();
     const ImVec2 barSize = ImGui::GetWindowSize();
     const float buttonWidth = barSize.y;
-    const int buttonCount = gatedLayout_ ? 2 : 3;
+    constexpr int buttonCount = 2;
     // The same right inset the page header uses, so the window controls and the
     // header's bot pill sit on one vertical line on every tab.
     const float rightInset = space(2);
@@ -762,9 +476,7 @@ void UIManager::drawTitleBar() {
         buttonWidth * static_cast<float>(buttonCount) + rightInset;
     ImDrawList* draw = ImGui::GetWindowDrawList();
 
-    // The drag strip covers everything to the left of the buttons. It carries
-    // the window, and a double click toggles maximise, which is what the OS
-    // title bar used to do before it was dropped.
+    // Dragging the title bar moves the fixed-size window.
     ImGui::SetCursorScreenPos(barPos);
     ImGui::InvisibleButton("##drag", ImVec2(std::max(1.0f, barSize.x - buttonsWidth), barSize.y));
     if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
@@ -795,9 +507,6 @@ void UIManager::drawTitleBar() {
     } else {
         dragAnchorValid_ = false;
     }
-    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-        toggleMaximize();
-    }
 
     // The product name, centred in the title bar. On the gate the card already
     // carries the brand, so the bar just drags and stays clean.
@@ -805,8 +514,13 @@ void UIManager::drawTitleBar() {
         const float textSize = ImGui::GetFontSize();
         const float textY = barPos.y + (barSize.y - textSize) * 0.5f;
         const float textWidth = ImGui::CalcTextSize(title_.c_str()).x;
-        const float titleAreaWidth = std::max(1.0f, barSize.x - buttonsWidth);
-        const float textX = barPos.x + (titleAreaWidth - textWidth) * 0.5f;
+        const float textX = barPos.x + (barSize.x - textWidth) * 0.5f;
+        if (brandLogo_.texture() != ImTextureID_Invalid) {
+            const float markSize = textSize;
+            const ImVec2 markPos(barPos.x + rightInset, textY);
+            draw->AddImage(ImTextureRef(brandLogo_.texture()), markPos,
+                           ImVec2(markPos.x + markSize, markPos.y + markSize));
+        }
         draw->AddText(ImVec2(textX, textY),
                       ImGui::ColorConvertFloat4ToU32(ImVec4(p.text[0], p.text[1], p.text[2], 0.92f)),
                       title_.c_str());
@@ -831,27 +545,6 @@ void UIManager::drawTitleBar() {
                       icon::WindowMinimize);
         if (ImGui::IsItemClicked()) {
             glfwIconifyWindow(window_);
-        }
-        x += buttonWidth;
-    }
-
-    // Maximise / restore. Absent on the gate, which is a fixed dialog.
-    if (!gatedLayout_) {
-        ImGui::SetCursorScreenPos(ImVec2(x, barPos.y));
-        ImGui::InvisibleButton("##maximize", ImVec2(buttonWidth, barSize.y));
-        const bool hovered = ImGui::IsItemHovered();
-        if (hovered) {
-            draw->AddRectFilled(ImVec2(x, barPos.y), ImVec2(x + buttonWidth, barPos.y + barSize.y),
-                                ImGui::ColorConvertFloat4ToU32(rgba(p.surfaceHover)));
-        }
-        const char* glyph = maximized ? icon::WindowRestore : icon::WindowMaximize;
-        const ImVec2 glyphSize = ImGui::CalcTextSize(glyph);
-        draw->AddText(ImVec2(x + (buttonWidth - glyphSize.x) * 0.5f,
-                             barPos.y + (barSize.y - glyphSize.y) * 0.5f),
-                      ImGui::ColorConvertFloat4ToU32(hovered ? rgba(p.text) : rgba(p.textMuted)),
-                      glyph);
-        if (ImGui::IsItemClicked()) {
-            toggleMaximize();
         }
         x += buttonWidth;
     }
@@ -903,7 +596,7 @@ void UIManager::refreshTheme() {
         return;
     }
     ImGui::SetCurrentContext(imguiContext_);
-    Theme theme = activeTheme();
+    Theme theme;
     const core::Config* config = context_.app != nullptr ? &context_.app->config : nullptr;
     if (config != nullptr) {
         const float uiScale = static_cast<float>(config->getDouble("appearance.ui_scale", 1.0));
@@ -1032,12 +725,19 @@ Status UIManager::createRenderer() {
     description.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
     const HRESULT created = factory->CreateSwapChain(d3dDevice_, &description, &swapChain_);
+    // DXGI handles Alt+Enter independently of GLFW's window styles.
+    const HRESULT associated = SUCCEEDED(created)
+        ? factory->MakeWindowAssociation(handle, DXGI_MWA_NO_ALT_ENTER) : S_OK;
     factory->Release();
     adapter->Release();
     dxgiDevice->Release();
     if (FAILED(created) || swapChain_ == nullptr) {
         releaseRenderer();
         return Error(ErrorCode::SOCKET_CREATE_FAILED, "the swap chain could not be created");
+    }
+    if (FAILED(associated)) {
+        releaseRenderer();
+        return Error(ErrorCode::SOCKET_CREATE_FAILED, "could not disable fullscreen");
     }
 
     if (!resizeBackBuffer()) {
@@ -1101,6 +801,7 @@ void UIManager::releaseRenderer() {
     // Reverse of creation, and only ever after the atlas cache has handed its
     // views back. The brand mark is released here too, before the device.
     brandLogo_.release();
+    proxyFlags_.release();
     atlas_.clear();
     context_.atlas = nullptr;
     if (renderTarget_ != nullptr) {
@@ -1177,14 +878,11 @@ void UIManager::focusPage(Page page) {
     }
 }
 
-NavFooter UIManager::buildNavFooter() const {
-    NavFooter footer;
+UIManager::SettingsStatus UIManager::settingsStatus() const {
+    SettingsStatus status;
     // The version row always reads from the compiled constants, so it is right
     // before any config has been read and cannot drift from the binary.
-    footer.version = std::string("v") + ZEPHYR_VERSION_STRING + " · " + ZEPHYR_CHANNEL;
-    footer.channelKind = std::string_view(ZEPHYR_CHANNEL) == "development"
-                             ? StatusKind::Warning
-                             : StatusKind::Success;
+    status.version = std::string("v") + ZEPHYR_VERSION_STRING + " · " + ZEPHYR_CHANNEL;
 
     // Update indicator. An empty manifest is a legitimate configuration, not a
     // failure, so it says "off" rather than showing an error the user cannot
@@ -1193,35 +891,37 @@ NavFooter UIManager::buildNavFooter() const {
         const core::UpdateChecker& updates = context_.app->updates;
         switch (updates.state()) {
         case core::UpdateState::Checking:
-            footer.updateText = "Checking for updates...";
-            footer.updateKind = StatusKind::Neutral;
+            status.updateText = "Checking...";
+            status.updateKind = StatusKind::Neutral;
             break;
         case core::UpdateState::UpToDate:
-            footer.updateText = "Up to date";
-            footer.updateKind = StatusKind::Success;
+            status.updateText = "Up to date";
+            status.updateClickable = true;
+            status.updateKind = StatusKind::Success;
             break;
         case core::UpdateState::Available: {
             const std::optional<core::ReleaseInfo> release = updates.release();
-            footer.updateText = release.has_value() && !release->version.empty()
+            status.updateClickable = true;
+            status.updateText = release.has_value() && !release->version.empty()
                                     ? "Update " + release->version
                                     : "Update available";
-            footer.updateKind = StatusKind::Warning;
+            status.updateKind = StatusKind::Warning;
             break;
         }
         case core::UpdateState::Failed:
-            footer.updateText = "Update check failed";
-            footer.updateKind = StatusKind::Error;
-            footer.updateClickable = true;
+            status.updateText = "Update check failed";
+            status.updateKind = StatusKind::Error;
+            status.updateClickable = true;
             break;
         case core::UpdateState::Disabled:
-            footer.updateText = "Updates off";
-            footer.updateKind = StatusKind::Neutral;
+            status.updateText = "Disabled";
+            status.updateKind = StatusKind::Neutral;
             break;
         case core::UpdateState::Idle:
         default:
-            footer.updateText = "Check for updates";
-            footer.updateKind = StatusKind::Neutral;
-            footer.updateClickable = true;
+            status.updateText = "Ready";
+            status.updateKind = StatusKind::Neutral;
+            status.updateClickable = true;
             break;
         }
     }
@@ -1239,13 +939,13 @@ NavFooter UIManager::buildNavFooter() const {
             if (active.expiresAt > 0) {
                 if (active.daysRemaining < 0) {
                     line += " · expired";
-                    footer.licenseKind = StatusKind::Error;
+                    status.licenseKind = StatusKind::Error;
                 } else {
                     line += " · " + std::to_string(active.daysRemaining) +
                             (active.daysRemaining == 1 ? " day left" : " days left");
                     // A week or less is where a user needs to act, so the line
                     // turns amber before it turns red.
-                    footer.licenseKind = active.daysRemaining <= 7 ? StatusKind::Warning
+                    status.licenseKind = active.daysRemaining <= 7 ? StatusKind::Warning
                                                                     : StatusKind::Success;
                 }
             } else if (active.maxBots > 0) {
@@ -1255,14 +955,12 @@ NavFooter UIManager::buildNavFooter() const {
             // The offline case still wins the colour: a license that cannot be
             // confirmed is a different warning from one that is running out.
             if (active.offlineGrace) {
-                footer.licenseKind = StatusKind::Warning;
+                status.licenseKind = StatusKind::Warning;
             }
-            footer.licenseText = line;
-            footer.licenseClickable = true;
-            footer.showSignOut = true;
+            status.licenseText = line;
         }
     }
-    return footer;
+    return status;
 }
 
 void UIManager::openExternalUrl(const char* url) const {
@@ -1357,25 +1055,7 @@ bool UIManager::processInput() {
             commandPaletteQuery_.clear();
         }
     }
-    if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_B, false)) {
-        // An explicit choice stops being recomputed from the width, which is
-        // the only way to get the wide rail back on a small window.
-        navigationCompact_ = navigationIsCompact() ? 0 : 1;
-    }
     return true;
-}
-
-bool UIManager::navigationIsCompact() const {
-    // An explicit Ctrl+B wins, except that a window too narrow (or too short)
-    // for the labels falls back to the icons regardless: the rail is chrome, and
-    // chrome should be the thing that gives way.
-    const ImVec2 size = ImGui::GetIO().DisplaySize;
-    const bool tooSmall =
-        size.x < kCompactNavigationWidth || size.y < kCompactNavigationHeight;
-    if (navigationCompact_ >= 0) {
-        return navigationCompact_ == 1 || tooSmall;
-    }
-    return tooSmall;
 }
 
 bool UIManager::renderFrame() {
@@ -1395,14 +1075,14 @@ bool UIManager::renderFrame() {
     // draws so a widget cannot see a different delta from its neighbour.
     anim::beginFrame(static_cast<float>(deltaSeconds_));
     anim::setEnabled(animationEnabled());
+    if (context_.app != nullptr &&
+        activeTheme().compactRows != context_.app->config.getBool("appearance.compact_rows", false)) {
+        refreshTheme();
+    }
 
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
-
-    // An undecorated window has no OS grips, so the edges are tested against the
-    // raw pointer here, before anything draws and can claim the click.
-    handleWindowResize();
 
     // A finished sign in has to be taken before anything draws, so the gate and
     // the host agree on which one is showing for this frame.
@@ -1480,40 +1160,7 @@ bool UIManager::renderFrame() {
     drawTitleBar();
     // Global navigation chooses the workspace; page-local tabs start directly
     // underneath it, without a second page-title strip.
-    const NavFooter footer = buildNavFooter();
-    const NavResult nav = drawTopNavigation(page_, footer, brandLogo_.texture(),
-                                            brandLogo_.size());
-    page_ = nav.page;
-    // The status line ("zephyr | bots 0/1 | proxy stopped | ...") is deliberately
-    // not shown. Repeating the product name, the bot count and the proxy state on
-    // every page is noise: the count lives on the Bots page and the proxy state
-    // on the Proxy page, where they can actually be acted on.
-    if (nav.openCommunity) {
-        openExternalUrl(core::discord::kInviteUrl);
-    }
-    if (nav.openHub) {
-        openExternalUrl(core::kHubUrl);
-    }
-    if (nav.openUpdate) {
-        requestUpdateCheck();
-    }
-    if (nav.openLicense && licenseDialog_ != nullptr) {
-        licenseDialog_->open();
-    }
-    if (nav.signOut) {
-        // Signing out is a gate action, not a page: the license is dropped and
-        // the gate takes the viewport back on the next frame's early-out.
-        // signedIn_ is not forced here on purpose — it is re-derived from the
-        // license manager every frame, and this is what changed it.
-        if (licenseService_ != nullptr) {
-            licenseService_->signOut();
-        }
-        loginState_.signedIn = false;
-        loginState_.phase = login::LoginPhase::Idle;
-        loginState_.error.reset();
-        page_ = Page::Bots;
-    }
-    setWorkspaceStatus(workspaceStatusFor(context_));
+    page_ = drawTopNavigation(page_);
     // A .txt dropped on the window belongs to the page that knows how to read
     // it. Anywhere else it is a mistake worth naming rather than a file that
     // silently goes nowhere.
@@ -1526,7 +1173,7 @@ bool UIManager::renderFrame() {
             droppedFiles_.clear();
         }
     }
-    if (beginContentRegion(page_)) {
+    if (beginContentRegion()) {
         drawPage(page_);
         context_.droppedFiles.clear();
         // A panel asked for the World page this frame; the switch happens after
@@ -1649,7 +1296,7 @@ void UIManager::drawLicenseGate() {
 void UIManager::drawPage(Page page) {
     switch (page) {
     case Page::Bots: {
-        const char* sections[] = {"Bots", "Players"};
+        const char* sections[] = {"Fleet", "Players"};
         const int pressed = sectionTabs("bots_sections", context_.botsSection, sections, 2);
         if (pressed >= 0) {
             context_.botsSection = pressed;
@@ -1695,7 +1342,7 @@ void UIManager::drawPage(Page page) {
         break;
     case Page::Proxy:
         if (proxy_ != nullptr) {
-            proxy_->draw(context_);
+            proxy_->draw(context_, proxyFlags_.texture());
         }
         break;
     case Page::Switch:
@@ -1713,9 +1360,94 @@ void UIManager::drawPage(Page page) {
             growscan_->draw(context_);
         }
         break;
+    case Page::Settings:
+        drawSettings();
+        break;
     case Page::Count:
         break;
     }
+}
+
+void UIManager::drawSettings() {
+    core::AppContext& app = *context_.app;
+    const SettingsStatus status = settingsStatus();
+
+    const auto toggle = [&](const char* key, const char* label, bool fallback) {
+        bool value = app.config.getBool(key, fallback);
+        if (toggleSwitch(key, label, value)) {
+            app.config.setBool(key, value);
+            const Status saved = app.config.save(app.configPath());
+            if (!saved) {
+                app.config.setBool(key, !value);
+                notify(saved.error().toString(), StatusKind::Error);
+            }
+        }
+    };
+    const auto preferences = [&] {
+        if (beginCard("settings_appearance", "Appearance")) {
+            toggle("appearance.compact_rows", "Compact rows", false);
+            toggle("appearance.animate", "Animations", true);
+        }
+        endCard();
+
+        if (beginCard("settings_startup", "Startup")) {
+            toggle("bots.auto_start", "Start bots on launch", false);
+        }
+        endCard();
+    };
+    const auto account = [&] {
+        if (beginCard("settings_license", "License")) {
+            if (status.licenseText.empty()) {
+                mutedText("No active license");
+            } else {
+                textEllipsized(status.licenseText, ImGui::GetContentRegionAvail().x,
+                               status.licenseKind);
+                if (actionButton(icon::User, "Manage license", licenseDialog_ != nullptr)) {
+                    licenseDialog_->open();
+                }
+                if (actionButton(icon::SignOut, "Sign out", licenseService_ != nullptr)) {
+                    licenseService_->signOut();
+                    loginState_.signedIn = false;
+                    loginState_.phase = login::LoginPhase::Idle;
+                    loginState_.error.reset();
+                    page_ = Page::Bots;
+                }
+            }
+        }
+        endCard();
+
+        if (beginCard("settings_updates", "Updates")) {
+            formValue("Version", status.version);
+            formValue("Status", status.updateText, status.updateKind);
+            if (actionButton(icon::Refresh, "Check for updates", status.updateClickable)) {
+                requestUpdateCheck();
+            }
+        }
+        endCard();
+
+        if (beginCard("settings_links", "Links")) {
+            if (ImGui::Button("Community")) openExternalUrl(core::discord::kInviteUrl);
+            ImGui::SameLine();
+            if (ImGui::Button("Hub")) openExternalUrl(core::kHubUrl);
+        }
+        endCard();
+    };
+
+    if (beginPanelPage("settings")) {
+        if (ImGui::GetContentRegionAvail().x >= space(165)) {
+            if (ImGui::BeginTable("##settings_columns", 2, ImGuiTableFlags_SizingStretchSame)) {
+                ImGui::TableNextColumn();
+                preferences();
+                ImGui::TableNextColumn();
+                account();
+                ImGui::EndTable();
+            }
+        } else {
+            preferences();
+            account();
+        }
+    }
+    endPanelPage();
 }
 
 void UIManager::closeCommandPalette() {

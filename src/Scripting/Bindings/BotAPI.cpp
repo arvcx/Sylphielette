@@ -201,7 +201,8 @@ int botConnect(lua_State* lua) {
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    return pushStatus(lua, bot->start());
+    ScriptContext* context = fetchContext(lua);
+    return pushStatus(lua, context->bots != nullptr ? context->bots->start(bot->id()) : bot->start());
 }
 
 int botDisconnect(lua_State* lua) {
@@ -383,7 +384,10 @@ int botFastDrop(lua_State* lua) { return botDrop(lua); }
 
 int botState(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
-    lua_pushstring(lua, bot == nullptr ? "none" : toString(bot->state()));
+    // The stable token, not the display text: `toString(BotState)` is Title Case
+    // for the interface and is free to be reworded, but a script that compares
+    // `bot:state()` against "in world" must not break when the label changes.
+    lua_pushstring(lua, bot == nullptr ? "none" : bot::stateName(bot->state()));
     return 1;
 }
 

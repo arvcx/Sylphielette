@@ -17,12 +17,7 @@
 
 namespace zephyr::ui {
 
-/// The nine top level pages, in navigation order. The value is the index into
-/// kPages in UIChrome.cpp, so the two have to stay in the same order.
-///
-/// There is deliberately no Settings page (PRD v0.1 §5 and §12): every setting
-/// lives where it is used, or in config.json. Console is its own page, split out
-/// of Executor, so the script editor keeps the whole width.
+/// Keep the numeric values aligned with kPages. New pages go at the end.
 enum class Page : uint8_t {
     Bots = 0,
     List,
@@ -33,6 +28,7 @@ enum class Page : uint8_t {
     Switch,
     Database,
     GrowScan,
+    Settings,
     Count,
 };
 
@@ -44,53 +40,6 @@ struct PageDescriptor {
     /// One-line page purpose, drawn beside the shortcut on a wide window.
     const char* subtitle = "";
 };
-
-/// Everything the top navigation's account menu draws. Assembled from real
-/// state by the UI manager; the bar only lays it out and reports clicks back.
-struct NavFooter {
-    /// "v0.1.0 · dev", the version row.
-    std::string version;
-    StatusKind channelKind = StatusKind::Neutral;
-    /// Update indicator. An empty string hides the row entirely.
-    std::string updateText;
-    StatusKind updateKind = StatusKind::Neutral;
-    /// True when clicking the update row should start a check (PRD V-2).
-    bool updateClickable = false;
-    /// License summary: a licensee/edition line, or the offline grace countdown.
-    std::string licenseText;
-    StatusKind licenseKind = StatusKind::Neutral;
-    /// True when clicking the license line should open the license popup.
-    bool licenseClickable = false;
-    bool showSignOut = false;
-};
-
-/// What the top navigation reports back: the page the pointer chose, plus
-/// any account-menu action the user took this frame.
-struct NavResult {
-    Page page = Page::Bots;
-    bool signOut = false;
-    bool openUpdate = false;
-    bool openCommunity = false;
-    bool openHub = false;
-    bool openLicense = false;
-};
-
-/// One-line bottom status for the workspace: the selected bot, the fleet and
-/// the license. Assembled by the UI manager; empty fields are simply not drawn.
-struct WorkspaceStatus {
-    StatusKind botKind = StatusKind::Neutral;
-    std::string botName;
-    std::string botState;
-    std::string world;
-    std::string fleet;
-    std::string proxy;
-    std::string license;
-    std::string version;
-};
-
-/// Sets the status bar the content region will draw at its foot. Call before
-/// beginContentRegion().
-void setWorkspaceStatus(const WorkspaceStatus& status);
 
 const PageDescriptor& pageDescriptor(Page page);
 Page pageFromIndex(int index);
@@ -105,21 +54,14 @@ constexpr int pageCount() {
 bool beginHost();
 void endHost();
 
-/// The primary navigation for the wide workspace. It keeps the page content
-/// full-width so the app reads as one coherent control surface; the account
-/// menu preserves the footer actions. `logoTexture` is the product mark (invalid when it could not be loaded, in
-/// which case the brand falls back to the glyph).
-NavResult drawTopNavigation(Page current, const NavFooter& footer,
-                            ImTextureID logoTexture = ImTextureID_Invalid,
-                            ImVec2 logoSize = ImVec2(0.0f, 0.0f));
+/// Draws the main tabs and Tools menu and returns the selected page.
+Page drawTopNavigation(Page current);
 
-/// The page area below the top navigation. Runs the page change transition: a
-/// short fade and lift, so switching pages reads as movement rather than a
-/// cut. Pair with endContentRegion().
-bool beginContentRegion(Page page);
+/// Opens the page area below navigation. Pair with endContentRegion().
+bool beginContentRegion();
 void endContentRegion();
 
-/// A page-level toolbar row pinned under the page title. Pair with
+/// A page-level toolbar row. Pair with
 /// endToolbarRow.
 bool beginToolbarRow(const char* id);
 void endToolbarRow();

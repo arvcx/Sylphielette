@@ -1,12 +1,12 @@
 #include "Bot/ProxyHealth.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <string>
 #include <thread>
+#include <vector>
 
-#include "Core/Logger.hpp"
-#include "Core/TaskManager.hpp"
 #include "Game/Net/GrowtopiaLogin.hpp"
 #include "Network/HttpClient.hpp"
 #include "Network/Socks5.hpp"
@@ -14,24 +14,11 @@
 
 namespace zephyr::bot {
 
-using core::TaskManager;
-
 namespace {
-constexpr const char* kSubsystem = "bot.proxyhealth";
-
-/// The documented floor (PRD2 §7.6: "default 15 s, minimum 5 s"). A floor on
-/// the setting as well as the panel, because a value of 0 would probe every
-/// frame and a value of 1 would be a flood.
-constexpr uint32_t kMinIntervalSeconds = 5;
-
 /// A neutral HTTPS endpoint for the "does this proxy carry HTTP at all" check.
 /// It must be a host Growtopia does not sit behind, so a 403 here means the
 /// proxy is broken rather than the exit being blocked by Growtopia's edge.
 constexpr const char* kHttpProbeUrl = "https://example.com/";
-
-std::string keyFor(const ProxyEntry& entry) {
-    return entry.host + ":" + std::to_string(entry.port) + ":" + entry.user;
-}
 
 int64_t unixSecondsNow() {
     return std::chrono::duration_cast<std::chrono::seconds>(
@@ -246,40 +233,7 @@ void probeHttpAndGrowtopia(const net::Socks5Options& options, ProxyCheckOutcome&
 }
 } // namespace
 
-void ProxyHealth::setIntervalSeconds(uint32_t seconds) {
-    intervalSeconds_ = seconds < kMinIntervalSeconds ? kMinIntervalSeconds : seconds;
-}
-
-bool ProxyHealth::inFlight(const ProxyEntry& entry) const {
-    const std::string key = keyFor(entry);
-    // Locked: noteStarted/noteFinished push and erase this from health workers,
-    // and an unlocked scan during a reallocation is undefined behaviour.
-    std::lock_guard lock(mutex_);
-    for (const std::string& activeKey : inFlight_) {
-        if (activeKey == key) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void ProxyHealth::noteStarted(const ProxyEntry& entry) {
-    std::lock_guard lock(mutex_);
-    inFlight_.push_back(keyFor(entry));
-}
-
-void ProxyHealth::noteFinished(const ProxyEntry& entry) {
-    std::lock_guard lock(mutex_);
-    const std::string key = keyFor(entry);
-    for (auto it = inFlight_.begin(); it != inFlight_.end(); ++it) {
-        if (*it == key) {
-            inFlight_.erase(it);
-            return;
-        }
-    }
-}
-
-ProxyCheckOutcome ProxyHealth::checkOne(const ProxyEntry& entry, const std::string& password) {
+ProxyCheckOutcome checkProxy(const ProxyEntry& entry, const std::string& password) {
     ProxyCheckOutcome outcome;
     outcome.host = entry.host;
     outcome.port = entry.port;
@@ -344,79 +298,47 @@ ProxyCheckOutcome ProxyHealth::checkOne(const ProxyEntry& entry, const std::stri
     return outcome;
 }
 
-void ProxyHealth::tick(ProxyPool& pool, TaskManager& tasks, uint64_t nowMs,
-                       const PasswordLookup& passwords) {
-    if (!enabled_) {
-        return;
+std::vector<ProxyCheckOutcome> checkAllParallel(
+    const std::vector<ProxyEntry>& entries,
+    const std::vector<std::string>& passwords,
+    size_t maxConcurrency,
+    const CheckOutcomeCallback& onDone) {
+    std::vector<ProxyCheckOutcome> outcomes(entries.size());
+    if (entries.empty()) {
+        return outcomes;
     }
-
-    {
-        std::lock_guard lock(mutex_);
-        const uint64_t intervalMs = static_cast<uint64_t>(intervalSeconds_) * 1000ULL;
-        if (lastSweepMs_ != 0 && nowMs >= lastSweepMs_ && nowMs - lastSweepMs_ < intervalMs) {
-            return;
-        }
-    }
-
-    // Snapshot outside the lock the check-in takes later; this is a copy of the
-    // pool, so a concurrent import cannot invalidate it mid-loop.
-    const std::vector<ProxyEntry> entries = pool.entries();
-
-    uint32_t submitted = 0;
-    for (const ProxyEntry& entry : entries) {
-        {
-            std::lock_guard lock(mutex_);
-            if (inFlight_.size() >= maxConcurrent_) {
-                break;
+    // One worker per in-flight entry, capped so a 100-entry pool does not
+    // open 100 sockets at once. Workers pull the next index from an atomic
+    // counter (work-stealing by index) instead of bursting N threads at once,
+    // and each writes only its own `outcomes[index]` slot, so the result
+    // vector needs no lock beyond the join below.
+    const size_t workerCount = std::min(maxConcurrency == 0 ? size_t{1} : maxConcurrency,
+                                        entries.size());
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> workers;
+    workers.reserve(workerCount);
+    for (size_t w = 0; w < workerCount; ++w) {
+        workers.emplace_back([&] {
+            for (;;) {
+                const size_t index = next.fetch_add(1, std::memory_order_relaxed);
+                if (index >= entries.size()) {
+                    break;
+                }
+                const std::string password =
+                    index < passwords.size() ? passwords[index] : std::string{};
+                outcomes[index] = checkProxy(entries[index], password);
+                if (onDone) {
+                    onDone(index, outcomes[index]);
+                }
             }
-        }
-        if (inFlight(entry)) {
-            continue;
-        }
-
-        const std::string password =
-            entry.credentialKey.empty()
-                ? std::string()
-                : (passwords ? passwords(entry.credentialKey) : std::string());
-
-        noteStarted(entry);
-        const ProxyEntry captured = entry;
-        // The pool pointer is captured by value (the object outlives the
-        // worker: it is owned by the shared BotManager, which the task pool is
-        // drained before destroying). `this` likewise: ProxyHealth lives on the
-        // AppContext, which outlives the drain.
-        ProxyPool* poolPtr = &pool;
-        const core::Status scheduled = tasks.submit([this, poolPtr, captured, password] {
-            const ProxyCheckOutcome outcome = checkOne(captured, password);
-            poolPtr->recordCheck(outcome.host, outcome.port, outcome.user,
-                                 outcome.tcpOk, outcome.udpOk,
-                                 outcome.latencyMs, unixSecondsNow(), outcome.httpOk, outcome.gtOk);
-            {
-                std::lock_guard lock(mutex_);
-                ++checksRun_;
-            }
-            noteFinished(captured);
         });
-        if (!scheduled.isOk()) {
-            noteFinished(entry);
-            // The queue is saturated; try again next tick rather than spinning.
-            LUM_WARN(kSubsystem, "could not schedule a proxy probe: %s",
-                     scheduled.error().toString().c_str());
-            break;
-        }
-        ++submitted;
     }
-
-    {
-        std::lock_guard lock(mutex_);
-        // Only advance the sweep clock when at least one probe went out, so a
-        // saturated queue retries next frame instead of waiting a whole
-        // interval having checked nothing.
-        if (submitted > 0) {
-            lastSweepMs_ = nowMs;
-            lastSweepUnix_ = unixSecondsNow();
+    for (std::thread& worker : workers) {
+        if (worker.joinable()) {
+            worker.join();
         }
     }
+    return outcomes;
 }
 
 } // namespace zephyr::bot

@@ -1,4 +1,6 @@
 #include "UI/Panels/ProxyPanel.hpp"
+
+#include "Bot/ProxyHealth.hpp"
 #include "UI/UIChrome.hpp"
 #include "UI/UITheme.hpp"
 #include "UI/UIWidgets.hpp"
@@ -37,7 +39,6 @@
 namespace zephyr::ui {
 
 using zephyr::bot::ProxyEntry;
-using zephyr::bot::ProxyMode;
 
 namespace {
 
@@ -55,6 +56,25 @@ std::string countryName(const std::string& code) {
         return code;
     }
     return utf8Name;
+}
+
+bool drawRegionFlag(ImTextureID texture, std::string_view country) {
+    if (texture == ImTextureID_Invalid || country.size() != 2) return false;
+    const int x = std::tolower(static_cast<unsigned char>(country[0])) - 'a';
+    const int y = std::tolower(static_cast<unsigned char>(country[1])) - 'a';
+    if (x < 0 || x >= 26 || y < 0 || y >= 26) return false;
+
+    // The atlas indexes ISO codes by first letter across and second letter down.
+    constexpr float tileWidth = 32.0f;
+    constexpr float tileHeight = 24.0f;
+    const ImVec2 uvMin((x * tileWidth + 0.5f) / (26 * tileWidth),
+                       (y * tileHeight + 0.5f) / (26 * tileHeight));
+    const ImVec2 uvMax(((x + 1) * tileWidth - 0.5f) / (26 * tileWidth),
+                       ((y + 1) * tileHeight - 0.5f) / (26 * tileHeight));
+    const float height = ImGui::GetTextLineHeight();
+    ImGui::Image(ImTextureRef(texture), ImVec2(height * tileWidth / tileHeight, height),
+                 uvMin, uvMax);
+    return true;
 }
 
 /// A row's identity, and it has to include the user.
@@ -160,7 +180,7 @@ size_t ProxyPanel::testingCount() const {
     return count;
 }
 
-void ProxyPanel::draw(PanelContext& context) {
+void ProxyPanel::draw(PanelContext& context, ImTextureID flags) {
     core::AppContext& app = *context.app;
     beginPanelPage("proxy");
 
@@ -172,8 +192,6 @@ void ProxyPanel::draw(PanelContext& context) {
 
     importDroppedFiles(context);
 
-    drawMode(app);
-    ImGui::Separator();
     // Adding a proxy is the page's primary action and lives in a modal: inline,
     // the host/port/user/password row alone overflowed a 720px page and pushed
     // the pool table down. Import is the same form with its text area open.
@@ -254,8 +272,7 @@ void ProxyPanel::draw(PanelContext& context) {
                                         ImVec2(640.0f, ImGui::GetIO().DisplaySize.y * 0.9f));
     if (ImGui::BeginPopupModal("Add proxy##proxy_add_modal", nullptr,
                                ImGuiWindowFlags_AlwaysAutoResize)) {
-        const float formHeight = std::min(showImport_ ? 340.0f : 250.0f,
-                                          ImGui::GetIO().DisplaySize.y * 0.55f);
+        const float formHeight = std::min(140.0f, ImGui::GetIO().DisplaySize.y * 0.55f);
         if (ImGui::BeginChild("##proxy_add_form", ImVec2(0.0f, formHeight))) {
             drawAdd(app);
         }
@@ -266,58 +283,35 @@ void ProxyPanel::draw(PanelContext& context) {
         }
         ImGui::EndPopup();
     }
-    drawTable(app);
-    drawHealthSettings(app);
+    drawTable(app, flags);
     mutedText("Total: " + std::to_string(app.bots->proxyPool().entries().size()) + " proxy");
     endPanelPage();
 }
 
-void ProxyPanel::drawMode(core::AppContext& app) {
-    bot::ProxyPool& pool = app.bots->proxyPool();
-
-    sectionHeader("Proxy mode");
-    ProxyMode mode = pool.routing();
-
-    // One row at the 1100x700 target: the three modes inline with Save
-    // right-aligned. The mode labels explain themselves, so the only
-    // explanation kept is the actionable warning (Single with an empty pool).
-    int selected = static_cast<int>(mode);
-    const float choiceGap = space(4);
-    if (ImGui::RadioButton("None (direct)", &selected, static_cast<int>(ProxyMode::None))) {
-        pool.setRouting(ProxyMode::None);
-    }
-    ImGui::SameLine(0.0f, choiceGap);
-    if (ImGui::RadioButton("Single", &selected, static_cast<int>(ProxyMode::Single))) {
-        pool.setRouting(ProxyMode::Single);
-    }
-    ImGui::SameLine(0.0f, choiceGap);
-    if (ImGui::RadioButton("One per bot", &selected, static_cast<int>(ProxyMode::PerBot))) {
-        pool.setRouting(ProxyMode::PerBot);
-    }
-    const float saveWidth = 88.0f;
-    const float rightEdge = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - saveWidth;
-    if (rightEdge > ImGui::GetCursorPosX()) {
-        ImGui::SetCursorPosX(rightEdge);
-    }
-    if (actionButton(icon::Save, "Save", true,
-                     "Write the proxy mode and the pool to disk", 0, saveWidth)) {
-        static_cast<void>(app.bots->saveProxyPool());
-        static_cast<void>(app.saveAll());
-        notify("Proxy settings saved");
-    }
-    if (pool.routing() == ProxyMode::Single && pool.empty()) {
-        coloredText("No proxy is set, so bots cannot start. Add one below.",
-                    StatusKind::Warning, true);
-    }
-}
-
-void ProxyPanel::drawTable(core::AppContext& app) {
+void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
     bot::ProxyPool& pool = app.bots->proxyPool();
     const std::vector<ProxyEntry> entries = pool.entries();
     const std::vector<bot::BotSnapshot> bots = app.bots->snapshots();
     const int64_t nowUnix = unixSecondsNow();
 
-    sectionHeader("Proxy pool");
+    int limit = pool.botsPerProxy();
+    ImGui::SetNextItemWidth(space(26));
+    // No EnterReturnsTrue: every edit saves at once (the same shape the Overview
+    // prefs use). The value lands in config immediately, so there is no Save
+    // step to forget; a failed write reverts so the field never lies.
+    if (ImGui::InputInt("Bots per proxy", &limit, 1, 5)) {
+        const int previous = pool.botsPerProxy();
+        pool.setBotsPerProxy(limit);
+        static_cast<void>(app.bots->saveProxyPool());
+        const core::Status saved = app.config.save(app.configPath());
+        if (!saved.isOk()) {
+            pool.setBotsPerProxy(previous);
+            static_cast<void>(app.bots->saveProxyPool());
+            notify(saved.error().toString(), StatusKind::Error);
+        }
+    }
+    setTooltip("Saves when changed. Applies to new automatic assignments.");
+
 
     if (!entries.empty()) {
         searchInput("proxy_filter", poolFilter_, "Filter host, user or country");
@@ -352,67 +346,48 @@ void ProxyPanel::drawTable(core::AppContext& app) {
         mutedText(geoMessage_);
     }
 
-    // The column set adapts to the width. The dots, the address and the country
-    // are what the page is for; the credentials and the timings are dropped
-    // first, because DataTable forbids horizontal scrolling on purpose (G-4: a
-    // table wider than its page is a layout bug).
-    //
-    // The decision is a **fit check, not a magic threshold**. Two thresholds
-    // (620/820) used to stand here and they were wrong at every width in
-    // between: at 150% DPI the fixed columns plus a usable host column exceeded
-    // the region, so the actions column was pushed past the table's right edge
-    // -- where ImGui does not hover-test anything -- and both buttons in it were
-    // dead while still being drawn. The indices come back from the same list that
-    // builds the header, so a dropped column cannot shift a cell onto its
-    // neighbour.
-    const float available = ImGui::GetContentRegionAvail().x;
     const ImGuiStyle& style = ImGui::GetStyle();
-    // Measured from the labels, not guessed: a column narrower than its own
-    // buttons clips `Remove` behind the table's edge for the same reason.
-    const float actionsWidth = ImGui::CalcTextSize("Test").x + ImGui::CalcTextSize("Remove").x +
-                               4.0f * style.FramePadding.x + 2.0f * style.ItemSpacing.x + 6.0f;
-    // Widths are sized to the labels, not padded out: at the 1100x700 target
-    // the old widths pushed the credentials past the fit check, so the
-    // username column vanished exactly where a user needs it. The status
-    // columns only hold a dot plus a short header, so they are the first
-    // place to reclaim space. Timings still give way first, credentials
-    // second, and the host keeps its minimum either way.
-    // Space reclaimed from the dot/count/country columns (dot plus a short
-    // header only) goes to Port and Username, the two values a user reads and
-    // that ellipsised at the 1100x700 target.
-    constexpr float kPortWidth = 52.0f;
-    constexpr float kCountryWidth = 60.0f;
-    constexpr float kCountWidth = 40.0f;
-    constexpr float kDotWidth = 52.0f + 44.0f + 32.0f + 30.0f;
-    constexpr float kCredentialWidth = 112.0f + 72.0f;
-    constexpr float kTimingWidth = 78.0f + 96.0f;
-    /// A host column narrower than this is ellipsis with nothing to read, so the
-    /// optional columns give way before it does.
-    constexpr float kMinHostWidth = 120.0f;
-    /// ImGui's own cell padding per column. The fit check used to ignore it, so
-    /// at 1120px the credentials and timings both "fit" and the stretch host
-    /// column was left twenty pixels wide: every imported proxy rendered with no
-    /// address at all. The overhead is what makes the check honest.
-    constexpr float kColumnOverhead = 11.0f;
-
-    const float coreWidth =
-        kPortWidth + kCountryWidth + kCountWidth + kDotWidth + actionsWidth;
-    const auto cost = [&](bool credentials, bool timings) {
-        float width = coreWidth + kMinHostWidth;
-        // host, port, country, count, the four status dots, actions.
-        int columns = 9;
-        if (credentials) {
-            width += kCredentialWidth;
-            columns += 2;
-        }
-        if (timings) {
-            width += kTimingWidth;
-            columns += 2;
-        }
-        return width + static_cast<float>(columns) * kColumnOverhead;
+    const float available = ImGui::GetContentRegionAvail().x - style.ScrollbarSize;
+    const float cellPadding = 2.0f * style.CellPadding.x;
+    const float sortWidth = ImGui::CalcTextSize(icon::CaretDown).x + 4.0f;
+    const auto columnWidth = [&](const char* label, float contentWidth = 0.0f,
+                                 bool sortable = false) {
+        const float headerWidth = ImGui::CalcTextSize(label).x + (sortable ? sortWidth : 0.0f);
+        return std::ceil(std::max(contentWidth, headerWidth) + cellPadding);
     };
-    const bool showCredentials = cost(true, false) <= available;
-    const bool showTimings = cost(showCredentials, true) <= available;
+    const auto textWidth = [](const char* text) { return ImGui::CalcTextSize(text).x; };
+
+    const float testWidth = std::ceil(textWidth("Test") + 2.0f * style.FramePadding.x);
+    const float removeWidth = std::ceil(textWidth("Remove") + 2.0f * style.FramePadding.x);
+    const float actionsWidth = testWidth + style.ItemSpacing.x + removeWidth;
+    const float portWidth = columnWidth("Port", textWidth("65535"), true);
+    const float regionWidth = columnWidth("Region",
+                                         ImGui::GetTextLineHeight() * 4.0f / 3.0f +
+                                             space(1) + textWidth("WW"), true);
+    const float countWidth = columnWidth("Count", textWidth("9999"), true);
+    const float socksWidth = columnWidth("SOCKS5");
+    const float httpWidth = columnWidth("HTTP");
+    const float udpWidth = columnWidth("UDP");
+    const float gtWidth = columnWidth("GT");
+    const float userWidth = columnWidth("Username", space(44), true);
+    const float passwordWidth = columnWidth("Password", textWidth("not stored"));
+    const float latencyWidth = columnWidth("Latency", textWidth("99999 ms"), true);
+    const float lastCheckWidth = columnWidth("Last check", textWidth("9999m ago"), true);
+    const float hostWidth = columnWidth("IP Address", space(34), true);
+
+    // WidthFixed is the width inside the cell. The table adds horizontal
+    // padding on top of it, even for the stretch column and action buttons.
+    const float coreWidth = hostWidth + portWidth + regionWidth + countWidth + socksWidth +
+                            httpWidth + udpWidth + gtWidth + actionsWidth + 9.0f * cellPadding;
+    const bool compactChecks = coreWidth > available;
+    const float checksWidth = columnWidth("Checks", ImGui::GetFontSize() * 3.0f);
+    const float baseWidth = compactChecks
+        ? coreWidth - socksWidth - httpWidth - udpWidth - 2.0f * cellPadding + checksWidth
+        : coreWidth;
+    const float credentialsWidth = userWidth + passwordWidth + 2.0f * cellPadding;
+    const bool showCredentials = baseWidth + credentialsWidth <= available;
+    const bool showTimings = showCredentials &&
+        baseWidth + credentialsWidth + latencyWidth + lastCheckWidth + 2.0f * cellPadding <= available;
 
     std::vector<TableColumn> columns;
     auto addCol = [&columns](const char* label, float width, bool stretch, bool sortable,
@@ -422,42 +397,45 @@ void ProxyPanel::drawTable(core::AppContext& app) {
     };
 
     const int cHost = addCol("IP Address", 0.0f, true, true, false, false, "Proxy address");
-    const int cPort = addCol("Port", kPortWidth, false, true, true, false, "Proxy port");
+    const int cPort = addCol("Port", portWidth, false, true, true, false, "Proxy port");
     const int cUser = showCredentials
-                          ? addCol("Username", 112.0f, false, true, false, false, "User, if any")
+                          ? addCol("Username", userWidth, false, true, false, false, "User, if any")
                           : -1;
     const int cPassword =
         showCredentials
-            ? addCol("Password", 72.0f, false, false, false, false,
+            ? addCol("Password", passwordWidth, false, false, false, false,
                      "The stored password, from the Windows credential store. Never written to "
                      "the pool file")
             : -1;
-    const int cCountry = addCol("Country", kCountryWidth, false, true, false, false,
+    const int cCountry = addCol("Region", regionWidth, false, true, false, false,
                                 "Where the proxy's address is, from an on-demand lookup");
-    const int cCount = addCol("Count", kCountWidth, false, true, true, false, "Bots using this proxy");
-    const int cSocks5 = addCol("SOCKS5", 52.0f, false, false, false, false,
-                               "SOCKS5 reachability: cyan when the handshake and auth succeed");
-    const int cHttp = addCol("HTTP", 44.0f, false, false, false, false,
+    const int cCount = addCol("Count", countWidth, false, true, true, false, "Bots assigned to this endpoint");
+    const int cSocks5 = addCol(compactChecks ? "Checks" : "SOCKS5",
+                               compactChecks ? checksWidth : socksWidth, false, false, false, false,
+                               compactChecks ? "SOCKS5 / HTTP / UDP" : "SOCKS5 handshake");
+    const int cHttp = compactChecks ? -1 : addCol("HTTP", httpWidth, false, false, false, false,
                              "HTTP(S) through the proxy: cyan when an HTTPS request returned");
-    const int cUdp = addCol("UDP", 32.0f, false, false, false, false,
+    const int cUdp = compactChecks ? -1 : addCol("UDP", udpWidth, false, false, false, false,
                             "UDP ASSOCIATE: cyan when the proxy can carry the game's UDP. "
                             "Without it the proxy cannot run a bot at all");
-    const int cGt = addCol("GT", 30.0f, false, false, false, false,
+    const int cGt = addCol("GT", gtWidth, false, false, false, false,
                            "Growtopia accepts this exit IP: cyan when the server answers it");
-    const int cLatency = showTimings ? addCol("Latency", 78.0f, false, true, true, false,
+    const int cLatency = showTimings ? addCol("Latency", latencyWidth, false, true, true, false,
                                               "Round trip of the last check")
                                      : -1;
     const int cLastCheck = showTimings
-                               ? addCol("Last check", 96.0f, false, true, false, false,
+                               ? addCol("Last check", lastCheckWidth, false, true, false, false,
                                         "When it was last checked")
                                : -1;
     const int cActions = addCol("##actions", actionsWidth, false, false, false, true, "");
 
     std::string tableId = "##proxypool";
+    tableId += compactChecks ? "_checks" : "_separate";
     tableId += showCredentials ? "_credentials" : "_compact";
     tableId += showTimings ? "_timings" : "_no_timings";
     DataTable table(tableId.c_str(), std::move(columns),
-                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY);
+                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
+                    DataTable::ColumnLayout::Fixed);
 
     // Sorted before begin(); the header click happened last frame.
     std::vector<ProxyEntry> rows = entries;
@@ -477,14 +455,15 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                    lower(entry.country).find(needle) == std::string::npos;
         });
     }
+    const auto countFor = [&](const ProxyEntry& entry) {
+        const std::string endpoint = entry.host + ':' + std::to_string(entry.port);
+        return std::count_if(bots.begin(), bots.end(), [&](const bot::BotSnapshot& bot) {
+            return bot.proxy == endpoint;
+        });
+    };
     if (table.sortedColumn() >= 0) {
         const int column = table.sortedColumn();
         const bool asc = table.ascending();
-        auto countFor = [&](const ProxyEntry& e) {
-            const std::string key = keyOf(e);
-            return std::count_if(bots.begin(), bots.end(),
-                                 [&](const bot::BotSnapshot& s) { return s.proxy == key; });
-        };
         std::stable_sort(rows.begin(), rows.end(),
                          [&](const ProxyEntry& a, const ProxyEntry& b) {
                              if (column == cHost) return asc ? a.host < b.host : a.host > b.host;
@@ -517,7 +496,7 @@ void ProxyPanel::drawTable(core::AppContext& app) {
         rows.begin(), rows.end(), [](const ProxyEntry& e) { return e.isDown(); }));
     constexpr size_t kMaxReservedWarningLines = 3;
     const float reservedHeight =
-        static_cast<float>(std::min(downCount, kMaxReservedWarningLines)) * lineHeight;
+        (1.0f + static_cast<float>(std::min(downCount, kMaxReservedWarningLines))) * lineHeight;
     const float tableHeight = std::max(
         lineHeight * 4.0f, ImGui::GetContentRegionAvail().y - reservedHeight);
 
@@ -565,7 +544,11 @@ void ProxyPanel::drawTable(core::AppContext& app) {
             // Country: cached pool data from the on-demand lookup. An entry that
             // has not been looked up shows an empty cell, not a guess.
             if (!entry.country.empty()) {
-                table.textCell(cCountry, entry.country);
+                static_cast<void>(table.nextColumn(cCountry));
+                ImGui::BeginGroup();
+                if (drawRegionFlag(flags, entry.country)) ImGui::SameLine(0.0f, space(1));
+                ImGui::TextUnformatted(entry.country.c_str());
+                ImGui::EndGroup();
                 setTooltip(countryName(entry.country));
             } else if (geoInFlight(key)) {
                 table.emptyCell(cCountry, "...");
@@ -573,10 +556,7 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                 table.emptyCell(cCountry, "-");
             }
 
-            const auto assigned = std::count_if(bots.begin(), bots.end(),
-                                                [&](const bot::BotSnapshot& s) {
-                                                    return s.proxy == key;
-                                                });
+            const auto assigned = countFor(entry);
             if (assigned == 0) {
                 table.emptyCell(cCount, "0");
             } else {
@@ -586,7 +566,7 @@ void ProxyPanel::drawTable(core::AppContext& app) {
             // Socks5: alive? A dot -- cyan up, red down, grey unchecked.
             (void)table.nextColumn(cSocks5);
             if (!entry.probed) {
-                statusDotSmall(StatusKind::Running, "not checked yet");
+                statusDotSmall(StatusKind::Running, "Not checked yet");
             } else if (entry.tcpOk) {
                 statusDotSmall(StatusKind::Success, "SOCKS5 handshake OK");
             } else {
@@ -596,9 +576,10 @@ void ProxyPanel::drawTable(core::AppContext& app) {
             // HTTP: did an HTTPS request through the proxy actually return? Not a
             // statement about the HTTP proxy protocol -- Zephyr speaks SOCKS5
             // only -- but that the tunnel forwards application data.
-            (void)table.nextColumn(cHttp);
+            if (compactChecks) ImGui::SameLine(0.0f, space(1));
+            else (void)table.nextColumn(cHttp);
             if (!entry.probed) {
-                statusDotSmall(StatusKind::Running, "not checked yet");
+                statusDotSmall(StatusKind::Running, "Not checked yet");
             } else if (entry.httpOk) {
                 statusDotSmall(StatusKind::Success, "carries HTTP(S)");
             } else {
@@ -606,16 +587,17 @@ void ProxyPanel::drawTable(core::AppContext& app) {
             }
 
             // UDP: can it carry the game?
-            (void)table.nextColumn(cUdp);
+            if (compactChecks) ImGui::SameLine(0.0f, space(1));
+            else (void)table.nextColumn(cUdp);
             if (!entry.probed) {
-                statusDotSmall(StatusKind::Running, "not checked yet");
+                statusDotSmall(StatusKind::Running, "Not checked yet");
             } else if (entry.udpCapable) {
                 statusDotSmall(StatusKind::Success, "UDP ASSOCIATE granted");
             } else {
                 statusDotSmall(StatusKind::Warning, "UDP round-trip not confirmed; use Test for GT");
             }
 
-            // GT is green only after a game ServerHello. The periodic web check
+            // GT is green only after a game ServerHello. The web check
             // cannot prove that the UDP game route works.
             {
                 const std::lock_guard lock(probeMutex_);
@@ -637,7 +619,7 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                                                             : probe->detail);
                     }
                 } else if (!entry.probed) {
-                    statusDotSmall(StatusKind::Running, "not checked yet");
+                    statusDotSmall(StatusKind::Running, "Not checked yet");
                 } else if (entry.gtProbed && entry.gtReachable) {
                     statusDotSmall(StatusKind::Success, "game server answered (ServerHello)");
                 } else if (entry.gtProbed) {
@@ -673,11 +655,11 @@ void ProxyPanel::drawTable(core::AppContext& app) {
             // state is disabled-because-already-known.
             (void)table.nextColumn(cActions);
             const bool testingNow = isTesting(key);
+            ImGui::PushID(key.c_str());
             ImGui::BeginDisabled(testingNow);
             // While testing the label is hidden: only the spinner arc below
             // shows, so the button reads as one clean loading mark.
-            if (ImGui::SmallButton(testingNow ? ("##" + key).c_str()
-                                              : ("Test##" + key).c_str())) {
+            if (ImGui::Button(testingNow ? "##test" : "Test##test", ImVec2(testWidth, 0.0f))) {
                 const std::string password =
                     entry.credentialKey.empty() ? std::string() : passwordFor(app, entry);
                 setProbe(key, true, false, false, "testing");
@@ -709,7 +691,7 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                        "the server's own ServerHello) and look its country up if it is not "
                        "known yet.");
             ImGui::SameLine();
-            if (ImGui::SmallButton(("Remove##" + key).c_str())) {
+            if (ImGui::Button("Remove", ImVec2(removeWidth, 0.0f))) {
                 // Asks first: a pool entry can be the only thing keeping a live
                 // bot from leaving through this machine's own address.
                 pendingRemoveHost_ = entry.host;
@@ -717,6 +699,7 @@ void ProxyPanel::drawTable(core::AppContext& app) {
                 pendingRemoveUser_ = entry.user;
                 confirmRemoveOpen_ = true;
             }
+            ImGui::PopID();
         }
     }
     table.end();
@@ -760,93 +743,21 @@ void ProxyPanel::drawTable(core::AppContext& app) {
 }
 
 void ProxyPanel::drawAdd(core::AppContext& app) {
-    bot::ProxyPool& pool = app.bots->proxyPool();
-
-    // Paste one proxy per line — the most common way to add a single proxy.
+    // One line: ip:port:user:password. User/password are optional — that is
+    // ProxyPool::importText's format (host:port[:user[:password]]), which
+    // also stores the password in SecureStorage and saves the pool.
+    // Bulk import stays on the toolbar Import .txt / dropped files, which
+    // call importPoolText directly; it is intentionally not in this dialog.
     mutedText("Paste proxy address", true);
     ImGui::SameLine();
-    textField("proxy_quick_entry", quickEntry_, "host:port:user:password or socks5://...", 0,
+    textField("proxy_quick_entry", quickEntry_, "ip:port:user:password", 0,
               ImGui::GetContentRegionAvail().x);
     ImGui::BeginDisabled(quickEntry_.empty());
-    if (ImGui::Button("Add from line", ImVec2(-1.0f, 0.0f))) {
+    if (ImGui::Button("Add", ImVec2(-1.0f, 0.0f))) {
         if (importPoolText(app, quickEntry_, importMessage_)) quickEntry_.clear();
     }
     ImGui::EndDisabled();
     if (!importMessage_.empty()) mutedText(importMessage_, true);
-    ImGui::SeparatorText("Or enter fields");
-
-    // The modal's title is the section title; the form used to draw a second
-    // one underneath it.
-    // Two rows in the modal: address on the first, credentials on the second.
-    // Four fields on one line came to ~584px and overflowed the 520px body.
-    textField("new_proxy_host", newHost_, "host", 0, 180.0f);
-    ImGui::SameLine();
-    textField("new_proxy_port", newPort_, "port", 0, 80.0f);
-    textField("new_proxy_user", newUser_, "user (optional)", 0, 170.0f);
-    ImGui::SameLine();
-    passwordField("new_proxy_pass", newPassword_, "password (optional)", 170.0f);
-
-    const bool canAdd = !newHost_.empty() && !newPort_.empty();
-    ImGui::BeginDisabled(!canAdd);
-    if (ImGui::Button("Add", ImVec2(92.0f, 0.0f))) {
-        const long port = std::strtol(newPort_.c_str(), nullptr, 10);
-        if (port <= 0 || port > 65535) {
-            coloredText("Port must be between 1 and 65535.", StatusKind::Error);
-        } else {
-            ProxyEntry entry;
-            entry.host = newHost_;
-            entry.port = static_cast<uint16_t>(port);
-            entry.user = newUser_;
-            entry.credentialKey = entry.user.empty()
-                                      ? std::string()
-                                      : ProxyEntry::makeCredentialKey(entry.host, entry.port,
-                                                                      entry.user);
-            if (pool.add(entry)) {
-                if (!newPassword_.empty() && !entry.credentialKey.empty()) {
-                    // The password goes to SecureStorage, never to the pool file
-                    // (PRD2 F-4).
-                    static_cast<void>(app.secrets.store(entry.credentialKey, newPassword_));
-                }
-                static_cast<void>(app.bots->saveProxyPool());
-                static_cast<void>(app.saveAll());
-                // A re-add with a new password must not show the cached old one.
-                passwords_.erase(entry.credentialKey);
-                newHost_.clear();
-                newPort_.clear();
-                newUser_.clear();
-                newPassword_.clear();
-                notify("Proxy added");
-            } else {
-                coloredText("That proxy is already in the pool.", StatusKind::Warning);
-            }
-        }
-    }
-    ImGui::EndDisabled();
-    if (!canAdd) {
-        ImGui::SameLine();
-        setTooltip("Enter a host and a port to add a proxy.");
-    }
-
-    ImGui::SameLine();
-    if (ImGui::Button(showImport_ ? "Hide import" : "Import...")) {
-        showImport_ = !showImport_;
-    }
-
-    if (showImport_) {
-        textArea("proxy_import", importText_, ImVec2(0.0f, 120.0f));
-        mutedText("One per line: host:port, host:port:user, or host:port:user:password."
-                  " Passwords are stored encrypted and never written to the pool file.", true);
-        if (ImGui::Button("Import", ImVec2(104.0f, 0.0f))) {
-            std::string message;
-            if (importPoolText(app, importText_, message)) {
-                importText_.clear();
-            }
-            importMessage_ = message;
-        }
-        if (!importMessage_.empty()) {
-            mutedText(importMessage_);
-        }
-    }
 }
 
 bool ProxyPanel::importPoolText(core::AppContext& app, const std::string& text,
@@ -908,42 +819,25 @@ void ProxyPanel::importFileDialog(core::AppContext& app) {
     notify(message, imported ? StatusKind::Success : StatusKind::Error);
 }
 
-void ProxyPanel::drawHealthSettings(core::AppContext& app) {
-    sectionHeader("Health check");
-
-    bool enabled = app.config.getBool("proxy.health_check_enabled", true);
-    if (toggleSwitch("proxy_health_enabled", "Check proxies periodically", enabled)) {
-        app.config.setBool("proxy.health_check_enabled", enabled);
-        if (app.proxyHealth != nullptr) {
-            app.proxyHealth->setEnabled(enabled);
-        }
-    }
-    ImGui::SameLine();
-    int interval = static_cast<int>(app.config.getInt("proxy.health_interval_seconds", 15));
-    ImGui::SetNextItemWidth(140.0f);
-    if (ImGui::InputInt("Interval (s)", &interval)) {
-        // Floored at 5 s (PRD2 §7.6). A 0 would probe every frame.
-        if (interval < 5) {
-            interval = 5;
-        }
-        app.config.setInt("proxy.health_interval_seconds", interval);
-        if (app.proxyHealth != nullptr) {
-            app.proxyHealth->setIntervalSeconds(static_cast<uint32_t>(interval));
-        }
-    }
-    const bool failover =
-        app.config.getString("proxy.failover", "stop") == "failover";
-    bool failoverChoice = failover;
-    if (toggleSwitch("proxy_failover", "Fail over to a healthy proxy when one goes down",
-                     failoverChoice)) {
-        app.config.setString("proxy.failover", failoverChoice ? "failover" : "stop");
-    }
-}
-
 void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
                               const std::string& password) {
     const std::string key = keyOf(entry);
+    bot::ProxyPool* pool = &app.bots->proxyPool();
+    const core::Status scheduled = app.tasks.submit([this, pool, entry, password] {
+        const bot::ProxyCheckOutcome health = bot::checkProxy(entry, password);
+        finishGtProbe(*pool, entry, health, password);
+    });
 
+    if (!scheduled.isOk()) {
+        setProbe(key, false, true, false, "could not schedule the test: " +
+                                              scheduled.error().toString());
+    }
+}
+
+void ProxyPanel::finishGtProbe(bot::ProxyPool& pool, const bot::ProxyEntry& entry,
+                               const bot::ProxyCheckOutcome& health,
+                               const std::string& password) {
+    const std::string key = keyOf(entry);
     net::Socks5Options options;
     options.host = entry.host;
     options.port = entry.port;
@@ -954,114 +848,101 @@ void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
     // proxy that cannot answer SOCKS5 in 2.5 s cannot carry a login either --
     // the first handshake of start() would spend the same wait anyway.
     options.timeoutMs = 2500;
-
-    const core::Status scheduled = app.tasks.submit([this, options, key, entry, password,
-                                                    pool = &app.bots->proxyPool()] {
-        // The Test button updates the same four health columns the periodic
-        // checker updates. Otherwise SOCKS5/HTTP/UDP stay grey while GT alone
-        // turns yellow, which looks like contradictory results.
-        const bot::ProxyCheckOutcome health = bot::ProxyHealth::checkOne(entry, password);
-        pool->recordCheck(health.host, health.port, health.user, health.tcpOk, health.udpOk,
-                          health.latencyMs, unixSecondsNow(), health.httpOk, health.gtOk);
-        // The periodic UDP check targets a public STUN service, which some
-        // otherwise usable proxies block. A failed STUN round-trip must not
-        // prevent the definitive Growtopia ENet test below.
-        if (!health.tcpOk || !health.gtOk) {
-            pool->recordGtProbe(entry.host, entry.port, entry.user, false);
-            setProbe(key, false, true, false,
-                     health.detail.empty() ? "Proxy path did not pass every check" : health.detail);
+    pool.recordCheck(health.host, health.port, health.user, health.tcpOk, health.udpOk,
+                     health.latencyMs, unixSecondsNow(), health.httpOk, health.gtOk);
+    // The UDP check targets a public STUN service, which some
+    // otherwise usable proxies block. A failed STUN round-trip must not
+    // prevent the definitive Growtopia ENet test below.
+    if (!health.tcpOk || !health.gtOk) {
+        pool.recordGtProbe(entry.host, entry.port, entry.user, false);
+        setProbe(key, false, true, false,
+                 health.detail.empty() ? "Proxy path did not pass every check" : health.detail);
+        return;
+    }
+    // The full path a bot takes, but stopping at the first server packet:
+    // server_data through the proxy, ENet's SOCKS5 UDP transport to the
+    // game host, then wait for the server's ServerHello. A
+    // ServerHello is the server actually answering THIS proxy's exit IP --
+    // which is what "can I log in through this proxy" really means. Merely
+    // getting server_data back proves the IP reaches Growtopia's web tier; a
+    // shadowbanned exit can still 403 the login later, so this goes further.
+    // On demand only: doing it for a whole pool on a timer is the burst-login
+    // pattern the login gate (5.11) exists to avoid.
+    // checkProxy already paid for server_data (gtServer/gtPort); reuse it
+    // instead of fetching again (saves ~15-30 s). Fall back to a fresh
+    // fetch only when checkProxy did not carry a parsed server/port.
+    std::string gtServer = health.gtServer;
+    uint16_t gtPort = health.gtPort;
+    if (gtServer.empty() || gtPort == 0) {
+        zephyr::bot::GrowtopiaAuthenticator auth;
+        auth.setProxy(options);
+        const auto server = auth.fetchServerDataWithFallback();
+        if (server.hasError()) {
+            pool.recordGtProbe(entry.host, entry.port, entry.user, false);
+            setProbe(key, false, true, false, "no server_data: " + server.error().toString());
             return;
         }
-        // The full path a bot takes, but stopping at the first server packet:
-        // server_data through the proxy, ENet's SOCKS5 UDP transport to the
-        // game host, then wait for the server's ServerHello. A
-        // ServerHello is the server actually answering THIS proxy's exit IP --
-        // which is what "can I log in through this proxy" really means. Merely
-        // getting server_data back proves the IP reaches Growtopia's web tier; a
-        // shadowbanned exit can still 403 the login later, so this goes further.
-        // On demand only: doing it for a whole pool on a timer is the burst-login
-        // pattern the login gate (5.11) exists to avoid.
-        // checkOne already paid for server_data (gtServer/gtPort); reuse it
-        // instead of fetching again (saves ~15-30 s). Fall back to a fresh
-        // fetch only when checkOne did not carry a parsed server/port.
-        std::string gtServer = health.gtServer;
-        uint16_t gtPort = health.gtPort;
-        if (gtServer.empty() || gtPort == 0) {
-            zephyr::bot::GrowtopiaAuthenticator auth;
-            auth.setProxy(options);
-            const auto server = auth.fetchServerDataWithFallback();
-            if (server.hasError()) {
-                pool->recordGtProbe(entry.host, entry.port, entry.user, false);
-                setProbe(key, false, true, false, "no server_data: " + server.error().toString());
-                return;
-            }
-            if (!server.value().usable()) {
-                pool->recordGtProbe(entry.host, entry.port, entry.user, false);
-                setProbe(key, false, true, false, "server_data named no usable server");
-                return;
-            }
-            gtServer = server.value().server;
-            gtPort = server.value().port;
-        }
-
-        const net::Endpoint destination{gtServer, gtPort};
-        net::EnetSocket game;
-        game.setSocks5Proxy(options);
-        net::SocketOptions socketOptions;
-        // ServerHello arrives ~1-2 s after connect on a healthy exit; 3 s
-        // connect + 4 s hello wait caps this leg at ~7 s.
-        socketOptions.connectTimeoutMs = 3000;
-        const core::Status connected = game.connect(destination, socketOptions);
-        if (!connected.isOk()) {
-            pool->recordGtProbe(entry.host, entry.port, entry.user, false);
-            setProbe(key, false, true, false, "enet connect: " + connected.error().toString());
+        if (!server.value().usable()) {
+            pool.recordGtProbe(entry.host, entry.port, entry.user, false);
+            setProbe(key, false, true, false, "server_data named no usable server");
             return;
         }
+        gtServer = server.value().server;
+        gtPort = server.value().port;
+    }
 
-        // Wait for the server's first packet. ENet's own connect/verify runs
-        // inside service(); the ServerHello is the first application datagram.
-        bool hello = false;
-        std::array<uint8_t, 2048> buffer{};
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
-        while (std::chrono::steady_clock::now() < deadline) {
-            game.service();
-            for (;;) {
-                const auto read = game.receive(buffer);
-                if (read.hasError() || read.value() == 0) {
-                    break;
-                }
-                // The outer frame is a bare u32 message type; 1 is ServerHello.
-                if (read.value() >= 4 && buffer[0] == 1) {
-                    hello = true;
-                    break;
-                }
-            }
-            if (hello) {
+    const net::Endpoint destination{gtServer, gtPort};
+    net::EnetSocket game;
+    game.setSocks5Proxy(options);
+    net::SocketOptions socketOptions;
+    // ServerHello arrives ~1-2 s after connect on a healthy exit; 3 s
+    // connect + 4 s hello wait caps this leg at ~7 s.
+    socketOptions.connectTimeoutMs = 3000;
+    const core::Status connected = game.connect(destination, socketOptions);
+    if (!connected.isOk()) {
+        pool.recordGtProbe(entry.host, entry.port, entry.user, false);
+        setProbe(key, false, true, false, "enet connect: " + connected.error().toString());
+        return;
+    }
+
+    // Wait for the server's first packet. ENet's own connect/verify runs
+    // inside service(); the ServerHello is the first application datagram.
+    bool hello = false;
+    std::array<uint8_t, 2048> buffer{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (std::chrono::steady_clock::now() < deadline) {
+        game.service();
+        for (;;) {
+            const auto read = game.receive(buffer);
+            if (read.hasError() || read.value() == 0) {
                 break;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            // The outer frame is a bare u32 message type; 1 is ServerHello.
+            if (read.value() >= 4 && buffer[0] == 1) {
+                hello = true;
+                break;
+            }
         }
-
-        game.close();
         if (hello) {
-            // A real ServerHello proves that UDP reached the game even when
-            // the separate public STUN probe was filtered.
-            pool->recordCheck(entry.host, entry.port, entry.user, true, true,
-                              health.latencyMs, unixSecondsNow(), true, true);
-            pool->recordGtProbe(entry.host, entry.port, entry.user, true);
-            setProbe(key, false, true, true,
-                     "server greeted the proxy (ServerHello from " + gtServer + ")");
-        } else {
-            pool->recordGtProbe(entry.host, entry.port, entry.user, false);
-            setProbe(key, false, true, false,
-                     "no ServerHello via " + gtServer +
-                         " (UDP may be filtered, or the game server did not answer)");
+            break;
         }
-    });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
 
-    if (!scheduled.isOk()) {
-        setProbe(key, false, true, false, "could not schedule the test: " +
-                                              scheduled.error().toString());
+    game.close();
+    if (hello) {
+        // A real ServerHello proves that UDP reached the game even when
+        // the separate public STUN probe was filtered.
+        pool.recordCheck(entry.host, entry.port, entry.user, true, true,
+                         health.latencyMs, unixSecondsNow(), true, true);
+        pool.recordGtProbe(entry.host, entry.port, entry.user, true);
+        setProbe(key, false, true, true,
+                 "server greeted the proxy (ServerHello from " + gtServer + ")");
+    } else {
+        pool.recordGtProbe(entry.host, entry.port, entry.user, false);
+        setProbe(key, false, true, false,
+                 "no ServerHello via " + gtServer +
+                     " (UDP may be filtered, or the game server did not answer)");
     }
 }
 
@@ -1096,7 +977,7 @@ void ProxyPanel::startCountryLookup(core::AppContext& app, const bot::ProxyEntry
 
     // The pool and `this` both outlive the worker: the pool belongs to the shared
     // BotManager, whose task pool is drained before anything is destroyed, and the
-    // panel belongs to the UI manager. ProxyHealth captures them the same way for
+    // panel belongs to the UI manager. The manual test captures the pool for
     // the same reason.
     bot::ProxyPool* pool = &app.bots->proxyPool();
     const std::string host = entry.host;
@@ -1134,25 +1015,55 @@ void ProxyPanel::lookupMissingCountries(core::AppContext& app) {
 }
 
 void ProxyPanel::testAll(core::AppContext& app) {
-    const std::vector<bot::ProxyEntry> entries = app.bots->proxyPool().entries();
-    size_t started = 0;
-    for (const bot::ProxyEntry& entry : entries) {
+    // Resolve passwords here: passwordFor touches the panel's cache, which is
+    // not thread-safe, so workers must not read it. Everything below that
+    // touches pool/probe state locks internally, so the fan-out is safe.
+    std::vector<bot::ProxyEntry> entries;
+    std::vector<std::string> passwords;
+    for (const bot::ProxyEntry& entry : app.bots->proxyPool().entries()) {
         const std::string key = keyOf(entry);
         if (isTesting(key)) {
             continue; // already running from a row press; never double-schedule
         }
-        const std::string password =
-            entry.credentialKey.empty() ? std::string() : passwordFor(app, entry);
+        passwords.push_back(
+            entry.credentialKey.empty() ? std::string() : passwordFor(app, entry));
+        entries.push_back(entry);
         setProbe(key, true, false, false, "testing");
-        startGtProbe(app, entry, password);
         if (entry.country.empty()) {
             startCountryLookup(app, entry);
         }
-        ++started;
     }
-    if (started > 0) {
-        notify("Testing " + countLabel(static_cast<uint64_t>(started), "proxy"), StatusKind::Success);
+    if (entries.empty()) {
+        return;
     }
+    const size_t maxConcurrent = static_cast<size_t>(std::clamp<int>(
+        static_cast<int>(app.config.getInt("proxy.health_max_concurrent",
+                                           static_cast<int64_t>(bot::kDefaultMaxConcurrent))),
+        1, 32));
+    bot::ProxyPool* pool = &app.bots->proxyPool();
+    // One task slot, N-way fan-out inside: the shared task pool has only a
+    // handful of workers, so a task per entry serialised Test All behind
+    // that queue. checkAllParallel's workers hold one of maxConcurrent slots
+    // and finishGtProbe runs on them, so ENet legs parallelise too. Still
+    // on-demand only: nothing here is scheduled on a timer.
+    const core::Status scheduled = app.tasks.submit(
+        [this, pool, entries, passwords, maxConcurrent] {
+            static_cast<void>(bot::checkAllParallel(
+                entries, passwords, maxConcurrent,
+                [this, pool, entries, passwords](
+                    size_t index, const bot::ProxyCheckOutcome& outcome) {
+                    finishGtProbe(*pool, entries[index], outcome, passwords[index]);
+                }));
+        });
+    if (!scheduled.isOk()) {
+        for (const bot::ProxyEntry& entry : entries) {
+            setProbe(keyOf(entry), false, true, false,
+                     "could not schedule the test: " + scheduled.error().toString());
+        }
+        return;
+    }
+    notify("Testing " + countLabel(static_cast<uint64_t>(entries.size()), "proxy"),
+           StatusKind::Success);
 }
 
 void ProxyPanel::removeMatching(core::AppContext& app, bool shadowbanned) {

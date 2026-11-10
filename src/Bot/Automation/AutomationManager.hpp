@@ -40,7 +40,7 @@ public:
     [[nodiscard]] virtual core::Status start(Bot& bot) = 0;
     /// Called on every automation tick; return Waiting to yield the tick.
     virtual TaskState update(Bot& bot, uint64_t nowMs) = 0;
-    virtual void stop(Bot& bot) {}
+    virtual void stop(Bot&) {}
     [[nodiscard]] virtual bool restartable() const { return true; }
     [[nodiscard]] virtual core::JsonValue toJson() const { return core::JsonValue::object(); }
 };

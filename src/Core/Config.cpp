@@ -72,22 +72,6 @@ JsonValue makeNetwork() {
     return network;
 }
 
-JsonValue makeProxy() {
-    JsonValue proxy = JsonValue::object();
-    // SOCKS5 outbound pool (PRD2 §7.6). The pool itself lives under proxy.pool;
-    // these keys configure the health check that keeps its status fresh. The local
-    // MITM listeners that used to be configured here are gone: every bot's traffic
-    // goes through its own SOCKS5 proxy.
-    proxy.set("health_check_enabled", true);
-    proxy.set("health_interval_seconds", 15);
-    proxy.set("health_max_concurrent", 8);
-    // Failover policy: "stop" (default) leaves a bot whose proxy went down
-    // stopped with a "proxy down" status; "failover" moves it to a healthy pool
-    // entry. There is never a silent fallback to a direct connection.
-    proxy.set("failover", "stop");
-    return proxy;
-}
-
 JsonValue makeBots() {
     JsonValue bots = JsonValue::object();
     bots.set("tick_rate_ms", 50);
@@ -303,7 +287,7 @@ void Config::applyDefaultsLocked() {
     root_.set("general", makeGeneral());
     root_.set("appearance", makeAppearance());
     root_.set("network", makeNetwork());
-    root_.set("proxy", makeProxy());
+    root_.set("proxy", JsonValue::object());
     root_.set("bots", makeBots());
     root_.set("scripts", makeScripts());
     root_.set("logging", makeLogging());
@@ -451,10 +435,6 @@ std::string freshInstallConfigText() {
     "reconnect_max_delay_ms": 60000,
     "default_world": "FARM",
     "pathfinding_max_nodes": 20000
-  },
-  "proxy": {
-    "health_interval_seconds": 15,
-    "failover": "stop"
   },
   "network": {
     "connect_timeout_ms": 10000,

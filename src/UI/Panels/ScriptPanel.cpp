@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <imgui.h>
@@ -17,6 +18,8 @@
 #include "UI/Components/DataTable.hpp"
 #include "UI/Components/ScriptEditor.hpp"
 #include "UI/UIIcons.hpp"
+#include "UI/UINotify.hpp"
+#include "UI/UITheme.hpp"
 
 namespace zephyr::ui {
 
@@ -28,7 +31,7 @@ namespace {
 /// `=name` for a named chunk (chunks named with a leading `=` show the name
 /// verbatim). The parse is deliberately loose: a message with no recognisable
 /// position becomes a single position-less diagnostic so the text still reaches
-/// the status line, and a message with several positions marks each line it
+/// the error notification, and a message with several positions marks each line it
 /// names. It does not try to be a compiler; the runtime already said where the
 /// problem is, this only reads that back.
 std::vector<ScriptEditor::Diagnostic> parseLuaDiagnostics(const std::string& error) {
@@ -153,79 +156,6 @@ bool ScriptPanel::isRunning(PanelContext& context) const {
 void ScriptPanel::draw(PanelContext& context) {
     core::AppContext& app = *context.app;
 
-    // Toolbar: which script is open, what it is doing, and the file-level
-    // verbs. Creation moved into the list column, where a new file belongs, and
-    // the bot binding moved up here, always visible: it used to sit under the
-    // editor, which the editor's own height pushed off the page.
-    if (beginToolbarRow("executor_toolbar")) {
-        if (app.scripts == nullptr) {
-            coloredText("Scripting unavailable", StatusKind::Error);
-        } else {
-            ensureSelectedScript(context, app);
-            scripting::LuaScript* current = app.scripts->find(context.selectedScript);
-            const ImGuiStyle& style = ImGui::GetStyle();
-            constexpr float kFilesWidth = 96.0f;
-            constexpr float kScanWidth = 72.0f;
-            const float botLabelWidth = ImGui::CalcTextSize("Bot").x;
-            const float comboWidth = std::clamp(ImGui::GetContentRegionAvail().x * 0.16f,
-                                                120.0f, 180.0f);
-            const float controlsWidth = kFilesWidth + kScanWidth + botLabelWidth + comboWidth +
-                                        style.ItemSpacing.x * 5.0f;
-
-            if (ImGui::BeginTable("##executor_toolbar_layout", 2,
-                                  ImGuiTableFlags_SizingStretchProp)) {
-                ImGui::TableSetupColumn("##script_identity", ImGuiTableColumnFlags_WidthStretch);
-                ImGui::TableSetupColumn("##script_controls", ImGuiTableColumnFlags_WidthFixed,
-                                        controlsWidth);
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::AlignTextToFramePadding();
-                if (context.selectedScript.empty()) {
-                    mutedText("No scripts");
-                } else {
-                    float adornmentWidth = 0.0f;
-                    if (current != nullptr) {
-                        adornmentWidth += ImGui::CalcTextSize(
-                            scriptStateLabel(current->info().state)).x +
-                            style.FramePadding.x * 2.0f + style.ItemSpacing.x;
-                    }
-                    if (editor_.dirty()) {
-                        adornmentWidth +=
-                            ImGui::CalcTextSize("Unsaved changes").x + style.ItemSpacing.x;
-                    }
-                    const float nameWidth =
-                        std::max(40.0f, ImGui::GetContentRegionAvail().x - adornmentWidth);
-                    textEllipsized(context.selectedScript, nameWidth);
-                    if (current != nullptr) {
-                        ImGui::SameLine(0.0f, style.ItemSpacing.x);
-                        badge(scriptStateLabel(current->info().state),
-                              scriptStateKind(current->info().state));
-                    }
-                    if (editor_.dirty()) {
-                        ImGui::SameLine(0.0f, style.ItemSpacing.x);
-                        coloredText("Unsaved changes", StatusKind::Warning);
-                    }
-                }
-
-                ImGui::TableSetColumnIndex(1);
-                if (ImGui::Button(showList_ ? "Hide files" : "Files",
-                                  ImVec2(kFilesWidth, 0.0f))) {
-                    showList_ = !showList_;
-                }
-                setTooltip("Show or hide the script list so the editor can use the whole width");
-                ImGui::SameLine(0.0f, style.ItemSpacing.x);
-                if (ImGui::Button("Scan", ImVec2(kScanWidth, 0.0f))) {
-                    static_cast<void>(app.scripts->scanScriptsDirectory());
-                }
-                setTooltip("Re-read scripts/ from disk");
-                ImGui::SameLine(0.0f, style.ItemSpacing.x);
-                drawBotBinding(context, comboWidth);
-                ImGui::EndTable();
-            }
-        }
-    }
-    endToolbarRow();
-
     // Reserve the action bar so the editor never runs under it.
     const float barHeight = actionBarHeight() + ImGui::GetStyle().ItemSpacing.y;
     const bool pageVisible = beginPanelPage("executor", ImVec2(0.0f, -barHeight));
@@ -234,52 +164,8 @@ void ScriptPanel::draw(PanelContext& context) {
         if (app.scripts == nullptr) {
             emptyState("scripting is not available");
         } else {
-            // One line under the toolbar, always present: the last action's
-            // result, or a summary when there is nothing to report. It used to
-            // appear only when the file list was shown and only after something
-            // had happened, which moved the layout under the cursor.
-            if (!status_.empty()) {
-                // A failed save used to be painted in the same grey as "nothing
-                // to report". These messages carry their own words, so classify
-                // the word rather than inventing a second status field on every
-                // assignment.
-                std::string lowered = status_;
-                std::transform(lowered.begin(), lowered.end(), lowered.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                const bool failed =
-                    lowered.find("error") != std::string::npos ||
-                    lowered.find("fail") != std::string::npos ||
-                    lowered.find("cannot") != std::string::npos ||
-                    lowered.find("could not") != std::string::npos ||
-                    lowered.find("invalid") != std::string::npos ||
-                    lowered.find("denied") != std::string::npos;
-                coloredText(status_, failed ? StatusKind::Error : StatusKind::Idle);
-            } else {
-                const std::vector<scripting::ScriptInfo> infos = app.scripts->infos();
-                int running = 0;
-                for (const scripting::ScriptInfo& info : infos) {
-                    running += info.state == scripting::ScriptState::Running ? 1 : 0;
-                }
-                std::string summary = countLabel(static_cast<uint64_t>(infos.size()), "script");
-                if (running > 0) {
-                    summary += ", " + std::to_string(running) + " running";
-                }
-                if (app.scripts->hotReloads() > 0) {
-                    summary += ", " + countLabel(formatCount(app.scripts->hotReloads()),
-                                              app.scripts->hotReloads(), "hot reload");
-                }
-                if (editor_.dirty()) {
-                    summary += ", unsaved changes";
-                    coloredText(summary, StatusKind::Warning);
-                } else {
-                    mutedText(summary);
-                }
-            }
-
+            ensureSelectedScript(context, app);
             if (!showList_) {
-                // Files hidden: the editor takes the full width. The toggle in
-                // the toolbar brings the list back; this is the "writing, not
-                // browsing" mode.
                 drawEditor(context);
             } else {
                 const bool splitVisible = ImGui::BeginTable(
@@ -301,6 +187,18 @@ void ScriptPanel::draw(PanelContext& context) {
     endPanelPage();
 
     drawActions(context);
+    if (!status_.empty()) {
+        std::string lowered = status_;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const bool failed = lowered.find("error") != std::string::npos ||
+                            lowered.find("fail") != std::string::npos ||
+                            lowered.find("cannot") != std::string::npos ||
+                            lowered.find("could not") != std::string::npos ||
+                            lowered.find("invalid") != std::string::npos ||
+                            lowered.find("denied") != std::string::npos;
+        notify(std::exchange(status_, {}), failed ? StatusKind::Error : StatusKind::Neutral);
+    }
 }
 
 void ScriptPanel::createScript(PanelContext& context) {
@@ -344,26 +242,18 @@ void ScriptPanel::drawActions(PanelContext& context) {
 
     if (beginActionBar("executor_actions")) {
         const ImGuiStyle& style = ImGui::GetStyle();
-        // Widths are computed once. actionButton's buttonCount divides the
-        // width *left* at each call, which shrinks after every SameLine(), and
-        // the row also ends in a checkbox no button count can account for; so
-        // the width is computed once, with the checkbox's own width set aside.
-        // Console is duplicated as a top-level page, so on a narrow window it is
-        // the one button that can give way; four buttons plus the checkbox fit
-        // 720x480, five do not.
         const bool includeConsole = ImGui::GetContentRegionAvail().x >= 640.0f;
         const int kButtonCount = includeConsole ? 5 : 4;
-        const float hotReloadWidth =
-            ImGui::GetFrameHeight() + style.ItemSpacing.x + ImGui::CalcTextSize("Hot reload").x;
+        const float optionsWidth = ImGui::CalcTextSize("Options").x + 2.0f * style.FramePadding.x;
         const float buttonWidth =
-            std::max(70.0f, (ImGui::GetContentRegionAvail().x - hotReloadWidth -
+            std::max(70.0f, (ImGui::GetContentRegionAvail().x - optionsWidth -
                              style.ItemSpacing.x * static_cast<float>(kButtonCount)) /
                                 static_cast<float>(kButtonCount));
         // Run is the action this page exists for, so it is wider than the
         // equal share as well as Primary; the rest split what is left.
         const float runWidth = buttonWidth * 1.4f;
         const float otherWidth =
-            std::max(70.0f, (ImGui::GetContentRegionAvail().x - hotReloadWidth - runWidth -
+            std::max(70.0f, (ImGui::GetContentRegionAvail().x - optionsWidth - runWidth -
                              style.ItemSpacing.x * static_cast<float>(kButtonCount)) /
                                 static_cast<float>(kButtonCount - 1));
 
@@ -382,7 +272,7 @@ void ScriptPanel::drawActions(PanelContext& context) {
                            script != nullptr, runTooltip.c_str(), 0, runWidth,
                            ButtonVariant::Primary);
         ImGui::SameLine();
-        save = actionButton(icon::Save, "Save", script != nullptr,
+        save = actionButton(icon::Save, editor_.dirty() ? "Save *" : "Save", script != nullptr,
                             "Write the buffer back to disk", 0, otherWidth,
                             ButtonVariant::Secondary);
         ImGui::SameLine();
@@ -403,29 +293,28 @@ void ScriptPanel::drawActions(PanelContext& context) {
         }
 
         ImGui::SameLine();
-        ImGui::AlignTextToFramePadding();
-        // Off by default (PRD2 F-44): silently restarting a script the user is
-        // watching is surprising, and a broken edit should stop the script
-        // rather than restart it in a loop. The reload counter it used to show
-        // as a property row lived inside this fixed-height bar and was clipped;
-        // it is part of the summary line above the split now.
-        bool hotReload = app.scripts->hotReload();
-        if (toggleSwitch("executor_hot_reload", "Hot reload", hotReload,
-                         toggleSwitchWidth("Hot reload"))) {
-            app.scripts->setHotReload(hotReload);
-            status_ = hotReload ? "Hot reload on: editing the file will restart it"
-                                : "Hot reload off";
+        if (ImGui::Button("Options", ImVec2(optionsWidth, 0.0f))) {
+            ImGui::OpenPopup("##executor_options");
         }
-        if (ImGui::IsItemHovered()) {
-            setTooltip("Reloads a running script when its file changes on disk. "
-                       "Off by default: a script you are watching will not restart itself.");
+        if (ImGui::BeginPopup("##executor_options")) {
+            if (script != nullptr) {
+                textEllipsized(name, space(56));
+                drawBotBinding(context, space(38));
+                ImGui::Separator();
+            }
+            if (ImGui::MenuItem("Show files", nullptr, showList_)) showList_ = !showList_;
+            if (ImGui::MenuItem("Scan scripts")) {
+                const auto scanned = app.scripts->scanScriptsDirectory();
+                if (!scanned.isOk()) status_ = scanned.error().toString();
+            }
+            if (ImGui::MenuItem("Hot reload", nullptr, app.scripts->hotReload())) {
+                app.scripts->setHotReload(!app.scripts->hotReload());
+            }
+            ImGui::EndPopup();
         }
     }
     endActionBarRow();
 
-    // E-10: the unsaved indicator. It sits next to the script name in the editor
-    // header rather than only in the status line, because "which file am I editing
-    // and is it saved" is a question asked at a glance.
     if (run) {
         if (!running && editor_.dirty()) {
             // Asked for, not assumed: the run goes ahead on the file on disk and
@@ -641,10 +530,6 @@ void ScriptPanel::drawEditor(PanelContext& context) {
         return;
     }
 
-    if (!info.lastError.empty()) {
-        coloredText(info.lastError, StatusKind::Error, true);
-    }
-
     editor_.draw(info.name, ScriptEditor::Callbacks{}, isRunning(context));
     // Ctrl+S inside the editor reports the intent; save here, where the
     // ScriptManager is reachable.
@@ -682,8 +567,6 @@ void ScriptPanel::drawBotBinding(PanelContext& context, float comboWidth) {
         }
     }
 
-    // In the toolbar row, always visible: under the editor it was the first
-    // thing the editor's height pushed off the page.
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Bot");
     ImGui::SameLine();

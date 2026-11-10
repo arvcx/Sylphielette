@@ -4,7 +4,6 @@
 #include <system_error>
 
 #include "Bot/BotManager.hpp"
-#include "Bot/ProxyHealth.hpp"
 #include "Core/LicenseEndpoint.hpp"
 #include "Core/Logger.hpp"
 #include "Network/LicenseService.hpp"
@@ -73,12 +72,6 @@ void AppContext::createManagers() {
 
     // Periodic proxy health check (PRD2 §7.6). Off unless the pool has something
     // to check; the interval is floored at 5 s inside the setter.
-    proxyHealth = std::make_unique<bot::ProxyHealth>();
-    proxyHealth->setIntervalSeconds(static_cast<uint32_t>(
-        config.getInt("proxy.health_interval_seconds", 15)));
-    proxyHealth->setMaxConcurrent(
-        static_cast<uint32_t>(config.getInt("proxy.health_max_concurrent", 8)));
-    proxyHealth->setEnabled(config.getBool("proxy.health_check_enabled", true));
     scripts = std::make_unique<scripting::LuaManager>(&events, &config, &tasks, &http, bots.get(),
                                                  &storage);
     scripts->setItemDatabase(&items);

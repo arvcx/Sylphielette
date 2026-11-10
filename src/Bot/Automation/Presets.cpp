@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cctype>
 
 #include "Bot/Bot.hpp"
 #include "Bot/Automation/AutoBuyWlTask.hpp"
@@ -87,7 +88,7 @@ Result<CollectProfile> CollectProfile::fromJson(const core::JsonValue& value) {
     // range is clamped, not trusted: it reaches the collect loop's tile
     // comparison, and a config file edited by hand is an untrusted input.
     const int64_t range = value.getInt("range", profile.range);
-    profile.range = static_cast<int32_t>(std::clamp<int64_t>(range, 1, 5));
+    profile.range = static_cast<int32_t>(std::clamp<int64_t>(range, 1, BotConfig::kMaxCollectRangeTiles));
     profile.actionDelayMs =
         static_cast<uint32_t>(std::max<int64_t>(0, value.getInt("action_delay_ms", profile.actionDelayMs)));
     profile.maxPerTick =
@@ -457,6 +458,136 @@ core::JsonValue AutoFishTask::toJson() const {
 // PresetLibrary
 // ---------------------------------------------------------------------------
 
+core::Status MaladyTask::start(Bot& bot) {
+    if (settings_.target < 0 || settings_.target >= kAvailableMaladyTargets) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "this malady has no verified activity yet");
+    }
+    const auto active = bot.activeMalady();
+    if (!active.empty()) {
+        if (active == kMaladyTargets[settings_.target]) return Status::ok();
+        return Error(ErrorCode::BOT_INVALID_STATE, "malady already active: " + active);
+    }
+    const std::string& world = bot.world().name();
+    if (!bot.hasWorld() || settings_.world.empty() ||
+        !std::equal(world.begin(), world.end(), settings_.world.begin(), settings_.world.end(),
+                    [](unsigned char a, unsigned char b) {
+                        return std::toupper(a) == std::toupper(b);
+                    })) {
+        return Error(ErrorCode::BOT_NO_WORLD, "enter the world in the malady preset");
+    }
+    activeWorld_ = world;
+    if (settings_.target == 4) {
+        fishing_ = std::make_unique<AutoFishTask>(bot.configSnapshot().autoFish);
+        return fishing_->start(bot);
+    }
+    if (settings_.target == 3) {
+        if (settings_.chat.empty() || settings_.chat.find_first_of("\r\n|") != std::string::npos) {
+            return Error(ErrorCode::INVALID_ARGUMENT, "enter a single-line chat message");
+        }
+        return Status::ok();
+    }
+    const auto lock = bot.world().world().readGuard();
+    const auto* first = bot.world().world().tile(settings_.x, settings_.y);
+    if (first == nullptr ||
+        (settings_.target == 0 && (!bot.world().world().isWalkable(settings_.x, settings_.y) ||
+                                   !bot.world().world().isWalkable(settings_.otherX, settings_.otherY) ||
+                                   (settings_.x == settings_.otherX && settings_.y == settings_.otherY))) ||
+        (settings_.target == 1 && !bot.world().world().isDiggable(settings_.x, settings_.y))) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "malady preset has an invalid target tile");
+    }
+    return Status::ok();
+}
+
+TaskState MaladyTask::update(Bot& bot, uint64_t now) {
+    const auto active = bot.activeMalady();
+    if (active == kMaladyTargets[settings_.target]) {
+        bot.logGame("Auto Malady complete: " + active);
+        stop(bot);
+        return TaskState::Completed;
+    }
+    if (startedAt_ == 0) startedAt_ = now;
+    const std::string& worldName = bot.world().name();
+    const bool inPresetWorld =
+        bot.hasWorld() && worldName.size() == activeWorld_.size() &&
+        std::equal(worldName.begin(), worldName.end(), activeWorld_.begin(),
+                   [](unsigned char a, unsigned char b) { return std::toupper(a) == std::toupper(b); });
+    if (!active.empty() || now - startedAt_ >= 300000 || !inPresetWorld) {
+        bot.logGame(active.empty() ? "Auto Malady paused: target not confirmed"
+                                   : "Auto Malady paused: " + active);
+        stop(bot);
+        return TaskState::Failed;
+    }
+    if (now < nextActionAt_) return TaskState::Waiting;
+    const auto* player = bot.localPlayer();
+    if (player == nullptr) return TaskState::Waiting;
+    core::Status status = Status::ok();
+    switch (settings_.target) {
+    case 0: {
+        int32_t x = secondPoint_ ? settings_.otherX : settings_.x;
+        int32_t y = secondPoint_ ? settings_.otherY : settings_.y;
+        if (player->x == x && player->y == y) {
+            secondPoint_ = !secondPoint_;
+            return TaskState::Waiting;
+        }
+        if (bot.walking()) return TaskState::Waiting;
+        status = bot.walkPath(x, y);
+        break;
+    }
+    case 1: {
+        {
+            const auto lock = bot.world().world().readGuard();
+            if (!bot.world().world().isDiggable(settings_.x, settings_.y)) {
+                bot.logGame("Auto Malady paused: punch target is gone");
+                return TaskState::Failed;
+            }
+        }
+        status = bot.punch(settings_.x, settings_.y);
+        break;
+    }
+    case 2:
+        for (const auto& item : bot.world().world().droppedItems()) {
+            if (item.itemId != kGemItemId ||
+                tileChebyshev(item.tileX(), item.tileY(), settings_.x, settings_.y) > 2) continue;
+            if (tileChebyshev(item.tileX(), item.tileY(), player->x, player->y) <= 2) {
+                status = bot.collectObject(item.x, item.y, item.uid);
+            } else if (!bot.walking()) {
+                status = bot.walkPath(item.tileX(), item.tileY());
+            }
+            break;
+        }
+        break;
+    case 3:
+        status = bot.say(settings_.chat);
+        if (status.isOk()) nextActionAt_ = now + 15000;
+        break;
+    case 4: {
+        if (!fishing_) return TaskState::Failed;
+        // Fishing has no completion of its own: it casts and reels until it is
+        // stopped. A terminal state here means the cast packet failed, and
+        // reporting that as Completed would claim the malady was acquired.
+        const TaskState state = fishing_->update(bot, now);
+        if (state == TaskState::Completed || state == TaskState::Failed) {
+            bot.logGame("Auto Malady paused: fishing stopped");
+            stop(bot);
+            return TaskState::Failed;
+        }
+        return state;
+    }
+    default:
+        return TaskState::Failed;
+    }
+    if (status.isOk() || pacedOut(status)) return TaskState::Waiting;
+    bot.logGame("Auto Malady paused: " + status.error().toString());
+    stop(bot);
+    return TaskState::Failed;
+}
+
+void MaladyTask::stop(Bot& bot) {
+    if (fishing_) {
+        fishing_->stop(bot);
+    }
+    bot.stopWalk();
+}
 namespace {
 
 Result<std::vector<TaskPtr>> buildAutoFarm(const Bot& bot) {

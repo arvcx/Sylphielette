@@ -1,6 +1,8 @@
 #include "Bot/GrowtopiaAuthenticator.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cctype>
 #include <chrono>
 #include <concepts>
@@ -122,6 +124,21 @@ std::string GrowtopiaAuthenticator::buildClientData(const std::string& rid, cons
     return out;
 }
 
+bool GrowtopiaAuthenticator::discoveryTransportFailure(core::ErrorCode code) noexcept {
+    using core::ErrorCode;
+    switch (code) {
+    case ErrorCode::SOCKET_CONNECT_FAILED:
+    case ErrorCode::SOCKET_TIMEOUT:
+    case ErrorCode::SOCKET_CLOSED:
+    case ErrorCode::DNS_FAILED:
+    case ErrorCode::PROXY_UNREACHABLE:
+    case ErrorCode::PROXY_CONNECTION_CLOSED:
+        return true;
+    default:
+        return false;
+    }
+}
+
 core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerData(bool alternate) {
     const auto& c = growtopiaConstants();
     const std::string host = alternate ? "www.growtopia2.com" : "www.growtopia1.com";
@@ -138,13 +155,50 @@ core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerData(bool alte
         {"version", c.gameVersion},
     };
 
+    const auto publishRoute = [this](const net::Socks5Options* route) {
+        if (discoveryRouteSink_) {
+            discoveryRouteSink_(route ? route->host + ":" + std::to_string(route->port) : "Direct (RDP)");
+        }
+    };
+    const auto tryRoute = [&](const net::Socks5Options* route) {
+        net::HttpClient routeClient;
+        if (route != nullptr) routeClient.setProxy(*route);
+        auto result = routeClient.perform(request);
+        if (result.hasValue()) publishRoute(route);
+        return result;
+    };
+
     core::Result<net::HttpResponse> response = client.perform(request);
+    if (response.hasValue()) {
+        publishRoute(proxy_ ? &*proxy_ : nullptr);
+    } else if (discoveryFailover_ && proxy_) {
+        for (const auto& route : discoveryFallbacks_) {
+            if (response.hasValue() || !discoveryTransportFailure(response.error().code())) break;
+            response = tryRoute(&route);
+        }
+        if (response.hasError() && discoveryTransportFailure(response.error().code())) {
+            response = tryRoute(nullptr);
+        }
+    }
     if (response.hasError()) {
         return core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
                            host + " server_data could not be reached: " +
                                response.error().toString());
     }
+    if (response.value().statusCode == 429) {
+        discoveryFailover_ = false;
+        const std::string retryAfter = response.value().header("Retry-After");
+        uint32_t seconds = 0;
+        const auto parsed = std::from_chars(retryAfter.data(), retryAfter.data() + retryAfter.size(), seconds);
+        if (parsed.ec != std::errc{} || parsed.ptr != retryAfter.data() + retryAfter.size() || seconds == 0) {
+            seconds = 30;
+        }
+        return core::Error(core::ErrorCode::BOT_ACTION_RATE_LIMITED,
+                           host + " server_data returned HTTP 429")
+            .with("retry_after_seconds", std::to_string(seconds));
+    }
     if (!response.value().ok()) {
+        discoveryFailover_ = false;
         return core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
                            host + " server_data returned HTTP " +
                                std::to_string(response.value().statusCode))
@@ -178,13 +232,14 @@ core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerDataWithFallba
     const std::string cacheKey = proxy_.has_value()
         ? proxy_->host + ":" + std::to_string(proxy_->port) + ":" + proxy_->username
         : std::string("direct");
-    {
+    if (!discoveryFailover_ || !proxy_) {
         std::lock_guard lock(cacheMutex);
         auto it = serverCache.find(cacheKey);
         if (it != serverCache.end() &&
             chrono::steady_clock::now() - it->second.second < chrono::seconds(60) &&
             it->second.first.usable()) {
             LUM_DEBUG(kSubsystem, "server_data cache hit for %s", cacheKey.c_str());
+            if (discoveryRouteSink_ && !proxy_) discoveryRouteSink_("Direct (RDP)");
             return it->second.first;
         }
     }
@@ -199,8 +254,12 @@ core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerDataWithFallba
     const bool alternateFirst = preferredAlternate.load() == 1;
     std::optional<core::Result<game::ServerData>> primary;    // growtopia1
     std::optional<core::Result<game::ServerData>> alternate;  // growtopia2
+    const auto rateLimited = [](const core::Error& error) {
+        return error.code() == core::ErrorCode::BOT_ACTION_RATE_LIMITED;
+    };
     if (alternateFirst) {
         alternate = fetchServerData(true);
+        if (alternate->hasError() && rateLimited(alternate->error())) return alternate->error();
         if (!alternate->hasError()) {
             {
                 std::lock_guard lock(cacheMutex);
@@ -221,6 +280,7 @@ core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerDataWithFallba
         }
     } else {
         primary = fetchServerData(false);
+        if (primary->hasError() && rateLimited(primary->error())) return primary->error();
         if (!primary->hasError()) {
             {
                 std::lock_guard lock(cacheMutex);
@@ -244,6 +304,8 @@ core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerDataWithFallba
             return std::move(*alternate);
         }
     }
+    if (primary->hasError() && rateLimited(primary->error())) return primary->error();
+    if (alternate->hasError() && rateLimited(alternate->error())) return alternate->error();
     // Both refused. Name both attempts and, when this ran through a proxy, say
     // what that combination means: the exit IP is blocked by Growtopia's edge.
     std::string proxyAddress;
@@ -414,6 +476,7 @@ core::Result<game::GameCredentials> GrowtopiaAuthenticator::authenticate(
     core::Result<game::ServerData> serverData = fetchServerDataWithFallback();
     if (serverData.hasError()) {
         error = game::LoginFailure::Other;
+        if (serverData.error().code() == core::ErrorCode::BOT_ACTION_RATE_LIMITED) return serverData.error();
         return core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
                            "no Growtopia server could be discovered: " +
                                serverData.error().toString());

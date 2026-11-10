@@ -92,6 +92,7 @@ public:
 private:
     bool processInput();
     void drawPage(Page page);
+    void drawSettings();
 
     // -----------------------------------------------------------------------
     // Renderer
@@ -106,8 +107,7 @@ private:
     Status createRenderer();
     /// Makes the back buffer match the window's client area, recreating the
     /// render target when the size changed. A no-op on a size match, so it is
-    /// called every frame: the window is borderless and resized from its own
-    /// grips, so there is no single place that knows a resize happened.
+    /// called every frame to account for gate and workspace size changes.
     bool resizeBackBuffer();
     /// Releases the render target, the swap chain and the device, in that order.
     void releaseRenderer();
@@ -119,24 +119,28 @@ private:
     void closeCommandPalette();
     void updateDpi();
     void buildTitle();
-    /// True when the rail should be icons only: an explicit Ctrl+B choice, or
-    /// a window too narrow for the labels.
-    bool navigationIsCompact() const;
     /// The appearance.animate setting, read per frame so it takes effect on the
     /// frame it is changed rather than at the next theme rebuild.
     bool animationEnabled() const;
     /// Points the sprite cache at whatever install the app resolved, and
     /// applies the cache size. Called at startup and after the setting changes.
     void syncAssetRoot();
-    /// Assembles the navigation rail's footer from live state: version/channel,
-    /// the update indicator, the license summary and whether signing out is on
-    /// offer. The rail draws it; nothing else touches those strings.
-    [[nodiscard]] NavFooter buildNavFooter() const;
+    /// Live license and update information shown on the Settings page.
+    struct SettingsStatus {
+        /// "v0.1.0 · dev", the version row.
+        std::string version;
+        std::string updateText;
+        StatusKind updateKind = StatusKind::Neutral;
+        bool updateClickable = false;
+        std::string licenseText;
+        StatusKind licenseKind = StatusKind::Neutral;
+    };
+    [[nodiscard]] SettingsStatus settingsStatus() const;
     /// Opens a URL in the user's browser via the platform handler. No-op when the
     /// OS refuses, so a bad URL can never take the app down.
     void openExternalUrl(const char* url) const;
     /// Starts an update check if the manifest is configured and no check is
-    /// already running. This is what a click on the footer indicator calls.
+    /// already running.
     void requestUpdateCheck();
 
     // -----------------------------------------------------------------------
@@ -151,12 +155,7 @@ private:
     /// The app-painted title bar: the product name on the left and the window
     /// buttons on the right. Drawn inside whichever host window is current.
     void drawTitleBar();
-    /// Flips between the maximised and restored state.
-    void toggleMaximize();
-    /// Borderless edge/corner resizing, driven from the raw pointer position
-    /// because an undecorated window has no OS grips of its own.
-    void handleWindowResize();
-    /// Resizes, re-limits and re-centres the window for the gate or for the
+    /// Resizes and re-centres the window for the gate or for the
     /// working layout. A no-op when the requested layout is already in place.
     void setGatedLayout(bool gated);
     /// Grows the gate to the card height LoginView reported for the frame just
@@ -214,24 +213,12 @@ private:
     unsigned backBufferWidth_ = 0;
     unsigned backBufferHeight_ = 0;
 
-    /// True while the window is the small fixed gate dialog. Tracked so the
-    /// normal size is only restored once, and so the resize grips can be left
-    /// off while the gate is up.
+    /// True while the window is the small fixed gate dialog.
     bool gatedLayout_ = false;
     /// Working geometry, remembered so leaving the gate restores the size the
     /// app would have opened at rather than a second guess.
     int workingWidth_ = 0;
     int workingHeight_ = 0;
-    /// -1 none, 0 left, 1 right, 2 top, 3 bottom, 4 top-left, 5 top-right,
-    /// 6 bottom-left, 7 bottom-right. Non-negative while a grip is being dragged.
-    int resizeEdge_ = -1;
-    double resizeStartX_ = 0.0;
-    double resizeStartY_ = 0.0;
-    int resizeStartWindowWidth_ = 0;
-    int resizeStartWindowHeight_ = 0;
-    int resizeStartWindowX_ = 0;
-    int resizeStartWindowY_ = 0;
-
     /// Screen-space cursor anchor for the manual title-bar drag, and whether one
     /// is live. The drag cannot use ImGui's MouseDelta: those coordinates are
     /// window-relative, so the moment the window moves under the cursor they
@@ -251,6 +238,7 @@ private:
     /// The product mark in the top navigation bar. Uploaded into the same device
     /// as the atlas cache and released before it goes down.
     BrandLogo brandLogo_;
+    BrandLogo proxyFlags_;
 
     std::unique_ptr<BotsPanel> bots_;
     std::unique_ptr<BotDetailPanel> botDetail_;
@@ -292,8 +280,6 @@ private:
     float dpiScale_ = 1.0f;
     /// 0 forces the first refreshTheme() to build the atlas.
     float fontScale_ = 0.0f;
-    /// -1 until Ctrl+B is pressed: the rail then follows the window width.
-    int navigationCompact_ = -1;
     /// 0..1, the command palette's open amount. Eased, not a flag, so it can
     /// fade out after the request to close has already been handled.
     float paletteOpen_ = 0.0f;
