@@ -1,5 +1,32 @@
 # AGENTS.md
 
+## 2026-11-11: release-only protection pipeline
+
+The owner asked for the release to be protected the way a competitor's binary
+is (packed, strings unreadable). What the tree already does is worth knowing
+first: `Directory.Build.props` hardens **Release** with /GL + /LTCG,
+/OPT:REF + /OPT:ICF, /Brepro, no PDB, CFG, ASLR + high-entropy VA and
+/GS + /sdl, and it deliberately **refuses a packer** (a packed image unpacks
+itself in memory for anyone who asks, and it breaks Authenticode).
+
+- `tools/leak-report.js` counts what a binary gives away: the strings that
+  name a feature, a Lua API, a protocol literal, the proxy or the licence
+  system, plus the build tree path in the PE debug record. Measured on the
+  Debug exe: **118** feature strings of 58 289. That count is the number that
+  matters — packing the code hides nothing while the product's shape is
+  written in plain text inside the image.
+- `tools/protect-release.ps1` is the release-only pipeline: the report, then
+  an optional external protector (`ZEPHYR_PROTECTOR` = the path to
+  VMProtect_Con.exe or similar), then **re-signing the protected output**
+  (the protector rewrites the image, so the signature has to go on the
+  protected file or the shipped binary is unsigned), then the report again.
+  Both stages are opt-in and neither touches the engine code.
+
+The part that actually removes the feature map is still missing: the strings
+themselves are in the clear. Encrypting them is a source-level change (a
+runtime decoder plus a build step that rewrites the literals), and it is the
+step worth doing before spending money on a protector.
+
 ## 2026-11-10 (d): the place-and-break grid is 5x5
 
 The owner's request: the tile picker on the Farm tab was 3x3, and the bot
