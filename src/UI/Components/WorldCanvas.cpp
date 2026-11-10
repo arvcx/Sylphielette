@@ -634,7 +634,14 @@ void WorldCanvas::drawTileGrid(zephyr::bot::Bot& bot, const WorldCanvasState& st
                 }
             } else {
                 const game::SpriteRect rect = game::tileSpriteRect(world, x, y, false);
-                if (rect.x != 0 || rect.y != 0) {
+                // The rect is the test, not the coordinates. The atlas cell
+                // (0,0) is a real cell: Cave Dirt, Coral and Adventure Rope
+                // Piton all keep their art there, and a guard on
+                // `rect.x != 0 || rect.y != 0` left those blocks undrawn
+                // (a ghost tile: the world knew it was there and the screen
+                // showed nothing). An unknown item has no sprite at all, and
+                // the rect says so.
+                if (item != nullptr && rect.hasSprite()) {
                     const AtlasRef ref = atlas.acquireSprite(*item, rect, status);
                     if (ref.ready()) {
                         addSprite(drawList, ref, topLeft, tile, IM_COL32_WHITE,

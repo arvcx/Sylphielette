@@ -119,10 +119,10 @@ std::string describeItem(const ItemDefinition* definition) {
     if (definition == nullptr) {
         return "<no item resolved>";
     }
-    // The texture coordinates and the rect they produce, because the WorldCanvas
-    // sprite branch is guarded on `rect.x != 0 || rect.y != 0`: a real item whose
-    // art happens to sit in the atlas's top-left cell would be skipped there, and
-    // that is invisible without these two numbers side by side.
+    // The texture coordinates and the rect they produce. The atlas cell (0,0)
+    // is a real cell -- Cave Dirt and Coral keep their art there -- so a
+    // renderer that treats those coordinates as "no sprite" leaves a ghost
+    // tile, and that is invisible without these two numbers side by side.
     const zephyr::game::SpriteRect rect = zephyr::game::spriteRect(*definition);
     char buffer[256];
     std::snprintf(buffer, sizeof(buffer), "#%u %s [%s] tex=%u,%u rect=%d,%d,%d valid1024=%d",
@@ -314,8 +314,11 @@ void countLayers(const Bot& bot, const ItemDatabase& items, AtlasTextures& atlas
             }
             if (item != nullptr) {
                 const zephyr::game::SpriteRect rect = zephyr::game::tileSpriteRect(world, x, y, false);
-                if ((rect.x != 0 || rect.y != 0) &&
-                    resolves(atlas.acquireSprite(*item, rect, state))) {
+                // The rect is the test, not the coordinates: the atlas cell
+                // (0,0) is a real cell, and a guard on `rect.x != 0 ||
+                // rect.y != 0` left every block whose art sits there
+                // undrawn.
+                if (rect.hasSprite() && resolves(atlas.acquireSprite(*item, rect, state))) {
                     ++out.sprite;
                     continue;
                 }
@@ -842,7 +845,9 @@ int main() {
     WorldCanvas canvas;
     WorldCanvasState state;
     state.showMissingIds = true;
-    state.blocksOnly = false; // the flag we are trying to rule out
+    // The flat-block mode is the flag we are trying to rule out: this tool
+    // exists to prove the sprite path draws the world.
+    state.flatBlocks = false;
     if (const std::string mt = envOr("WORLDVIEW_MIN_TILE"); !mt.empty()) {
         state.minTilePixels = static_cast<float>(std::atof(mt.c_str()));
     }

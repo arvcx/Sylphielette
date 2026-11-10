@@ -1,5 +1,42 @@
 # AGENTS.md
 
+## 2026-11-10 (b): two live bugs found and fixed
+
+- **Place & Break never broke the block it placed.** The live log said
+  `leaving tile 32,22 alone: its block would not break after the punch budget
+  ran out (health 6)`: eighteen punches went out and only two landed. The
+  cause is in `items.dat`: the word AGENTS.md §5.2 calls ambiguous
+  (`dropChanceOrHitReset`, "drop chance" in GrowNest, "hit reset time" in
+  GTPS) is a **hit reset in seconds**. The real file settles it — the values
+  are 0, 1, 2, 3, 4, 5, 6, 8, 10, 15 and nothing above, which is not a
+  percentage distribution. Dirt (item 2) is **8**, and 8 942 items share the
+  value 2. A block the bot just placed is protected by the server for that
+  long, and **a punch inside the window is dropped without a word** — no
+  damage packet, no refusal, nothing to tell the client the punch was
+  wasted. The task spent its budget on punches that never hit anything and
+  gave up on a block that was never broken.
+  The fix spends the budget on **hits that landed** (the only honest answer:
+  the tile's health moves when the damage packet arrives) and waits between
+  punches for the gap the server actually took between two hits, measured
+  rather than guessed from the item file — the unit of that field has never
+  been read off a capture, so the client learns it from the server's answers.
+  A punch the server never answers is a **refusal**: the tile is left alone
+  after a few of them, and a tile that is merely waiting is not "finished"
+  (that was the second half of the failure: the loop reported itself done
+  while the block was only inside its hit reset). Pinned by
+  `PlaceBreak.aPunchTheServerDropsDoesNotSpendTheBudget`.
+- **A "ghost block": the client drew no block where the world had one.** The
+  renderer guarded its sprite branch on `rect.x != 0 || rect.y != 0`, and the
+  atlas cell **(0,0) is a real cell**: Cave Dirt (3564), Coral (832) and
+  Adventure Rope Piton (4700) all keep their art there, so those blocks were
+  never drawn — the world knew about them and the screen showed nothing. The
+  test is now the item, not the coordinates, and `SpriteRect` says so itself:
+  **`size == 0` means "no sprite"**, because the coordinates cannot. Pinned
+  by `SpriteAtlas.anItemWhoseArtIsInTheTopLeftCellStillHasASprite`.
+  The same guard was in `tools/worldview`'s counter, and the tool itself did
+  not compile any more (`WorldCanvasState::blocksOnly` was renamed to
+  `flatBlocks`); both are fixed.
+
 ## 2026-11-10: Random Reconnect, Auto Malady, Factory, proxy failover, UI rework
 
 Codex wrote these; the tree was uncommitted when this block was written. Read
@@ -106,7 +143,7 @@ If a change touches those files, read the corresponding block in git history (gi
 =====================================================================
 
 **The tree compiles. Every suite passes on this machine, 2026-11-10: UITests 29,
-GameTests 242, ProtocolTests 33, SmokeTests 58, CoreTests 45, LicenseTests 25 —
+GameTests 251, ProtocolTests 33, SmokeTests 58, CoreTests 45, LicenseTests 25 —
 0 failed in each.** All six suites have a runner in `vs\` as of 2026-11-10
 (`CoreTests` and `LicenseTests` used to need a throwaway project; `vs\CoreTests.vcxproj`
 and `vs\LicenseTests.vcxproj` exist now).

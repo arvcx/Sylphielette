@@ -2183,13 +2183,35 @@ LUM_TEST(SpriteAtlas, unknownItemsProduceNoSprite) {
     // Item 999 is not in the database, so there is nothing to draw and the
     // caller falls back to showing the id.
     const std::unique_ptr<World> world = makeFieldWorld(*items, 999, 1);
-    LUM_CHECK_EQ(tileSpriteRect(*world, 0, 0, false).x, 0);
+    LUM_CHECK(!tileSpriteRect(*world, 0, 0, false).hasSprite());
     // Air has no sprite either.
     const std::unique_ptr<World> air = makeFieldWorld(*items, 0, 1);
-    LUM_CHECK_EQ(tileSpriteRect(*air, 0, 0, false).x, 0);
+    LUM_CHECK(!tileSpriteRect(*air, 0, 0, false).hasSprite());
     // With no item database at all, nothing can be resolved.
     World bare;
-    LUM_CHECK_EQ(tileSpriteRect(bare, 0, 0, false).x, 0);
+    LUM_CHECK(!tileSpriteRect(bare, 0, 0, false).hasSprite());
+}
+
+LUM_TEST(SpriteAtlas, anItemWhoseArtIsInTheTopLeftCellStillHasASprite) {
+    // The atlas cell (0,0) is a real cell: Cave Dirt, Coral and Adventure
+    // Rope Piton all keep their art there. A renderer that treated those
+    // coordinates as "no sprite" left those blocks undrawn -- a ghost tile
+    // the world knew about and the screen did not show. The size is what
+    // says whether there is a sprite, not the coordinates.
+    const std::unique_ptr<ItemDatabase> items = makeSpriteItems({{.id = 3564,
+                                                                   .name = "Cave Dirt",
+                                                                   .textureX = 0,
+                                                                   .textureY = 0}});
+    LUM_CHECK(items != nullptr);
+    if (items == nullptr) {
+        return;
+    }
+    const std::unique_ptr<World> world = makeFieldWorld(*items, 3564, 1);
+    const SpriteRect rect = tileSpriteRect(*world, 0, 0, false);
+    LUM_CHECK_EQ(rect.x, 0);
+    LUM_CHECK_EQ(rect.y, 0);
+    LUM_CHECK(rect.hasSprite());
+    LUM_CHECK(rect.valid(1024, 1024));
 }
 
 LUM_TEST(SpriteAtlas, itemSpriteRectLooksUpById) {
@@ -4672,7 +4694,7 @@ LUM_TEST(PlaceBreak, aForeignAboveBlockDoesNotStallTheLoopAndEachCyclePlacesAgai
     CollectingBot fixture;
     LUM_CHECK(fixture.items->loadFromBuffer(makeItemsDat({
                   {.id = 2, .name = "Dirt", .blockHealth = 18},
-                  {.id = 12, .name = "Stone"}})).isOk());
+                  {.id = 12, .name = "Stone", .blockHealth = 18}})).isOk());
     fixture.bot.inventory().applyUpdate(0, 2, 50); // a stack of Dirt
 
     game::Tile stone;
@@ -4682,16 +4704,24 @@ LUM_TEST(PlaceBreak, aForeignAboveBlockDoesNotStallTheLoopAndEachCyclePlacesAgai
     bot::PlaceBreakTask task(2, 0b1); // one cell: (-1,-1), tile (4,4)
     LUM_CHECK(task.start(fixture.bot).isOk());
 
-    // Four bounded punches on the stone above, then PnB places on (4,4) while
-    // the stone is still standing there: the above-first rule never stalls.
+    // The stone above is broken with the hits that landed. The budget is
+    // spent by the damage the server reports, not by the punches that were
+    // sent: a punch the server drops (the block is inside its hit reset)
+    // changes nothing, and a budget spent on dropped punches ends the task
+    // on a block that was never broken. So each punch is answered here by the
+    // damage packet the server would send.
     uint64_t now = 1000;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 3; ++i) {
         static_cast<void>(task.update(fixture.bot, now));
         LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Punch);
         LUM_CHECK_EQ(task.lastTileX(), int32_t{5});
         LUM_CHECK_EQ(task.lastTileY(), int32_t{4});
+        // 18 health, 6 a hit: the third hit is the one that clears it.
+        static_cast<void>(fixture.bot.world().world().applyTileDamage(5, 4, 6));
         now += 200;
     }
+    // The stone is gone, so the above-first rule is satisfied and PnB places
+    // on (4,4).
     static_cast<void>(task.update(fixture.bot, now));
     LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Place);
     LUM_CHECK_EQ(task.lastTileX(), int32_t{4});
@@ -4724,6 +4754,43 @@ LUM_TEST(PlaceBreak, aForeignAboveBlockDoesNotStallTheLoopAndEachCyclePlacesAgai
     LUM_CHECK(fixture.bot.world().world().applyTileDamage(4, 4, 6));
     static_cast<void>(task.update(fixture.bot, now));
     LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Place);
+    LUM_CHECK_EQ(task.lastTileX(), int32_t{4});
+    LUM_CHECK_EQ(task.lastTileY(), int32_t{4});
+}
+
+LUM_TEST(PlaceBreak, aPunchTheServerDropsDoesNotSpendTheBudget) {
+    // The live failure (zephyr.log, 2026-11-10 17:17): "leaving tile 32,22
+    // alone: its block would not break after the punch budget ran out (health
+    // 6)". Eighteen punches went out and only two landed. A block the bot just
+    // placed is protected by the server for a moment, and a punch inside that
+    // window is dropped without a word -- so the budget used to be spent on
+    // punches that never hit anything, and the task gave up on a block that
+    // was never broken. The budget is now spent by the hits that landed.
+    CollectingBot fixture;
+    LUM_CHECK(fixture.items->loadFromBuffer(makeItemsDat({
+                  {.id = 2, .name = "Dirt", .blockHealth = 18}})).isOk());
+    fixture.bot.inventory().applyUpdate(0, 2, 50); // a stack of Dirt
+    bot::PlaceBreakTask task(2, 0b1);             // one cell: (-1,-1), tile (4,4)
+    LUM_CHECK(task.start(fixture.bot).isOk());
+
+    // The placement echoes back: the tile now carries our block.
+    game::Tile dirt;
+    dirt.foreground = 2;
+    static_cast<void>(fixture.bot.world().world().applyTileUpdate(4, 4, dirt));
+
+    uint64_t now = 1000;
+    for (int i = 0; i < 8; ++i) {
+        // No damage arrives: the server dropped every punch so far. The task
+        // waits for the answer instead of finishing.
+        LUM_CHECK(task.update(fixture.bot, now) != bot::TaskState::Completed);
+        now += 200;
+    }
+
+    // The damage lands: 18 health, 6 a hit. The loop is still alive and still
+    // working on the same tile.
+    LUM_CHECK(!fixture.bot.world().world().applyTileDamage(4, 4, 6));
+    static_cast<void>(task.update(fixture.bot, now));
+    LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Punch);
     LUM_CHECK_EQ(task.lastTileX(), int32_t{4});
     LUM_CHECK_EQ(task.lastTileY(), int32_t{4});
 }

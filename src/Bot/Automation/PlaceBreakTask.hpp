@@ -83,6 +83,32 @@ public:
     [[nodiscard]] int32_t lastTileY() const noexcept { return lastTileY_; }
 
 private:
+    /// What one tile needs to know about the hits on it.
+    ///
+    /// A block the bot just placed is protected by the server for a few
+    /// seconds (the item's "hit reset"), and a punch inside that window is
+    /// ignored: the block takes no damage and no packet says so. Counting
+    /// *sent* punches against a budget therefore spends the whole budget on
+    /// punches the server threw away, and the task gives up on a block that
+    /// was never broken. These four numbers are the fix: the budget counts
+    /// hits that landed, and the next punch waits for as long as the server
+    /// actually took between two hits.
+    struct HitWindow {
+        /// The tile's remaining health the last time it was looked at. -1
+        /// means "not looked yet".
+        int32_t lastHealth = -1;
+        /// When the last hit landed.
+        uint64_t lastHitAtMs = 0;
+        /// When the last punch went out, and whether it was answered.
+        uint64_t punchSentAtMs = 0;
+        /// The earliest time the next punch may go out.
+        uint64_t waitUntilMs = 0;
+        /// Punches in a row the server did not answer.
+        int32_t refusals = 0;
+        /// Hits that landed. This is what a punch budget is spent on.
+        int32_t hitsLanded = 0;
+    };
+
     struct Cell {
         int32_t dx = 0;
         int32_t dy = 0;
@@ -97,7 +123,17 @@ private:
         /// A placement was sent; do not send another until the server shows the
         /// block on the tile or this deadline passes.
         uint64_t pendingUntilMs = 0;
+        /// The hits on this tile.
+        HitWindow hits;
     };
+
+    /// Folds the tile's remaining health into the hit bookkeeping. Returns true
+    /// when a hit landed since the last look.
+    ///
+    /// The health is the only honest answer to "did that punch do anything": a
+    /// punch inside the server's hit-reset window is dropped without a word,
+    /// so the client learns the answer from the damage, not from the punch.
+    static bool noteHealth(HitWindow& window, int32_t health, uint64_t now);
 
     uint16_t blockItem_;
     uint16_t mask_;
@@ -124,6 +160,8 @@ private:
     int32_t abovePunchesLeft_ = -1;
     uint16_t aboveSeenForeground_ = 0;
     bool aboveGiveUpLogged_ = false;
+    /// The hits on the tile above the bot, on the same terms as a cell's.
+    HitWindow aboveHits_;
 };
 
 } // namespace zephyr::bot

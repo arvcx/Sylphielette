@@ -26,6 +26,24 @@ constexpr int32_t kMaxPlaceFailures = 3;
 /// breakable block (stone, dirt) needs a handful; a lock would need dozens, and
 /// the loop must not spend its whole life on it.
 constexpr int32_t kMaxAbovePunches = 12;
+/// How long a punch may go unanswered before the client calls it refused.
+///
+/// A block the bot just placed is protected by the server for a moment (the
+/// item's "hit reset"), and a punch inside that window is dropped without a
+/// word: no damage packet, no refusal, nothing to tell the bot the punch was
+/// wasted. The client therefore learns the answer from the damage, and this
+/// is how long it waits for that answer before it decides the server is not
+/// going to answer at all.
+constexpr uint64_t kHitTimeoutMs = 1200;
+/// The wait after a refused punch: 500 ms, 1 s, 2 s, 4 s, capped. The reset
+/// is the server's and its length is not in the item file, so the client
+/// finds it by backing off until a hit lands.
+constexpr uint64_t kRefusalBackoffMs = 500;
+constexpr uint64_t kMaxRefusalBackoffMs = 8000;
+/// Punches in a row the server did not answer before the tile is left alone.
+constexpr int32_t kMaxRefusals = 6;
+/// The smallest gap the client assumes between two landed hits.
+constexpr uint64_t kMinHitGapMs = 200;
 
 /// A punch that never left the client must not eat punch budget: the pacer
 /// refusal is handled by the caller, and these are the local pre-send refusals
@@ -80,6 +98,36 @@ PlaceBreakTask::CellAction PlaceBreakTask::actionFor(uint16_t foreground, uint16
     return punchesLeft > 0 ? CellAction::Punch : CellAction::Skip;
 }
 
+bool PlaceBreakTask::noteHealth(HitWindow& window, int32_t health, uint64_t now) {
+    if (window.lastHealth < 0) {
+        // The first look is the baseline, not a hit.
+        window.lastHealth = health;
+        return false;
+    }
+    if (health >= window.lastHealth) {
+        // Nothing was lost since the last look. A punch may still be in
+        // flight, or the server dropped it.
+        window.lastHealth = health;
+        return false;
+    }
+    // The tile lost health, so a hit landed. This is the only answer that
+    // tells the loop its punch did something.
+    window.lastHealth = health;
+    ++window.hitsLanded;
+    window.refusals = 0;
+    window.punchSentAtMs = 0;
+    if (window.lastHitAtMs != 0) {
+        // The gap between two landed hits is the server's own rate for this
+        // block. Waiting exactly that long before the next punch is what
+        // keeps the hits landing; guessing the reset from the item file would
+        // be guessing a unit nobody has read off a capture.
+        const uint64_t gap = now - window.lastHitAtMs;
+        window.waitUntilMs = now + std::max<uint64_t>(gap, kMinHitGapMs);
+    }
+    window.lastHitAtMs = now;
+    return true;
+}
+
 core::Status PlaceBreakTask::start(Bot& bot) {
     cells_.clear();
     index_ = 0;
@@ -96,6 +144,7 @@ core::Status PlaceBreakTask::start(Bot& bot) {
     abovePunchesLeft_ = -1;
     aboveSeenForeground_ = 0;
     aboveGiveUpLogged_ = false;
+    aboveHits_ = HitWindow{};
 
     if (blockItem_ == 0) {
         return Error(ErrorCode::INVALID_ARGUMENT, "place and break needs a block item id");
@@ -186,36 +235,68 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                     aboveSeenForeground_ = fg;
                     abovePunchesLeft_ = -1;
                     aboveGiveUpLogged_ = false;
+                    aboveHits_ = HitWindow{};
+                }
+                // The same rule as on a selected tile: the budget is spent by
+                // the hits that landed, and a punch the server drops (the
+                // block is inside its hit reset) is not one of them.
+                if (noteHealth(aboveHits_, world.tileHealth(ax, ay), now) && abovePunchesLeft_ > 0) {
+                    --abovePunchesLeft_;
                 }
                 if (abovePunchesLeft_ < 0) {
                     const int32_t health = std::max<int32_t>(4, world.tileHealth(ax, ay));
                     abovePunchesLeft_ = world.isDiggable(ax, ay) ? health
                                                               : std::min(health, kMaxAbovePunches);
                 }
-                if (abovePunchesLeft_ > 0) {
-                    ++attempts_;
-                    lastAction_ = CellAction::Punch;
-                    lastTileX_ = ax;
-                    lastTileY_ = ay;
-                    const core::Status status = bot.punch(ax, ay);
-                    if (pacedOut(status)) {
-                        return TaskState::Waiting;
-                    }
-                    if (punchWasSent(status)) {
-                        --abovePunchesLeft_;
-                    } else {
+                // The block above is protected for a moment after it was put
+                // there, so the first punches are dropped. Wait the gap the
+                // server actually took between two hits instead of guessing
+                // it, and give the tile up when the server stops answering.
+                const bool waiting = now < aboveHits_.waitUntilMs;
+                const bool inFlight = aboveHits_.punchSentAtMs != 0 &&
+                                      now - aboveHits_.punchSentAtMs < kHitTimeoutMs;
+                if (aboveHits_.punchSentAtMs != 0 && !inFlight) {
+                    aboveHits_.punchSentAtMs = 0;
+                    ++aboveHits_.refusals;
+                    if (aboveHits_.refusals > kMaxRefusals) {
                         abovePunchesLeft_ = 0;
-                    }
-                    if (status.isOk()) {
-                        ++punched_;
                     } else {
-                        LUM_DEBUG(kSubsystem, "%s punch on %d,%d failed: %s", bot.name().c_str(),
-                                  ax, ay, status.error().toString().c_str());
+                        const uint64_t backoff = std::min<uint64_t>(
+                            kRefusalBackoffMs << std::min<int32_t>(aboveHits_.refusals, 4),
+                            kMaxRefusalBackoffMs);
+                        aboveHits_.waitUntilMs = now + backoff;
                     }
-                    nextActionAtMs_ = now + punchDelayMs_;
+                }
+                if (abovePunchesLeft_ > 0) {
+                    if (!waiting && !inFlight) {
+                        ++attempts_;
+                        lastAction_ = CellAction::Punch;
+                        lastTileX_ = ax;
+                        lastTileY_ = ay;
+                        const core::Status status = bot.punch(ax, ay);
+                        if (pacedOut(status)) {
+                            return TaskState::Waiting;
+                        }
+                        if (punchWasSent(status)) {
+                            aboveHits_.punchSentAtMs = now;
+                        } else {
+                            abovePunchesLeft_ = 0;
+                        }
+                        if (status.isOk()) {
+                            ++punched_;
+                        } else {
+                            LUM_DEBUG(kSubsystem, "%s punch on %d,%d failed: %s", bot.name().c_str(),
+                                      ax, ay, status.error().toString().c_str());
+                        }
+                        nextActionAtMs_ = now + punchDelayMs_;
+                    }
+                    // The block above is still in the way, so the place/punch
+                    // cycle waits for it: the owner rule is "break the block
+                    // above first". The wait ends when the damage says the
+                    // block is gone, or when the server stops answering.
                     return TaskState::Waiting;
                 }
-                if (!aboveGiveUpLogged_) {
+                if (!aboveGiveUpLogged_ && abovePunchesLeft_ <= 0) {
                     aboveGiveUpLogged_ = true;
                     LUM_INFO(kSubsystem,
                              "%s above tile %d,%d would not break (health %d), continuing with PnB",
@@ -225,6 +306,7 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                 aboveSeenForeground_ = fg;
                 abovePunchesLeft_ = -1;
                 aboveGiveUpLogged_ = false;
+                aboveHits_ = HitWindow{};
             }
         }
     }
@@ -236,6 +318,7 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
     bool ourBlock = false;   // a selected tile still holds our block
     bool emptyTile = false;  // a selected tile is empty
     bool wouldNotBreak = false;  // a selected tile holds our block but its punch budget is spent
+    bool waitingOnAnswer = false;  // a selected tile is waiting for the server
 
     for (size_t step = 0; step < cells_.size(); ++step) {
         const size_t cellIndex = (index_ + step) % cells_.size();
@@ -255,6 +338,8 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
             cell.punchesLeft = -1;
             cell.placeFailures = 0;
             cell.pendingUntilMs = 0;
+            // The hits belong to the block that was there, so they go with it.
+            cell.hits = HitWindow{};
             if (farmBlockBroke && cells_.size() > 1) {
                 index_ = (cellIndex + 1) % cells_.size();
                 return TaskState::Waiting;
@@ -279,6 +364,23 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
         if (foreground == 0) {
             emptyTile = true;
         } else {
+            // The hits on this tile. The budget is spent by hits that landed,
+            // not by punches that were sent: the server drops a punch that
+            // arrives inside the block's hit reset, and a budget spent on
+            // dropped punches ends the task on a block that was never broken.
+            if (noteHealth(cell.hits, world.tileHealth(x, y), now)) {
+                if (cell.punchesLeft > 0) {
+                    --cell.punchesLeft;
+                }
+                if (cell.punchesLeft == 0) {
+                    LUM_INFO(kSubsystem,
+                             "%s leaving tile %d,%d alone: its block took %d hits and did not "
+                             "break (health %d)",
+                             bot.name().c_str(), x, y, cell.hits.hitsLanded,
+                             world.tileHealth(x, y));
+                    wouldNotBreak = true;
+                }
+            }
             // Use the full health budget for the farm block and for terrain
             // that pathfinding can dig. Limit attempts on other foregrounds.
             if (cell.punchesLeft < 0) {
@@ -292,6 +394,46 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
             }
             if (foreground == blockItem_) {
                 ourBlock = true;
+            }
+        }
+
+        // The punch gate. A block the server is still protecting is not
+        // punched again: the punch would be dropped, and the loop would spend
+        // its life on punches that never land.
+        if (foreground != 0) {
+            if (now < cell.hits.waitUntilMs) {
+                // The block is still protected. Another tile may be ready, but
+                // this one is not abandoned: the loop waits for the server.
+                waitingOnAnswer = true;
+                continue;
+            }
+            if (cell.hits.punchSentAtMs != 0) {
+                const uint64_t since = now - cell.hits.punchSentAtMs;
+                if (since < kHitTimeoutMs) {
+                    // The punch is still in flight: the damage is on its way.
+                    waitingOnAnswer = true;
+                    continue;
+                }
+                // The punch was never answered: the server dropped it. Back
+                // off and wait longer than the last time.
+                cell.hits.punchSentAtMs = 0;
+                ++cell.hits.refusals;
+                waitingOnAnswer = true;
+                if (cell.hits.refusals > kMaxRefusals) {
+                    LUM_INFO(kSubsystem,
+                             "%s leaving tile %d,%d alone: the server refused %d punches in a "
+                             "row (health %d)",
+                             bot.name().c_str(), x, y, cell.hits.refusals,
+                             world.tileHealth(x, y));
+                    cell.punchesLeft = 0;
+                    wouldNotBreak = true;
+                    continue;
+                }
+                const uint64_t backoff = std::min<uint64_t>(
+                    kRefusalBackoffMs << std::min<int32_t>(cell.hits.refusals, 4),
+                    kMaxRefusalBackoffMs);
+                cell.hits.waitUntilMs = now + backoff;
+                continue;
             }
         }
 
@@ -346,21 +488,17 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
             if (pacedOut(status)) {
                 return TaskState::Waiting;
             }
-            // The tile's own health is the server's answer: a punch that broke
-            // the block shows up as an empty tile next pass, not as a budget
-            // refund. The budget only stops a tile that will not break, and it
-            // is only spent on a punch that was actually sent (never on a paced
-            // refusal or a local pre-send refusal).
+            // The budget is spent by the hits that landed, not by the punches
+            // that were sent: a punch the server drops (the block is still
+            // inside its hit reset) changes nothing, and spending the budget
+            // on it ends the task on a block that was never broken. A punch
+            // that never left the client is the opposite mistake: it is
+            // counted as a hit that did not happen, so the tile is left alone.
             if (!punchWasSent(status)) {
                 cell.punchesLeft = 0;
+                wouldNotBreak = true;
             } else {
-                --cell.punchesLeft;
-                if (cell.punchesLeft == 0) {
-                    LUM_INFO(kSubsystem,
-                             "%s leaving tile %d,%d alone: its block would not break after "
-                             "the punch budget ran out (health %d)",
-                             bot.name().c_str(), x, y, world.tileHealth(x, y));
-                }
+                cell.hits.punchSentAtMs = now;
             }
             if (status.isOk()) {
                 ++punched_;
@@ -378,6 +516,14 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
 
     ++cycles_;
     index_ = 0;
+    // A tile that is waiting for the server is not a tile this task is done
+    // with. Reporting "finished" here ended the run on a block that was only
+    // inside its hit reset, which is the failure the live log showed: the
+    // block was fine, the loop just gave up too early.
+    if (waitingOnAnswer) {
+        nextActionAtMs_ = now + punchDelayMs_;
+        return TaskState::Waiting;
+    }
     {
         // A whole pass with nothing this task may do. Name the reason: it is
         // the difference between "the blocks ran out" (the requested loop) and

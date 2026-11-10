@@ -24,10 +24,18 @@ namespace zephyr::game {
 struct SpriteRect {
     int x = 0;
     int y = 0;
-    int size = kTilePixels;
+    /// The sprite's edge in pixels. **Zero means "there is no sprite"**, and
+    /// that is not the same as the atlas cell (0,0): Cave Dirt, Coral and
+    /// Adventure Rope Piton all keep their art in the top-left cell, so a
+    /// renderer that treated `x == 0 && y == 0` as "no sprite" left those
+    /// blocks undrawn (a ghost tile). The size is what says so.
+    int size = 0;
+
+    /// True when the rect names a real sprite.
+    [[nodiscard]] bool hasSprite() const noexcept { return size > 0; }
 
     [[nodiscard]] bool valid(int atlasWidth, int atlasHeight) const noexcept {
-        return x >= 0 && y >= 0 && x + size <= atlasWidth && y + size <= atlasHeight;
+        return size > 0 && x >= 0 && y >= 0 && x + size <= atlasWidth && y + size <= atlasHeight;
     }
 };
 

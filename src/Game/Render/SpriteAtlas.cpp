@@ -56,6 +56,7 @@ SpriteRect spriteRect(const ItemDefinition& item) {
     SpriteRect rect;
     rect.x = static_cast<int>(item.textureX) * kTilePixels;
     rect.y = static_cast<int>(item.textureY) * kTilePixels;
+    rect.size = kTilePixels;
     return rect;
 }
 
