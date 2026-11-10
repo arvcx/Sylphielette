@@ -33,6 +33,7 @@
 
 #include "Game/Text/ColorCodes.hpp"
 #include "UI/UIAnim.hpp"
+#include "UI/UIChrome.hpp"
 #include "UI/UITheme.hpp"
 #include "UI/UIFonts.hpp"
 #include "UI/UIIcons.hpp"
@@ -877,6 +878,54 @@ namespace {
 float toggleTrackHeight() { return ImGui::GetFrameHeight() * 0.64f; }
 float toggleTrackWidth() { return toggleTrackHeight() * 1.9f; }
 
+/// Draws a sentence wrapped to `maxWidth` and centred line by line.
+///
+/// ImGui's own wrap keeps the block flush with the left edge, so a hint that
+/// had to wrap came out ragged: the first line started at the edge and the
+/// rest followed it. Wrapping here and centring each line makes a two-line
+/// hint read as one block, which is what it is.
+void drawCentredWrapped(const std::string& text, float maxWidth) {
+    if (text.empty()) {
+        return;
+    }
+    const float windowWidth = ImGui::GetContentRegionAvail().x;
+    if (ImGui::CalcTextSize(text.c_str()).x <= maxWidth) {
+        ImGui::SetCursorPosX((windowWidth - ImGui::CalcTextSize(text.c_str()).x) * 0.5f);
+        ImGui::TextUnformatted(text.c_str());
+        return;
+    }
+    // Greedy word wrap. The words are kept in order and the spaces that
+    // separated them are dropped, so the wrapped text reads exactly like the
+    // original sentence.
+    std::vector<std::string> lines;
+    std::string line;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t space = text.find(' ', pos);
+        const std::string word = text.substr(pos, space == std::string::npos ? std::string::npos
+                                                                             : space - pos);
+        const std::string candidate = line.empty() ? word : line + " " + word;
+        if (!line.empty() && ImGui::CalcTextSize(candidate.c_str()).x > maxWidth) {
+            lines.push_back(line);
+            line = word;
+        } else {
+            line = candidate;
+        }
+        if (space == std::string::npos) {
+            break;
+        }
+        pos = space + 1;
+    }
+    if (!line.empty()) {
+        lines.push_back(line);
+    }
+    for (const std::string& text_line : lines) {
+        const float lineWidth = ImGui::CalcTextSize(text_line.c_str()).x;
+        ImGui::SetCursorPosX((windowWidth - lineWidth) * 0.5f);
+        ImGui::TextUnformatted(text_line.c_str());
+    }
+}
+
 } // namespace
 
 float toggleSwitchWidth(const std::string& label) {
@@ -1100,7 +1149,8 @@ void setTooltip(const std::string& text) {
     }
 }
 
-void emptyState(const std::string& title, const std::string& hint, const char* glyph) {
+void emptyState(const std::string& title, const std::string& hint, const char* glyph,
+                const char* actionLabel, std::function<void()> action) {
     // The title and the hint are sentences, and every call site writes them in
     // lowercase shorthand. Capitalising here rather than in twenty panels is
     // what keeps the two states ("no bots yet" vs "the bot is not in a world")
@@ -1165,19 +1215,11 @@ void emptyState(const std::string& title, const std::string& hint, const char* g
         // drawn at body size in the same grey, so an empty state read as two
         // lines of equal importance rather than a heading and its explanation.
         TextStyleScope caption(TextStyle::Caption);
-        // A hint can be long and the panel narrow, so it is wrapped and centred
-        // rather than run off the edge.
+        // The hint is wrapped and centred as a block: a line that fits is
+        // centred, and a block that has to wrap is wrapped first and then
+        // centred line by line. ImGui's own wrap kept the block flush with the
+        // left edge, so a two-line hint in a narrow panel came out ragged.
         const float wrapWidth = std::max(120.0f, width - 24.0f);
-        // "Centred" in the sentence above was only true of the title; the hint
-        // reset to the window's left edge, so it sat under the disc's left half
-        // while the words it explains were centred. A hint that fits on one line
-        // is centred to match; one that has to wrap keeps the full width so its
-        // lines stay flush with each other.
-        const float hintWidth = ImGui::CalcTextSize(detail.c_str()).x;
-        if (hintWidth <= wrapWidth) {
-            ImGui::SetCursorPosX((width - hintWidth) * 0.5f);
-        }
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrapWidth);
         // Readability pass: the hint was Caption-size textMuted (#B0B0BA) on a
         // near-black page, which read as too dim next to the bright title.
         // It is now the full text token at the same Caption size, so the
@@ -1186,11 +1228,98 @@ void emptyState(const std::string& title, const std::string& hint, const char* g
         // the disc, title and hint read as one message.
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.text[0], p.text[1], p.text[2],
                                                     1.0f));
-        ImGui::TextUnformatted(detail.c_str());
+        drawCentredWrapped(detail, wrapWidth);
         ImGui::PopStyleColor();
-        ImGui::PopTextWrapPos();
+    }
+    // The way out of the state, under the words that describe it. Centred with
+    // the title above it, and filled rather than framed: it is the page's
+    // primary action for as long as the page is empty.
+    if (actionLabel != nullptr && action) {
+        ImGui::Dummy(ImVec2(0.0f, space(2)));
+        const float buttonWidth = std::max(120.0f, ImGui::CalcTextSize(actionLabel).x + space(6));
+        ImGui::SetCursorPosX((width - buttonWidth) * 0.5f);
+        // The button's own id is its label, and an empty state's action often
+        // repeats a label the page already has in its toolbar ("Add proxy").
+        // The scope keeps the two apart.
+        ImGui::PushID("##empty_state_action");
+        const bool pressed = actionButton("", actionLabel, true, nullptr, 0, buttonWidth,
+                                          ButtonVariant::Primary);
+        ImGui::PopID();
+        if (pressed) {
+            action();
+        }
     }
     ImGui::PopStyleVar();
+}
+
+bool numberField(const std::string& id, const std::string& label, int& value,
+                 int minValue, int maxValue, int step) {
+    const Palette p = palette();
+    const float rowHeight = ImGui::GetFrameHeight();
+    const float origin = ImGui::GetCursorScreenPos().x;
+    const float rowWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+
+    ImGui::PushID(id.c_str());
+    // The value box between the two steppers: a fixed width, so the number
+    // does not shift sideways as it grows.
+    const float valueWidth = 52.0f;
+    const float buttonWidth = rowHeight;
+    const float gap = ImGui::GetStyle().ItemSpacing.x;
+    const float controlWidth = valueWidth + buttonWidth * 2.0f + gap * 2.0f;
+
+    // The label is drawn by hand so it can share the row with the control, and
+    // so it ellipsises instead of running under the steppers.
+    //
+    // The control sits right after the label rather than at the far edge of the
+    // row: on a wide page a label on the left and a stepper on the right are
+    // a sentence with a kilometre of nothing in the middle, and the two read
+    // as unrelated.
+    const float labelRoom = std::max(1.0f, std::min(rowWidth * 0.4f, rowWidth - controlWidth - space(2)));
+    const std::string shown = ellipsize(label, labelRoom);
+    const float textY = ImGui::GetCursorScreenPos().y + (rowHeight - ImGui::GetFontSize()) * 0.5f;
+    ImGui::GetWindowDrawList()->AddText(
+        ImVec2(origin, textY),
+        ImGui::ColorConvertFloat4ToU32(ImVec4(p.text[0], p.text[1], p.text[2], 1.0f)),
+        shown.c_str());
+
+    bool changed = false;
+    const float controlX = origin + ImGui::CalcTextSize(shown.c_str()).x + space(2);
+    const float y = ImGui::GetCursorScreenPos().y;
+
+    // Each of the three controls is placed by hand rather than with SameLine():
+    // the label above is drawn, not an item, so SameLine would chain off an
+    // unrelated item and the row would drift.
+    ImGui::SetCursorScreenPos(ImVec2(controlX, y));
+    ImGui::BeginDisabled(value <= minValue);
+    if (ImGui::Button("-", ImVec2(buttonWidth, rowHeight))) {
+        value = std::max(minValue, value - step);
+        changed = true;
+    }
+    ImGui::EndDisabled();
+
+    // The value itself, editable: a number a user has to nudge with two
+    // buttons is a number they cannot set to 7 when they mean 7.
+    ImGui::SetCursorScreenPos(ImVec2(controlX + buttonWidth + gap, y));
+    ImGui::SetNextItemWidth(valueWidth);
+    int edited = value;
+    if (ImGui::InputInt("##value", &edited, 0, 0, ImGuiInputTextFlags_EnterReturnsTrue)) {
+        edited = std::clamp(edited, minValue, maxValue);
+        if (edited != value) {
+            value = edited;
+            changed = true;
+        }
+    }
+
+    ImGui::SetCursorScreenPos(
+        ImVec2(controlX + buttonWidth + gap + valueWidth + gap, y));
+    ImGui::BeginDisabled(value >= maxValue);
+    if (ImGui::Button("+", ImVec2(buttonWidth, rowHeight))) {
+        value = std::min(maxValue, value + step);
+        changed = true;
+    }
+    ImGui::EndDisabled();
+    ImGui::PopID();
+    return changed;
 }
 
 #if defined(_WIN32)

@@ -190,7 +190,7 @@ void SwitchPanel::draw(PanelContext& context) {
     endToolbarRow();
 
     if (rows.empty()) {
-        emptyState("No bots yet");
+        emptyState("No bots yet", "Add a bot on the Bots page to move it between worlds.");
         endPanelPage();
         return;
     }
@@ -211,7 +211,7 @@ void SwitchPanel::draw(PanelContext& context) {
     }
 
     if (visible.empty()) {
-        emptyState("No bots match the filter");
+        emptyState("No bots match the filter", "Clear the filter to see every bot.");
         if (!status_.empty()) {
             ImGui::Separator();
             coloredText(status_, StatusKind::Idle);

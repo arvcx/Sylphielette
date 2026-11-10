@@ -21,16 +21,16 @@ namespace zephyr::ui {
 namespace {
 
 const PageDescriptor kPages[] = {
-    {Page::Bots, "Bots", icon::Bots, "", ""},
-    {Page::List, "List", icon::List, "", ""},
-    {Page::Executor, "Executor", icon::Executor, "", ""},
-    {Page::Console, "Console", icon::Console, "", ""},
-    {Page::World, "World", icon::World, "", ""},
-    {Page::Proxy, "Proxy", icon::Proxy, "", ""},
-    {Page::Switch, "Switch", icon::Switch, "", ""},
-    {Page::Database, "Database", icon::Database, "", ""},
-    {Page::GrowScan, "GrowScan", icon::ViewError, "", ""},
-    {Page::Settings, "Settings", icon::Settings, "", ""},
+    {Page::Bots, "Bots", icon::Bots, "", "Accounts, sessions and per-bot controls."},
+    {Page::List, "List", icon::List, "", "Every bot in one table, with live state."},
+    {Page::Executor, "Executor", icon::Executor, "", "Lua scripts: write, run and watch them."},
+    {Page::Console, "Console", icon::Console, "", "Server lines, chat and the wire."},
+    {Page::World, "World", icon::World, "", "The world map and what is standing in it."},
+    {Page::Proxy, "Proxy", icon::Proxy, "", "SOCKS5 proxies for the fleet, and their health."},
+    {Page::Switch, "Switch", icon::Switch, "", "Move bots between worlds."},
+    {Page::Database, "Database", icon::Database, "", "The item catalogue and the game files on disk."},
+    {Page::GrowScan, "GrowScan", icon::ViewError, "", "Find seeds and blocks on the ground."},
+    {Page::Settings, "Settings", icon::Settings, "", "Appearance, startup, licence and updates."},
 };
 
 constexpr int kPageCount = static_cast<int>(sizeof(kPages) / sizeof(kPages[0]));
@@ -122,7 +122,10 @@ bool motionButton(const char* id, const char* glyph, const char* text, bool enab
                   ButtonVariant variant) {
     const Palette p = palette();
     const ImGuiStyle& style = ImGui::GetStyle();
-    const float gap = space(2);
+    // A text-only button (no glyph) has no gap in front of its label. The gap
+    // is there to separate an icon from its word; with no icon it would push
+    // the word off centre by half of it.
+    const float gap = (glyph != nullptr && glyph[0] != '\0') ? space(2) : 0.0f;
     const ImVec2 content = ImVec2(pairWidth(glyph, text, gap) + style.FramePadding.x * 2.0f,
                                   ImGui::GetTextLineHeight() + style.FramePadding.y * 2.0f);
     if (size.x <= 0.0f) {
@@ -225,6 +228,40 @@ Page pageFromIndex(int index) {
         return Page::Bots;
     }
     return kPages[index].page;
+}
+
+void pageHeader(Page page) {
+    const PageDescriptor& descriptor = pageDescriptor(page);
+    const Palette p = palette();
+
+    // The name and its purpose share one baseline. The purpose is a caption
+    // and the name is a title, so a purpose set *under* the name read as a
+    // second heading; beside it, it reads as what it is: a one-line answer to
+    // "what is this page for".
+    float titleAscent = 0.0f;
+    float titleTop = 0.0f;
+    float titleRight = 0.0f;
+    {
+        TextStyleScope scope(TextStyle::H1);
+        ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.text));
+        ImGui::TextUnformatted(descriptor.label);
+        titleAscent = ImGui::GetFontBaked()->Ascent;
+        titleTop = ImGui::GetItemRectMin().y;
+        titleRight = ImGui::GetItemRectMax().x;
+        ImGui::PopStyleColor();
+    }
+    if (descriptor.subtitle != nullptr && descriptor.subtitle[0] != '\0') {
+        TextStyleScope caption(TextStyle::Caption);
+        const float captionAscent = ImGui::GetFontBaked()->Ascent;
+        ImGui::SetCursorScreenPos(ImVec2(titleRight + space(2), titleTop + titleAscent - captionAscent));
+        ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textMuted));
+        ImGui::TextUnformatted(descriptor.subtitle);
+        ImGui::PopStyleColor();
+    }
+    // One step of breathing room before the page's own content. No rule: the
+    // navigation bar already draws one, and two rules a few pixels apart read
+    // as a mistake.
+    ImGui::Dummy(ImVec2(0.0f, space(1)));
 }
 
 bool beginHost() {

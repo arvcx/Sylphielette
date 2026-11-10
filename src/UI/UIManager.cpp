@@ -1315,6 +1315,10 @@ void UIManager::drawLicenseGate() {
 }
 
 void UIManager::drawPage(Page page) {
+    // The page's own name and purpose, above everything the page draws. It is
+    // the same line on every page, so it is drawn here rather than in each
+    // panel: a panel that forgot it would be the one page without a title.
+    pageHeader(page);
     switch (page) {
     case Page::Bots: {
         const char* sections[] = {"Fleet", "Players"};
@@ -1415,6 +1419,17 @@ void UIManager::drawSettings() {
             toggle("bots.auto_start", "Start bots on launch", false);
         }
         endCard();
+
+        // The links card lives in the left column: the right column holds the
+        // licence and the update state, which are the two things on this page
+        // a user came for, and a third card under them left that column
+        // reaching further down the page than the left one.
+        if (beginCard("settings_links", "Links")) {
+            if (ImGui::Button("Community")) openExternalUrl(core::discord::kInviteUrl);
+            ImGui::SameLine();
+            if (ImGui::Button("Hub")) openExternalUrl(core::kHubUrl);
+        }
+        endCard();
     };
     const auto account = [&] {
         if (beginCard("settings_license", "License")) {
@@ -1443,13 +1458,6 @@ void UIManager::drawSettings() {
             if (actionButton(icon::Refresh, "Check for updates", status.updateClickable)) {
                 requestUpdateCheck();
             }
-        }
-        endCard();
-
-        if (beginCard("settings_links", "Links")) {
-            if (ImGui::Button("Community")) openExternalUrl(core::discord::kInviteUrl);
-            ImGui::SameLine();
-            if (ImGui::Button("Hub")) openExternalUrl(core::kHubUrl);
         }
         endCard();
     };

@@ -161,7 +161,8 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
 
     if (!embedded) beginPanelPage("botdetail");
     if (bot == nullptr) {
-        emptyState("No bot selected");
+        emptyState("No bot selected", "Pick a bot on the left to see its world, "
+                                      "its log and its controls.");
         if (!embedded) endPanelPage();
         return;
     }

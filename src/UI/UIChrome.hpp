@@ -58,6 +58,13 @@ void endHost();
 Page drawTopNavigation(Page current);
 bool navigationTab(const char* label, const ImVec2& size, bool active);
 
+/// The page header: the page's name and its one-line purpose, on one baseline.
+///
+/// Every page gets one, drawn by the UI manager above the page's own content,
+/// so the reader always knows which page they are on and what it is for. The
+/// purpose comes from `PageDescriptor::subtitle`.
+void pageHeader(Page page);
+
 /// Opens the page area below navigation. Pair with endContentRegion().
 bool beginContentRegion();
 void endContentRegion();

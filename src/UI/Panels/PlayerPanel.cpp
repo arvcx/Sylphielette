@@ -19,7 +19,7 @@ void PlayerPanel::draw(PanelContext& context) {
     beginPanelPage("players");
 
     if (app.bots == nullptr || app.bots->count() == 0) {
-        emptyState("No bots");
+        emptyState("No bots", "Add a bot on the Bots page to see its players here.");
         endPanelPage();
         return;
     }
@@ -56,11 +56,11 @@ void PlayerPanel::draw(PanelContext& context) {
 
     if (rows.empty()) {
         if (!needle.empty()) {
-            emptyState("No players match the filter");
+            emptyState("No players match the filter", "Clear the filter to see everyone.");
         } else if (anyPlayer) {
-            emptyState("No local players");
+            emptyState("No local players", "Turn off \"Local only\" to see the other players.");
         } else {
-            emptyState("No players in a world");
+            emptyState("No players in a world", "Warp a bot into a world to see who is there.");
         }
         endPanelPage();
         return;

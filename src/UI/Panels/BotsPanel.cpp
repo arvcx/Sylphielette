@@ -149,16 +149,6 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
     bool openAddBot = false;
     const auto sidebar = [&] {
         const bool noBots = all.empty();
-        ImGui::BeginDisabled(noBots);
-        if (ImGui::SmallButton(!all.empty() && batchSelection_.size() == all.size()
-                                   ? "Clear selection" : "Select all")) {
-            const bool clear = !all.empty() && batchSelection_.size() == all.size();
-            batchSelection_.clear();
-            if (!clear) for (const auto& row : all) batchSelection_.insert(row.id);
-        }
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        mutedText(std::to_string(batchSelection_.size()) + " selected");
         bool running = false;
         size_t completed = 0, total = 0, failed = 0;
         std::string current;
@@ -170,39 +160,61 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
             failed = reconnectBatch_->failed;
             current = reconnectBatch_->current;
         }
-        ImGui::BeginDisabled(running || batchSelection_.empty());
-        if (ImGui::Button("Reconnect selected", ImVec2(-1, 0))) {
-            std::vector<uint32_t> ids;
-            for (const auto& row : all) if (batchSelection_.contains(row.id)) ids.push_back(row.id);
-            auto progress = reconnectBatch_;
-            {
-                const std::lock_guard lock(progress->mutex);
-                progress->running = true;
-                progress->completed = progress->failed = 0;
-                progress->total = ids.size();
+        // The selection row only exists while something is selected. It used
+        // to be always there: "Select all | 0 selected" and a disabled
+        // "Reconnect selected" on every page load, which is two controls that
+        // do nothing and a count of nothing.
+        if (!batchSelection_.empty()) {
+            ImGui::BeginDisabled(running);
+            if (ImGui::SmallButton("Clear selection")) {
+                batchSelection_.clear();
             }
-            const core::Status posted = app.tasks.submit([progress, bots = app.bots, ids, &app] {
-                for (uint32_t id : ids) {
-                    if (app.shuttingDown.load()) break;
-                    {
-                        const std::lock_guard lock(progress->mutex);
-                        progress->current = std::to_string(id);
-                    }
-                    const core::Status result = bots->reconnect(id);
-                    const std::lock_guard lock(progress->mutex);
-                    ++progress->completed;
-                    if (!result.isOk()) ++progress->failed;
-                }
-                const std::lock_guard lock(progress->mutex);
-                progress->running = false;
-                progress->current.clear();
-            });
-            if (!posted.isOk()) {
-                const std::lock_guard lock(progress->mutex);
-                progress->running = false;
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            mutedText(std::to_string(batchSelection_.size()) + " selected");
+        } else if (!noBots) {
+            if (ImGui::SmallButton("Select all")) {
+                for (const auto& row : all) batchSelection_.insert(row.id);
             }
+            ImGui::SameLine();
+            mutedText(std::to_string(all.size()) + " bots");
         }
-        ImGui::EndDisabled();
+        // The batch action only exists while there is a selection to act on.
+        if (!batchSelection_.empty()) {
+            ImGui::BeginDisabled(running);
+            if (ImGui::Button("Reconnect selected", ImVec2(-1, 0))) {
+                std::vector<uint32_t> ids;
+                for (const auto& row : all) if (batchSelection_.contains(row.id)) ids.push_back(row.id);
+                auto progress = reconnectBatch_;
+                {
+                    const std::lock_guard lock(progress->mutex);
+                    progress->running = true;
+                    progress->completed = progress->failed = 0;
+                    progress->total = ids.size();
+                }
+                const core::Status posted = app.tasks.submit([progress, bots = app.bots, ids, &app] {
+                    for (uint32_t id : ids) {
+                        if (app.shuttingDown.load()) break;
+                        {
+                            const std::lock_guard lock(progress->mutex);
+                            progress->current = std::to_string(id);
+                        }
+                        const core::Status result = bots->reconnect(id);
+                        const std::lock_guard lock(progress->mutex);
+                        ++progress->completed;
+                        if (!result.isOk()) ++progress->failed;
+                    }
+                    const std::lock_guard lock(progress->mutex);
+                    progress->running = false;
+                    progress->current.clear();
+                });
+                if (!posted.isOk()) {
+                    const std::lock_guard lock(progress->mutex);
+                    progress->running = false;
+                }
+            }
+            ImGui::EndDisabled();
+        }
         const float footerHeight = 4.0f * ImGui::GetFrameHeightWithSpacing();
         if (ImGui::BeginChild("##bot_rows", ImVec2(0, -footerHeight), ImGuiChildFlags_Borders)) {
             for (const auto& row : all) {
@@ -269,15 +281,37 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
                 }
                 ImGui::PopID();
             }
-            if (noBots) mutedText("No bots");
+            if (noBots) {
+                // The list is empty, so the box says so and offers the one
+                // thing that fills it. It used to print "No bots" in the
+                // corner of an empty box, which said what was missing and
+                // nothing about what to do.
+                emptyState("No bots yet", "Add your first bot to start a fleet.",
+                           icon::Bots, "Add bot", [&] { openAddBot = true; });
+            }
         }
         ImGui::EndChild();
         searchInput("bots_filter", filter_, "Search bots");
-        if (ImGui::Button("Add bot", ImVec2(-1, 0))) openAddBot = true;
+        // Adding a bot is the page's primary action, so it is the one filled
+        // button in the sidebar. Everything else in this column is secondary
+        // or destructive.
+        //
+        // It is hidden while the list is empty: the empty state above carries
+        // its own "Add bot" button, and two buttons for the same action on
+        // one screen is one too many.
+        if (!noBots) {
+            if (actionButton(icon::User, "Add bot", true,
+                             "Add a bot by credentials or by a seller token", 1, 0.0f,
+                             ButtonVariant::Primary)) {
+                openAddBot = true;
+            }
+        }
         const size_t deleteCount = batchSelection_.empty() ? (app.bots->find(context.selectedBotId) ? 1u : 0u)
                                                            : batchSelection_.size();
         ImGui::BeginDisabled(deleteCount == 0 || running);
-        if (ImGui::Button(deleteCount > 1 ? "Remove selected" : "Remove bot", ImVec2(-1, 0))) {
+        if (actionButton(icon::Delete, deleteCount > 1 ? "Remove selected" : "Remove bot", true,
+                         "Remove the selected bot(s) and clear their stored credentials", 1, 0.0f,
+                         ButtonVariant::Destructive)) {
             pendingDeleteIds_.clear();
             if (batchSelection_.empty()) pendingDeleteIds_.push_back(context.selectedBotId);
             else pendingDeleteIds_.assign(batchSelection_.begin(), batchSelection_.end());

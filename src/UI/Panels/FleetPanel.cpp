@@ -164,9 +164,9 @@ void FleetPanel::draw(PanelContext& context) {
     // --- table ----------------------------------------------------------- //
     if (rows.empty()) {
         if (total == 0) {
-            emptyState("No bots yet");
+            emptyState("No bots yet", "Add a bot on the Bots page to see it here.");
         } else {
-            emptyState("No bots match the filter");
+            emptyState("No bots match the filter", "Clear the filter to see the whole fleet.");
         }
         endPanelPage();
         return;

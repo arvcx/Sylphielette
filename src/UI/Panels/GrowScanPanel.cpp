@@ -108,21 +108,21 @@ void GrowScanPanel::draw(PanelContext& context) {
         };
         if (bot == nullptr) {
             if (app.bots == nullptr || app.bots->count() == 0) {
-                emptyState("No bots");
+                emptyState("No bots", "A bot has to be running before the ground can be scanned.");
                 goToPage(icon::Bots, "Open Bots page", Page::Bots,
                          "Go to the Bots page to create a bot");
             } else {
-                emptyState("No bot selected");
+                emptyState("No bot selected", "Pick the bot whose surroundings you want to scan.");
                 goToPage(icon::Bots, "Open Bots page", Page::Bots,
                          "Go to the Bots page to pick a bot");
             }
         } else if (!bot->hasWorld()) {
             if (!zephyr::bot::isOnline(bot->state())) {
-                emptyState("Bot is not connected");
+                emptyState("Bot is not connected", "The scan needs a live session.");
                 goToPage(icon::Bots, "Open Bots page", Page::Bots,
                          "Go to the Bots page to start the bot");
             } else {
-                emptyState("No world loaded yet");
+                emptyState("No world loaded yet", "Warp the bot into a world to scan it.");
                 goToPage(icon::World, "Open World page", Page::World,
                          "Go to the World page to warp into a world");
             }

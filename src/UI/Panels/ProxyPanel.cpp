@@ -206,7 +206,7 @@ void ProxyPanel::draw(PanelContext& context, ImTextureID flags) {
             openAddPopup = true;
         }
         ImGui::SameLine();
-        if (actionButton(icon::New, "Import list", true,
+        if (actionButton(icon::New, "Paste list", true,
                          "Paste a host:port list", 0, 0.0f)) {
             showImport_ = true;
             openAddPopup = true;
@@ -232,10 +232,13 @@ void ProxyPanel::draw(PanelContext& context, ImTextureID flags) {
                        " — the Test buttons stay disabled until each one finishes.");
         }
         ImGui::SameLine();
+        // Framed like the other actions in this row: a ghost button among
+        // filled and framed ones reads as a different kind of thing, and it
+        // is not - it opens the same kind of menu every other button opens.
         if (actionButton(icon::Wrench, "Maintenance", true,
                          "Pool cleanup and country lookup: remove dead or "
                          "shadowbanned proxies, or look up countries.",
-                         0, 0.0f, ButtonVariant::Quiet)) {
+                         0, 0.0f)) {
             ImGui::OpenPopup("##proxy_maintenance");
         }
         setTooltip("Remove dead or shadowbanned proxies, or look up countries.");
@@ -283,23 +286,28 @@ void ProxyPanel::draw(PanelContext& context, ImTextureID flags) {
         }
         ImGui::EndPopup();
     }
-    drawTable(app, flags);
-    mutedText("Total: " + std::to_string(app.bots->proxyPool().entries().size()) + " proxy");
+    drawTable(app, flags, openAddPopup);
+    // The count is the table's own footer. With an empty pool the empty state
+    // already says there is nothing here, and a "Total: 0 proxy" under it
+    // says the same thing a second time.
+    if (!app.bots->proxyPool().empty()) {
+        mutedText("Total: " + std::to_string(app.bots->proxyPool().entries().size()) + " proxy");
+    }
     endPanelPage();
 }
 
-void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
+void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags, bool& openAddPopup) {
     bot::ProxyPool& pool = app.bots->proxyPool();
     const std::vector<ProxyEntry> entries = pool.entries();
     const std::vector<bot::BotSnapshot> bots = app.bots->snapshots();
     const int64_t nowUnix = unixSecondsNow();
 
     int limit = pool.botsPerProxy();
-    ImGui::SetNextItemWidth(space(26));
-    // No EnterReturnsTrue: every edit saves at once (the same shape the Overview
-    // prefs use). The value lands in config immediately, so there is no Save
-    // step to forget; a failed write reverts so the field never lies.
-    if (ImGui::InputInt("Bots per proxy", &limit, 1, 5)) {
+    // The stepper is styled like the rest of the form: the label on the left,
+    // the value on the right. The stock ImGui control put its label after the
+    // value and hid its step buttons until hover, so it read as a stray text
+    // field in a page of framed controls.
+    if (numberField("proxy_bots_per_proxy", "Bots per proxy", limit, 1, 64, 1)) {
         const int previous = pool.botsPerProxy();
         pool.setBotsPerProxy(limit);
         static_cast<void>(app.bots->saveProxyPool());
@@ -323,7 +331,14 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
     }
 
     if (entries.empty()) {
-        emptyState("No proxies configured", {}, icon::Wrench);
+        // The empty state carries the two facts a user needs: what a proxy is
+        // for, and the button that adds one. The wrench was the wrong mark --
+        // it is the maintenance icon, so the page's empty state was wearing
+        // the badge of a different feature.
+        emptyState("No proxies configured",
+                   "A SOCKS5 proxy gives every bot its own address. Without one "
+                   "the bots connect directly.",
+                   icon::Proxy, "Add proxy", [&] { openAddPopup = true; });
         return;
     }
 

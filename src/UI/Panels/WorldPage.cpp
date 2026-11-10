@@ -81,16 +81,16 @@ void WorldPage::draw(PanelContext& context) {
         // reason rather than showing an empty frame.
         if (bot == nullptr) {
             if (app.bots == nullptr || app.bots->count() == 0) {
-                emptyState("No bots");
+                emptyState("No bots", "Add a bot on the Bots page to see its world here.");
             } else {
-                emptyState("No bot selected");
+                emptyState("No bot selected", "Pick a bot to see the world it is standing in.");
             }
             drawAssetStatus(context);
         } else {
             drawToolbar(context, *bot);
 
             if (!bot->hasWorld()) {
-                emptyState("Bot is not in a world");
+                emptyState("Bot is not in a world", "Warp it into a world to see the map.");
                 drawAssetStatus(context);
             } else {
                 const float available = ImGui::GetContentRegionAvail().x;

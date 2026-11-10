@@ -218,8 +218,26 @@ void setTooltip(const std::string& text);
 /// Spinner + label for empty states. `glyph` defaults to the info icon and is
 /// drawn centred above the title; pass a different one when the reason is more
 /// specific (a warning triangle, a question mark).
+///
+/// `actionLabel` plus `action` add a filled button under the hint: the one
+/// thing that fills this state. An empty state that only reports the absence
+/// sends the user hunting for the button that would have fixed it, and the
+/// button is often on another part of the page.
 void emptyState(const std::string& title, const std::string& hint = {},
-                const char* glyph = nullptr);
+                const char* glyph = nullptr, const char* actionLabel = nullptr,
+                std::function<void()> action = nullptr);
+
+/// A labelled integer field: the label on the left, a compact stepper on the
+/// right (a value box between a minus and a plus).
+///
+/// The stock `ImGui::InputInt` is the wrong control here: its step buttons
+/// only appear on hover, it puts the label *after* the value, and it looks
+/// like a stray text field in a page of framed controls. This one reads as
+/// part of the same form as the switch next to it.
+///
+/// Returns true when the value changed.
+bool numberField(const std::string& id, const std::string& label, int& value,
+                 int minValue, int maxValue, int step = 1);
 
 /// Byte/second/number formatting helpers used across panels.
 std::string formatBytes(uint64_t bytes);
