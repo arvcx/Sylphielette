@@ -1,4 +1,4 @@
-#include "Network/LicenseClient.hpp"
+﻿#include "Network/LicenseClient.hpp"
 
 #include "Core/Json.hpp"
 #include "Core/Logger.hpp"
@@ -9,6 +9,7 @@ namespace {
 
 constexpr const char* kSubsystem = "net.license";
 
+[[clang::annotate("obf: strenc")]]
 std::string joinUrl(std::string_view base, std::string_view path) {
     std::string url(base);
     while (!url.empty() && url.back() == '/') {
@@ -22,8 +23,8 @@ std::string joinUrl(std::string_view base, std::string_view path) {
 /// needed: the reason drives the icon, the message is what the user reads.
 ///
 /// The reason always rides along in the context (`with("reason", ...)`); the
-/// code only picks the friendliest bucket it can. Unknown reasons — "unknown"
-/// for a code the store has never heard of, "banned", "rate_limited" — deliberately
+/// code only picks the friendliest bucket it can. Unknown reasons â€” "unknown"
+/// for a code the store has never heard of, "banned", "rate_limited" â€” deliberately
 /// keep LICENSE_SERVER_UNREACHABLE as the *code*, because there is no narrower
 /// one, but the reason string is what callers are meant to read, and
 /// LicenseService::refusalReason() does.

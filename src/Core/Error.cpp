@@ -1,4 +1,4 @@
-#include "Core/Error.hpp"
+﻿#include "Core/Error.hpp"
 
 namespace zephyr::core {
 
@@ -173,6 +173,7 @@ Recovery defaultRecovery(ErrorCode code) noexcept {
     }
 }
 
+[[clang::annotate("obf: strenc")]]
 std::string Error::toString() const {
     std::string out = codeName();
     if (!message_.empty()) {

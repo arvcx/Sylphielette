@@ -1,4 +1,4 @@
-#include "Core/Config.hpp"
+﻿#include "Core/Config.hpp"
 
 #include "Core/Logger.hpp"
 #include "Core/Storage.hpp"
@@ -10,6 +10,7 @@ namespace {
 
 constexpr const char* kSubsystem = "core.config";
 
+[[clang::annotate("obf: strenc")]]
 JsonValue makeGeneral() {
     JsonValue general = JsonValue::object();
     general.set("language", "en");
@@ -79,7 +80,7 @@ JsonValue makeBots() {
     bots.set("auto_reconnect", true);
     // Saved bots are restored on launch and left stopped. Every launch is a
     // login, and the dashboard counts logins per account rather than per
-    // intention — this is what got the test account soft-limited. Set it to true
+    // intention â€” this is what got the test account soft-limited. Set it to true
     // for the old "connect everything as soon as the app opens" behaviour.
     bots.set("auto_start", false);
     bots.set("reconnect_delay_ms", 5000);

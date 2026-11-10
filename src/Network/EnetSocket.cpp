@@ -1,4 +1,4 @@
-#include "Network/EnetSocket.hpp"
+﻿#include "Network/EnetSocket.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -21,6 +21,7 @@ constexpr const char* kSubsystem = "net.enet";
 int globalInitCount = 0;
 std::mutex g_enetMutex;
 
+[[clang::annotate("obf: strenc")]]
 void acquireEnet() {
     std::lock_guard lock(g_enetMutex);
     if (globalInitCount == 0) {

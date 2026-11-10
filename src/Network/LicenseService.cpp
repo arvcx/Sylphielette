@@ -1,4 +1,4 @@
-#include "Network/LicenseService.hpp"
+﻿#include "Network/LicenseService.hpp"
 
 #include <ctime>
 
@@ -12,6 +12,7 @@ namespace {
 
 constexpr const char* kSubsystem = "net.license";
 
+[[clang::annotate("obf: strenc")]]
 std::string reasonFor(core::ErrorCode code) {
     switch (code) {
     case core::ErrorCode::LICENSE_EXPIRED: return "expired";

@@ -1,4 +1,4 @@
-#include "Bot/Farming/FarmingEngine.hpp"
+﻿#include "Bot/Farming/FarmingEngine.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -287,6 +287,7 @@ TaskState FarmingTask::update(Bot& bot, uint64_t now) {
     return state;
 }
 
+[[clang::annotate("obf: strenc, mba(prob=40)")]]
 TaskState FarmingTask::collectOrHarvest(Bot& bot, const Target& target, uint64_t now) {
     static_cast<void>(now);
     if (bot.inventory().isFull()) {

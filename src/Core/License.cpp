@@ -1,4 +1,4 @@
-#include "Core/License.hpp"
+﻿#include "Core/License.hpp"
 
 #include <chrono>
 #include <fstream>
@@ -103,6 +103,7 @@ const char* toString(LicenseStatus status) noexcept {
     return "unknown";
 }
 
+[[clang::annotate("obf: mba(prob=60), bcf(prob=25), flattening(minBlocks=3), strenc")]]
 std::string LicenseData::toJson() const {
     JsonValue root = JsonValue::object();
     root.set("schema", static_cast<int64_t>(schemaVersion));
@@ -124,6 +125,7 @@ std::string LicenseData::toJson() const {
     return root.dump(0);
 }
 
+[[clang::annotate("obf: mba(prob=60), bcf(prob=25), flattening(minBlocks=3), strenc")]]
 Result<LicenseData> LicenseData::fromJson(std::string_view json) {
     Result<JsonValue> parsed = JsonValue::parse(json);
     if (parsed.hasError()) {
@@ -221,6 +223,7 @@ void LicenseManager::setVerificationKey(std::string_view publicKeyPem) {
     publicKeyPem_ = publicKeyPem;
 }
 
+[[clang::annotate("obf: mba(prob=60), bcf(prob=25), flattening(minBlocks=3), strenc")]]
 Status LicenseManager::activate(std::string_view envelope) {
     std::lock_guard lock(g_licenseMutex);
 

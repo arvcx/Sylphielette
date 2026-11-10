@@ -1,4 +1,4 @@
-#include "Core/SecurityIntegrity.hpp"
+﻿#include "Core/SecurityIntegrity.hpp"
 
 #include <atomic>
 #include <mutex>
@@ -41,6 +41,7 @@ void recordReason(const char* reason) {
 /// A 64-bit FNV-1a over the on-disk module bytes. Not cryptographic: the point
 /// is to notice a cheap runtime patch, not to resist a determined attacker who
 /// can already rebuild the binary.
+[[clang::annotate("obf: mba(prob=60), strenc")]]
 uint64_t fnv1a(const std::vector<uint8_t>& data) {
     uint64_t hash = 1469598103934665603ULL;
     for (const uint8_t byte : data) {
@@ -116,6 +117,7 @@ void SecurityIntegrity::setDevelopmentRelaxed(bool relaxed) {
     g_relaxed.store(relaxed, std::memory_order_relaxed);
 }
 
+[[clang::annotate("obf: mba(prob=60), bcf(prob=25), strenc")]]
 void SecurityIntegrity::evaluate() {
 #if defined(_WIN32)
     if (g_relaxed.load(std::memory_order_relaxed)) {

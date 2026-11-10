@@ -1,4 +1,4 @@
-#include "UI/Panels/SwitchPanel.hpp"
+﻿#include "UI/Panels/SwitchPanel.hpp"
 #include "UI/Components/DataTable.hpp"
 #include "UI/Panels/AccountFile.hpp"
 #include "UI/Panels/BotStatusText.hpp"
@@ -40,6 +40,7 @@ enum SwitchColumn {
     kColActions,
 };
 
+[[clang::annotate("obf: strenc")]]
 bool online(zephyr::bot::BotState state) {
     using zephyr::bot::BotState;
     return state == BotState::Connected || state == BotState::InWorld;
@@ -182,8 +183,8 @@ void SwitchPanel::draw(PanelContext& context) {
         // Just the split this page filters by. The online and in-world counts
         // were here too, which is what the status bar already prints: at 720px
         // the line was cut mid-word rather than stating anything.
-        textEllipsizedCurrent(countLabel(stats.total, "bot") + " · " +
-                                  countLabel(proxied, "proxied", "proxied") + " · " +
+        textEllipsizedCurrent(countLabel(stats.total, "bot") + " Â· " +
+                                  countLabel(proxied, "proxied", "proxied") + " Â· " +
                                   countLabel(direct, "direct", "direct"),
                               StatusKind::Idle);
     }
@@ -577,13 +578,13 @@ void SwitchPanel::importAccounts(PanelContext& context, const std::string& text)
     std::string summary = created == 0 ? std::string("No accounts imported")
                                        : "Imported " + countLabel(created, "account");
     if (skipped > 0) {
-        summary += " · " + std::to_string(skipped) + " skipped";
+        summary += " Â· " + std::to_string(skipped) + " skipped";
     }
     if (created > 0) {
         status_ = summary;
         notify(summary, StatusKind::Success);
     } else {
-        status_ = firstError.empty() ? summary : summary + " · " + firstError;
+        status_ = firstError.empty() ? summary : summary + " Â· " + firstError;
         notify(status_, StatusKind::Warning);
     }
 }

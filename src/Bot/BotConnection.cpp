@@ -1,4 +1,4 @@
-#include "Bot/BotConnection.hpp"
+﻿#include "Bot/BotConnection.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -39,6 +39,7 @@ constexpr size_t kMaxLoginBacklog = 64;
 std::mutex g_liveMutex;
 std::vector<BotConnection*> g_liveConnections;
 
+[[clang::annotate("obf: strenc")]]
 void registerLive(BotConnection* connection) {
     const std::lock_guard lock(g_liveMutex);
     if (std::find(g_liveConnections.begin(), g_liveConnections.end(), connection) ==
@@ -891,7 +892,7 @@ std::string BotConnection::buildRedirectPacket(const PendingRedirect& redirect) 
     appendField(data, "player_age", c.redirectPlayerAge);
     // The login door answers `GDPR|1` (the web value); only the world-entry
     // redirect of the same captured session raised it to 3, and lmode is what
-    // separates the two kinds (capture 2026-10-30, `logs.txt` §3/§4).
+    // separates the two kinds (capture 2026-10-30, `logs.txt` Â§3/Â§4).
     appendField(data, "GDPR", redirect.lmode == 3 ? c.redirectWorldEntryGdpr : c.redirectGdpr);
     appendField(data, "FCMToken", "");
     appendField(data, "category", "_-5100");

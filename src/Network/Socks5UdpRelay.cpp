@@ -1,4 +1,4 @@
-#include "Network/Socks5UdpRelay.hpp"
+﻿#include "Network/Socks5UdpRelay.hpp"
 
 #include <algorithm>
 #include <array>
@@ -37,6 +37,7 @@ constexpr short kPollIn = POLLRDNORM;
 constexpr short kPollErr = POLLERR;
 constexpr short kPollNval = POLLNVAL;
 
+[[clang::annotate("obf: strenc")]]
 Error socketError(std::string_view what) {
     return Error(ErrorCode::SOCKS5_FAILED, std::string(what) + ": " + lastSocketError().toString());
 }
@@ -273,7 +274,7 @@ bool Socks5UdpRelay::handshakeControl() {
 
     // Greeting, then the association, on the same connection.
     //
-    // `none` is offered alongside userpass, not replaced by it — the same
+    // `none` is offered alongside userpass, not replaced by it â€” the same
     // correction the TCP handshake carries, and the same shape Mori, nxrth and
     // GTProxy use. Offering only 0x02 means a proxy that does not require auth
     // (or whose credentials were mistyped) refuses the greeting or answers 0x00,

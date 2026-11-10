@@ -1,4 +1,4 @@
-#include "Bot/ProxyHealth.hpp"
+﻿#include "Bot/ProxyHealth.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -20,6 +20,7 @@ namespace {
 /// proxy is broken rather than the exit being blocked by Growtopia's edge.
 constexpr const char* kHttpProbeUrl = "https://example.com/";
 
+[[clang::annotate("obf: strenc")]]
 int64_t unixSecondsNow() {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())

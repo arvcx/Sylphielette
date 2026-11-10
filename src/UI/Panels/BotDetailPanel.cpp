@@ -1,4 +1,4 @@
-#include "UI/Panels/BotDetailPanel.hpp"
+﻿#include "UI/Panels/BotDetailPanel.hpp"
 #include "UI/Components/DataTable.hpp"
 #include "UI/Components/WorldCanvas.hpp"
 #include "UI/Panels/BotStatusText.hpp"
@@ -42,6 +42,7 @@ constexpr const char* kSubsystem = "ui.botdetail";
 
 /// HH:MM:SS for a log line. Local time, because a user reading a log is
 /// comparing it against their own clock, not the server's.
+[[clang::annotate("obf: strenc")]]
 std::string formatLogClock(std::chrono::system_clock::time_point time) {
     const std::time_t seconds = std::chrono::system_clock::to_time_t(time);
     std::tm parts{};
@@ -645,7 +646,7 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
         const auto remaining = bots != nullptr && config.autoReconnect
             ? bots->reconnectSecondsRemaining(bot.id()) : std::nullopt;
         const std::string delayLabel = !remaining && config.autoReconnectRandomDelay
-            ? "15–25s" : std::to_string(remaining.value_or(config.autoReconnectDelaySeconds)) + "s";
+            ? "15â€“25s" : std::to_string(remaining.value_or(config.autoReconnectDelaySeconds)) + "s";
         ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(),
             gearX - style.ItemSpacing.x - ImGui::CalcTextSize(delayLabel.c_str()).x));
         ImGui::TextUnformatted(delayLabel.c_str());
@@ -659,7 +660,7 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
         if (ImGui::BeginPopup("##reconnect_delay")) {
             ImGui::TextUnformatted("Reconnect delay");
             int mode = config.autoReconnectRandomDelay ? 1 : 0;
-            const char* modes[] = {"Fixed", "Random 15–25 s"};
+            const char* modes[] = {"Fixed", "Random 15â€“25 s"};
             ImGui::SetNextItemWidth(190.0f);
             if (ImGui::Combo("Mode##reconnect_delay_mode", &mode, modes, IM_ARRAYSIZE(modes))) {
                 config.autoReconnectRandomDelay = mode == 1;
@@ -882,9 +883,9 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
                                                  : std::to_string(snapshot.pingMs) + " ms");
         // Direction on one line per unit: two rows each ("sent" / "received")
         // made four rows of numbers where two read as a pair.
-        propertyRow("packets", formatCount(snapshot.packetsSent) + " sent · " +
+        propertyRow("packets", formatCount(snapshot.packetsSent) + " sent Â· " +
                                    formatCount(snapshot.packetsReceived) + " received");
-        propertyRow("bytes", formatBytes(stats.bytesSent) + " sent · " +
+        propertyRow("bytes", formatBytes(stats.bytesSent) + " sent Â· " +
                                  formatBytes(stats.bytesReceived) + " received");
         // No "actions" row: it counted the queue that no longer exists, so it
         // would read "0 ok, 0 failed" for a bot that has been farming for hours.
@@ -2136,8 +2137,8 @@ void BotDetailPanel::drawFarm(zephyr::bot::Bot& bot, PanelContext& context) {
         ImGui::Separator();
         // One line, not three property rows: these three are the pacer's health
         // and are read together, and a row each turns a summary into a table.
-        mutedText("Allowed " + std::to_string(bot.pacer().allowed()) + " · refused " +
-                  std::to_string(bot.pacer().refused()) + " · last delay " +
+        mutedText("Allowed " + std::to_string(bot.pacer().allowed()) + " Â· refused " +
+                  std::to_string(bot.pacer().refused()) + " Â· last delay " +
                   formatDelay(static_cast<uint64_t>(bot.pacer().lastDelayMs())));
     }
     endCard();
@@ -2210,7 +2211,7 @@ void BotDetailPanel::drawFarm(zephyr::bot::Bot& bot, PanelContext& context) {
 
 void BotDetailPanel::drawChatSpam(zephyr::bot::Bot& bot, PanelContext& context) {
     // Chat spammer (owner request 2026-10-19). Values persist per bot; *running*
-    // is session state, so nothing is sent until Start is pressed — the same rule
+    // is session state, so nothing is sent until Start is pressed â€” the same rule
     // as `bots.auto_start`. Its own sub-tab since 2026-10-30: it used to be the
     // last card of the Farm tab, under the farm switches and the pacing sliders,
     // with nothing to do with either.
@@ -2239,7 +2240,7 @@ void BotDetailPanel::drawChatSpam(zephyr::bot::Bot& bot, PanelContext& context) 
         committed |= ImGui::IsItemDeactivatedAfterEdit();
         setTooltip("The floor between two lines. The bot's own chat pacing still applies on "
                    "top, so the real interval is the longer of the two.");
-        if (toggleSwitch("spam_random_interval", "Random interval (+0–50%)",
+        if (toggleSwitch("spam_random_interval", "Random interval (+0â€“50%)",
                          chatSpamRandomInterval_)) {
             changed = true;
             committed = true;

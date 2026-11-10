@@ -1,4 +1,4 @@
-#include "UI/UIManager.hpp"
+﻿#include "UI/UIManager.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -8,7 +8,7 @@
 #include <cstring>
 #include <string_view>
 
-// windows.h is unavoidable — shellapi.h needs its types and will not compile
+// windows.h is unavoidable â€” shellapi.h needs its types and will not compile
 // standalone. The macros are the hazard, not the header: WIN32_LEAN_AND_MEAN
 // drops the Winsock/GDI/directx declarations this file has no use for, and
 // NOMIN_MAX is required because windows.h otherwise defines min/max as macros,
@@ -88,7 +88,7 @@ ImVec4 rgba(const float* color, float alpha = 1.0f) {
 /// 1120x720 is the size at which every page still fits its content: the bot
 /// table, the world map plus inspector, and the settings form all read without
 /// a horizontal scrollbar. Before this the window was 80% of the whole screen,
-/// which on a 1080p monitor is full height plus a taskbar — the application
+/// which on a 1080p monitor is full height plus a taskbar â€” the application
 /// looked like it was taking the machine rather than running on it.
 constexpr int kDefaultWindowWidth = 1120;
 constexpr int kDefaultWindowHeight = 720;
@@ -121,6 +121,7 @@ constexpr double kRemoteFrameSeconds = 1.0 / 30.0;
 
 } // namespace
 
+[[clang::annotate("obf: strenc")]]
 void PanelContext::runCommand(const std::string& line) {
     if (commands == nullptr) {
         return;
@@ -369,7 +370,7 @@ void UIManager::syncAssetRoot() {
 void UIManager::buildTitle() {
 #ifdef NDEBUG
     // Release builds carry the real version number; the owner bumps it at each
-    // release (0.1.0, 1.0.1, 1.0.2, …) and ships only this build.
+    // release (0.1.0, 1.0.1, 1.0.2, â€¦) and ships only this build.
     title_ = std::string(ZEPHYR_DISPLAY_NAME) + " by Arvy v " ZEPHYR_VERSION_STRING;
 #else
     // Debug builds are never distributed; they label themselves as debug so a
@@ -901,7 +902,7 @@ UIManager::SettingsStatus UIManager::settingsStatus() const {
     SettingsStatus status;
     // The version row always reads from the compiled constants, so it is right
     // before any config has been read and cannot drift from the binary.
-    status.version = std::string("v") + ZEPHYR_VERSION_STRING + " · " + ZEPHYR_CHANNEL;
+    status.version = std::string("v") + ZEPHYR_VERSION_STRING + " Â· " + ZEPHYR_CHANNEL;
 
     // Update indicator. An empty manifest is a legitimate configuration, not a
     // failure, so it says "off" rather than showing an error the user cannot
@@ -957,10 +958,10 @@ UIManager::SettingsStatus UIManager::settingsStatus() const {
             }
             if (active.expiresAt > 0) {
                 if (active.daysRemaining < 0) {
-                    line += " · expired";
+                    line += " Â· expired";
                     status.licenseKind = StatusKind::Error;
                 } else {
-                    line += " · " + std::to_string(active.daysRemaining) +
+                    line += " Â· " + std::to_string(active.daysRemaining) +
                             (active.daysRemaining == 1 ? " day left" : " days left");
                     // A week or less is where a user needs to act, so the line
                     // turns amber before it turns red.
@@ -968,7 +969,7 @@ UIManager::SettingsStatus UIManager::settingsStatus() const {
                                                                     : StatusKind::Success;
                 }
             } else if (active.maxBots > 0) {
-                line += " · " + std::to_string(active.maxBots) +
+                line += " Â· " + std::to_string(active.maxBots) +
                         (active.maxBots == 1 ? " bot" : " bots");
             }
             // The offline case still wins the colour: a license that cannot be
@@ -1213,7 +1214,7 @@ bool UIManager::renderFrame() {
         }
         if (context_.openConsoleForBot != 0) {
             // PRD C-4. The filter is applied before the page switch so the
-            // Console's first drawn frame is already the right one — switching
+            // Console's first drawn frame is already the right one â€” switching
             // first would show every bot's lines for a frame.
             const uint32_t botId = context_.openConsoleForBot;
             const std::string botName = context_.consoleBotName;
@@ -1355,7 +1356,7 @@ void UIManager::drawPage(Page page) {
     case Page::Executor:
         // Scripts only. Console used to share this page as a second tab, which
         // gave the log half the width and hid it behind a switch; it is a page of
-        // its own now (PRD v0.1 §5).
+        // its own now (PRD v0.1 Â§5).
         if (scripts_ != nullptr) {
             scripts_->draw(context_);
         }

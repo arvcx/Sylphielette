@@ -1,4 +1,4 @@
-#include "Bot/Bot.hpp"
+﻿#include "Bot/Bot.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -948,7 +948,7 @@ core::Status Bot::start() {
         // no indication of why. Every login failure looks identical from the
         // outside: a wrong password, a refused proxy and a dead endpoint all
         // produce the same two lines, and the one thing needed to act on it is
-        // missing. `lastError_` is still set — this is in addition, not instead.
+        // missing. `lastError_` is still set â€” this is in addition, not instead.
         log(core::LogLevel::Error, "bot %u (%s) failed to start: %s", id_, name_.c_str(),
             status.error().toString().c_str());
         if (bus_ != nullptr) {
@@ -1568,6 +1568,7 @@ core::Status Bot::punch(int32_t x, int32_t y) {
     return status;
 }
 
+[[clang::annotate("obf: strenc, mba(prob=40)")]]
 core::Status Bot::place(int32_t x, int32_t y, uint16_t itemId) {
     if (!hasWorld()) {
         return Error(ErrorCode::BOT_NO_WORLD, "bot has no world loaded");
@@ -2256,7 +2257,7 @@ core::Status Bot::say(std::string_view message) {
     // `|text|<line>`, byte for byte what both working references send (Mori
     // `src/bot/core.rs:2785`, GTBot-JS `src/index.js:171`, which agree exactly).
     //
-    // This used to be wrapped in a `CallFunction OnConsoleMessage` — the
+    // This used to be wrapped in a `CallFunction OnConsoleMessage` â€” the
     // *client's own* console line. The server has no handler for that, so a bot
     // could call `say` forever and nothing would appear in chat. The packet
     // builder still exists under its honest name, `consoleMessage`.
@@ -2797,7 +2798,7 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
             return;
         }
         // The new host accepts the logon again; acknowledgeLogon answers it and
-        // then the session stops at Connected — no world join on login
+        // then the session stops at Connected â€” no world join on login
         // (owner decision, 2026-10-18). Stay in Authenticating while the second
         // logon is in flight: EnteringWorld here would arm the tick's join
         // retry and re-introduce the automatic join this way.
@@ -3038,7 +3039,7 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
     if (function == protocol::callFunction::kOnConsoleMessage) {
         // A console message arrives in two shapes: a pipe map, which is how
         // say() sends it (`action|say\nmsg|...`), or the raw line the server
-        // broadcasts. Chat is the raw kind — `action|input\n|text|<name>|<msg>`
+        // broadcasts. Chat is the raw kind â€” `action|input\n|text|<name>|<msg>`
         // has no `msg|` key, and parsePipeMap would cut it at the very newline
         // that separates the wrapper from the speaker, so fall back to the
         // variant string when there is no `msg|` value to read.
@@ -3180,15 +3181,15 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
 
     if (function == protocol::callFunction::kOnRequestWorldSelectMenu) {
         // The server is asking which world to enter. The old code answered
-        // `quit_to_exit` here, which told the server we wanted to LEAVE — the
-        // exact opposite — and the session then sat on the menu forever.
+        // `quit_to_exit` here, which told the server we wanted to LEAVE â€” the
+        // exact opposite â€” and the session then sat on the menu forever.
         // The correct answer (GTBot-JS client.js::_onLeaveWorld, Mori
         // core.rs::warp) is a join_request for the world we want.
         //
         // Only a world the user asked for is answered. The menu used to be
         // answered with `config_.world`, so every login warped itself into a
-        // world — a player does not do that (live log 2026-10-29: logon accepted
-        // 20:14:44, "answering with world 'FARM'" 20:14:45) — and an account that
+        // world â€” a player does not do that (live log 2026-10-29: logon accepted
+        // 20:14:44, "answering with world 'FARM'" 20:14:45) â€” and an account that
         // has not finished the tutorial is kicked for exactly that ("You must
         // complete the tutorial first!"). With nothing pending the bot stays on
         // the menu, which is where a real client waits for its player.
@@ -3306,7 +3307,7 @@ void Bot::acceptLogon() {
         return;
     }
     // Logins stop at Connected: no world join on login (owner decision,
-    // 2026-10-18) — that covers the redirected host too, whose logon used to
+    // 2026-10-18) â€” that covers the redirected host too, whose logon used to
     // be answered with a join for config_.world here. Entering a world is an
     // explicit warp. logonHandled_ still marks enter_game as answered, so this
     // handler and Bot::start stay one response per host.
@@ -3586,7 +3587,7 @@ void Bot::updateLocalPosition(float x, float y) {
 // ---------------------------------------------------------------------------
 
 void Bot::handleServerText(const std::string& text) {
-    // The server's own `action|…` channel on a live session. Three verbs matter;
+    // The server's own `action|â€¦` channel on a live session. Three verbs matter;
     // everything else (`action|play_sfx`, chat, the client's console lines) is
     // already logged by the connection and needs no reply.
     //
@@ -3746,7 +3747,7 @@ void Bot::tick(uint64_t now) {
         const uint64_t enteredAt = stateEnteredAtMs_.load();
         // Re-ask for the world if the first join went unanswered. On a
         // redirected session the join can race the second host's logon, and the
-        // server then keeps the join and sends nothing back — the same silence
+        // server then keeps the join and sends nothing back â€” the same silence
         // that reads as a hang. A couple of retries, spaced, recover it without
         // turning into a join flood (the server rate-limits world loads).
         if (enteredAt != 0) {
