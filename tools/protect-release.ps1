@@ -10,10 +10,10 @@
 #   2. An external protector (VMProtect, Themida, ...), when one is
 #      configured. The project's own hardening (Directory.Build.props) already
 #      does /GL + /LTCG, /OPT:REF + /OPT:ICF, /Brepro, no PDB, CFG and ASLR,
-#      and it deliberately refuses a packer -- a packed image unpacks itself
-#      in memory for anyone who asks, and it breaks Authenticode. A
-#      commercial protector is the same trade with a licence attached, so it
-#      is opt-in here rather than baked into the build.
+#      and it deliberately refuses a packer: a packed image unpacks itself in
+#      memory for anyone who asks, and it breaks Authenticode. A commercial
+#      protector is the same trade with a licence attached, so it is opt-in
+#      here rather than baked into the build.
 #
 # The protected output is re-signed afterwards: the protector rewrites the
 # image, so the signature has to be applied to the *protected* file or the
@@ -28,13 +28,26 @@
 #                         (VMProtect_Con.exe). Unset = report only.
 #   ZEPHYR_PROTECTOR_ARGS  extra arguments for it, e.g. a project file.
 #   ARVC_PFX_PASSWORD     the Authenticode password, for the re-sign.
+#
+# ASCII only on purpose: Windows PowerShell reads a .ps1 without a BOM as
+# the ANSI code page, so a non-ASCII character in a comment turns into
+# mojibake (and a stray byte can break the parse).
 
 param(
     [string]$Exe = "",
     [string]$OutDir = ""
 )
 $ErrorActionPreference = "Stop"
-$root = $PScriptRoot | Split-Path -Parent
+
+# $PSScriptRoot is empty under some hosts; MyInvocation always knows.
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if ([string]::IsNullOrWhiteSpace($scriptDir)) {
+    $scriptDir = (Get-Location).Path
+}
+$root = Split-Path -Parent $scriptDir
+if ([string]::IsNullOrWhiteSpace($root)) {
+    $root = (Get-Location).Path
+}
 
 if ([string]::IsNullOrWhiteSpace($Exe)) {
     $Exe = Join-Path $root "build-vs\x64\Release\Zephyr.exe"
@@ -56,12 +69,14 @@ $node = Get-Command node -ErrorAction SilentlyContinue
 if (-not $node) {
     throw "node is needed for the leak report"
 }
+$report = Join-Path $root "tools\leak-report.js"
 
 Write-Host "== before ==" -ForegroundColor Cyan
-& $node.Source (Join-Path $root "tools\leak-report.js") $Exe
+& $node.Source $report $Exe
 $before = $LASTEXITCODE
 
 $protected = $Exe
+$after = $before
 $protector = $env:ZEPHYR_PROTECTOR
 if (-not [string]::IsNullOrWhiteSpace($protector)) {
     if (-not (Test-Path $protector)) {
@@ -70,11 +85,11 @@ if (-not [string]::IsNullOrWhiteSpace($protector)) {
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
     $protected = Join-Path $OutDir (Split-Path -Leaf $Exe)
     Write-Host "== protecting ==" -ForegroundColor Cyan
-    $args = @($Exe, $protected)
+    $protectorArgs = @($Exe, $protected)
     if (-not [string]::IsNullOrWhiteSpace($env:ZEPHYR_PROTECTOR_ARGS)) {
-        $args += $env:ZEPHYR_PROTECTOR_ARGS.Split(' ')
+        $protectorArgs += $env:ZEPHYR_PROTECTOR_ARGS.Split(' ')
     }
-    & $protector @args
+    & $protector @protectorArgs
     if ($LASTEXITCODE -ne 0) {
         throw "the protector failed with exit code $LASTEXITCODE"
     }
@@ -88,7 +103,7 @@ if (-not [string]::IsNullOrWhiteSpace($protector)) {
         Write-Warning "ARVC_PFX_PASSWORD is not set: the protected binary is unsigned"
     }
     Write-Host "== after ==" -ForegroundColor Cyan
-    & $node.Source (Join-Path $root "tools\leak-report.js") $protected
+    & $node.Source $report $protected
     $after = $LASTEXITCODE
     Write-Host "protected binary: $protected"
 } else {
