@@ -159,6 +159,11 @@ int32_t directionToward(int32_t fromX, int32_t toX) {
     return toX >= fromX ? 0 : 1;
 }
 
+/// The damage a fist does in one hit. The 2026-10-18 capture shows 6 on every
+/// one of the 51 damage packets, so a block's health divided by this is the
+/// number of hits it takes to break it.
+constexpr int32_t kFistDamagePerHit = 6;
+
 bool parsePosition(std::string_view text, float& x, float& y) noexcept {
     const size_t bar = text.find('|');
     if (bar == std::string_view::npos) {
@@ -369,6 +374,11 @@ void Bot::setPlaceBreakMask(uint32_t mask) {
     const std::lock_guard lock(mutex_);
     config_.placeBreakMask = mask & BotConfig::kPlaceBreakMaskBits;
     config_.placeBreakMaskVersion = 1;
+}
+
+void Bot::setDigThroughBlocks(bool enabled) {
+    const std::lock_guard lock(mutex_);
+    config_.digThroughBlocks = enabled;
 }
 
 uint16_t Bot::placeBreakItem() const noexcept {
@@ -1289,10 +1299,13 @@ core::Status Bot::pumpWalk() {
     // so the bot cancelled its own walk. The target is the tile the user
     // clicked, so re-planning from the live position is the correct answer to
     // both a stale path and an echoed step.
-    // `digThroughBlocks` is the click's own rule: a user who clicks through a
-    // dirt wall means "dig it", which a farming path must never assume.
+    // `digThroughBlocks` is the user's own choice: a click through a dirt wall
+    // means "dig it" only when they asked for that, and a bot that breaks a
+    // tile the server refuses to break is what the anti-cheat reads as an
+    // attack. Off by default.
     Result<PathResult> path = Pathfinder::findDirectional(world_.world(), player->x, player->y,
-                                                          targetX, targetY, 20000, true);
+                                                          targetX, targetY, 20000,
+                                                          config_.digThroughBlocks);
     if (path.hasError()) {
         stopWalk();
         return path.error();
@@ -1397,7 +1410,17 @@ core::Status Bot::pumpWalk() {
                 walkDigX_ = step.x;
                 walkDigY_ = step.y;
                 walkDigTries_ = 0;
-                walkDigBudget_ = std::max<int32_t>(4, world_.world().tileHealth(step.x, step.y));
+                // The budget is the number of **hits** the block needs, not its
+                // health: a fist does six damage a hit (the 2026-10-18 capture),
+                // so an 18 health block takes three. The health was the budget
+                // before, which meant eighteen punches at a block that broke
+                // after three -- and, worse, eighteen punches at a block the
+                // server refuses to break at all (a tile this bot has no rights
+                // to). Repeating a punch on a tile the server ignores is what
+                // the anti-cheat reads as an attack, and it is what cost the
+                // owner an account.
+                const int32_t health = std::max<int32_t>(0, world_.world().tileHealth(step.x, step.y));
+                walkDigBudget_ = std::max<int32_t>(4, (health + kFistDamagePerHit - 1) / kFistDamagePerHit);
             }
             tries = walkDigTries_;
             budget = walkDigBudget_;

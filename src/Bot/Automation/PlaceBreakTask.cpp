@@ -196,6 +196,14 @@ core::Status PlaceBreakTask::start(Bot& bot) {
         return Error(ErrorCode::INVALID_ARGUMENT,
                      "place and break needs at least one selected tile");
     }
+    // The tiles are anchored to where the bot stood when the task started, not
+    // to where the bot is standing now. A cell two rows up is not adjacent, so
+    // placing on it makes the bot walk (and climb) towards it -- and a target
+    // that follows the bot climbs with it, until the bot is building against
+    // the ceiling. The anchor is what keeps the loop on the tiles its owner
+    // picked.
+    anchorX_ = bot.localPlayer()->x;
+    anchorY_ = bot.localPlayer()->y;
     LUM_INFO(kSubsystem, "%s started place and break: block %u on %llu tile(s)",
              bot.name().c_str(), static_cast<unsigned>(blockItem_),
              static_cast<unsigned long long>(cells_.size()));
@@ -215,17 +223,10 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
 
     const game::Player& player = *bot.localPlayer();
     const game::World& world = bot.world().world();
-    if (anchorX_ != player.x || anchorY_ != player.y) {
-        anchorX_ = player.x;
-        anchorY_ = player.y;
-        index_ = 0;
-        aboveSeenForeground_ = 0;
-        abovePunchesLeft_ = -1;
-        aboveGiveUpLogged_ = false;
-        for (auto& cell : cells_) {
-            cell = Cell{cell.dx, cell.dy};
-        }
-    }
+    // The tiles are anchored (see start()): the bot's own position is not part
+    // of the geometry any more, only of the reach.
+    const int32_t anchorX = anchorX_;
+    const int32_t anchorY = anchorY_;
     // Break-above-first: any foreign block on the tile directly above the bot
     // must go before the place/punch cycle starts on the selected cells.
     // (Owner rule: "jika block di atasnya itu batu atau block lain, break
@@ -329,8 +330,8 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
     for (size_t step = 0; step < cells_.size(); ++step) {
         const size_t cellIndex = (index_ + step) % cells_.size();
         Cell& cell = cells_[cellIndex];
-        const int32_t x = player.x + cell.dx;
-        const int32_t y = player.y + cell.dy;
+        const int32_t x = anchorX + cell.dx;
+        const int32_t y = anchorY + cell.dy;
         const game::Tile* tile = world.tile(x, y);
         if (tile == nullptr || tile->isLock() || tile->isDoor() || world.isBedrock(x, y)) {
             continue;

@@ -4767,6 +4767,30 @@ LUM_TEST(PlaceBreak, aForeignAboveBlockDoesNotStallTheLoopAndEachCyclePlacesAgai
     LUM_CHECK_EQ(task.lastTileY(), int32_t{4});
 }
 
+LUM_TEST(PlaceBreak, theTilesStayWhereTheBotStarted) {
+    // The reported live symptom was "it builds upward until the ceiling". A
+    // cell two rows up is not adjacent, so placing on it makes the bot walk
+    // (and climb) towards it -- and a target that follows the bot climbs with
+    // it, one row per cycle, until the bot builds against the ceiling. The
+    // tiles are anchored to where the bot started instead.
+    CollectingBot fixture;
+    fixture.bot.inventory().applyUpdate(0, 2, 50);
+    bot::PlaceBreakTask task(2, 1u << 1); // the cell at (-1,-2): row 0, column 1
+    LUM_CHECK(task.start(fixture.bot).isOk());
+
+    // The bot stands at (5,5), so the tile is (4,3).
+    static_cast<void>(task.update(fixture.bot, 1000));
+    LUM_CHECK_EQ(task.lastTileX(), int32_t{4});
+    LUM_CHECK_EQ(task.lastTileY(), int32_t{3});
+
+    // Now the bot moves (it has to walk to reach that tile). The target must
+    // stay where it was picked.
+    static_cast<void>(fixture.bot.players().updatePosition(4242, 3, 3, 0, 0, game::PlayerState::Idle));
+    static_cast<void>(task.update(fixture.bot, 1400));
+    LUM_CHECK_EQ(task.lastTileX(), int32_t{4});
+    LUM_CHECK_EQ(task.lastTileY(), int32_t{3});
+}
+
 LUM_TEST(PlaceBreak, aPunchTheServerDropsDoesNotSpendTheBudget) {
     // The live failure (zephyr.log, 2026-11-10 17:17): "leaving tile 32,22
     // alone: its block would not break after the punch budget ran out (health

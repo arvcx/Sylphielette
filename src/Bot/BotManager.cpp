@@ -937,6 +937,7 @@ core::Status BotManager::save() const {
         // keeps its bot instead of resetting the selection.
         entry.set("place_break_mask", static_cast<int64_t>(config.placeBreakMask));
     entry.set("place_break_mask_version", static_cast<int64_t>(config.placeBreakMaskVersion));
+    entry.set("dig_through_blocks", config.digThroughBlocks);
         // The block the place-and-break task puts on those cells, by item id.
         // Beside the mask because the two are one setting: a shape and what to
         // farm on it.
@@ -1224,6 +1225,10 @@ core::Status BotManager::load() {
         }
         config.placeBreakMask = mask;
         config.placeBreakMaskVersion = 1;
+        // Whether a click may break the block in the way. Off unless the file
+        // says otherwise: a bot that hammers a tile the server refuses to
+        // break looks like an attack to the anti-cheat.
+        config.digThroughBlocks = entry.getBool("dig_through_blocks", false);
         // The block id. Zero when the file predates it or the user has not
         // chosen one, and the task refuses that rather than guessing an id.
         config.placeBreakItem = static_cast<uint16_t>(

@@ -203,6 +203,14 @@ struct BotConfig {
     /// so. The flag is a setting, not a task: the task exists only while the
     /// server has flagged the session.
     bool autoTutorial = false;
+    /// Whether a click that crosses a wall may break the block in the way.
+    ///
+    /// Off by default, and that is the safe answer: the click-to-walk path
+    /// punches the block in front of the bot, and a bot that hammers a tile the
+    /// server ignores (a tile it has no build rights on) looks exactly like
+    /// what the anti-cheat reads as an attack. It cost the owner an account.
+    /// The reference clients never dig implicitly either.
+    bool digThroughBlocks = false;
     /// Place-and-break cells, as a bit mask over the 5x5 square around the bot,
     /// one bit per cell, bit index `row * 5 + col` (bit 12 = the centre = the
     /// bot's own tile). A mask rather than a single cell because a user wants
@@ -474,6 +482,10 @@ public:
     /// (bit `row * 5 + col`).
     [[nodiscard]] uint32_t placeBreakMask() const noexcept;
     void setPlaceBreakMask(uint32_t mask);
+    /// Whether a click may break the block in the way. Off by default: see
+    /// `BotConfig::digThroughBlocks`.
+    [[nodiscard]] bool digThroughBlocks() const noexcept { return config_.digThroughBlocks; }
+    void setDigThroughBlocks(bool enabled);
     /// The block the place-and-break task places. Persisted beside the mask so
     /// the next Start places the same block; 0 means not chosen.
     [[nodiscard]] uint16_t placeBreakItem() const noexcept;

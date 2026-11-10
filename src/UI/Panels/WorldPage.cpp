@@ -234,6 +234,23 @@ void WorldPage::drawToolbar(PanelContext& context, zephyr::bot::Bot& bot) {
             setTooltip("the local player's tile");
         }
 
+        // Whether a click may break the block in the way. Off by default: the
+        // bot would punch the wall in front of it, and a bot that keeps
+        // punching a tile the server refuses to break is what the anti-cheat
+        // reads as an attack -- it cost the owner an account.
+        ImGui::SameLine(0.0f, 14.0f);
+        bool dig = bot.digThroughBlocks();
+        if (toggleSwitch("world_dig_through", "Dig through blocks", dig,
+                         toggleSwitchWidth("Dig through blocks"))) {
+            bot.setDigThroughBlocks(dig);
+            if (context.app != nullptr && context.app->bots != nullptr) {
+                static_cast<void>(context.app->bots->save());
+            }
+        }
+        setTooltip("Let a click break the block that is in the way. Off by default: "
+                   "the bot punches the wall, and a bot that keeps punching a tile the "
+                   "server ignores is what the anti-cheat reads as an attack.");
+
         // Warp belongs where the world is looked at. Its destination is still the
         // user's; the bot detail strip carries the same verb for a fixed page.
         if (warpBotId_ != bot.id()) {
