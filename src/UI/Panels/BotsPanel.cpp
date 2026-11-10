@@ -286,7 +286,7 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
                 // thing that fills it. It used to print "No bots" in the
                 // corner of an empty box, which said what was missing and
                 // nothing about what to do.
-                emptyState("No bots yet", "Add your first bot to start a fleet.",
+                emptyState("No bots yet", "Add a bot to start a fleet.",
                            icon::Bots, "Add bot", [&] { openAddBot = true; });
             }
         }
