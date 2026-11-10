@@ -3986,6 +3986,22 @@ LUM_TEST(Factory, refusesPnBOnTheCropRow) {
     LUM_CHECK(status.error().message().find("separate PnB tile") != std::string_view::npos);
 }
 
+LUM_TEST(Bot, logRevisionChangesWhenMessagesAreAddedOrCleared) {
+    bot::Bot client(1, bot::BotConfig{}, nullptr, nullptr);
+    const auto messageRevision = client.logRevision(false);
+    const auto packetRevision = client.logRevision(true);
+    client.logGame("test record");
+    LUM_CHECK(client.logRevision(false) > messageRevision);
+    LUM_CHECK_EQ(client.logRevision(true), packetRevision);
+    LUM_CHECK_EQ(client.gameLogRecords().size(), size_t{1});
+
+    const auto beforeClear = client.logRevision(false);
+    client.clearLog();
+    LUM_CHECK(client.logRevision(false) > beforeClear);
+    LUM_CHECK(client.logRevision(true) > packetRevision);
+    LUM_CHECK(client.gameLogRecords().empty());
+}
+
 LUM_TEST(Bot, detectsMaladyFromOwnConsoleMessages) {
     bot::Bot client(1, bot::BotConfig{}, nullptr, nullptr);
     const auto console = [&](std::string line) {
@@ -4043,6 +4059,48 @@ LUM_TEST(BotManager, randomReconnectKeepsOneDeadlineUntilManualStop) {
     LUM_CHECK(!bots.reconnectSecondsRemaining(id.value()).has_value());
 }
 
+LUM_TEST(BotManager, removingPoolProxyClearsMatchingBotAssignments) {
+    bot::BotManager bots(nullptr, nullptr, nullptr);
+    LUM_CHECK(bots.proxyPool().importText("old.example:1080:old").hasValue());
+    bot::BotConfig assigned;
+    assigned.name = "assigned";
+    assigned.proxyFromPool = true;
+    assigned.proxyHost = "old.example";
+    assigned.proxyPort = 1080;
+    assigned.proxyUser = "old";
+    assigned.proxyPassword = "test";
+    const auto assignedId = bots.create(assigned);
+    LUM_CHECK(assignedId.hasValue());
+
+    assigned.name = "custom";
+    assigned.proxyFromPool = false;
+    assigned.proxyUser = "other";
+    const auto customId = bots.create(assigned);
+    LUM_CHECK(customId.hasValue());
+
+    bots.removeProxy("old.example", 1080, "old");
+    LUM_CHECK(bots.proxyPool().empty());
+    const auto cleared = bots.find(assignedId.value())->configSnapshot();
+    LUM_CHECK(!cleared.hasProxy() && !cleared.proxyFromPool && cleared.proxyPassword.empty());
+    LUM_CHECK(!bots.find(assignedId.value())->connection().settings().useSocks5);
+    LUM_CHECK_EQ(bots.find(customId.value())->configSnapshot().proxyUser, std::string("other"));
+}
+
+LUM_TEST(BotManager, staleAutomaticAssignmentBecomesDirectWhenPoolIsEmpty) {
+    bot::BotManager bots(nullptr, nullptr, nullptr);
+    bot::BotConfig config;
+    config.proxyFromPool = true;
+    config.proxyHost = "old.example";
+    config.proxyPort = 1080;
+    const auto id = bots.create(config);
+    LUM_CHECK(id.hasValue());
+
+    // Missing account credentials prevent an actual login.
+    LUM_CHECK(!bots.start(id.value()).isOk());
+    LUM_CHECK(!bots.find(id.value())->configSnapshot().hasProxy());
+    LUM_CHECK(!bots.find(id.value())->connection().settings().useSocks5);
+}
+
 LUM_TEST(BotManager, assignsExistingBotsOnStartAndNeverUsesDirectWhenPoolIsFull) {
     bot::BotManager bots(nullptr, nullptr, nullptr);
     bot::BotConfig automatic;
@@ -4071,10 +4129,10 @@ LUM_TEST(BotManager, assignsExistingBotsOnStartAndNeverUsesDirectWhenPoolIsFull)
     bots.proxyPool().clear();
     LUM_CHECK(!bots.preflightStartAll().isOk());
     LUM_CHECK(!bots.reconnect(existing.value()).isOk());
-    // An emptied pool must not wipe the saved proxy and push the bot direct:
-    // that leaked the real IP and broke the token/IP binding in the field
-    // (logs 2026-11-09: "connecting direct: no proxy on this session").
-    LUM_CHECK(bots.find(existing.value())->config().hasProxy());
+    // A manual reconnect after the pool is cleared drops the old automatic
+    // assignment. The direct fleet preflight above still blocks a mass login.
+    LUM_CHECK(!bots.find(existing.value())->config().hasProxy());
+    LUM_CHECK(bots.find("manual")->config().hasProxy());
 }
 
 LUM_TEST(ProxyPool, roundRobinAdvancesButAnAlreadyAssignedBotKeepsItsProxy) {
@@ -4517,6 +4575,51 @@ LUM_TEST(PlaceBreak, theLoopEndsWhenTheBagHasNoBlockLeft) {
     LUM_CHECK_EQ(task.placed(), uint32_t{0});
 }
 
+LUM_TEST(PlaceBreak, skipsTheLockAboveAndAttemptsAnEmptySelectedTile) {
+    CollectingBot fixture;
+    fixture.bot.inventory().applyUpdate(0, 2, 50);
+    game::Tile lock;
+    lock.foreground = 56;
+    lock.extraKind = game::tileExtra::kLock;
+    fixture.bot.world().world().applyTileUpdate(5, 4, lock);
+    bot::PlaceBreakTask task(2, 0b111);
+    LUM_CHECK(task.start(fixture.bot).isOk());
+    LUM_CHECK(task.update(fixture.bot, 1000) == bot::TaskState::Waiting);
+    LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Place);
+    LUM_CHECK_EQ(task.lastTileX(), 4);
+}
+
+LUM_TEST(PlaceBreak, manualFarmCanRunWithStartPausedEnabled) {
+    CollectingBot fixture;
+    fixture.bot.inventory().applyUpdate(0, 2, 50);
+    const auto task = std::make_shared<bot::PlaceBreakTask>(2, 0b111);
+    LUM_CHECK(fixture.bot.automation()->enqueue(task).isOk());
+    fixture.bot.tick(1000);
+    LUM_CHECK_EQ(task->attempts(), uint32_t{1});
+}
+
+LUM_TEST(PlaceBreak, returnsToPlacementAfterTheBlockBelowBreaks) {
+    CollectingBot fixture;
+    fixture.bot.inventory().applyUpdate(0, 2, 50);
+    auto& world = fixture.bot.world().world();
+    game::Tile dirt;
+    dirt.foreground = 2;
+    world.applyTileUpdate(5, 6, dirt);
+    bot::PlaceBreakTask task(2, 1u << 7);
+    LUM_CHECK(task.start(fixture.bot).isOk());
+
+    LUM_CHECK(task.update(fixture.bot, 1000) == bot::TaskState::Waiting);
+    LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Punch);
+    LUM_CHECK_EQ(task.lastTileY(), 6);
+
+    // Simulate the world update that confirms the block broke.
+    world.applyTileUpdate(5, 6, game::Tile{});
+    LUM_CHECK(task.update(fixture.bot, 1200) == bot::TaskState::Waiting);
+    LUM_CHECK_EQ(task.attempts(), uint32_t{2});
+    LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Place);
+    LUM_CHECK_EQ(task.lastTileY(), 6);
+}
+
 LUM_TEST(PlaceBreak, theLoopAimsAtTheSelectedRowInOrder) {
     // The bot stands at (5,5). With the top row selected, the three cells above
     // it are (4,4), (5,4) and (6,4), and the loop takes them in that order, one
@@ -4623,6 +4726,15 @@ LUM_TEST(PlaceBreak, aForeignAboveBlockDoesNotStallTheLoopAndEachCyclePlacesAgai
     LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Place);
     LUM_CHECK_EQ(task.lastTileX(), int32_t{4});
     LUM_CHECK_EQ(task.lastTileY(), int32_t{4});
+}
+
+LUM_TEST(WorldJoin, enterGameUsesTheRedirectMode) {
+    const auto login = bot::BotConnection::makeEnterGameRequest(false);
+    LUM_CHECK_EQ(login.netId(), protocol::netid::Text);
+    LUM_CHECK_EQ(login.asText(), std::string("action|enter_game\n"));
+    const auto world = bot::BotConnection::makeEnterGameRequest(true);
+    LUM_CHECK_EQ(world.netId(), protocol::netid::Text);
+    LUM_CHECK_EQ(world.asText(), std::string("action|enter_game\ninvitedWorld|\ncrossplaySetting|0\n"));
 }
 
 LUM_TEST(WorldJoin, theRequestRidesGameMessageAndCarriesTheUpperCasedName) {

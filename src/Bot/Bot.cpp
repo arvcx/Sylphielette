@@ -292,6 +292,29 @@ void Bot::updateConfig(BotConfig config) {
     applyConfiguration();
 }
 
+void Bot::clearProxyAssignment() {
+    {
+        const std::lock_guard lock(mutex_);
+        config_.proxyHost.clear();
+        config_.proxyPort = 0;
+        config_.proxyUser.clear();
+        config_.proxyPassword.clear();
+        config_.proxyFromPool = false;
+    }
+    connection_.setDiscoveryFallbacks({});
+    applyConfiguration();
+    {
+        const std::lock_guard lock(holdMutex_);
+        if (loginHoldKind_ == "proxy") {
+            loginHoldKind_.clear();
+            loginHoldReason_.clear();
+            loginHoldUntilMs_ = 0;
+            startFailures_.store(0);
+            startCooldownUntilMs_.store(0);
+        }
+    }
+}
+
 void Bot::setName(std::string value) {
     std::lock_guard lock(mutex_);
     name_ = std::move(value);
@@ -461,6 +484,7 @@ void Bot::log(core::LogLevel level, const char* fmt, ...) {
                                   static_cast<std::ptrdiff_t>(logRecords_.size() / 2));
         }
         logRecords_.push_back(BotLogRecord{level, message, now});
+        messageLogRevision_.fetch_add(1, std::memory_order_relaxed);
     }
 
     core::LogRecord record;
@@ -490,6 +514,7 @@ void Bot::logGame(const std::string& message) {
     }
     gameLogRecords_.push_back(BotLogRecord{core::LogLevel::Info, message,
                                            std::chrono::system_clock::now()});
+    messageLogRevision_.fetch_add(1, std::memory_order_relaxed);
 }
 
 std::vector<BotLogRecord> Bot::gameLogRecords() const {
@@ -598,6 +623,7 @@ void Bot::logPacket(bool outgoing, const protocol::GamePacket& packet) {
     // about the app, it is a trace of the wire.
     packetLogRecords_.push_back(
         BotLogRecord{core::LogLevel::Debug, std::move(line), now});
+    packetLogRevision_.fetch_add(1, std::memory_order_relaxed);
 }
 
 std::vector<BotLogRecord> Bot::packetRecords() const {
@@ -622,6 +648,8 @@ void Bot::clearLog() {
     logRecords_.clear();
     gameLogRecords_.clear();
     packetLogRecords_.clear();
+    messageLogRevision_.fetch_add(1, std::memory_order_relaxed);
+    packetLogRevision_.fetch_add(1, std::memory_order_relaxed);
 }
 
 core::Status Bot::resolveCredentials(BotCredentials& out) const {
@@ -3765,6 +3793,11 @@ void Bot::tick(uint64_t now) {
     }
 
     if (config_.startPaused) {
+        // A manual Farm start can run after the user connects a paused bot.
+        // Keep the background modules and other automatic work paused.
+        if (hasWorld() && automation_ && automation_->currentTaskName() == "place-break") {
+            automation_->tick(now);
+        }
         return;
     }
     // The second half of a drop or a trash: the server opened the confirmation,

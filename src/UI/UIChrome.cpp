@@ -243,6 +243,29 @@ bool beginHost() {
 
 void endHost() { ImGui::End(); }
 
+bool navigationTab(const char* label, const ImVec2& size, bool active) {
+    const Palette p = palette();
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_Button, active ? rgba(p.surfaceActive) : ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, rgba(p.surfaceHover));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, rgba(p.surfaceActive));
+    ImGui::PushStyleColor(ImGuiCol_Text, active ? rgba(p.text) : rgba(p.textMuted));
+    const bool clicked = ImGui::Button(label, size);
+    ImGui::PopStyleColor(4);
+    ImGui::PopStyleVar();
+    if (active) {
+        const ImVec2 min = ImGui::GetItemRectMin();
+        const ImVec2 max = ImGui::GetItemRectMax();
+        const float inset = std::min(space(2), (max.x - min.x) * 0.25f);
+        const float line = std::max(1.0f, space(1) * 0.4f);
+        ImGui::GetWindowDrawList()->AddRectFilled(
+            ImVec2(min.x + inset, max.y - line),
+            ImVec2(max.x - inset, max.y),
+            ImGui::GetColorU32(rgba(p.accent)), line * 0.5f);
+    }
+    return clicked;
+}
+
 Page drawTopNavigation(Page current) {
     constexpr Page mainPages[] = {Page::Bots, Page::List, Page::Executor,
                                   Page::Proxy, Page::Switch, Page::Database};
@@ -250,7 +273,6 @@ Page drawTopNavigation(Page current) {
     constexpr int tabCount = 8;
 
     Page selected = current;
-    const Palette p = palette();
     ImGui::PushID("top_navigation");
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(space(1), space(1)));
 
@@ -261,18 +283,9 @@ Page drawTopNavigation(Page current) {
     const int perRow = available >= tabCount * minWidth + (tabCount - 1) * gap
                            ? tabCount : tabCount / 2;
     const float width = (available - (perRow - 1) * gap) / perRow;
-    const ImVec2 size(width, toolbarRowHeight());
-
-    const auto button = [&](const char* glyph, const char* label, bool selected) {
-        if (selected) {
-            ImGui::PushStyleColor(ImGuiCol_Button, rgba(p.accent));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, rgba(p.accentHover));
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive, rgba(p.accentActive));
-            ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.background));
-        }
-        const bool clicked = ImGui::Button(icon::label(glyph, label), size);
-        if (selected) ImGui::PopStyleColor(4);
-        return clicked;
+    const ImVec2 size(width, ImGui::GetFrameHeight() + space(1));
+    const auto button = [&](const char* glyph, const char* label, bool active) {
+        return navigationTab(icon::label(glyph, label), size, active);
     };
 
     int index = 0;

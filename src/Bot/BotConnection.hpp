@@ -209,6 +209,7 @@ public:
     /// channel (Text, not GameMessage), the upper-cased name and the absent
     /// trailing bar are pinned as a pure function.
     [[nodiscard]] static protocol::GamePacket makeJoinRequest(std::string_view worldName);
+    [[nodiscard]] static protocol::GamePacket makeEnterGameRequest(bool worldEntry);
 
     /// Scheduled work, run on the network thread: ping, keep alive, reconnect.
     void start();

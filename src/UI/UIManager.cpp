@@ -508,22 +508,34 @@ void UIManager::drawTitleBar() {
         dragAnchorValid_ = false;
     }
 
-    // The product name, centred in the title bar. On the gate the card already
-    // carries the brand, so the bar just drags and stays clean.
     if (!gatedLayout_) {
         const float textSize = ImGui::GetFontSize();
         const float textY = barPos.y + (barSize.y - textSize) * 0.5f;
-        const float textWidth = ImGui::CalcTextSize(title_.c_str()).x;
-        const float textX = barPos.x + (barSize.x - textWidth) * 0.5f;
+        float textX = barPos.x + rightInset;
+        draw->PushClipRect(barPos, ImVec2(barPos.x + barSize.x - buttonsWidth, barPos.y + barSize.y), true);
         if (brandLogo_.texture() != ImTextureID_Invalid) {
-            const float markSize = textSize;
-            const ImVec2 markPos(barPos.x + rightInset, textY);
+            const ImVec2 markPos(textX, textY);
             draw->AddImage(ImTextureRef(brandLogo_.texture()), markPos,
-                           ImVec2(markPos.x + markSize, markPos.y + markSize));
+                           ImVec2(markPos.x + textSize, markPos.y + textSize));
+            textX += textSize + space(2);
         }
-        draw->AddText(ImVec2(textX, textY),
-                      ImGui::ColorConvertFloat4ToU32(ImVec4(p.text[0], p.text[1], p.text[2], 0.92f)),
-                      title_.c_str());
+        draw->AddText(ImVec2(textX, textY), ImGui::GetColorU32(rgba(p.text)), ZEPHYR_DISPLAY_NAME);
+        textX += ImGui::CalcTextSize(ZEPHYR_DISPLAY_NAME).x + space(3);
+#ifdef NDEBUG
+        constexpr const char* buildLabel = "v" ZEPHYR_VERSION_STRING;
+#else
+        constexpr const char* buildLabel = "Debug";
+#endif
+        const float labelSize = textSize * 0.85f;
+        const ImVec2 badgeMin(textX, textY);
+        const ImVec2 badgeMax(textX + ImGui::CalcTextSize(buildLabel).x * 0.85f + space(3),
+                              textY + textSize);
+        draw->AddRectFilled(badgeMin, badgeMax, ImGui::GetColorU32(rgba(p.surfaceOverlay)),
+                            ImGui::GetStyle().FrameRounding);
+        draw->AddText(ImGui::GetFont(), labelSize,
+                      ImVec2(textX + space(1) * 1.5f, textY + (textSize - labelSize) * 0.5f),
+                      ImGui::GetColorU32(rgba(p.textMuted)), buildLabel);
+        draw->PopClipRect();
     }
 
     float x = barPos.x + barSize.x - buttonsWidth;
@@ -825,6 +837,13 @@ void UIManager::releaseRenderer() {
 }
 
 void UIManager::presentFrame(float red, float green, float blue) {
+    // Panels still process asynchronous results while minimized. Only skip
+    // framebuffer work here, so restoring the window has fresh UI state.
+    if (glfwGetWindowAttrib(window_, GLFW_ICONIFIED) == GLFW_TRUE) {
+        ImGui::EndFrame();
+        return;
+    }
+    ImGui::Render();
     if (d3dContext_ == nullptr || !resizeBackBuffer()) {
         return;
     }
@@ -1020,7 +1039,9 @@ bool UIManager::processInput() {
     // full speed on the same CPU that runs the bots. Waiting on events also means
     // the process sleeps instead of burning a core, and input still wakes it
     // immediately, so a click to focus the window costs nothing.
-    if (glfwGetWindowAttrib(window_, GLFW_FOCUSED) == GLFW_TRUE) {
+    if (glfwGetWindowAttrib(window_, GLFW_ICONIFIED) == GLFW_TRUE) {
+        glfwWaitEventsTimeout(kIdleFrameSeconds);
+    } else if (glfwGetWindowAttrib(window_, GLFW_FOCUSED) == GLFW_TRUE) {
         if (GetSystemMetrics(SM_REMOTESESSION) != 0) {
             // On RDP, Present may not wait for a display refresh. Bound focused
             // rendering too; GLFW still processes clicks while waiting.
@@ -1042,6 +1063,7 @@ bool UIManager::processInput() {
         windowShouldClose_ = true;
         return false;
     }
+    if (glfwGetWindowAttrib(window_, GLFW_ICONIFIED) == GLFW_TRUE) return true;
     updateDpi();
 
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
@@ -1142,7 +1164,6 @@ bool UIManager::renderFrame() {
     if (gated) {
         loginView_.setScale(dpiScale_);
         drawLicenseGate();
-        ImGui::Render();
         const Palette gateColors = ::zephyr::ui::palette();
         presentFrame(gateColors.background[0], gateColors.background[1],
                      gateColors.background[2]);
@@ -1161,6 +1182,7 @@ bool UIManager::renderFrame() {
     // Global navigation chooses the workspace; page-local tabs start directly
     // underneath it, without a second page-title strip.
     page_ = drawTopNavigation(page_);
+    ImGui::Separator();
     // A .txt dropped on the window belongs to the page that knows how to read
     // it. Anywhere else it is a mistake worth naming rather than a file that
     // silently goes nowhere.
@@ -1240,7 +1262,6 @@ bool UIManager::renderFrame() {
         licenseDialog_->draw(licenseService_, context_.app->tasks);
     }
 
-    ImGui::Render();
     const Palette colors = ::zephyr::ui::palette();
     presentFrame(colors.background[0], colors.background[1], colors.background[2]);
     return !windowShouldClose_;

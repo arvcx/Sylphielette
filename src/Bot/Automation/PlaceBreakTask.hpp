@@ -113,6 +113,8 @@ private:
     int32_t lastTileX_ = 0;
     int32_t lastTileY_ = 0;
     uint64_t nextActionAtMs_ = 0;
+    int32_t anchorX_ = -1;
+    int32_t anchorY_ = -1;
     // Break-above-first budget: foreign block sitting on the tile directly
     // above the bot (dx==0, dy==-1) is punched before any place/punch cycle.
     // -1 = not yet captured for the current foreground. Capped so a

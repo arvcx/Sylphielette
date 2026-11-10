@@ -717,9 +717,9 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
         // Without this the removal only lived in memory: the pool reloads from
         // `proxy.pool` on the next start and the entry the user just deleted
         // came back.
-        pool.remove(pendingRemoveHost_, pendingRemovePort_, pendingRemoveUser_);
-        const core::Status saved = app.bots->saveProxyPool();
-        static_cast<void>(app.saveAll());
+        app.bots->removeProxy(pendingRemoveHost_, pendingRemovePort_, pendingRemoveUser_);
+        core::Status saved = app.bots->saveProxyPool();
+        if (saved.isOk()) saved = app.saveAll();
         if (saved.isOk()) {
             notify(removeLabel + " removed", StatusKind::Success);
         } else {
@@ -1089,7 +1089,7 @@ void ProxyPanel::removeMatching(core::AppContext& app, bool shadowbanned) {
         }
     }
     for (const ProxyEntry& entry : doomed) {
-        pool.remove(entry.host, entry.port, entry.user);
+        app.bots->removeProxy(entry.host, entry.port, entry.user);
         passwords_.erase(entry.credentialKey);
     }
     if (!doomed.empty()) {

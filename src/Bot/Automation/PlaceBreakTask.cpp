@@ -26,8 +26,6 @@ constexpr int32_t kMaxPlaceFailures = 3;
 /// breakable block (stone, dirt) needs a handful; a lock would need dozens, and
 /// the loop must not spend its whole life on it.
 constexpr int32_t kMaxAbovePunches = 12;
-/// How long a pass that found nothing to do waits before looking again.
-constexpr uint64_t kIdleCycleMs = 250;
 
 /// A punch that never left the client must not eat punch budget: the pacer
 /// refusal is handled by the caller, and these are the local pre-send refusals
@@ -93,6 +91,8 @@ core::Status PlaceBreakTask::start(Bot& bot) {
     lastTileX_ = 0;
     lastTileY_ = 0;
     nextActionAtMs_ = 0;
+    anchorX_ = -1;
+    anchorY_ = -1;
     abovePunchesLeft_ = -1;
     aboveSeenForeground_ = 0;
     aboveGiveUpLogged_ = false;
@@ -160,6 +160,17 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
 
     const game::Player& player = *bot.localPlayer();
     const game::World& world = bot.world().world();
+    if (anchorX_ != player.x || anchorY_ != player.y) {
+        anchorX_ = player.x;
+        anchorY_ = player.y;
+        index_ = 0;
+        aboveSeenForeground_ = 0;
+        abovePunchesLeft_ = -1;
+        aboveGiveUpLogged_ = false;
+        for (auto& cell : cells_) {
+            cell = Cell{cell.dx, cell.dy};
+        }
+    }
     // Break-above-first: any foreign block on the tile directly above the bot
     // must go before the place/punch cycle starts on the selected cells.
     // (Owner rule: "jika block di atasnya itu batu atau block lain, break
@@ -168,7 +179,7 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
         const int32_t ax = player.x;
         const int32_t ay = player.y - 1;
         const game::Tile* above = world.tile(ax, ay);
-        if (above != nullptr) {
+        if (above != nullptr && !above->isLock() && !above->isDoor() && !world.isBedrock(ax, ay)) {
             const uint16_t fg = above->foreground;
             if (fg != 0 && fg != blockItem_) {
                 if (fg != aboveSeenForeground_) {
@@ -177,8 +188,9 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                     aboveGiveUpLogged_ = false;
                 }
                 if (abovePunchesLeft_ < 0) {
-                    abovePunchesLeft_ = std::min<int32_t>(
-                        std::max<int32_t>(4, world.tileHealth(ax, ay)), kMaxAbovePunches);
+                    const int32_t health = std::max<int32_t>(4, world.tileHealth(ax, ay));
+                    abovePunchesLeft_ = world.isDiggable(ax, ay) ? health
+                                                              : std::min(health, kMaxAbovePunches);
                 }
                 if (abovePunchesLeft_ > 0) {
                     ++attempts_;
@@ -191,6 +203,8 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                     }
                     if (punchWasSent(status)) {
                         --abovePunchesLeft_;
+                    } else {
+                        abovePunchesLeft_ = 0;
                     }
                     if (status.isOk()) {
                         ++punched_;
@@ -219,7 +233,6 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
     // keep placing after the last one was spent.
     const uint32_t stock = bot.inventory().countOf(blockItem_);
     const bool haveBlock = stock > 0;
-    bool pending = false;    // a placement is waiting for the server's echo
     bool ourBlock = false;   // a selected tile still holds our block
     bool emptyTile = false;  // a selected tile is empty
     bool wouldNotBreak = false;  // a selected tile holds our block but its punch budget is spent
@@ -230,24 +243,28 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
         const int32_t x = player.x + cell.dx;
         const int32_t y = player.y + cell.dy;
         const game::Tile* tile = world.tile(x, y);
-        if (tile == nullptr) {
+        if (tile == nullptr || tile->isLock() || tile->isDoor() || world.isBedrock(x, y)) {
             continue;
         }
         const uint16_t foreground = tile->foreground;
         if (foreground != cell.seenForeground) {
+            const bool farmBlockBroke = foreground == 0 && cell.seenForeground == blockItem_;
             // A different tile than the one the bookkeeping described: a fresh
             // punch budget and a fresh placement count.
             cell.seenForeground = foreground;
             cell.punchesLeft = -1;
             cell.placeFailures = 0;
             cell.pendingUntilMs = 0;
+            if (farmBlockBroke && cells_.size() > 1) {
+                index_ = (cellIndex + 1) % cells_.size();
+                return TaskState::Waiting;
+            }
         }
         if (cell.pendingUntilMs != 0) {
             if (foreground == blockItem_) {
                 cell.pendingUntilMs = 0; // confirmed: the punch comes next
             } else if (now < cell.pendingUntilMs) {
-                pending = true;
-                continue;
+                return TaskState::Waiting;
             } else {
                 // Sent, never echoed: the server refused it or the packet was
                 // lost. Count it, and try again on a later pass.
@@ -262,14 +279,11 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
         if (foreground == 0) {
             emptyTile = true;
         } else {
-            // Both our block and a foreign one are punched; the difference is
-            // only the budget cap. Ours is uncapped (it is the block we placed,
-            // a stub catalogue may not know its health); a foreign block is
-            // capped like break-above-first (kMaxAbovePunches), so a lock on a
-            // selected tile cannot hog every tick forever.
+            // Use the full health budget for the farm block and for terrain
+            // that pathfinding can dig. Limit attempts on other foregrounds.
             if (cell.punchesLeft < 0) {
                 cell.punchesLeft =
-                    foreground == blockItem_
+                    foreground == blockItem_ || world.isDiggable(x, y)
                         ? std::max<int32_t>(4, world.tileHealth(x, y))
                         : std::min<int32_t>(std::max<int32_t>(4, world.tileHealth(x, y)),
                                             kMaxAbovePunches);
@@ -318,7 +332,8 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                               y, status.error().toString().c_str());
                 }
             }
-            index_ = (cellIndex + 1) % cells_.size();
+            // Stay on this tile until the server confirms the placement.
+            index_ = status.isOk() ? cellIndex : (cellIndex + 1) % cells_.size();
             nextActionAtMs_ = now + placeDelayMs_;
             return TaskState::Waiting;
         }
@@ -336,7 +351,9 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
             // refund. The budget only stops a tile that will not break, and it
             // is only spent on a punch that was actually sent (never on a paced
             // refusal or a local pre-send refusal).
-            if (punchWasSent(status)) {
+            if (!punchWasSent(status)) {
+                cell.punchesLeft = 0;
+            } else {
                 --cell.punchesLeft;
                 if (cell.punchesLeft == 0) {
                     LUM_INFO(kSubsystem,
@@ -351,7 +368,8 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                 LUM_DEBUG(kSubsystem, "%s punch on %d,%d failed: %s", bot.name().c_str(), x, y,
                           status.error().toString().c_str());
             }
-            index_ = (cellIndex + 1) % cells_.size();
+            // Follow the same block until it breaks, as the dig path does.
+            index_ = status.isOk() ? cellIndex : (cellIndex + 1) % cells_.size();
             nextActionAtMs_ = now + punchDelayMs_;
             return TaskState::Waiting;
         }
@@ -360,7 +378,7 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
 
     ++cycles_;
     index_ = 0;
-    if (!pending) {
+    {
         // A whole pass with nothing this task may do. Name the reason: it is
         // the difference between "the blocks ran out" (the requested loop) and
         // "somebody else is standing on every selected tile".
@@ -377,18 +395,18 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                      "%s place and break finished: every placed block would not break",
                      bot.name().c_str());
         } else if (!emptyTile) {
+            bot.logGame("Farm stopped: select a free tile within reach where the bot can build.");
             LUM_INFO(kSubsystem,
                      "%s place and break finished: no selected tile is free to place on",
                      bot.name().c_str());
         } else {
+            bot.logGame("Farm stopped: placement was not confirmed. Check build access and selected tiles.");
             LUM_INFO(kSubsystem,
                      "%s place and break finished: the server refused every selected tile",
                      bot.name().c_str());
         }
         return TaskState::Completed;
     }
-    nextActionAtMs_ = now + kIdleCycleMs;
-    return TaskState::Waiting;
 }
 
 core::JsonValue PlaceBreakTask::toJson() const {

@@ -131,7 +131,6 @@ int drawTabRow(const char* id, const char* const* glyphs, const char* const* lab
     ImGui::BeginChild(id, ImVec2(0.0f, rows * height + (rows - 1) * style.ItemSpacing.y),
                       ImGuiChildFlags_None);
 
-    const Palette p = palette();
     int clicked = -1;
     for (int i = 0; i < count; ++i) {
         if (i % perRow == 0 && i + perRow > count) {
@@ -141,33 +140,9 @@ int drawTabRow(const char* id, const char* const* glyphs, const char* const* lab
         } else if (i % perRow != 0) {
             ImGui::SameLine();
         }
-        const bool isActive = active == i;
-        if (isActive) {
-            ImGui::PushStyleColor(ImGuiCol_Button,
-                                  ImVec4(p.accent[0], p.accent[1], p.accent[2], 0.90f));
-            ImGui::PushStyleColor(
-                ImGuiCol_ButtonHovered,
-                ImVec4(p.accentHover[0], p.accentHover[1], p.accentHover[2], 1.0f));
-            ImGui::PushStyleColor(
-                ImGuiCol_ButtonActive,
-                ImVec4(p.accentActive[0], p.accentActive[1], p.accentActive[2], 1.0f));
-            // The active tab fills with the accent, and the accent is light in this
-            // theme, so the default (also light) button text sits on a light fill
-            // and is unreadable. Push the window background as the text colour: it
-            // is the same value the reach grid uses for a glyph on a filled cell,
-            // so "on the accent" means the same thing in both places.
-            ImGui::PushStyleColor(ImGuiCol_Text,
-                                  ImVec4(p.background[0], p.background[1], p.background[2], 1.0f));
-        }
-        const char* text =
-            glyphs != nullptr && glyphs[i] != nullptr ? icon::label(glyphs[i], labels[i])
-                                                      : labels[i];
-        if (ImGui::Button(text, ImVec2(width, height))) {
-            clicked = i;
-        }
-        if (isActive) {
-            ImGui::PopStyleColor(4);
-        }
+        const char* text = glyphs != nullptr && glyphs[i] != nullptr
+            ? icon::label(glyphs[i], labels[i]) : labels[i];
+        if (navigationTab(text, ImVec2(width, height), active == i)) clicked = i;
     }
     ImGui::EndChild();
     return clicked;
@@ -191,13 +166,6 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
         return;
     }
 
-    const char* tabLabels[] = {"Main", "Session", "World", "Inventory",
-                               "Players", "Automation", "Logs"};
-    constexpr int kLogsTabIndex = 6;
-    const int clickedTab = drawTabRow("##botdetailtabs", nullptr, tabLabels, 7, tab_,
-                                      ImGui::GetFrameHeight());
-    if (clickedTab >= 0) tab_ = clickedTab;
-
     // A header band: the bot's name and a live status chip, so the detail page
     // always answers "whose page is this" at a glance instead of only naming it
     // in a tab far down.
@@ -212,29 +180,31 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
             dl->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + toolbarRowHeight()),
                               ImGui::ColorConvertFloat4ToU32(
                                   ImVec4(p.surfaceRaised[0], p.surfaceRaised[1], p.surfaceRaised[2], 0.55f)),
-                              activeTheme().rounding);
+                              std::min(activeTheme().rounding, space(1)));
             const bool online = bot::isOnline(headerSnap.state);
             const float leaveWidth = ImGui::CalcTextSize(icon::SignOut).x + space(2) +
                                      ImGui::CalcTextSize("Leave world").x +
                                      ImGui::GetStyle().FramePadding.x * 2.0f;
             const float actionsX = pos.x + width - leaveWidth;
             const uint32_t ping = online ? headerSnap.pingMs : 0;
-            const std::string pingLabel = "(" + std::to_string(ping) + ")";
+            const std::string pingLabel = ping > 0 ? std::to_string(ping) + " ms" : std::string();
+            const char* stateLabel = bot::toString(headerSnap.state);
             const float reserved = ImGui::CalcTextSize(pingLabel.c_str()).x +
-                                   ImGui::CalcTextSize(" connecting game server").x + space(5);
+                                   ImGui::CalcTextSize(stateLabel).x + space(7);
             const std::string displayName = ellipsize(
                 botDisplayName(headerSnap), std::max(48.0f, actionsX - pos.x - reserved));
             icon::text(icon::Bots, displayName.c_str());
-            ImGui::SameLine(0.0f, space(1));
-            const float* pingColour = !online || ping == 0 ? p.textMuted
-                                      : ping <= 120 ? p.checkOk
-                                      : ping <= 250 ? p.warning : p.error;
-            ImGui::TextColored(ImVec4(pingColour[0], pingColour[1], pingColour[2], 1.0f),
-                               "%s", pingLabel.c_str());
+            if (!pingLabel.empty()) {
+                ImGui::SameLine(0.0f, space(2));
+                const float* pingColour = ping <= 120 ? p.textMuted
+                                          : ping <= 250 ? p.warning : p.error;
+                ImGui::TextColored(ImVec4(pingColour[0], pingColour[1], pingColour[2], 1.0f),
+                                   "%s", pingLabel.c_str());
+            }
             ImGui::SameLine();
             // The state chip, coloured by state, is the one number a user
             // watches on this page.
-            badge(bot::toString(headerSnap.state), botStateKind(headerSnap.state));
+            badge(stateLabel, botStateKind(headerSnap.state));
 
             // Why it is not up, when there is a reason. A bare "error" on the one
             // line this page always shows is the least useful thing it could say,
@@ -272,6 +242,13 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
         // is skipped exactly when the window stack most needs balancing.
         ImGui::EndChild();
     }
+
+    const char* tabLabels[] = {"Main", "Session", "World", "Inventory",
+                               "Players", "Automation", "Logs"};
+    constexpr int kLogsTabIndex = 6;
+    const int clickedTab = drawTabRow("##botdetailtabs", nullptr, tabLabels, 7, tab_,
+                                      ImGui::GetFrameHeight());
+    if (clickedTab >= 0) tab_ = clickedTab;
 
     // Keep wire capture alive while its view is up, and only then. It is a
     // formatted line per frame, so the lease is re-armed here every frame and
@@ -751,7 +728,7 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
 
     // -- AutoCollect Settings ------------------------------------------------
     //
-    // Same source as the PnB tab card: BotConfig::autoFarm + collectRangeTiles.
+    // Same source as the Farm tab card: BotConfig::autoFarm + collectRangeTiles.
     // Edits here write the same config the farm/collect tasks read, so the two
     // cards can never diverge. Range is capped 1..5 (Bot::setCollectRangeTiles).
     if (beginCard("overview_collect", icon::label(icon::Layers, "AutoCollect Settings"), cardWidth)) {
@@ -829,7 +806,7 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
     const zephyr::bot::ConnectionStats stats = bot.connection().stats();
 
     // Two cards per row when the panel is wide enough, the same rule the
-    // Overview and PnB tabs follow. Session state and traffic are read together,
+    // Overview and Farm tabs follow. Session state and traffic are read together,
     // and so are the proxy form and the path it produces; one column of five
     // cards was a page to scroll rather than a page to scan.
     const float spacing = ImGui::GetStyle().ItemSpacing.x;
@@ -1518,7 +1495,7 @@ void BotDetailPanel::drawAutomation(zephyr::bot::Bot& bot, PanelContext& context
     // last one off.
     //
     // Auto Farm tab removed (owner request): farm + AutoCollect live on the
-    // PnB tab below the grid card. One PnB tab, one place for the settings.
+    // Farm tab below the grid card. One Farm tab, one place for the settings.
     static const char* kAutoLabels[] = {"Farm", "Spam", "Fish", "Plant", "Rotation", "Malady", "Factory"};
     const auto drawMalady = [&bot, &context] {
         if (beginCard("active_malady", "Malady")) {
@@ -1574,15 +1551,10 @@ void BotDetailPanel::drawAutomation(zephyr::bot::Bot& bot, PanelContext& context
     if (side) {
         if (ImGui::BeginChild("##auto_list", ImVec2(listW, 0.0f), ImGuiChildFlags_Borders)) {
             for (int i = 0; i < IM_ARRAYSIZE(kAutoLabels); ++i) {
-                const bool active = automationTab_ == i;
-                if (active) {
-                    ImGui::PushStyleColor(ImGuiCol_Button,
-                                          ImVec4(palette().accent[0], palette().accent[1],
-                                                 palette().accent[2], 0.85f));
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.06f, 1.0f));
+                if (navigationTab(kAutoLabels[i], ImVec2(-1, ImGui::GetFrameHeight()),
+                                  automationTab_ == i)) {
+                    automationTab_ = i;
                 }
-                if (ImGui::Button(kAutoLabels[i], ImVec2(-1, 26.0f))) automationTab_ = i;
-                if (active) ImGui::PopStyleColor(2);
             }
             sectionHeader("History");
             for (const std::string& line : bot.automation()->history()) {
@@ -1599,7 +1571,7 @@ void BotDetailPanel::drawAutomation(zephyr::bot::Bot& bot, PanelContext& context
             case 1: drawChatSpam(bot, context); break;
             case 2: drawAutoFishing(bot, context); break;
             case 3: drawAutoPlant(bot); break;
-            default: drawPnB(bot, context); break;
+            default: drawFarm(bot, context); break;
             }
         }
         ImGui::EndChild();
@@ -1616,7 +1588,7 @@ void BotDetailPanel::drawAutomation(zephyr::bot::Bot& bot, PanelContext& context
     case 1: drawChatSpam(bot, context); break;
     case 2: drawAutoFishing(bot, context); break;
     case 3: drawAutoPlant(bot); break;
-    default: drawPnB(bot, context); break;
+    default: drawFarm(bot, context); break;
     }
     sectionHeader("History");
     for (const std::string& line : bot.automation()->history()) mutedText(line);
@@ -1795,9 +1767,9 @@ void BotDetailPanel::drawRotation(zephyr::bot::Bot& bot, PanelContext& context) 
     endCard();
 }
 
-void BotDetailPanel::drawPnB(zephyr::bot::Bot& bot, PanelContext& context) {
+void BotDetailPanel::drawFarm(zephyr::bot::Bot& bot, PanelContext& context) {
     // One tab, one task, one button (owner request): the grid card (place-and-
-    // break) and the farm + AutoCollect card both live on the PnB tab. The
+    // break) and the farm + AutoCollect card both live on the Farm tab. The
     // farm card's Enabled starts "auto-farm", the grid card's Start starts
     // "place-break"; last press wins (each cancels the other).
     drawReachGrids(bot, context, 0.0f);
@@ -2067,7 +2039,7 @@ void BotDetailPanel::drawPnB(zephyr::bot::Bot& bot, PanelContext& context) {
     // otherwise. Full width: a labelled slider needs a real track, and half a
     // card leaves it a stub.
     // The secondary cards sit behind one disclosure: on the documented 720px
-    // window the PnB tab is otherwise four screens of settings, and pacing/stat
+    // window the Farm tab is otherwise four screens of settings, and pacing/stat
     // controls are not what a user opens this tab to touch. Open by default when
     // there is room.
     const ImGuiTreeNodeFlags advancedFlags =
@@ -2239,7 +2211,7 @@ void BotDetailPanel::drawChatSpam(zephyr::bot::Bot& bot, PanelContext& context) 
     // Chat spammer (owner request 2026-10-19). Values persist per bot; *running*
     // is session state, so nothing is sent until Start is pressed — the same rule
     // as `bots.auto_start`. Its own sub-tab since 2026-10-30: it used to be the
-    // last card of the PnB tab, under the farm switches and the pacing sliders,
+    // last card of the Farm tab, under the farm switches and the pacing sliders,
     // with nothing to do with either.
     if (beginCard("chat_spam", icon::label(icon::Console, "Chat spammer"))) {
         // Seeded once per bot: rewriting the field every frame would fight the
@@ -2630,7 +2602,7 @@ void BotDetailPanel::drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context
         }
     }
 
-    if (beginCard("reach", icon::label(icon::World, "Place and break"), cardWidth)) {
+    if (beginCard("reach", icon::label(icon::World, "Farm"), cardWidth)) {
         // Two numbered steps, because the whole feature is "where" and "what";
         // everything else on this card is feedback for those two answers.
         mutedText("Tiles", true);
@@ -2838,6 +2810,11 @@ void BotDetailPanel::drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context
                         autoFarmStatus_ = "Stopped: place & break took over";
                         autoFarmStatusKind_ = StatusKind::Idle;
                     }
+                    if (bot.automation()->hasTaskNamed("auto-collect")) {
+                        static_cast<void>(bot.automation()->cancelTaskNamed("auto-collect"));
+                        collectStatus_ = "Stopped: Farm took over";
+                        collectStatusKind_ = StatusKind::Idle;
+                    }
                     // Commit the typed id before building the task. It is
                     // normally written when the field loses focus, but a Start
                     // pressed in the same gesture must not run the *previous*
@@ -2847,10 +2824,14 @@ void BotDetailPanel::drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context
                         static_cast<void>(context.app->bots->save());
                     }
                     const auto built = zephyr::bot::PresetLibrary::build("place-break", bot);
-                    if (built.hasError()) {
+                    if (!bot.automation()->idle()) {
+                        pnbStatus_ = "Stop the current automation before starting Farm";
+                        pnbStatusKind_ = StatusKind::Warning;
+                    } else if (built.hasError()) {
                         pnbStatus_ = built.error().toString();
                         pnbStatusKind_ = StatusKind::Warning;
                     } else {
+                        bot.stopWalk();
                         const core::Status queued =
                             bot.automation()->enqueue(built.value().front());
                         pnbStatus_ = queued.isOk() ? "starting" : queued.error().toString();
@@ -2940,25 +2921,36 @@ void BotDetailPanel::drawLogs(zephyr::bot::Bot& bot, PanelContext& context) {
 
     const bool worldView = logTab_ == 1 || logTab_ == 2;
     const bool packetView = logTab_ == 3;
-    std::vector<zephyr::bot::BotLogRecord> records;
-    if (packetView) {
-        records = bot.packetRecords();
-    } else {
-        if (logTab_ == 0 || worldView) {
-            records = bot.gameLogRecords();
-        }
-        if (logTab_ == 0 || !worldView) {
-            std::vector<zephyr::bot::BotLogRecord> system = bot.logRecords();
-            records.insert(records.end(), system.begin(), system.end());
-            if (logTab_ == 0) {
-                // Each ring is already in time order, so a stable sort keeps lines
-                // that share a timestamp in the order they actually happened.
-                std::stable_sort(records.begin(), records.end(),
-                                 [](const zephyr::bot::BotLogRecord& a,
-                                    const zephyr::bot::BotLogRecord& b) { return a.time < b.time; });
+    // Read the revision before copying. A write during the copy can cause one
+    // extra refresh next frame, but it can never hide a newly appended record.
+    const uint64_t revision = bot.logRevision(packetView);
+    if (cachedLogBotId_ != bot.id() || cachedLogTab_ != logTab_ ||
+        cachedLogRevision_ != revision) {
+        cachedLogBotId_ = bot.id();
+        cachedLogTab_ = logTab_;
+        cachedLogRevision_ = revision;
+        auto& records = cachedLogRecords_;
+        records.clear();
+        if (packetView) {
+            records = bot.packetRecords();
+        } else {
+            if (logTab_ == 0 || worldView) {
+                records = bot.gameLogRecords();
+            }
+            if (logTab_ == 0 || !worldView) {
+                std::vector<zephyr::bot::BotLogRecord> system = bot.logRecords();
+                records.insert(records.end(), system.begin(), system.end());
+                if (logTab_ == 0) {
+                    // Each ring is already in time order, so a stable sort keeps lines
+                    // that share a timestamp in the order they actually happened.
+                    std::stable_sort(records.begin(), records.end(),
+                                     [](const zephyr::bot::BotLogRecord& a,
+                                        const zephyr::bot::BotLogRecord& b) { return a.time < b.time; });
+                }
             }
         }
     }
+    const auto& records = cachedLogRecords_;
 
     // Which frames the wire view keeps. Its own row above the console rather than
     // in the toolbar, because these filter what is captured rather than what is
@@ -2989,6 +2981,8 @@ void BotDetailPanel::drawLogs(zephyr::bot::Bot& bot, PanelContext& context) {
     if (beginToolbarRow("bot_logs_toolbar")) {
         if (ImGui::Button("Clear", ImVec2(70.0f, 0.0f))) {
             bot.clearLog();
+            cachedLogRecords_.clear();
+            cachedLogTab_ = -1;
         }
         ImGui::SameLine();
         if (ImGui::Button("Copy", ImVec2(66.0f, 0.0f))) {

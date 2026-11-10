@@ -147,6 +147,7 @@ public:
     [[nodiscard]] const ProxyPool& proxyPool() const { return proxyPool_; }
     /// Loads the pool from config (`proxy.pool`) and SecureStorage. Safe to call
     /// more than once; a pool file that does not exist is not an error.
+    void removeProxy(const std::string& host, uint16_t port, const std::string& user);
     core::Status loadProxyPool();
     /// Saves the pool to `proxy.pool`. Addresses only: passwords stay in
     /// SecureStorage.

@@ -919,6 +919,12 @@ std::string BotConnection::buildRedirectPacket(const PendingRedirect& redirect) 
     return data;
 }
 
+protocol::GamePacket BotConnection::makeEnterGameRequest(bool worldEntry) {
+    return protocol::GamePacket::makeText(
+        protocol::netid::Text,
+        worldEntry ? "action|enter_game\ninvitedWorld|\ncrossplaySetting|0\n" : "action|enter_game\n");
+}
+
 core::Status BotConnection::acknowledgeLogon() {
     // The server has accepted the ltoken. Until `action|enter_game` is sent back
     // it sends nothing else: no map, no inventory, no spawn, which reads
@@ -946,14 +952,14 @@ core::Status BotConnection::acknowledgeLogon() {
     // (trace-20261030-145534 line 192); the door's own enter_game stays plain
     // (the same capture, line 50). followRedirect set the latch from the
     // redirect's lmode.
-    const bool worldEntry = worldEntryLogon_.exchange(false);
-    const core::Status sent = sendText(
-        protocol::netid::Text,
-        worldEntry ? "action|enter_game\ninvitedWorld|\ncrossplaySetting|0\n"
-                   : std::string("action|enter_game\n"));
+    const bool worldEntry = worldEntryLogon_.load();
+    const core::Status sent = sendPacket(makeEnterGameRequest(worldEntry));
     if (!sent.isOk()) {
-        // Put the latch back so a later attempt can still try.
+        // Keep the mode so a retry uses the same acknowledgement.
         enterGameSent_.store(false);
+    } else {
+        log(core::LogLevel::Info, "bot %u sent enter_game (%s)", botId_,
+            worldEntry ? "world entry" : "login");
     }
     return sent;
 }
@@ -1017,6 +1023,9 @@ core::Status BotConnection::followRedirect(const protocol::VariantList& data) {
 core::Status BotConnection::performLogin(const BotCredentials& credentials) {
     // A previous attempt's leftovers must not be delivered into this session.
     loginBacklog_.clear();
+    enterGameSent_.store(false);
+    worldEntryLogon_.store(false);
+    answerRedirectOnHello_.store(false);
     // The server opens with a ServerHello the moment the ENet connection is
     // up; only then does the client answer, with three NUL terminated
     // `key|value` lines. The answer is not fixed: after an OnSendToServer
@@ -1181,6 +1190,8 @@ core::Status BotConnection::performLogin(const BotCredentials& credentials) {
                                          "the redirect could not be handled");
                         }
                         ++hops;
+                        enterGameSent_.store(false);
+                        worldEntryLogon_.store(pendingRedirect_->lmode == 3);
                         // The answer to the new host's ServerHello is the redirect
                         // packet; the ltoken login is only for the first host.
                         answer = buildRedirectPacket(*pendingRedirect_);

@@ -6,6 +6,7 @@
 #include "UI/UIWidgets.hpp"
 
 #include "Bot/Automation/ChatSpamTask.hpp"
+#include "Bot/Bot.hpp"
 
 namespace zephyr::ui {
 
@@ -35,11 +36,11 @@ private:
     /// position grid first), AutoPlant, AutoFishing and the chat spammer.
     void drawAutomation(zephyr::bot::Bot& bot, PanelContext& context);
     /// The Automation sub-tabs. `farmTab` selects which of the two task cards
-    /// draws: false = the place-and-break grid card (the PnB tab), true = the
+    /// draws: false = the place-and-break grid card (the Farm tab), true = the
     /// auto-farm card (the Auto Farm tab). They were one tab until
     /// 2026-11-05c and the farm card's "PnB Settings" title made its Enabled
     /// switch read as a place-and-break control.
-    void drawPnB(zephyr::bot::Bot& bot, PanelContext& context);
+    void drawFarm(zephyr::bot::Bot& bot, PanelContext& context);
     void drawAutoPlant(zephyr::bot::Bot& bot);
     void drawAutoFishing(zephyr::bot::Bot& bot, PanelContext& context);
     void drawRotation(zephyr::bot::Bot& bot, PanelContext& context);
@@ -48,7 +49,7 @@ private:
     void drawChatSpam(zephyr::bot::Bot& bot, PanelContext& context);
     /// The reach grid card: the 3x3 positions, the block to place, and the
     /// Start/Stop for the place-and-break task. `cardWidth` is 0 for a
-    /// full-width card, or half a two-column row in the PnB tab.
+    /// full-width card, or half a two-column row in the Farm tab.
     void drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context, float cardWidth = 0.0f);
     /// The per-bot proxy editor on the Session tab. Applies through
     /// `BotManager::setProxy`, so the panel and any other caller cannot disagree
@@ -63,6 +64,10 @@ private:
     /// (broadcasts/chat), 2 = the console stream (login steps, proxy, scripts),
     /// 3 = the wire (every frame read or sent).
     int logTab_ = 0;
+    uint32_t cachedLogBotId_ = 0;
+    int cachedLogTab_ = -1;
+    uint64_t cachedLogRevision_ = 0;
+    std::vector<zephyr::bot::BotLogRecord> cachedLogRecords_;
     std::string playerFilter_;
     /// Item id selected in the Inventory tab. 0 is "nothing selected", which is
     /// safe because the wire's empty sentinel is 0 and a real item id is never 0.
@@ -159,7 +164,7 @@ private:
     std::string autoFarmStatus_;
     StatusKind autoFarmStatusKind_ = StatusKind::Neutral;
 
-    /// The Auto Buy World Lock card on the PnB tab. The gems floor, vending
+    /// The Auto Buy World Lock card on the Farm tab. The gems floor, vending
     /// world and drop target are the bot's own config (seeded once per bot,
     /// like the chat spammer); only the last toggle/queue outcome is session
     /// state here. Running is derived from the task queue, not from config.
@@ -186,7 +191,7 @@ private:
     bool confirmTrash_ = false;
     int dropCount_ = 1;
 
-    /// The Place-and-break card on the PnB tab. The mask and the block id are
+    /// The Place-and-break card on the Farm tab. The mask and the block id are
     /// the bot's own config; only the last Start/Stop outcome is session state.
     std::string pnbStatus_;
     StatusKind pnbStatusKind_ = StatusKind::Neutral;

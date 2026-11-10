@@ -56,6 +56,7 @@ void endHost();
 
 /// Draws the main tabs and Tools menu and returns the selected page.
 Page drawTopNavigation(Page current);
+bool navigationTab(const char* label, const ImVec2& size, bool active);
 
 /// Opens the page area below navigation. Pair with endContentRegion().
 bool beginContentRegion();

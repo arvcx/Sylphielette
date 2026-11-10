@@ -398,6 +398,7 @@ public:
         return config_;
     }
     void updateConfig(BotConfig config);
+    void clearProxyAssignment();
 
     // -- state accessors ----------------------------------------------------
     [[nodiscard]] BotWorld& world() { return world_; }
@@ -520,6 +521,9 @@ public:
     void logPacket(bool outgoing, const protocol::GamePacket& packet);
     /// A copy of the wire ring, oldest first, safe to read from the UI thread.
     [[nodiscard]] std::vector<BotLogRecord> packetRecords() const;
+    [[nodiscard]] uint64_t logRevision(bool packets) const noexcept {
+        return (packets ? packetLogRevision_ : messageLogRevision_).load(std::memory_order_relaxed);
+    }
     /// Keeps wire capture armed for `lease`. The detail page calls this on every
     /// frame its wire view is up, and letting the lease lapse is what stops
     /// capture when nobody is looking at it any more.
@@ -843,6 +847,8 @@ private:
     /// parse.
     static constexpr size_t kMaxLogRecords = 2000;
     mutable std::mutex logMutex_;
+    std::atomic<uint64_t> messageLogRevision_{0};
+    std::atomic<uint64_t> packetLogRevision_{0};
     std::deque<BotLogRecord> logRecords_;
     /// In-game text (broadcasts, chat, bubbles), same policy and same mutex as
     /// logRecords_: written from the network thread, read from the UI.

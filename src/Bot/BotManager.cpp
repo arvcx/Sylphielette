@@ -196,6 +196,29 @@ core::Result<uint32_t> BotManager::createFromToken(std::string username, const s
     return create(config);
 }
 
+void BotManager::removeProxy(const std::string& host, uint16_t port, const std::string& user) {
+    const auto matches = [&](const BotConfig& config) {
+        return config.proxyHost == host && config.proxyPort == port && config.proxyUser == user;
+    };
+    std::vector<BotPtr> affected;
+    {
+        const std::lock_guard lock(mutex_);
+        proxyPool_.remove(host, port, user);
+        for (const auto& bot : bots_) {
+            if (matches(bot->configSnapshot())) affected.push_back(bot);
+        }
+    }
+    for (const auto& bot : affected) {
+        if (!matches(bot->configSnapshot())) continue;
+        static_cast<void>(bot->stop());
+        {
+            const std::lock_guard lock(reconnectMutex_);
+            reconnectAttempts_.erase(bot->id());
+        }
+        if (matches(bot->configSnapshot())) bot->clearProxyAssignment();
+    }
+}
+
 core::Status BotManager::loadProxyPool() {
     if (config_ == nullptr) {
         return Status::ok();
@@ -378,10 +401,13 @@ core::Result<BotPtr> BotManager::prepareProxy(uint32_t botId, bool reconnecting)
         configureDiscovery();
         return bot;
     }
+    if (config.proxyFromPool) {
+        // A saved automatic assignment is valid only while its entry exists.
+        proxyPool_.release(botId);
+        bot->clearProxyAssignment();
+        config = bot->configSnapshot();
+    }
     if (entries.empty()) {
-        // No pool configured: keep the bot's saved proxy and let it connect.
-        // Clearing it here wiped the saved proxy and pushed the bot direct,
-        // which leaks the real IP and breaks the token/IP binding.
         configureDiscovery();
         return bot;
     }
@@ -993,6 +1019,8 @@ core::Status BotManager::load() {
     }
 
     bool identitiesMissing = false;
+    bool staleProxyRemoved = false;
+    const auto proxyEntries = proxyPool_.entries();
     for (const core::JsonValue& entry : entries.asArray()) {
         BotConfig config;
         config.name = entry.getString("name", "");
@@ -1016,6 +1044,18 @@ core::Status BotManager::load() {
         config.proxyFromPool = entry.getBool("proxy_from_pool", false);
         config.proxyPort = static_cast<uint16_t>(entry.getInt("proxy_port", 0));
         config.proxyUser = entry.getString("proxy_user", "");
+        const bool staleProxy = config.proxyFromPool &&
+            std::none_of(proxyEntries.begin(), proxyEntries.end(), [&](const ProxyEntry& proxy) {
+                return proxy.host == config.proxyHost && proxy.port == config.proxyPort &&
+                       proxy.user == config.proxyUser;
+            });
+        if (staleProxy) {
+            config.proxyHost.clear();
+            config.proxyPort = 0;
+            config.proxyUser.clear();
+            config.proxyFromPool = false;
+            staleProxyRemoved = true;
+        }
         config.autoReconnect = entry.getBool("auto_reconnect", true);
         config.autoReconnectRandomDelay = entry.getBool("auto_reconnect_random_delay", false);
         config.autoReconnectDelaySeconds = static_cast<uint32_t>(std::clamp<int64_t>(
@@ -1171,7 +1211,7 @@ core::Status BotManager::load() {
         // that needs no password, or one whose store was cleared, still loads and
         // simply fails authentication at connect time with a message saying so.
         const std::string proxyKey = entry.getString("proxy_credential_key", "");
-        if (!proxyKey.empty() && secureStorage_ != nullptr) {
+        if (config.hasProxy() && !proxyKey.empty() && secureStorage_ != nullptr) {
             Result<std::string> proxyPassword = secureStorage_->load(proxyKey);
             if (!proxyPassword.hasError()) {
                 config.proxyPassword = proxyPassword.value();
@@ -1189,13 +1229,13 @@ core::Status BotManager::load() {
                      created.error().toString().c_str());
         }
     }
-    if (identitiesMissing) {
+    if (identitiesMissing || staleProxyRemoved) {
         // `create` generated the missing identities; write them once so the next
         // launch reuses them instead of minting a new set per start. A failure is
         // not fatal: the bots still run, they just keep the old behaviour.
         const core::Status saved = save();
         if (!saved.isOk()) {
-            LUM_WARN(kSubsystem, "generated client identities could not be saved: %s",
+            LUM_WARN(kSubsystem, "updated bot profiles could not be saved: %s",
                      saved.error().toString().c_str());
         }
     }
