@@ -49,7 +49,7 @@ public:
     /// `punchDelayMs` / `placeDelayMs` are the pacing floors between two
     /// punches and between two placements; the Tile pacer owns the real
     /// interval, exactly like the chat spammer's.
-    PlaceBreakTask(uint16_t blockItem, uint16_t mask, uint32_t punchDelayMs = 110,
+    PlaceBreakTask(uint16_t blockItem, uint32_t mask, uint32_t punchDelayMs = 110,
                    uint32_t placeDelayMs = 110);
 
     const char* name() const override { return "place-break"; }
@@ -59,10 +59,14 @@ public:
     core::JsonValue toJson() const override;
 
     /// The selected cells as offsets from the bot's tile, in row-major order.
-    /// Bit `row * 3 + col`: the three cells above the bot are mask 0b111 and
-    /// land at dy = -1, dx = -1/0/+1. Public and static so the geometry is
-    /// pinned without a world, the same reason `AutoFishTask::isBite` is.
-    [[nodiscard]] static std::vector<CellOffset> cellsForMask(uint16_t mask);
+    /// Bit `row * 5 + col` over the 5x5 square around the bot: the middle row
+    /// is the bot's own row and the middle column the bot's own tile, so the
+    /// three cells directly above it are bits 5, 6 and 7. Public and static so
+    /// the geometry is pinned without a world, the same reason
+    /// `AutoFishTask::isBite` is.
+    ///
+    /// The bot's own tile is never a cell: nothing can be built there.
+    [[nodiscard]] static std::vector<CellOffset> cellsForMask(uint32_t mask);
 
     /// The decision for one cell, given what the tile holds, whether the bag
     /// still carries the block and how much punch budget is left.
@@ -70,7 +74,7 @@ public:
                                               bool haveBlock, int32_t punchesLeft);
 
     [[nodiscard]] uint16_t blockItem() const noexcept { return blockItem_; }
-    [[nodiscard]] uint16_t mask() const noexcept { return mask_; }
+    [[nodiscard]] uint32_t mask() const noexcept { return mask_; }
     [[nodiscard]] size_t cellCount() const noexcept { return cells_.size(); }
     [[nodiscard]] uint32_t placed() const noexcept { return placed_; }
     [[nodiscard]] uint32_t punched() const noexcept { return punched_; }
@@ -136,7 +140,7 @@ private:
     static bool noteHealth(HitWindow& window, int32_t health, uint64_t now);
 
     uint16_t blockItem_;
-    uint16_t mask_;
+    uint32_t mask_;
     uint32_t punchDelayMs_;
     uint32_t placeDelayMs_;
     std::vector<Cell> cells_;

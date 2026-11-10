@@ -361,13 +361,14 @@ void Bot::setAutoReconnect(bool enabled) {
     connection_.applySettings(settings);
 }
 
-uint16_t Bot::placeBreakMask() const noexcept {
-    return static_cast<uint16_t>(config_.placeBreakMask & BotConfig::kPlaceBreakMaskBits);
+uint32_t Bot::placeBreakMask() const noexcept {
+    return config_.placeBreakMask & BotConfig::kPlaceBreakMaskBits;
 }
 
-void Bot::setPlaceBreakMask(uint16_t mask) {
+void Bot::setPlaceBreakMask(uint32_t mask) {
     const std::lock_guard lock(mutex_);
-    config_.placeBreakMask = static_cast<uint16_t>(mask & BotConfig::kPlaceBreakMaskBits);
+    config_.placeBreakMask = mask & BotConfig::kPlaceBreakMaskBits;
+    config_.placeBreakMaskVersion = 1;
 }
 
 uint16_t Bot::placeBreakItem() const noexcept {
@@ -406,12 +407,18 @@ void Bot::setRotationWorlds(const std::vector<std::string>& worlds) {
 }
 
 void Bot::togglePlaceBreakCell(int32_t x, int32_t y) {
-    if (x < 0 || x > 2 || y < 0 || y > 2) {
+    if (x < 0 || x >= BotConfig::kPlaceBreakGrid || y < 0 || y >= BotConfig::kPlaceBreakGrid) {
         return;
     }
     const std::lock_guard lock(mutex_);
-    const uint16_t bit = static_cast<uint16_t>(1u << (y * 3 + x));
-    config_.placeBreakMask = static_cast<uint16_t>(config_.placeBreakMask ^ bit);
+    const uint32_t bit = 1u << (y * BotConfig::kPlaceBreakGrid + x);
+    // The bot's own tile is the middle of the grid, and nothing can be built
+    // there, so the bit is never set.
+    if ((bit & BotConfig::kPlaceBreakCentreBit) != 0) {
+        return;
+    }
+    config_.placeBreakMask ^= bit;
+    config_.placeBreakMaskVersion = 1;
 }
 
 void Bot::setState(BotState state) {

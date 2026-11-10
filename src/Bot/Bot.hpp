@@ -203,12 +203,20 @@ struct BotConfig {
     /// so. The flag is a setting, not a task: the task exists only while the
     /// server has flagged the session.
     bool autoTutorial = false;
-    /// Place-and-break target cells in the 3x3 square around the bot, one bit per
-    /// cell, bit index `row * 3 + col` (bit 4 = the centre = the bot's own tile).
-    /// A mask rather than a single cell because a user wants to farm a *shape*,
-    /// not one tile, and nine cells fit in one 16-bit number. Zero means nothing
-    /// selected.
-    uint16_t placeBreakMask = 0;
+    /// Place-and-break cells, as a bit mask over the 5x5 square around the bot,
+    /// one bit per cell, bit index `row * 5 + col` (bit 12 = the centre = the
+    /// bot's own tile). A mask rather than a single cell because a user wants
+    /// to farm a *shape*, not one tile.
+    /// The place-and-break cells, as a bit mask over the 5x5 square around the
+    /// bot (bit `row * 5 + col`, the bot's own tile in the middle). Not a tile
+    /// count: the grid is always 5x5. Zero means nothing selected.
+    uint32_t placeBreakMask = 0;
+    /// Which layout the mask was written in. 1 is the 5x5 grid; 0 (the
+    /// default, and what every file written before 2026-11-10 carries) is the
+    /// old 3x3 one, and the loader moves it over. Without this the old bit
+    /// numbers would silently mean a different row of tiles: bit 0 was the
+    /// tile above the bot and is now two rows above.
+    uint8_t placeBreakMaskVersion = 0;
     /// The block the place-and-break task places, by item id. 0 means "not
     /// chosen", which is what keeps the task from guessing; the id must name a
     /// foreground block the bot carries, and the Automation tab picks it from
@@ -237,8 +245,14 @@ struct BotConfig {
     uint64_t autoBuyWlGems = 2000;
     std::string autoBuyWlVendingWorld;
     std::string autoBuyWlDrop;
-    /// The nine bits of the 3x3 grid. Not a tile count: the grid is always 3x3.
-    static constexpr uint16_t kPlaceBreakMaskBits = 0x1FF;
+    /// The 25 bits of the 5x5 grid. Not a tile count: the grid is always 5x5.
+    static constexpr uint32_t kPlaceBreakMaskBits = 0x1FFFFFFu;
+    /// The size of the place-and-break grid, in tiles. The bot stands in the
+    /// middle, so the grid reaches two tiles in every direction.
+    static constexpr int32_t kPlaceBreakGrid = 5;
+    /// The bit of the bot's own tile: the middle of the grid. Nothing can be
+    /// built there.
+    static constexpr uint32_t kPlaceBreakCentreBit = 1u << 12;
 
     /// Worlds the `auto-warp-loop` preset cycles through, in order. The preset
     /// refused to take a list from the user for a while and rotated through three
@@ -456,10 +470,10 @@ public:
     /// `applyConfiguration()` would also re-read the proxy and the pacer for a
     /// one-boolean change.
     void setAutoReconnect(bool enabled);
-    /// Place-and-break cells in the 3x3 square around the bot, as a 9-bit mask
-    /// (bit `row * 3 + col`). Reading masks off anything above the ninth bit.
-    [[nodiscard]] uint16_t placeBreakMask() const noexcept;
-    void setPlaceBreakMask(uint16_t mask);
+    /// Place-and-break cells in the 5x5 square around the bot, as a 25-bit mask
+    /// (bit `row * 5 + col`).
+    [[nodiscard]] uint32_t placeBreakMask() const noexcept;
+    void setPlaceBreakMask(uint32_t mask);
     /// The block the place-and-break task places. Persisted beside the mask so
     /// the next Start places the same block; 0 means not chosen.
     [[nodiscard]] uint16_t placeBreakItem() const noexcept;

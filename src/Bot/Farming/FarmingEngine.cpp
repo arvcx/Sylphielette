@@ -881,7 +881,11 @@ TaskState FarmRotationTask::update(Bot& bot, uint64_t now) {
                 if (!collector_->start(bot).isOk()) collector_.reset();
             }
         } else {
-            const uint16_t mask = bot.config().placeBreakMask != 0 ? bot.config().placeBreakMask : 0x07;
+            // With nothing picked, the three tiles directly above the bot are
+            // the default: over the 5x5 grid that is row 1, bits 6, 7 and 8.
+            constexpr uint32_t kDefaultMask = (1u << 6) | (1u << 7) | (1u << 8);
+            const uint32_t mask = bot.config().placeBreakMask != 0 ? bot.config().placeBreakMask
+                                                                 : kDefaultMask;
             worker_ = std::make_unique<PlaceBreakTask>(plan_.blockId, mask);
         }
         const core::Status started = worker_->start(bot);

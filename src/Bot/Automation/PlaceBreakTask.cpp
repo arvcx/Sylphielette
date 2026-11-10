@@ -58,22 +58,28 @@ bool punchWasSent(const core::Status& status) {
 }
 } // namespace
 
-PlaceBreakTask::PlaceBreakTask(uint16_t blockItem, uint16_t mask, uint32_t punchDelayMs,
+PlaceBreakTask::PlaceBreakTask(uint16_t blockItem, uint32_t mask, uint32_t punchDelayMs,
                                uint32_t placeDelayMs)
     : blockItem_(blockItem),
-      mask_(static_cast<uint16_t>(mask & BotConfig::kPlaceBreakMaskBits)),
+      mask_(mask & BotConfig::kPlaceBreakMaskBits),
       punchDelayMs_(punchDelayMs == 0 ? 110 : punchDelayMs),
       placeDelayMs_(placeDelayMs == 0 ? 110 : placeDelayMs) {}
 
-std::vector<PlaceBreakTask::CellOffset> PlaceBreakTask::cellsForMask(uint16_t mask) {
+std::vector<PlaceBreakTask::CellOffset> PlaceBreakTask::cellsForMask(uint32_t mask) {
     std::vector<CellOffset> cells;
-    const uint16_t bits = static_cast<uint16_t>(mask & BotConfig::kPlaceBreakMaskBits);
-    for (int32_t row = 0; row < 3; ++row) {
-        for (int32_t column = 0; column < 3; ++column) {
-            if ((bits & (1u << (row * 3 + column))) == 0) {
+    const uint32_t bits = mask & BotConfig::kPlaceBreakMaskBits;
+    constexpr int32_t kGrid = BotConfig::kPlaceBreakGrid;
+    for (int32_t row = 0; row < kGrid; ++row) {
+        for (int32_t column = 0; column < kGrid; ++column) {
+            const uint32_t bit = 1u << (row * kGrid + column);
+            if ((bits & bit) == 0) {
                 continue;
             }
-            cells.push_back(CellOffset{column - 1, row - 1});
+            if ((bit & BotConfig::kPlaceBreakCentreBit) != 0) {
+                // The bot's own tile: nothing can be built there.
+                continue;
+            }
+            cells.push_back(CellOffset{column - kGrid / 2, row - kGrid / 2});
         }
     }
     return cells;

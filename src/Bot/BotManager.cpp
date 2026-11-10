@@ -708,6 +708,29 @@ uint64_t reconnectDelayMs(const BotConfig& config) {
     return std::uniform_int_distribution<uint64_t>(15, 25)(generator) * 1000ull;
 }
 
+/// Moves a place-and-break mask written for the old 3x3 grid onto the 5x5 one.
+///
+/// The old bit `row * 3 + col` sits with the bot in the middle, so the cell it
+/// names is `row - 1` rows and `col - 1` columns away. On the 5x5 grid that
+/// cell is `row + 1` rows and `col + 1` columns away, because the bot is the
+/// middle of a five-wide grid.
+uint32_t migratePlaceBreakMask3x3(uint16_t oldMask) {
+    uint32_t moved = 0;
+    for (int32_t row = 0; row < 3; ++row) {
+        for (int32_t column = 0; column < 3; ++column) {
+            if ((oldMask & (1u << (row * 3 + column))) == 0) {
+                continue;
+            }
+            const uint32_t bit = 1u << ((row + 1) * 5 + (column + 1));
+            if ((bit & BotConfig::kPlaceBreakCentreBit) != 0) {
+                continue; // the bot's own tile
+            }
+            moved |= bit;
+        }
+    }
+    return moved;
+}
+
 } // namespace
 
 std::optional<uint32_t> BotManager::reconnectSecondsRemaining(uint32_t botId) const {
@@ -913,6 +936,7 @@ core::Status BotManager::save() const {
         // keys are still read on load so a bots.json written before this change
         // keeps its bot instead of resetting the selection.
         entry.set("place_break_mask", static_cast<int64_t>(config.placeBreakMask));
+    entry.set("place_break_mask_version", static_cast<int64_t>(config.placeBreakMaskVersion));
         // The block the place-and-break task puts on those cells, by item id.
         // Beside the mask because the two are one setting: a shape and what to
         // farm on it.
@@ -1177,17 +1201,29 @@ core::Status BotManager::load() {
         // or the older still one-number `place_break_up_tiles` reach; both map to
         // one bit so an existing bot lands on a sensible selection rather than an
         // empty grid. A new file's key wins when present.
-        if (entry.contains("place_break_mask")) {
-            config.placeBreakMask =
-                static_cast<uint16_t>(entry.getInt("place_break_mask", 0) & BotConfig::kPlaceBreakMaskBits);
+        //
+        // The grid grew from 3x3 to 5x5 on 2026-11-10, and the bit numbers
+        // moved with it: the old bit 0 was the tile directly above the bot and
+        // is now two rows above. A file written before the change is therefore
+        // moved over bit by bit, or the bot would farm a different row than the
+        // one its owner picked.
+        const int64_t storedMask = entry.getInt("place_break_mask", 0);
+        const int64_t maskVersion = entry.getInt("place_break_mask_version", 0);
+        uint32_t mask = 0;
+        if (maskVersion >= 1) {
+            mask = static_cast<uint32_t>(storedMask) & BotConfig::kPlaceBreakMaskBits;
+        } else if (entry.contains("place_break_mask")) {
+            mask = migratePlaceBreakMask3x3(static_cast<uint16_t>(storedMask));
         } else if (entry.contains("place_break_x") || entry.contains("place_break_y")) {
             const int32_t x = std::clamp(static_cast<int32_t>(entry.getInt("place_break_x", 1)), 0, 2);
             const int32_t y = std::clamp(static_cast<int32_t>(entry.getInt("place_break_y", 1)), 0, 2);
-            config.placeBreakMask = static_cast<uint16_t>(1u << (y * 3 + x));
+            mask = migratePlaceBreakMask3x3(static_cast<uint16_t>(1u << (y * 3 + x)));
         } else {
             const int32_t oldReach = std::clamp(static_cast<int32_t>(entry.getInt("place_break_up_tiles", 1)), 0, 2);
-            config.placeBreakMask = static_cast<uint16_t>(1u << ((2 - oldReach) * 3 + 1));
+            mask = migratePlaceBreakMask3x3(static_cast<uint16_t>(1u << ((2 - oldReach) * 3 + 1)));
         }
+        config.placeBreakMask = mask;
+        config.placeBreakMaskVersion = 1;
         // The block id. Zero when the file predates it or the user has not
         // chosen one, and the task refuses that rather than guessing an id.
         config.placeBreakItem = static_cast<uint16_t>(

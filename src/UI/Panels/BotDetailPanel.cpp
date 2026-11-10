@@ -2576,13 +2576,15 @@ void BotDetailPanel::drawAutoFishing(zephyr::bot::Bot& bot, PanelContext& contex
 
 void BotDetailPanel::drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context,
                                     float cardWidth) {
-    // Select tile offsets around the bot for placement and punching.
-    constexpr int kGrid = 3;
+    // Select tile offsets around the bot for placement and punching. The grid is
+    // 5x5, so the bot can be told to farm two tiles away in any direction --
+    // the reach the game's own build range allows.
+    constexpr int kGrid = zephyr::bot::BotConfig::kPlaceBreakGrid;
     // The cell follows the spacing scale, so the grid grows with DPI instead of
     // staying a 28px cluster in a 150%-scaled card.
-    const float kCell = std::max(28.0f, space(6));
+    const float kCell = std::max(26.0f, space(5));
 
-    const uint16_t mask = bot.placeBreakMask();
+    const uint32_t mask = bot.placeBreakMask();
     std::vector<GridCell> cells;
     cells.reserve(static_cast<size_t>(kGrid) * static_cast<size_t>(kGrid));
     for (int row = 0; row < kGrid; ++row) {
@@ -2591,11 +2593,11 @@ void BotDetailPanel::drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context
             // value is the cell's flat index, and reachGrid() writes it back on
             // click; the click handler below toggles that cell's bit.
             cell.value = row * kGrid + column;
-            // The middle is the bot's own tile; it is the anchor the other eight
-            // are read from, and nothing can be built there. Disabled rather
-            // than selectable-and-refused, so a lay user cannot pick a tile that
-            // silently does nothing.
-            cell.anchor = row == 1 && column == 1;
+            // The middle is the bot's own tile; it is the anchor the other
+            // twenty-four are read from, and nothing can be built there.
+            // Disabled rather than selectable-and-refused, so a lay user cannot
+            // pick a tile that silently does nothing.
+            cell.anchor = row == kGrid / 2 && column == kGrid / 2;
             cell.enabled = !cell.anchor;
             cell.lit = !cell.anchor && (mask & (1u << cell.value)) != 0;
             cell.tooltip = "Tap to build here";
@@ -2607,20 +2609,27 @@ void BotDetailPanel::drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context
         // Two numbered steps, because the whole feature is "where" and "what";
         // everything else on this card is feedback for those two answers.
         mutedText("Tiles", true);
+        // The grid is centred in the card: a 5x5 block that starts at the left
+        // edge of a wide card reads as if it belonged to something else.
+        const float gap = std::max(1.0f, ImGui::GetStyle().ItemSpacing.x * 0.25f);
+        const float gridWidth = kCell * kGrid + gap * (kGrid - 1);
+        ImGui::SetCursorPosX((ImGui::GetContentRegionAvail().x - gridWidth) * 0.5f);
         int clicked = -1;
         if (reachGrid("place_break_pos", cells, kGrid, clicked, kCell)) {
             bot.togglePlaceBreakCell(clicked % kGrid, clicked / kGrid);
         }
-        uint16_t shown = bot.placeBreakMask();
-        if ((shown & (1u << 4)) != 0) {
+        uint32_t shown = bot.placeBreakMask();
+        if ((shown & zephyr::bot::BotConfig::kPlaceBreakCentreBit) != 0) {
             // Older cards let the centre be picked; the bot's own tile can never
             // take a block, so drop the bit instead of failing on it every pass.
-            shown = static_cast<uint16_t>(shown & ~(1u << 4));
+            shown &= ~zephyr::bot::BotConfig::kPlaceBreakCentreBit;
             bot.setPlaceBreakMask(shown);
             if (context.app != nullptr && context.app->bots != nullptr) {
                 static_cast<void>(context.app->bots->save());
             }
         }
+        // The count belongs to the grid, so it sits under the grid: at the far
+        // right of a wide card it read as a caption for the whole card.
         int count = 0;
         for (int i = 0; i < kGrid * kGrid; ++i) {
             if (cells[static_cast<size_t>(i)].anchor) {
@@ -2628,13 +2637,15 @@ void BotDetailPanel::drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context
             }
             count += (shown & (1u << i)) != 0 ? 1 : 0;
         }
-        mutedText(count == 0 ? "No tiles picked yet"
-                             : std::to_string(count) +
-                                   (count == 1 ? " tile picked" : " tiles picked"));
+        const std::string countText =
+            count == 0 ? "no tiles picked"
+                       : countLabel(static_cast<uint64_t>(count), "tile picked", "tiles picked");
+        const float textWidth = ImGui::CalcTextSize(countText.c_str()).x;
+        ImGui::SetCursorPosX((ImGui::GetContentRegionAvail().x - textWidth) * 0.5f);
+        mutedText(countText);
 
         ImGui::Dummy(ImVec2(0.0f, 2.0f));
         mutedText("Block", true);
-
         const game::ItemDatabase* catalogue = bot.items();
         if (pnbItemBotId_ != bot.id()) {
             // Seeded once per bot, like the chat spammer: reseeding every frame

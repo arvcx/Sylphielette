@@ -4414,7 +4414,7 @@ LUM_TEST(PresetLibrary, placeBreakNeedsABlockAndATile) {
     LUM_CHECK(noTiles.hasError());
     LUM_CHECK_EQ(noTiles.error().contextValue("mask"), std::string("0"));
 
-    fixture.bot.setPlaceBreakMask(0b111); // the three tiles above the bot
+    fixture.bot.setPlaceBreakMask(0x1C0); // the three tiles directly above the bot (row 1)
     const auto built = bot::PresetLibrary::build("place-break", fixture.bot);
     LUM_CHECK(!built.hasError());
     LUM_CHECK_EQ(built.value().size(), size_t{1});
@@ -4489,13 +4489,14 @@ LUM_TEST(AutoBuyWl, thePresetRefusesWhenOffOrUnconfigured) {
 // from touching anything that is not its own.
 // ---------------------------------------------------------------------------
 
-LUM_TEST(PlaceBreak, theTopRowIsTheThreeTilesAboveTheBot) {
-    // Bit order is `row * 3 + col` from the top-left, so the three cells above
-    // the bot are mask 0b111 and every one of them sits at dy = -1. This is the
-    // mapping the Automation tab's grid writes and the task reads; if it ever
-    // drifts, the bot farms a different row than the one lit on screen.
+LUM_TEST(PlaceBreak, theTopRowIsTheThreeTilesDirectlyAboveTheBot) {
+    // Bit order is `row * 5 + col` over the 5x5 square, so the three cells
+    // directly above the bot are row 1 -- bits 6, 7 and 8 -- and every one of
+    // them sits at dy = -1. This is the mapping the Automation tab's grid
+    // writes and the task reads; if it ever drifts, the bot farms a different
+    // row than the one lit on screen.
     const std::vector<bot::PlaceBreakTask::CellOffset> above =
-        bot::PlaceBreakTask::cellsForMask(0b000000111);
+        bot::PlaceBreakTask::cellsForMask((1u << 6) | (1u << 7) | (1u << 8));
     LUM_CHECK_EQ(above.size(), size_t{3});
     LUM_CHECK_EQ(above[0].dx, int32_t{-1});
     LUM_CHECK_EQ(above[0].dy, int32_t{-1});
@@ -4504,23 +4505,31 @@ LUM_TEST(PlaceBreak, theTopRowIsTheThreeTilesAboveTheBot) {
     LUM_CHECK_EQ(above[2].dx, int32_t{1});
     LUM_CHECK_EQ(above[2].dy, int32_t{-1});
 
-    // The centre bit is the bot's own tile, and a full mask is nine cells in
-    // row-major order from (-1,-1) to (1,1).
+    // The grid reaches two tiles in every direction: the cell above the bot
+    // and the one above that are both cells.
+    const std::vector<bot::PlaceBreakTask::CellOffset> twoUp =
+        bot::PlaceBreakTask::cellsForMask(1u << 0);
+    LUM_CHECK_EQ(twoUp.size(), size_t{1});
+    LUM_CHECK_EQ(twoUp[0].dx, int32_t{-2});
+    LUM_CHECK_EQ(twoUp[0].dy, int32_t{-2});
+
+    // The centre bit is the bot's own tile: nothing can be built there, so it
+    // is never a cell, and a full mask is the other twenty-four in row-major
+    // order from (-2,-2) to (2,2).
     const std::vector<bot::PlaceBreakTask::CellOffset> centre =
-        bot::PlaceBreakTask::cellsForMask(1u << 4);
-    LUM_CHECK_EQ(centre.size(), size_t{1});
-    LUM_CHECK_EQ(centre[0].dx, int32_t{0});
-    LUM_CHECK_EQ(centre[0].dy, int32_t{0});
+        bot::PlaceBreakTask::cellsForMask(1u << 12);
+    LUM_CHECK(centre.empty());
     const std::vector<bot::PlaceBreakTask::CellOffset> all =
-        bot::PlaceBreakTask::cellsForMask(0x1FF);
-    LUM_CHECK_EQ(all.size(), size_t{9});
-    LUM_CHECK_EQ(all.front().dx, int32_t{-1});
-    LUM_CHECK_EQ(all.front().dy, int32_t{-1});
-    LUM_CHECK_EQ(all.back().dx, int32_t{1});
-    LUM_CHECK_EQ(all.back().dy, int32_t{1});
+        bot::PlaceBreakTask::cellsForMask(0x1FFFFFFu);
+    LUM_CHECK_EQ(all.size(), size_t{24});
+    LUM_CHECK_EQ(all.front().dx, int32_t{-2});
+    LUM_CHECK_EQ(all.front().dy, int32_t{-2});
+    LUM_CHECK_EQ(all.back().dx, int32_t{2});
+    LUM_CHECK_EQ(all.back().dy, int32_t{2});
     LUM_CHECK(bot::PlaceBreakTask::cellsForMask(0).empty());
-    // Bits above the ninth are not cells, whatever a hand-edited file says.
-    LUM_CHECK_EQ(bot::PlaceBreakTask::cellsForMask(0xFFFF).size(), size_t{9});
+    // Bits above the twenty-fifth are not cells, whatever a hand-edited file
+    // says.
+    LUM_CHECK_EQ(bot::PlaceBreakTask::cellsForMask(0xFFFFFFFFu).size(), size_t{24});
 }
 
 LUM_TEST(PlaceBreak, onlyEmptyCellsArePlacedAndOnlyOurBlockIsPunched) {
@@ -4549,32 +4558,32 @@ LUM_TEST(PlaceBreak, startRefusesWhatItCannotActOn) {
     OfflineBot offline;
     // No block id, no cells: each is reported on its own rather than as a
     // generic refusal.
-    LUM_CHECK_EQ(static_cast<int>(bot::PlaceBreakTask(0, 0b111).start(offline.bot).error().code()),
+    LUM_CHECK_EQ(static_cast<int>(bot::PlaceBreakTask(0, 0x1C0).start(offline.bot).error().code()),
                  static_cast<int>(ErrorCode::INVALID_ARGUMENT));
     LUM_CHECK_EQ(static_cast<int>(bot::PlaceBreakTask(2, 0).start(offline.bot).error().code()),
                  static_cast<int>(ErrorCode::INVALID_ARGUMENT));
     // An id the catalogue does not know, and an id that is not a block (Dirt
     // Seed is item 3 in both catalogues).
     LUM_CHECK_EQ(
-        static_cast<int>(bot::PlaceBreakTask(65000, 0b111).start(offline.bot).error().code()),
+        static_cast<int>(bot::PlaceBreakTask(65000, 0x1C0).start(offline.bot).error().code()),
         static_cast<int>(ErrorCode::INVALID_ARGUMENT));
-    LUM_CHECK_EQ(static_cast<int>(bot::PlaceBreakTask(3, 0b111).start(offline.bot).error().code()),
+    LUM_CHECK_EQ(static_cast<int>(bot::PlaceBreakTask(3, 0x1C0).start(offline.bot).error().code()),
                  static_cast<int>(ErrorCode::INVALID_ARGUMENT));
 
     // A real block gets past the argument checks and stops at the world.
-    LUM_CHECK_EQ(static_cast<int>(bot::PlaceBreakTask(2, 0b111).start(offline.bot).error().code()),
+    LUM_CHECK_EQ(static_cast<int>(bot::PlaceBreakTask(2, 0x1C0).start(offline.bot).error().code()),
                  static_cast<int>(ErrorCode::BOT_NO_WORLD));
 
     // The id must be in the bag: the loop consumes one block per placement,
     // so a task with nothing to place is refused before a queue slot is spent.
     CollectingBot emptyBag;
     LUM_CHECK_EQ(
-        static_cast<int>(bot::PlaceBreakTask(2, 0b111).start(emptyBag.bot).error().code()),
+        static_cast<int>(bot::PlaceBreakTask(2, 0x1C0).start(emptyBag.bot).error().code()),
         static_cast<int>(ErrorCode::INVALID_ARGUMENT));
 
     CollectingBot fixture;
     fixture.bot.inventory().applyUpdate(0, 2, 50); // a stack of Dirt
-    bot::PlaceBreakTask task(2, 0b111);
+    bot::PlaceBreakTask task(2, 0x1C0);
     LUM_CHECK(task.start(fixture.bot).isOk());
     LUM_CHECK_EQ(task.cellCount(), size_t{3});
 }
@@ -4587,7 +4596,7 @@ LUM_TEST(PlaceBreak, theLoopEndsWhenTheBagHasNoBlockLeft) {
     // completes instead of spinning.
     CollectingBot fixture;
     fixture.bot.inventory().applyUpdate(0, 2, 5);
-    bot::PlaceBreakTask task(2, 0b111);
+    bot::PlaceBreakTask task(2, 0x1C0);
     LUM_CHECK(task.start(fixture.bot).isOk());
 
     // Spend the bag the way a placement would, then let the loop look again.
@@ -4604,7 +4613,7 @@ LUM_TEST(PlaceBreak, skipsTheLockAboveAndAttemptsAnEmptySelectedTile) {
     lock.foreground = 56;
     lock.extraKind = game::tileExtra::kLock;
     fixture.bot.world().world().applyTileUpdate(5, 4, lock);
-    bot::PlaceBreakTask task(2, 0b111);
+    bot::PlaceBreakTask task(2, 0x1C0);
     LUM_CHECK(task.start(fixture.bot).isOk());
     LUM_CHECK(task.update(fixture.bot, 1000) == bot::TaskState::Waiting);
     LUM_CHECK(task.lastAction() == bot::PlaceBreakTask::CellAction::Place);
@@ -4614,7 +4623,7 @@ LUM_TEST(PlaceBreak, skipsTheLockAboveAndAttemptsAnEmptySelectedTile) {
 LUM_TEST(PlaceBreak, manualFarmCanRunWithStartPausedEnabled) {
     CollectingBot fixture;
     fixture.bot.inventory().applyUpdate(0, 2, 50);
-    const auto task = std::make_shared<bot::PlaceBreakTask>(2, 0b111);
+    const auto task = std::make_shared<bot::PlaceBreakTask>(2, 0x1C0);
     LUM_CHECK(fixture.bot.automation()->enqueue(task).isOk());
     fixture.bot.tick(1000);
     LUM_CHECK_EQ(task->attempts(), uint32_t{1});
@@ -4627,7 +4636,7 @@ LUM_TEST(PlaceBreak, returnsToPlacementAfterTheBlockBelowBreaks) {
     game::Tile dirt;
     dirt.foreground = 2;
     world.applyTileUpdate(5, 6, dirt);
-    bot::PlaceBreakTask task(2, 1u << 7);
+    bot::PlaceBreakTask task(2, 1u << 17);
     LUM_CHECK(task.start(fixture.bot).isOk());
 
     LUM_CHECK(task.update(fixture.bot, 1000) == bot::TaskState::Waiting);
@@ -4650,7 +4659,7 @@ LUM_TEST(PlaceBreak, theLoopAimsAtTheSelectedRowInOrder) {
     // versus punch.
     CollectingBot placing;
     placing.bot.inventory().applyUpdate(0, 2, 50); // a stack of Dirt
-    bot::PlaceBreakTask placeTask(2, 0b111);
+    bot::PlaceBreakTask placeTask(2, 0x1C0);
     LUM_CHECK(placeTask.start(placing.bot).isOk());
 
     const int32_t expectedX[] = {4, 5, 6};
@@ -4673,7 +4682,7 @@ LUM_TEST(PlaceBreak, theLoopAimsAtTheSelectedRowInOrder) {
         tile.foreground = 2;
         punching.bot.world().world().applyTileUpdate(x, 4, tile);
     }
-    bot::PlaceBreakTask punchTask(2, 0b111);
+    bot::PlaceBreakTask punchTask(2, 0x1C0);
     LUM_CHECK(punchTask.start(punching.bot).isOk());
     now = 1000;
     for (const int32_t x : expectedX) {
@@ -4701,7 +4710,7 @@ LUM_TEST(PlaceBreak, aForeignAboveBlockDoesNotStallTheLoopAndEachCyclePlacesAgai
     stone.foreground = 12; // Stone above the bot at (5,4)
     static_cast<void>(fixture.bot.world().world().applyTileUpdate(5, 4, stone));
 
-    bot::PlaceBreakTask task(2, 0b1); // one cell: (-1,-1), tile (4,4)
+    bot::PlaceBreakTask task(2, 1u << 6); // one cell: (-1,-1), tile (4,4)
     LUM_CHECK(task.start(fixture.bot).isOk());
 
     // The stone above is broken with the hits that landed. The budget is
@@ -4770,7 +4779,7 @@ LUM_TEST(PlaceBreak, aPunchTheServerDropsDoesNotSpendTheBudget) {
     LUM_CHECK(fixture.items->loadFromBuffer(makeItemsDat({
                   {.id = 2, .name = "Dirt", .blockHealth = 18}})).isOk());
     fixture.bot.inventory().applyUpdate(0, 2, 50); // a stack of Dirt
-    bot::PlaceBreakTask task(2, 0b1);             // one cell: (-1,-1), tile (4,4)
+    bot::PlaceBreakTask task(2, 1u << 6);             // one cell: (-1,-1), tile (4,4)
     LUM_CHECK(task.start(fixture.bot).isOk());
 
     // The placement echoes back: the tile now carries our block.
@@ -6702,6 +6711,57 @@ LUM_TEST(AutoBuyWl, theConfigRoundTripsThroughBotsJson) {
         LUM_CHECK_EQ(bot->config().autoBuyWlDrop, std::string("SHOP|2"));
         LUM_CHECK_EQ(bot->config().pnbPunchMs, uint32_t{250});
         LUM_CHECK_EQ(bot->config().pnbPlaceMs, uint32_t{175});
+    }
+}
+
+LUM_TEST(PlaceBreak, anOldThreeByThreeMaskMovesOntoTheFiveByFiveGrid) {
+    // The grid grew from 3x3 to 5x5 on 2026-11-10 and the bit numbers moved
+    // with it: the old bit 0 was the tile directly above the bot and is now
+    // two rows above. A file written before the change is therefore moved over
+    // bit by bit, or the bot would farm a different row than the one its owner
+    // picked -- and it would say nothing, because the mask is just a number.
+    TempTree tree("pnb-mask-migration");
+    const ScopedEnv home("ZEPHYR_HOME", tree.path.string());
+    ItemDatabase items;
+    items.loadBuiltIn();
+
+    const std::filesystem::path file = tree.path / "bots" / "bots.json";
+    std::filesystem::create_directories(file.parent_path());
+    // The three tiles directly above the bot, in the old 3x3 numbering: bits
+    // 0, 1 and 2. No version key: this is a file from before the change.
+    writeTextFile(file,
+                  "{\"bots\":[{\"name\":\"old\",\"username\":\"old\","
+                  "\"place_break_mask\":7}]}\n");
+
+    bot::BotManager manager(nullptr, nullptr, &items);
+    LUM_CHECK(manager.load().isOk());
+    const bot::Bot* loaded = manager.find(std::string_view("old"));
+    LUM_CHECK(loaded != nullptr);
+    if (loaded == nullptr) {
+        return;
+    }
+    // On the 5x5 grid those three tiles are row 1, columns 1, 2 and 3: bits
+    // 6, 7 and 8.
+    LUM_CHECK_EQ(loaded->config().placeBreakMask, uint32_t{0x1C0});
+    LUM_CHECK_EQ(loaded->config().placeBreakMaskVersion, uint8_t{1});
+    // And they are still the three tiles directly above the bot.
+    const std::vector<bot::PlaceBreakTask::CellOffset> above =
+        bot::PlaceBreakTask::cellsForMask(loaded->config().placeBreakMask);
+    LUM_CHECK_EQ(above.size(), size_t{3});
+    LUM_CHECK_EQ(above[0].dy, int32_t{-1});
+    LUM_CHECK_EQ(above[1].dy, int32_t{-1});
+    LUM_CHECK_EQ(above[2].dy, int32_t{-1});
+
+    // A file that already carries the new version is read as it is.
+    writeTextFile(file,
+                  "{\"bots\":[{\"name\":\"new\",\"username\":\"new\","
+                  "\"place_break_mask\":96,\"place_break_mask_version\":1}]}\n");
+    bot::BotManager second(nullptr, nullptr, &items);
+    LUM_CHECK(second.load().isOk());
+    const bot::Bot* fresh = second.find(std::string_view("new"));
+    LUM_CHECK(fresh != nullptr);
+    if (fresh != nullptr) {
+        LUM_CHECK_EQ(fresh->config().placeBreakMask, uint32_t{96});
     }
 }
 

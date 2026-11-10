@@ -1,5 +1,30 @@
 # AGENTS.md
 
+## 2026-11-10 (d): the place-and-break grid is 5x5
+
+The owner's request: the tile picker on the Farm tab was 3x3, and the bot
+should be able to farm two tiles away in any direction, so the grid is now
+**5x5** with the bot in the middle.
+
+- The mask is 25 bits, `row * 5 + col`, so `BotConfig::placeBreakMask` is a
+  `uint32_t` now (`kPlaceBreakMaskBits` = 0x1FFFFFF). The bot's own tile is bit
+  12 and is **never** a cell: nothing can be built there, so the task skips it
+  and the picker refuses it.
+- **The bit numbers moved, so the old masks had to move with them.** The old
+  bit 0 was the tile directly above the bot; on the 5x5 grid that tile is bit
+  6. A `bots.json` written before this carries no version, and the loader
+  moves its mask over bit by bit (`migratePlaceBreakMask3x3`) and writes
+  `place_break_mask_version: 1`. Without that the bot would quietly farm a
+  different row than the one its owner picked.
+- The three tiles directly above the bot are bits 6, 7 and 8 (row 1), and that
+  is the default when nothing is picked.
+- The card reads as one block now: "Tiles", the centred grid, the count under
+  it, then the block picker. The count used to sit at the far right of a wide
+  card, which read as a caption for the card rather than for the grid.
+
+Pinned by `PlaceBreak.anOldThreeByThreeMaskMovesOntoTheFiveByFiveGrid` and
+`PlaceBreak.theTopRowIsTheThreeTilesDirectlyAboveTheBot`.
+
 ## 2026-11-10 (c): the Lua API answered properties with functions
 
 The owner's scripts kept dying with `attempt to perform arithmetic on a
