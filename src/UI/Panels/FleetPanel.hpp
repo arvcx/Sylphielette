@@ -43,6 +43,8 @@ private:
 
     std::string filter_;
     bool onlyOnline_ = false;
+    /// Set once the panel has read its settings from the configuration file.
+    bool settingsSeeded_ = false;
 
     /// Draws the right-click menu for `snapshot` when the row was right-clicked.
     void drawRowMenu(PanelContext& context, uint32_t botId);

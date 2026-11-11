@@ -7,6 +7,7 @@
 #include "UI/UIChrome.hpp"
 #include "UI/UIWidgets.hpp"
 #include "UI/UINotify.hpp"
+#include "UI/PanelSettings.hpp"
 
 
 #include <algorithm>
@@ -407,6 +408,15 @@ void BotsPanel::draw(PanelContext& context, BotDetailPanel* detail) {
 
 void BotsPanel::drawCreateForm(PanelContext& context) {
     core::AppContext& app = *context.app;
+    if (!settingsSeeded_) {
+        // The two choices this form makes that outlive the form: whether the
+        // password is remembered, and whether the sign-in fetch skips the
+        // proxy. Read once, so a value the file holds is the value the form
+        // opens with.
+        rememberCredentials_ = configBool(app, "bots.remember_credentials", rememberCredentials_);
+        googleUseDirect_ = configBool(app, "proxy.force_direct", googleUseDirect_);
+        settingsSeeded_ = true;
+    }
     // The modal's title is the "Add bot" the form used to draw for itself; a
     // second heading directly under it would be the same words twice.
 
@@ -536,8 +546,9 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
         }
     }
 
-    static_cast<void>(
-        toggleSwitch("remember_credentials", "Remember credentials", rememberCredentials_));
+    if (toggleSwitch("remember_credentials", "Remember credentials", rememberCredentials_)) {
+        persistBool(app, "bots.remember_credentials", rememberCredentials_);
+    }
 
     // The Google pane and its state only matter in Google mode, but the object
     // is kept anyway so a finished sign-in is not lost when the user clicks away
@@ -672,8 +683,10 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
                                                      : "proxy pool (or direct)";
                 coloredText(std::string("sign-in fetch will use: ") + path, StatusKind::Idle);
             }
-            static_cast<void>(toggleSwitch("google_use_direct", "Force direct (ignore proxy)",
-                                           googleUseDirect_));
+            if (toggleSwitch("google_use_direct", "Force direct (ignore proxy)",
+                             googleUseDirect_)) {
+                persistBool(app, "proxy.force_direct", googleUseDirect_);
+            }
             if (ImGui::Button("Sign in with Google", ImVec2(-1.0f, 0.0f))) {
                 googleTokenStored_ = false;
                 googleAutoCreated_ = false;

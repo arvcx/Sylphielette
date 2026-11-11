@@ -101,6 +101,8 @@ private:
     /// by default: a proxy password on screen is a credential a screenshot keeps.
     std::string poolFilter_;
     bool showPasswords_ = false;
+    /// Set once the panel has read its settings from the configuration file.
+    bool settingsSeeded_ = false;
     /// Remove is destructive and asks first. The pending entry is kept by key so
     /// the dialog can name it and the pool can find it after a re-import.
     bool confirmRemoveOpen_ = false;

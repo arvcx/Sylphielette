@@ -254,7 +254,10 @@ void Bot::applyConfiguration() {
     // closes an ENet socket, so enabling both can race the next login.
     settings.autoReconnect = false;
     settings.reconnectDelayMs = std::clamp(config_.autoReconnectDelaySeconds, 5u, 300u) * 1000u;
-    settings.reconnectMaxDelayMs = 60000;
+    settings.reconnectMaxDelayMs = config_.reconnectMaxDelayMs;
+    // The connection timeout comes from the configuration file: the manager
+    // hands it over with the rest of the bot's configuration.
+    settings.connectTimeoutMs = config_.connectTimeoutMs;
 
     // The proxy is copied by value because ConnectionSettings outlives this
     // scope and must not hold a view into a config another thread may edit.
@@ -1152,6 +1155,9 @@ core::Status Bot::walkTo(int32_t x, int32_t y, uint16_t avoidItem) {
     request.startY = player->y;
     request.goalX = x;
     request.goalY = y;
+    // The node budget is the pathfinder's safety valve on a huge world, and it
+    // comes from the configuration file (bots.pathfinding_max_nodes).
+    request.maxNodes = config_.pathfindingMaxNodes;
     if (avoidItem != 0) {
         request.avoidTilesWithItems = true;
         request.itemToAvoid = avoidItem;
@@ -1304,7 +1310,8 @@ core::Status Bot::pumpWalk() {
     // tile the server refuses to break is what the anti-cheat reads as an
     // attack. Off by default.
     Result<PathResult> path = Pathfinder::findDirectional(world_.world(), player->x, player->y,
-                                                          targetX, targetY, 20000,
+                                                          targetX, targetY,
+                                                          config_.pathfindingMaxNodes,
                                                           config_.digThroughBlocks);
     if (path.hasError()) {
         stopWalk();

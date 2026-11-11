@@ -76,7 +76,18 @@ struct BotConfig {
     /// `autoLeaveOnMod` then means plain leave-world (the old behaviour).
     uint32_t autoDisconnectModThreshold = 0;
     uint32_t tickRateMs = 50;
-    uint32_t maxBots = 16;
+
+    /// The connection limits the configuration file owns.
+    ///
+    /// `network.connect_timeout_ms`, `bots.reconnect_max_delay_ms` and
+    /// `bots.pathfinding_max_nodes` are applied to every bot when it is
+    /// created -- new ones and the ones read back from the profile -- so a
+    /// change to the file reaches them at the next launch. They live here
+    /// rather than being read from the file at use time because the bot has no
+    /// access to the file: the manager owns it and hands the values over.
+    uint32_t connectTimeoutMs = 10000;
+    uint32_t reconnectMaxDelayMs = 60000;
+    uint32_t pathfindingMaxNodes = 20000;
 
     /// Per-bot upstream proxy. Empty host means direct.
     ///

@@ -17,6 +17,10 @@ namespace zephyr::bot {
 class Bot;
 }
 
+namespace zephyr::core {
+struct AppContext;
+} // namespace zephyr::core
+
 namespace zephyr::ui {
 
 class GrowScanPanel {
@@ -27,7 +31,7 @@ private:
     /// Rescans when the bot/world changed, Refresh was pressed, or the
     /// auto-refresh interval elapsed.
     void refreshIfDue(zephyr::bot::Bot& bot);
-    void drawToolbar(zephyr::bot::Bot& bot);
+    void drawToolbar(zephyr::bot::Bot& bot, core::AppContext& app);
     void drawSummary(zephyr::bot::Bot& bot);
     void drawBlocks(zephyr::bot::Bot& bot);
     void drawFloating(zephyr::bot::Bot& bot);
@@ -55,6 +59,8 @@ private:
     int layer_ = 0;   ///< 0 both, 1 foreground, 2 background
     std::string query_;
     bool onlyGems_ = false;
+    /// Set once the panel has read its settings from the configuration file.
+    bool settingsSeeded_ = false;
     uint16_t selectedId_ = 0;
     bool selectedBackground_ = false;
 

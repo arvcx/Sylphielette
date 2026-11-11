@@ -1096,7 +1096,7 @@ LUM_TEST(ItemDatabase, readsTheRealRecordLayout) {
 
     // v27 appends one more length prefixed string to every record tail. A
     // missing gate reads that string's length as the next record's first field
-    // and the whole stream desyncs — which is what silently dropped the app onto
+    // and the whole stream desyncs â€” which is what silently dropped the app onto
     // its 53 entry fallback catalogue, with atlases loaded and no warning
     // anywhere. The tail is pinned per version for that reason: a client update
     // is the only thing that ever changes it.
@@ -1357,7 +1357,7 @@ protocol::GameUpdatePacket callFunctionText(const char* name, std::string text) 
 
 LUM_TEST(WorldScan, countsBlocksDropsGemsAndLocks) {
     // GrowScan's engine half: one pass over a world built in the real wire
-    // format. The assertions are the contract the page draws from — per-layer
+    // format. The assertions are the contract the page draws from â€” per-layer
     // counts, the same id on both layers staying separate rows, locks and seeds,
     // the drop list nearest-first, and the gem call-out by id alone (112 is not
     // in the built-in catalogue).
@@ -1437,7 +1437,6 @@ LUM_TEST(Bot, decodesTheSendInventoryStateBlob) {
                                 .autoReconnect = false,
                                 .startPaused = true,
                                 .tickRateMs = 50,
-                                .maxBots = 16,
                                 // Per-bot proxy, left empty: these bots connect
                                 // directly. The members are listed so the
                                 // aggregate stays exhaustive as it grows.
@@ -1496,7 +1495,6 @@ LUM_TEST(Bot, answersTheLogonAcceptanceWithEnterGame) {
                                 .autoReconnect = false,
                                 .startPaused = true,
                                 .tickRateMs = 50,
-                                .maxBots = 16,
                                 // Per-bot proxy, left empty: these bots connect
                                 // directly. The members are listed so the
                                 // aggregate stays exhaustive as it grows.
@@ -1555,7 +1553,6 @@ LUM_TEST(Bot, decodesTileActionsAsTwoPackets) {
                                 .autoReconnect = false,
                                 .startPaused = true,
                                 .tickRateMs = 50,
-                                .maxBots = 16,
                                 // Per-bot proxy, left empty: these bots connect
                                 // directly. The members are listed so the
                                 // aggregate stays exhaustive as it grows.
@@ -2598,7 +2595,6 @@ struct OfflineBot {
                           .autoReconnect = false,
                           .startPaused = true,
                           .tickRateMs = 50,
-                          .maxBots = 16,
                           .proxyHost = {},
                           .proxyPort = 0,
                           .proxyUser = {},
@@ -2783,7 +2779,7 @@ LUM_TEST(Rotation, validatesThePlanBeforeAnyWarp) {
 
 LUM_TEST(GrowthClock, aGrowingCropIsLeftAloneUntilItsGrowTimeHasPassed) {
     // The seedling flag alone is not enough to schedule a harvest: this server
-    // does not always deliver the clear (AGENTS §5.5e), and a tile the bot planted
+    // does not always deliver the clear (AGENTS Â§5.5e), and a tile the bot planted
     // echoes back with no flags at all. So the clock times the crop, and the
     // seed's own growTime ends the wait -- a stale flag costs one grow cycle, not
     // the farm.
@@ -2913,7 +2909,6 @@ struct CollectingBot {
                           .autoReconnect = false,
                           .startPaused = true,
                           .tickRateMs = 50,
-                          .maxBots = 16,
                           .proxyHost = {},
                           .proxyPort = 0,
                           .proxyUser = {},
@@ -3483,6 +3478,41 @@ LUM_TEST(BotManager, renamesAPlaceholderBotToTheRealAccountName) {
     // Once-only: a second tick does not rename away from the real name.
     bots.tickOnce();
     LUM_CHECK(bots.find("JKABYFHFPL") != nullptr);
+    _putenv_s("ZEPHYR_HOME", previousSaved.c_str());
+}
+
+LUM_TEST(BotManager, aPerBotReconnectChoiceSurvivesTheProfileBeingReadBack) {
+    // The global "auto reconnect" used to overwrite the per-bot value every
+    // time a bot was created, so a bot the user had switched off came back on
+    // after the next launch -- the switch in the bot's own panel did nothing
+    // that survived a restart. The per-bot choice is the one that counts.
+    TempTree tree("per-bot-reconnect");
+    const char* previousHome = std::getenv("ZEPHYR_HOME");
+    const std::string previousSaved = previousHome != nullptr ? previousHome : "";
+    _putenv_s("ZEPHYR_HOME", tree.path.string().c_str());
+    {
+        const game::ItemDatabase emptyItems;
+        core::Config config;
+        bot::BotManager bots(nullptr, &config, &emptyItems);
+        bot::BotConfig profile;
+        profile.username = "perbot";
+        profile.name = "perbot";
+        profile.autoReconnect = false;
+        LUM_CHECK(!bots.create(profile).hasError());
+        LUM_CHECK(bots.save().isOk());
+    }
+    {
+        // A second manager reads the profile back, the way a launch does.
+        const game::ItemDatabase emptyItems;
+        core::Config config;
+        bot::BotManager bots(nullptr, &config, &emptyItems);
+        LUM_CHECK(bots.load().isOk());
+        bot::Bot* loaded = bots.find("perbot");
+        LUM_CHECK(loaded != nullptr);
+        if (loaded != nullptr) {
+            LUM_CHECK(!loaded->config().autoReconnect);
+        }
+    }
     _putenv_s("ZEPHYR_HOME", previousSaved.c_str());
 }
 
@@ -4185,7 +4215,7 @@ LUM_TEST(ProxyPool, aFailingProxyIsSkippedRatherThanHandedOutAgain) {
     LUM_CHECK_EQ(pool.assign(1, bot::ProxyAssignment::RoundRobin).value().host,
                  std::string("dead.example"));
 
-    // The second reaches `isDown()` (`consecutiveFailures >= 2`, PRD2 §7.6), and
+    // The second reaches `isDown()` (`consecutiveFailures >= 2`, PRD2 Â§7.6), and
     // a down entry is skipped from then on -- by both assignment modes, which is
     // why the round-robin one cannot step onto it either.
     pool.noteFailure("dead.example", 1080);
@@ -5356,12 +5386,14 @@ LUM_TEST(GrowtopiaLogin, aSetUrlBeforeLogonFailIsAnUpdateNotASlowdown) {
 LUM_TEST(Config, savesOnlyWhatDiffersFromTheDefaults) {
     core::Config config;
     config.setInt("bots.max_bots", 999);
-    config.setBool("general.first_run", false);
+    config.setBool("proxy.force_direct", true);
+    config.setString("logging.file_name", "custom.log");
     const std::string text = config.serialize();
 
     // Changed values are written...
     LUM_CHECK(text.find("\"max_bots\": 999") != std::string::npos);
-    LUM_CHECK(text.find("\"first_run\": false") != std::string::npos);
+    LUM_CHECK(text.find("\"force_direct\": true") != std::string::npos);
+    LUM_CHECK(text.find("\"file_name\": \"custom.log\"") != std::string::npos);
     // ...while hardcoded things stay out of the file whatever they hold in
     // memory: the version, the presence identity, untouched sections.
     LUM_CHECK(text.find("\"version\"") == std::string::npos);
@@ -5375,7 +5407,8 @@ LUM_TEST(Config, savesOnlyWhatDiffersFromTheDefaults) {
     LUM_CHECK(round.loadFromString(text).isOk());
     LUM_CHECK_EQ(round.getInt("bots.max_bots", 0), int64_t{999});
     LUM_CHECK(round.getBool("appearance.compact_rows", false));
-    LUM_CHECK_EQ(round.getString("bots.default_world", ""), std::string("FARM"));
+    LUM_CHECK(round.getBool("proxy.force_direct", false));
+    LUM_CHECK_EQ(round.getString("logging.file_name", ""), std::string("custom.log"));
 }
 
 LUM_TEST(Config, keepsTheLinesTheUserLeftInTheFile) {
@@ -6195,7 +6228,6 @@ LUM_TEST(Bot, publishesChatJoinAndTileEventsForTheBus) {
                                 .autoReconnect = false,
                                 .startPaused = true,
                                 .tickRateMs = 50,
-                                .maxBots = 16,
                                 // Per-bot proxy, left empty: this bot connects
                                 // directly. The members are listed so the
                                 // aggregate stays exhaustive as it grows.
@@ -6499,8 +6531,8 @@ LUM_TEST(BotManager, refusesAFleetStartThatWouldUseOneAddress) {
     // and the socket is the fact, because an existing bot keeps whatever proxy it
     // was created with and nothing hands it a pool entry at start time.
     //
-    // The two fleet starts start different sets — `BotManager::startAll` skips a
-    // `start_paused` bot, the UI's Start all does not — so the count is asked for
+    // The two fleet starts start different sets â€” `BotManager::startAll` skips a
+    // `start_paused` bot, the UI's Start all does not â€” so the count is asked for
     // the caller's own set. Pinning only one of them is what would let a fleet of
     // paused bots pass the guard and then log in from one address.
     core::Config config;

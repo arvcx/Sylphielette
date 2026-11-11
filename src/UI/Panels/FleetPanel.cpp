@@ -1,6 +1,7 @@
 #include "UI/Panels/FleetPanel.hpp"
 
 #include "UI/UIIcons.hpp"
+#include "UI/PanelSettings.hpp"
 
 #include <algorithm>
 #include <string>
@@ -106,6 +107,13 @@ void FleetPanel::draw(PanelContext& context) {
     core::AppContext& app = *context.app;
     beginPanelPage("fleet");
 
+    if (!settingsSeeded_) {
+        // The filter is a view preference, but it is still a preference: it is
+        // read from the file once, so the page opens the way it was left.
+        onlyOnline_ = configBool(app, "ui.fleet_online_only", onlyOnline_);
+        settingsSeeded_ = true;
+    }
+
     if (app.bots == nullptr) {
         emptyState("bot manager unavailable");
         endPanelPage();
@@ -139,8 +147,10 @@ void FleetPanel::draw(PanelContext& context) {
     // --- filter ---------------------------------------------------------- //
     searchInput("fleet_filter", filter_, "Search bots");
     ImGui::SameLine();
-    static_cast<void>(toggleSwitch("fleet_online_only", "Online only", onlyOnline_,
-                                   toggleSwitchWidth("Online only")));
+    if (toggleSwitch("fleet_online_only", "Online only", onlyOnline_,
+                     toggleSwitchWidth("Online only"))) {
+        persistBool(app, "ui.fleet_online_only", onlyOnline_);
+    }
 
     // The maintenance actions at the bottom of the page act on the whole
     // fleet, not on the filtered view, so keep an unfiltered copy.

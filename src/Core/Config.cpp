@@ -12,12 +12,6 @@ constexpr const char* kSubsystem = "core.config";
 
 JsonValue makeGeneral() {
     JsonValue general = JsonValue::object();
-    general.set("language", "en");
-    general.set("start_minimized", false);
-    general.set("minimize_to_tray", false);
-    general.set("confirm_on_exit", true);
-    general.set("theme", "dark");
-    general.set("first_run", true);
     return general;
 }
 
@@ -61,42 +55,56 @@ JsonValue makeNetwork() {
     // No host or port: the address comes from the server_data handshake, and a
     // value offered here would be a guess that quietly sends a bot to the wrong
     // machine.
-    network.set("http_port", 80);
     network.set("connect_timeout_ms", 10000);
-    network.set("read_timeout_ms", 15000);
-    network.set("keepalive_ms", 4000);
-    network.set("socks5_host", "");
-    network.set("socks5_port", 1080);
-    network.set("socks5_user", "");
-    network.set("enable_tcp_nodelay", true);
     return network;
+}
+
+JsonValue makeProxy() {
+    JsonValue proxy = JsonValue::object();
+    // The escape hatch for a sign-in the proxies cannot serve: the Google flow
+    // fetches its entry URL directly when this is on.
+    proxy.set("force_direct", false);
+    return proxy;
+}
+
+/// The view preferences of the panels. They are not behaviour, so they live
+/// apart from it: what a panel shows is the panel's own business, and a value
+/// here never changes what the app does.
+JsonValue makeUi() {
+    JsonValue ui = JsonValue::object();
+    ui.set("fleet_online_only", false);
+    ui.set("players_local_only", false);
+    ui.set("growscan_auto", true);
+    ui.set("growscan_only_gems", false);
+    ui.set("proxy_show_passwords", false);
+    return ui;
 }
 
 JsonValue makeBots() {
     JsonValue bots = JsonValue::object();
     bots.set("tick_rate_ms", 50);
     bots.set("max_bots", 16);
-    bots.set("auto_reconnect", true);
     // Saved bots are restored on launch and left stopped. Every launch is a
     // login, and the dashboard counts logins per account rather than per
     // intention — this is what got the test account soft-limited. Set it to true
     // for the old "connect everything as soon as the app opens" behaviour.
     bots.set("auto_start", false);
-    bots.set("reconnect_delay_ms", 5000);
+    // The ceiling for the backoff between two automatic login attempts.
     bots.set("reconnect_max_delay_ms", 60000);
-    bots.set("default_world", "FARM");
+    // Whether a new bot remembers its password. Per bot after that: the value
+    // lives in the bot's own profile, and a global switch over it would
+    // silently undo what the user chose for one bot.
     bots.set("remember_credentials", true);
+    // The pathfinder's safety valve for a huge world.
     bots.set("pathfinding_max_nodes", 20000);
     return bots;
 }
 
 JsonValue makeScripts() {
     JsonValue scripts = JsonValue::object();
-    scripts.set("autorun", false);
     scripts.set("instruction_budget", 2000000);
     scripts.set("allow_file_io", true);
     scripts.set("allow_http", true);
-    scripts.set("allow_console", true);
     scripts.set("script_root", "scripts");
     return scripts;
 }
@@ -109,7 +117,6 @@ JsonValue makeLogging() {
     logging.set("max_file_bytes", 4194304);
     logging.set("max_files", 5);
     logging.set("console_sink", true);
-    logging.set("ui_sink", true);
     // The Console page's ring buffer. 4096 was small enough that a long session
     // lost the log leading up to a disconnect; 5000 is the default and the page
     // floors it at 100 so a hand-edited config cannot turn the ring off.
@@ -128,17 +135,11 @@ JsonValue makeDiscord() {
 
 JsonValue makeStorage() {
     JsonValue storage = JsonValue::object();
-    storage.set("root", "");
-    storage.set("keep_days", 14);
     return storage;
 }
 
 JsonValue makeAdvanced() {
     JsonValue advanced = JsonValue::object();
-    advanced.set("verbose_protocol", false);
-    advanced.set("packet_capture_raw", true);
-    advanced.set("thread_count", 0);
-    advanced.set("assert_on_error", false);
     return advanced;
 }
 
@@ -287,7 +288,8 @@ void Config::applyDefaultsLocked() {
     root_.set("general", makeGeneral());
     root_.set("appearance", makeAppearance());
     root_.set("network", makeNetwork());
-    root_.set("proxy", JsonValue::object());
+    root_.set("proxy", makeProxy());
+    root_.set("ui", makeUi());
     root_.set("bots", makeBots());
     root_.set("scripts", makeScripts());
     root_.set("logging", makeLogging());
@@ -419,10 +421,6 @@ std::string freshInstallConfigText() {
 // compiled-in default and is deliberately not written here. Deleting a line
 // means "use the default".
 {
-  "general": {
-    "language": "en",
-    "theme": "dark"
-  },
   "appearance": {
     "accent": "#D4D4DA",
     "ui_scale": 1.0
@@ -431,14 +429,11 @@ std::string freshInstallConfigText() {
     "tick_rate_ms": 50,
     "max_bots": 16,
     "auto_start": false,
-    "reconnect_delay_ms": 5000,
     "reconnect_max_delay_ms": 60000,
-    "default_world": "FARM",
     "pathfinding_max_nodes": 20000
   },
   "network": {
-    "connect_timeout_ms": 10000,
-    "read_timeout_ms": 15000
+    "connect_timeout_ms": 10000
   },
   "assets": {
     "game_asset_root": "",

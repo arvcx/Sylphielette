@@ -1,5 +1,7 @@
 #include "UI/Panels/GrowScanPanel.hpp"
 
+#include "UI/PanelSettings.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -92,6 +94,14 @@ void GrowScanPanel::draw(PanelContext& context) {
         bot = app.bots->find(context.selectedBotId);
     }
 
+    if (!settingsSeeded_) {
+        // The two view preferences of this page, read from the file once so
+        // the page opens the way it was left.
+        autoRefresh_ = configBool(app, "ui.growscan_auto", autoRefresh_);
+        onlyGems_ = configBool(app, "ui.growscan_only_gems", onlyGems_);
+        settingsSeeded_ = true;
+    }
+
     if (beginPanelPage("growscan_page")) {
         // Ordered empty states, most fundamental first, each naming its real
         // reason and the one next step that fixes it. The button only ever
@@ -128,7 +138,7 @@ void GrowScanPanel::draw(PanelContext& context) {
             }
         } else {
             refreshIfDue(*bot);
-            drawToolbar(*bot);
+            drawToolbar(*bot, app);
             drawSummary(*bot);
 
             ImGui::Dummy(ImVec2(0.0f, 2.0f));
@@ -182,7 +192,7 @@ void GrowScanPanel::refreshIfDue(zephyr::bot::Bot& bot) {
     }
 }
 
-void GrowScanPanel::drawToolbar(zephyr::bot::Bot& bot) {
+void GrowScanPanel::drawToolbar(zephyr::bot::Bot& bot, core::AppContext& app) {
     static_cast<void>(bot);
     // Two compact rows rather than one long one: the world identity and its
     // controls first, the filters second. A single row ran out of width at the
@@ -204,8 +214,10 @@ void GrowScanPanel::drawToolbar(zephyr::bot::Bot& bot) {
         setTooltip("Scan the loaded world again now");
 
         ImGui::SameLine();
-        static_cast<void>(toggleSwitch("growscan_auto", "Auto", autoRefresh_,
-                                       toggleSwitchWidth("Auto")));
+        if (toggleSwitch("growscan_auto", "Auto", autoRefresh_,
+                         toggleSwitchWidth("Auto"))) {
+            persistBool(app, "ui.growscan_auto", autoRefresh_);
+        }
         setTooltip("Rescan whenever the world changes (a tile, a drop, an npc or the player "
                    "count). Nothing changes, nothing is recounted.");
         ImGui::SameLine();
@@ -219,8 +231,10 @@ void GrowScanPanel::drawToolbar(zephyr::bot::Bot& bot) {
         searchInput("growscan_query", query_, "Filter by item name or ID");
         ImGui::SameLine();
         if (subTab_ == 1) {
-            static_cast<void>(toggleSwitch("growscan_only_gems", "Only gems", onlyGems_,
-                                           toggleSwitchWidth("Only gems")));
+            if (toggleSwitch("growscan_only_gems", "Only gems", onlyGems_,
+                             toggleSwitchWidth("Only gems"))) {
+                persistBool(app, "ui.growscan_only_gems", onlyGems_);
+            }
             setTooltip("Show only the gem drops");
             ImGui::SameLine();
             const game::WorldScanSummary& s = scan_.summary;

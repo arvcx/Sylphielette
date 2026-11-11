@@ -3,6 +3,7 @@
 #include "UI/UIIcons.hpp"
 #include "UI/UIChrome.hpp"
 #include "UI/UIWidgets.hpp"
+#include "UI/PanelSettings.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -144,6 +145,11 @@ void ConsolePanel::draw(PanelContext& context) {
         // exists to prevent.
         const int64_t configured = app.config.getInt("logging.ui_capacity", 5000);
         maxRecords_ = configured < 100 ? 100 : static_cast<size_t>(configured);
+        // The two view preferences of this page live in the file as well: read
+        // once, so a scroll that turns the auto-scroll off is not undone by
+        // the next frame.
+        autoScroll_ = configBool(app, "logging.ui_autoscroll", autoScroll_);
+        timestamps_ = configBool(app, "logging.ui_timestamps", timestamps_);
         settingsSeeded_ = true;
     }
 
@@ -196,11 +202,15 @@ void ConsolePanel::draw(PanelContext& context) {
             if (active) ImGui::PopStyleColor(2);
             ImGui::SameLine();
         }
-        toggleSwitch("console_autoscroll_top", "Auto scroll", autoScroll_,
-                     toggleSwitchWidth("Auto scroll"));
+        if (toggleSwitch("console_autoscroll_top", "Auto scroll", autoScroll_,
+                         toggleSwitchWidth("Auto scroll"))) {
+            persistBool(app, "logging.ui_autoscroll", autoScroll_);
+        }
         ImGui::SameLine();
-        toggleSwitch("console_timestamps_top", "Timestamps", timestamps_,
-                     toggleSwitchWidth("Timestamps"));
+        if (toggleSwitch("console_timestamps_top", "Timestamps", timestamps_,
+                         toggleSwitchWidth("Timestamps"))) {
+            persistBool(app, "logging.ui_timestamps", timestamps_);
+        }
         ImGui::SameLine();
         ImGui::SetNextItemWidth(84.0f);
         int lineLimit = static_cast<int>(maxRecords_);

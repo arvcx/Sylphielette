@@ -1396,6 +1396,114 @@ LUM_TEST(UiSources, noPanelPassesAStringBufferToImGui) {
     LUM_CHECK(offenders.empty());
 }
 
+// ---------------------------------------------------------------------------
+// Configuration invariants
+// ---------------------------------------------------------------------------
+
+LUM_TEST(Config, everySchemaKeyIsReadByTheCode) {
+    // A configuration key that nothing reads is a setting that cannot do
+    // anything: the file lists it, the user edits it, and nothing happens.
+    // The schema had 28 such keys, and the file written on a fresh install
+    // shipped seven of them, so the invariant is checked by reading the
+    // sources rather than by driving the settings.
+    //
+    // The key list is read out of Config.cpp, so it follows the schema instead
+    // of a copy of it, and a key that is added without a reader fails here.
+    const std::filesystem::path root = std::filesystem::path(ZEPHYR_SOURCE_DIR);
+    const std::filesystem::path configPath = root / "src" / "Core" / "Config.cpp";
+    LUM_CHECK(std::filesystem::is_regular_file(configPath));
+
+    std::ifstream configFile(configPath);
+    const std::string configSource((std::istreambuf_iterator<char>(configFile)),
+                                   std::istreambuf_iterator<char>());
+
+    // The schema: every `section.set("key", ...)` inside a `makeX()` builder.
+    // The section name is the builder's name without "make", lowercased.
+    std::vector<std::string> keys;
+    std::string section;
+    size_t pos = 0;
+    while (pos < configSource.size()) {
+        const size_t lineEnd = configSource.find('\n', pos);
+        const std::string line = configSource.substr(pos, lineEnd - pos);
+        if (line.find("JsonValue make") != std::string::npos) {
+            const size_t nameStart = line.find("make") + 4;
+            const size_t nameEnd = line.find('(', nameStart);
+            if (nameEnd != std::string::npos && nameEnd > nameStart) {
+                section = line.substr(nameStart, nameEnd - nameStart);
+                section[0] = static_cast<char>(std::tolower(section[0]));
+            }
+        } else if (line.find('}') != std::string::npos && !section.empty()) {
+            section.clear();
+        } else if (!section.empty()) {
+            const size_t setAt = line.find(".set(\"");
+            if (setAt != std::string::npos) {
+                const size_t keyStart = setAt + 6;
+                const size_t keyEnd = line.find('"', keyStart);
+                if (keyEnd != std::string::npos) {
+                    keys.push_back(section + "." + line.substr(keyStart, keyEnd - keyStart));
+                }
+            }
+        }
+        if (lineEnd == std::string::npos) {
+            break;
+        }
+        pos = lineEnd + 1;
+    }
+    LUM_CHECK_MSG(!keys.empty(), "no configuration key was found in Config.cpp");
+
+    // Every source file, so a reader in any layer counts.
+    std::vector<std::string> sources;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root / "src")) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        const std::string extension = entry.path().extension().string();
+        if (extension != ".cpp" && extension != ".hpp") {
+            continue;
+        }
+        std::ifstream file(entry.path());
+        sources.emplace_back((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    }
+    LUM_CHECK_MSG(sources.size() > 50, "the scan found almost no sources to check");
+
+    std::vector<std::string> dead;
+    for (const std::string& key : keys) {
+        // A reader is a typed accessor with the key as its first argument, or
+        // the panel helper that reads a key by name. The key can sit on the
+        // next line, so the window in front of it is what is searched.
+        bool read = false;
+        for (const std::string& source : sources) {
+            size_t at = 0;
+            while ((at = source.find("\"" + key + "\"", at)) != std::string::npos) {
+                const size_t start = at > 60 ? at - 60 : 0;
+                const std::string window = source.substr(start, at - start);
+                const bool accessor = window.find("getBool(") != std::string::npos ||
+                                      window.find("getInt(") != std::string::npos ||
+                                      window.find("getDouble(") != std::string::npos ||
+                                      window.find("getString(") != std::string::npos ||
+                                      window.find("getValue(") != std::string::npos;
+                const bool helper = window.find("configBool(") != std::string::npos;
+                if (accessor || helper) {
+                    read = true;
+                    break;
+                }
+                at += key.size();
+            }
+            if (read) {
+                break;
+            }
+        }
+        if (!read) {
+            dead.push_back(key);
+        }
+    }
+
+    for (const std::string& key : dead) {
+        LUM_CHECK_MSG(false, key + ": a configuration key that nothing reads");
+    }
+    LUM_CHECK(dead.empty());
+}
+
 int main(int argc, char** argv) {
     g_argv0 = argv[0];
     return ::zephyr::testing::run(argc, argv);

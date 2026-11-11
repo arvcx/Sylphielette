@@ -13,6 +13,8 @@ public:
 private:
     std::string filter_;
     bool onlyLocal_ = false;
+    /// Set once the panel has read its settings from the configuration file.
+    bool settingsSeeded_ = false;
 };
 
 } // namespace zephyr::ui

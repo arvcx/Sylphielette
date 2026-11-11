@@ -1,6 +1,7 @@
 #include "UI/Panels/PlayerPanel.hpp"
 #include "UI/UIChrome.hpp"
 #include "UI/UIWidgets.hpp"
+#include "UI/PanelSettings.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -18,6 +19,13 @@ void PlayerPanel::draw(PanelContext& context) {
     core::AppContext& app = *context.app;
     beginPanelPage("players");
 
+    if (!settingsSeeded_) {
+        // The filter is a view preference, but it is still a preference: it is
+        // read from the file once, so the page opens the way it was left.
+        onlyLocal_ = configBool(app, "ui.players_local_only", onlyLocal_);
+        settingsSeeded_ = true;
+    }
+
     if (app.bots == nullptr || app.bots->count() == 0) {
         emptyState("No bots", "Add a bot on the Bots page to see its players here.");
         endPanelPage();
@@ -26,8 +34,10 @@ void PlayerPanel::draw(PanelContext& context) {
 
     searchInput("players_filter", filter_, "Filter by name");
     ImGui::SameLine();
-    static_cast<void>(toggleSwitch("players_local_only", "Local only", onlyLocal_,
-                                   toggleSwitchWidth("Local only")));
+    if (toggleSwitch("players_local_only", "Local only", onlyLocal_,
+                     toggleSwitchWidth("Local only"))) {
+        persistBool(app, "ui.players_local_only", onlyLocal_);
+    }
     ImGui::Separator();
 
     struct PlayerRow {

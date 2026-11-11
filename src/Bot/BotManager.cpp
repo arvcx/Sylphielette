@@ -119,9 +119,18 @@ core::Result<uint32_t> BotManager::create(const BotConfig& config) {
     ensureClientIdentity(effective);
 
     if (config_ != nullptr) {
-        effective.autoReconnect = config_->getBool("bots.auto_reconnect", effective.autoReconnect);
+        // The global values are defaults, not overrides: a bot that carries its
+        // own value keeps it. The auto-reconnect switch used to be a global
+        // override, which silently undid the per-bot choice on every launch --
+        // a bot the user had turned auto-reconnect off for came back on.
         effective.tickRateMs = static_cast<uint32_t>(
             config_->getInt("bots.tick_rate_ms", static_cast<int64_t>(effective.tickRateMs)));
+        effective.connectTimeoutMs = static_cast<uint32_t>(config_->getInt(
+            "network.connect_timeout_ms", static_cast<int64_t>(effective.connectTimeoutMs)));
+        effective.reconnectMaxDelayMs = static_cast<uint32_t>(config_->getInt(
+            "bots.reconnect_max_delay_ms", static_cast<int64_t>(effective.reconnectMaxDelayMs)));
+        effective.pathfindingMaxNodes = static_cast<uint32_t>(config_->getInt(
+            "bots.pathfinding_max_nodes", static_cast<int64_t>(effective.pathfindingMaxNodes)));
     }
 
     auto bot = std::make_shared<Bot>(id, effective, bus_, items_);

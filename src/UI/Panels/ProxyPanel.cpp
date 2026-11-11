@@ -4,6 +4,7 @@
 #include "UI/UIChrome.hpp"
 #include "UI/UITheme.hpp"
 #include "UI/UIWidgets.hpp"
+#include "UI/PanelSettings.hpp"
 
 #include <algorithm>
 #include <array>
@@ -184,6 +185,14 @@ void ProxyPanel::draw(PanelContext& context, ImTextureID flags) {
     core::AppContext& app = *context.app;
     beginPanelPage("proxy");
 
+    if (!settingsSeeded_) {
+        // Whether the password column is revealed is a view preference, but it
+        // is still a preference: read from the file once, so the table opens
+        // the way it was left. It stays off by default either way.
+        showPasswords_ = configBool(app, "ui.proxy_show_passwords", showPasswords_);
+        settingsSeeded_ = true;
+    }
+
     if (app.bots == nullptr) {
         emptyState("proxy pool unavailable", "the bot manager did not start");
         endPanelPage();
@@ -324,8 +333,10 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags, bool& openA
     if (!entries.empty()) {
         searchInput("proxy_filter", poolFilter_, "Filter host, user or country");
         ImGui::SameLine();
-        static_cast<void>(toggleSwitch("proxy_show_passwords", "Show passwords", showPasswords_,
-                                       toggleSwitchWidth("Show passwords")));
+        if (toggleSwitch("proxy_show_passwords", "Show passwords", showPasswords_,
+                         toggleSwitchWidth("Show passwords"))) {
+            persistBool(app, "ui.proxy_show_passwords", showPasswords_);
+        }
         setTooltip("Reveals the stored password column. Off by default: a screenshot should not "
                    "carry a credential.");
     }

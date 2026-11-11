@@ -133,6 +133,8 @@ private:
     /// field and the pool. The escape hatch for an IP that the proxies cannot fix
     /// and a proxy that the form cannot reach.
     bool googleUseDirect_ = false;
+    /// Set once the panel has read its settings from the configuration file.
+    bool settingsSeeded_ = false;
 
     struct ReconnectBatchProgress {
         std::mutex mutex;
