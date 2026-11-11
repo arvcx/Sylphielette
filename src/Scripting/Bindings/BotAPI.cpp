@@ -91,7 +91,6 @@ struct FindPathWait {
 std::array<FindPathWait, 8> g_findPathWaits;
 constexpr uint64_t kFindPathPollMs = 100;
 
-[[clang::annotate("obf: strenc")]]
 uint64_t steadyNowMs() {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(

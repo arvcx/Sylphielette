@@ -12,7 +12,6 @@ namespace zephyr::net {
 
 namespace {
 
-[[clang::annotate("obf: strenc")]]
 Status writeAll(Socket& socket, std::span<const uint8_t> data, uint32_t timeoutMs) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     size_t written = 0;

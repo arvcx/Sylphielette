@@ -27,7 +27,6 @@ namespace {
 /// with a full bag; essences are a prestige item with the same property.
 constexpr uint16_t kGemItemId = 112;
 
-[[clang::annotate("obf: strenc")]]
 bool isEssence(uint16_t itemId) {
     return itemId == 5024 || itemId == 5026 || itemId == 5028 || itemId == 5030;
 }

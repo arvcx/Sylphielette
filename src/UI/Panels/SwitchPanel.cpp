@@ -40,7 +40,6 @@ enum SwitchColumn {
     kColActions,
 };
 
-[[clang::annotate("obf: strenc")]]
 bool online(zephyr::bot::BotState state) {
     using zephyr::bot::BotState;
     return state == BotState::Connected || state == BotState::InWorld;

@@ -236,3 +236,124 @@ configuration the next step runs in.
 4. If the whole solution on clang-cl is wanted, install the VS LLVM
    component (one administrator command, Â§5) and switch
    `PlatformToolset` to `LLVM` with `LLVMInstallDir = C:\xollvm`.
+
+## 10. Phase 2 â€” the crash bisection (`PHASE2-crash-bisection.md`)
+
+### 10.1 What actually crashed (the earlier attribution was wrong)
+
+Every one of the 23 annotated files was compiled one by one with the exact
+toolchain flags. **22 compile cleanly; exactly one crashes:**
+
+```
+CRASH src\Bot\BotConnection.cpp   [strenc]
+```
+
+Not `Bot.cpp`, not `UIManager.cpp`. The two earlier suspicions were
+misattributions: the UI failures were a missing include
+(`imgui_impl_dx11.h`, the ImGui backend directory was not on the clang include
+path), and the `Bot.cpp` failure was transient.
+
+The crash signature, from the LLVM backtrace:
+
+```
+4.  Running pass 'Prologue/Epilogue Insertion & Frame Finalization'
+    on function '@"?connectOnce@BotConnection@bot@zephyr@@AEAA?AVStatus@core@3@AEBUBotCredentials@23@@Z"'
+Exception Code: 0xC0000005
+```
+
+So the access violation is in **LLVM's own backend** while emitting
+`BotConnection::connectOnce` â€” not inside an obfuscation pass.
+
+### 10.2 The bisection (Section 1 of the phase plan)
+
+`BotConnection.cpp`, one function at a time:
+
+| Variant | Result |
+|---|---|
+| no annotation at all | ok |
+| `mba(prob=40)` only | ok |
+| `strenc` on `registerLive` (the tree's annotation) | **CRASH** |
+| `strenc` on `BotConnection::stop` instead | **CRASH** |
+| plain clang-cl, no obfuscation | ok |
+
+`strenc` crashes on this translation unit **for every function it was tried
+on**, and `mba` alone is fine. Per Section 2 of the phase plan, the unit keeps
+its strings in the clear: the annotation was removed from `BotConnection.cpp`
+and the file is compiled plainly by MSVC as before.
+
+### 10.3 The bigger problem: `strenc` corrupts the strings at runtime
+
+With `strenc` enabled on the whole sensitive set the leak report improved a
+lot â€” **111 â†’ 44 feature strings** â€” and the build linked cleanly, but **six
+tests failed**:
+
+```
+PresetLibrary.placeBreakNeedsABlockAndATile        built task name was not "place-break"
+PresetLibrary.autoWarpLoopUsesTheBotsOwnWorldList  built task name was not "world rotation"
+GameUpdate.parsesTheBinaryHeader                    packetType::name() returned garbage
+BotApi.statusSpeaksTheDocumentedVocabulary...        status was not "offline"
+BotApi.autofarmTogglesFilterAndRange                the toggle did not read back
+PlaceBreak.manualFarmCanRunWithStartPausedEnabled   the task never ran
+```
+
+Every one of them is a **string literal that came back encrypted**:
+`"place-break"`, `"offline"`, the `packetType` names. The pass encrypts the
+literals and expects a **runtime decoder** to restore them, and the prebuilt
+Windows toolchain ships no such runtime: `C:\xollvm\lib` contains only the
+clang resource directory, and no obfuscator runtime library exists anywhere in
+the package (the build documentation says the AES stub is compiled to bitcode
+and linked into the tools, but the prebuilt artifact evidently does not carry
+it, or carries it in a way the static-library link drops).
+
+**A string that cannot be decoded is worse than no obfuscation**: it breaks
+the product.
+
+### 10.4 The state that actually ships
+
+`strenc` removed from every annotation; the control-flow passes kept on the
+six functions that tolerate them:
+
+| File | Passes |
+|---|---|
+| `src/Core/License.cpp` | mba(60), bcf(25), flattening(3) |
+| `src/Core/SecurityIntegrity.cpp` | mba(60), bcf(25) / mba(60) |
+| `src/Protocol/GameUpdatePacket.cpp` | mba(40) |
+| `src/Bot/Bot.cpp` | mba(40) |
+| `src/Bot/Automation/PlaceBreakTask.cpp` | mba(40) |
+| `src/Bot/Farming/FarmingEngine.cpp` | mba(40) |
+
+| Build | Feature strings | Size | Tests |
+|---|---|---|---|
+| MSVC `Release` (baseline) | 111 | 15 502 848 | 6 suites green |
+| `ReleaseXollvm` + CFG passes | **93** | 16 521 728 | **6 suites green** |
+| `ReleaseXollvm` + CFG passes + `strenc` | 44 | 18 477 568 | 6 suites **red** (strings undecoded) |
+
+### 10.5 Stop condition (Section 4 of the phase plan)
+
+The bisection is complete for the annotated set: every function that was
+annotated has been compiled with every pass combination that mattered, and
+the crash has been isolated to one translation unit and one pass.
+
+**The stop condition is met**, because the leak target (< 40) is only
+reachable with `strenc`, and `strenc` cannot be used: it leaves the binary
+with unreadable strings, which fails six tests and would fail the product at
+runtime. Per the phase plan, the recommendation is therefore:
+
+* **(a) File a minimal reproducer against `und3ath/xollvm`.** The reproducer
+  does not need Zephyr's logic: a translation unit with a handful of string
+  literals, `strenc` on one function, and the strings read back at runtime.
+  Two findings belong in it: (i) `strenc` on `BotConnection.cpp` crashes the
+  **backend** with 0xC0000005 in
+  `Prologue/Epilogue Insertion & Frame Finalization`, for every annotated
+  function in that unit, while `mba` on the same unit is fine; (ii) with the
+  crashes avoided, `strenc` still leaves every string literal encrypted at
+  runtime â€” the prebuilt Windows toolchain ships no decoder.
+* **(b) Interim state, clearly documented as such:** the control-flow passes
+  on the six functions above, everything else plain. The leak moves from 111
+  to 93 feature strings and the *code* of the licence, integrity, protocol,
+  automation and farming paths is obfuscated, but **the strings are in the
+  clear** â€” the feature map is still readable with `strings`. This is not a
+  final GO: shipping it means accepting that the product's shape is visible in
+  the binary, and that is the owner's call, not the toolchain's.
+
+**Nothing is signed and nothing is shipped from this phase.**

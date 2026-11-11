@@ -121,7 +121,6 @@ constexpr double kRemoteFrameSeconds = 1.0 / 30.0;
 
 } // namespace
 
-[[clang::annotate("obf: strenc")]]
 void PanelContext::runCommand(const std::string& line) {
     if (commands == nullptr) {
         return;

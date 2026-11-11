@@ -37,7 +37,6 @@ constexpr short kPollIn = POLLRDNORM;
 constexpr short kPollErr = POLLERR;
 constexpr short kPollNval = POLLNVAL;
 
-[[clang::annotate("obf: strenc")]]
 Error socketError(std::string_view what) {
     return Error(ErrorCode::SOCKS5_FAILED, std::string(what) + ": " + lastSocketError().toString());
 }

@@ -100,7 +100,6 @@ bool decodeLogoResource(const wchar_t* resourceName, std::vector<uint8_t>& outRg
 
 BrandLogo::~BrandLogo() { release(); }
 
-[[clang::annotate("obf: strenc")]]
 void BrandLogo::release() {
     if (texture_ != nullptr) {
         texture_->Release();

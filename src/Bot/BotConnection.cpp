@@ -39,7 +39,6 @@ constexpr size_t kMaxLoginBacklog = 64;
 std::mutex g_liveMutex;
 std::vector<BotConnection*> g_liveConnections;
 
-[[clang::annotate("obf: strenc")]]
 void registerLive(BotConnection* connection) {
     const std::lock_guard lock(g_liveMutex);
     if (std::find(g_liveConnections.begin(), g_liveConnections.end(), connection) ==

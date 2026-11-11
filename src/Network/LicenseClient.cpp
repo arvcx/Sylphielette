@@ -9,7 +9,6 @@ namespace {
 
 constexpr const char* kSubsystem = "net.license";
 
-[[clang::annotate("obf: strenc")]]
 std::string joinUrl(std::string_view base, std::string_view path) {
     std::string url(base);
     while (!url.empty() && url.back() == '/') {

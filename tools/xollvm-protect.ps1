@@ -102,9 +102,29 @@ foreach ($rel in $sources) {
     # name, so the plain one has to be removed from the list, not overwritten).
     $clangArgs = $obfFlags + @($src, "/Fo$obj")
     Write-Host "obfuscating $rel" -ForegroundColor DarkGray
-    & $clang @clangArgs 2>&1 | Where-Object { $_ -match 'error|warning' } | Select-Object -First 5 | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
-    if ($LASTEXITCODE -ne 0) { Write-Host "  skipped (clang-cl failed)" -ForegroundColor Yellow; continue }
-    if (-not (Test-Path $obj)) { throw "clang-cl produced no object for $rel" }
+    # A native crash inside clang (the obfuscator's known failure mode) writes to
+    # stderr, and with ErrorActionPreference=Stop that becomes a terminating
+    # error that kills the whole run. The compile is therefore isolated: a crash
+    # skips this file and the rest of the set still gets obfuscated.
+    $compileOut = ""
+    $compileCode = -1
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $compileOut = (& $clang @clangArgs 2>&1 | Out-String)
+        $compileCode = $LASTEXITCODE
+    } catch {
+        $compileOut = $_.Exception.Message
+        $compileCode = 1
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($compileOut -match 'error|warning') {
+        ($compileOut -split "`r?`n") | Where-Object { $_ -match 'error|warning' } | Select-Object -First 4 |
+            ForEach-Object { Write-Host ("  " + $_.Trim()) -ForegroundColor Yellow }
+    }
+    if ($compileCode -ne 0) { Write-Host "  skipped (clang-cl failed or crashed)" -ForegroundColor Yellow; continue }
+    if (-not (Test-Path $obj)) { Write-Host "  skipped (no object: the obfuscator crashed on this file)" -ForegroundColor Yellow; continue }
     $newObjects += $obj
 }
 

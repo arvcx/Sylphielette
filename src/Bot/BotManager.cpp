@@ -22,7 +22,6 @@ namespace {
 
 constexpr const char* kSubsystem = "bot.manager";
 
-[[clang::annotate("obf: strenc")]]
 bool isUnexpectedDisconnect(DisconnectReason reason) {
     return reason == DisconnectReason::NetworkError || reason == DisconnectReason::ServerClosed ||
            reason == DisconnectReason::SessionExpired;

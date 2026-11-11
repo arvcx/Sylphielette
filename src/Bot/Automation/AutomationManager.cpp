@@ -15,7 +15,6 @@ constexpr size_t kMaxHistory = 40;
 
 AutomationManager::~AutomationManager() { cancelAll(); }
 
-[[clang::annotate("obf: strenc")]]
 core::Status AutomationManager::enqueue(TaskPtr task, uint32_t maxAttempts) {
     if (!task) {
         return Error(ErrorCode::INVALID_ARGUMENT, "cannot queue a null task");

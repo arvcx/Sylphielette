@@ -10,7 +10,6 @@ namespace {
 
 constexpr const char* kSubsystem = "core.config";
 
-[[clang::annotate("obf: strenc")]]
 JsonValue makeGeneral() {
     JsonValue general = JsonValue::object();
     general.set("language", "en");

@@ -42,7 +42,6 @@ constexpr const char* kSubsystem = "ui.botdetail";
 
 /// HH:MM:SS for a log line. Local time, because a user reading a log is
 /// comparing it against their own clock, not the server's.
-[[clang::annotate("obf: strenc")]]
 std::string formatLogClock(std::chrono::system_clock::time_point time) {
     const std::time_t seconds = std::chrono::system_clock::to_time_t(time);
     std::tm parts{};

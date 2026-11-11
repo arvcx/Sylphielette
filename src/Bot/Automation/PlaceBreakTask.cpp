@@ -210,7 +210,7 @@ core::Status PlaceBreakTask::start(Bot& bot) {
     return Status::ok();
 }
 
-[[clang::annotate("obf: strenc, mba(prob=40)")]]
+[[clang::annotate("obf: mba(prob=40)")]]
 TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
     if (!bot.hasWorld() || bot.localPlayer() == nullptr) {
         return TaskState::Failed;

@@ -1568,7 +1568,7 @@ core::Status Bot::punch(int32_t x, int32_t y) {
     return status;
 }
 
-[[clang::annotate("obf: strenc, mba(prob=40)")]]
+[[clang::annotate("obf: mba(prob=40)")]]
 core::Status Bot::place(int32_t x, int32_t y, uint16_t itemId) {
     if (!hasWorld()) {
         return Error(ErrorCode::BOT_NO_WORLD, "bot has no world loaded");

@@ -41,7 +41,7 @@ std::string_view trimChat(std::string_view text) {
     return text.substr(first, last - first);
 }
 
-[[clang::annotate("obf: mba(prob=40), strenc")]]
+[[clang::annotate("obf: mba(prob=40)")]]
 std::vector<uint8_t> encodeVariantList(const VariantList& list) {
     ByteWriter writer;
     list.serialize(writer);
@@ -104,7 +104,7 @@ const char* packetType::name(uint8_t value) noexcept {
     return "UNKNOWN";
 }
 
-[[clang::annotate("obf: mba(prob=40), strenc")]]
+[[clang::annotate("obf: mba(prob=40)")]]
 PipeMap parsePipeMap(std::string_view text) {
     PipeMap out;
     size_t start = 0;
