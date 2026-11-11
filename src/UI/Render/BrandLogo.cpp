@@ -37,7 +37,7 @@ bool decodeLogoResource(const wchar_t* resourceName, std::vector<uint8_t>& outRg
     }
 
     // COM is best-effort here: WIC only needs it initialised once, and the
-    // host may already have done that (WebView2, license service, â€¦). A failed
+    // host may already have done that (WebView2, license service, …). A failed
     // CoInitializeEx does not fail the load as long as COM is already live.
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 

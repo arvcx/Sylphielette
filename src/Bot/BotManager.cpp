@@ -171,7 +171,7 @@ core::Result<uint32_t> BotManager::createFromToken(std::string username, const s
     config.ltokenKey = "ltoken.bot." + config.username;
     // Auto-normalize on save: a messy provider record is stored canonical so
     // the next load/connect never has to guess its shape. Only unambiguous
-    // provider shapes are touched â€” a 4-part TOKEN|RID|MAC|WK is also a valid
+    // provider shapes are touched — a 4-part TOKEN|RID|MAC|WK is also a valid
     // bare-ltoken bundle and keeps the ltoken login path (see
     // looksLikeProviderToken).
     std::string storedToken = ltoken;
@@ -305,7 +305,7 @@ Bot* BotManager::find(std::string_view name) const {
 std::string BotManager::uniqueTokenBotName() const {
     // The default name for a token bot whose owner supplied none. The first is
     // "token_bot1", the next "token_bot2", and so on past every name already
-    // in use â€” including names a user gave their own bots. Before the suffix a
+    // in use — including names a user gave their own bots. Before the suffix a
     // second unnamed token bot also stole the first one's credential key
     // ("bot.token_bot"), which SecureStorage cannot distinguish.
     std::lock_guard lock(mutex_);
@@ -581,8 +581,8 @@ core::Status BotManager::startAll() {
     core::Status result = Status::ok();
     for (Bot* bot : all()) {
         // `start_paused` means "do not auto-start on launch". Starting it here
-        // anyway logged the account in on every process launch â€” four debug
-        // runs in an hour soft-limited the test account â€” while the only
+        // anyway logged the account in on every process launch — four debug
+        // runs in an hour soft-limited the test account — while the only
         // thing the flag actually gated was the tick, so the bot read as
         // paused while it had already burned a login.
         if (bot->config().startPaused) {
@@ -840,7 +840,7 @@ ManagerStats BotManager::stats() const {
 
 core::Status BotManager::save() const {
     // Existing bots.json entries: their token lives in SecureStorage, not in
-    // the file, so normalize there on save â€” a messy record written before
+    // the file, so normalize there on save — a messy record written before
     // auto-normalize existed is rewritten canonical on the next save.
     if (secureStorage_ != nullptr) {
         for (Bot* bot : all()) {
@@ -895,7 +895,7 @@ core::Status BotManager::save() const {
         entry.set("pacing", ActionPacer::toJson(config.pacing));
         // Chat spammer content is per bot: the lines are the user's text, and a
         // global key would broadcast one bot's lines onto every other bot.
-        // Whether it is running is not stored â€” opening the app must not start a
+        // Whether it is running is not stored — opening the app must not start a
         // spam loop, the same reason `bots.auto_start` defaults to false.
         {
             core::JsonValue spam = core::JsonValue::object();

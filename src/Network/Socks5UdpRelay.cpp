@@ -273,7 +273,7 @@ bool Socks5UdpRelay::handshakeControl() {
 
     // Greeting, then the association, on the same connection.
     //
-    // `none` is offered alongside userpass, not replaced by it â€” the same
+    // `none` is offered alongside userpass, not replaced by it — the same
     // correction the TCP handshake carries, and the same shape Mori, nxrth and
     // GTProxy use. Offering only 0x02 means a proxy that does not require auth
     // (or whose credentials were mistyped) refuses the greeting or answers 0x00,

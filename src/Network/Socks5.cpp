@@ -100,7 +100,7 @@ Status socks5Handshake(Socket& socket, const Endpoint& target, const Socks5Optio
     //
     // Offering only 0x02 is legal but wrong in practice. A proxy handed a
     // username that does not actually require auth answers 0x00 (or refuses
-    // 0x02), and a client that only offered userpass cannot accept that answer â€”
+    // 0x02), and a client that only offered userpass cannot accept that answer —
     // the association never forms and the game session has no path. Accepting
     // `none` when the proxy picks it costs nothing: there was no credential to
     // leak to a proxy that does not want one.

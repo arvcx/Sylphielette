@@ -75,7 +75,7 @@ const char* botStatusName(bot::BotState state) noexcept {
 /// A `bot:findPath` walk in progress.
 ///
 /// The call starts a destination walk and yields the script every 100 ms until
-/// the bot arrives, fails, or the deadline passes â€” Lucifer's `findPath` returns
+/// the bot arrives, fails, or the deadline passes — Lucifer's `findPath` returns
 /// after the bot has moved, and a script that hits a tile right after the call
 /// depends on that. The entries live in a fixed pool because a script cancelled
 /// mid-walk must not leak: its entry is reclaimed by the deadline on the next
@@ -150,7 +150,7 @@ int findPathContinuation(lua_State* lua, int /*status*/, lua_KContext ctx) {
         lua_pushstring(lua, "the walk did not reach the tile");
         return 2;
     }
-    // Still walking: yield again, using the same protocol as sleep() â€” the
+    // Still walking: yield again, using the same protocol as sleep() — the
     // runtime reads the yielded integer as the resume delay.
     lua_pushinteger(lua, static_cast<lua_Integer>(kFindPathPollMs));
     return lua_yieldk(lua, 1, static_cast<lua_KContext>(index), findPathContinuation);
@@ -222,7 +222,7 @@ int botMove(lua_State* lua) {
                                        static_cast<int32_t>(luaL_checkinteger(lua, 3))));
 }
 
-/// bot:moveTile(x, y) â€” walk to an absolute tile. Uses the Mori-style
+/// bot:moveTile(x, y) — walk to an absolute tile. Uses the Mori-style
 /// directional path so a click and a script take the same route.
 int botMoveTile(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
@@ -233,7 +233,7 @@ int botMoveTile(lua_State* lua) {
                                          static_cast<int32_t>(luaL_checkinteger(lua, 3))));
 }
 
-/// bot:moveTo(dx, dy) â€” step by an offset from the current tile. Lucifer spells
+/// bot:moveTo(dx, dy) — step by an offset from the current tile. Lucifer spells
 /// this `moveTo`; the absolute form is `moveTile`.
 int botMoveOffset(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
@@ -271,7 +271,7 @@ int botMoveRight(lua_State* lua) { return stepBy(lua, 1, 0); }
 int botMoveUp(lua_State* lua) { return stepBy(lua, 0, -1); }
 int botMoveDown(lua_State* lua) { return stepBy(lua, 0, 1); }
 
-/// bot:isInWorld([name]) â€” true when the bot is in a world, and, when a name is
+/// bot:isInWorld([name]) — true when the bot is in a world, and, when a name is
 /// given, in that world.
 int botIsInWorld(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
@@ -332,14 +332,14 @@ int botJoin(lua_State* lua) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
     // Routed through warp rather than joinWorld. `join` was the original name
-    // and scripts in the wild call it, so it keeps working â€” but it now gets the
+    // and scripts in the wild call it, so it keeps working — but it now gets the
     // state check, the already-there check and the Warp pacer clock that warp()
     // applies. A script that used to spin join() in a loop was relying on the
     // server to absorb it.
     return pushStatus(lua, bot->warp(luaL_checkstring(lua, 2), false));
 }
 
-/// bot:warp(name, doorId?) â€” Lucifer accepts an optional door id as the second
+/// bot:warp(name, doorId?) — Lucifer accepts an optional door id as the second
 /// argument. The engine has no door-targeted warp yet; the door id is accepted
 /// and ignored rather than rejected so a copied script still warps.
 int botWarp(lua_State* lua) {
@@ -378,7 +378,7 @@ int botDrop(lua_State* lua) {
     return pushStatus(lua, bot->drop(static_cast<uint16_t>(luaL_checkinteger(lua, 2))));
 }
 
-/// bot:fastDrop(itemId, count) â€” same as drop without the confirm dialog, which
+/// bot:fastDrop(itemId, count) — same as drop without the confirm dialog, which
 /// is what the plain drop already is on this engine.
 int botFastDrop(lua_State* lua) { return botDrop(lua); }
 
@@ -417,11 +417,11 @@ int botPing(lua_State* lua) {
     return 1;
 }
 
-/// bot:getPing() â€” the same number as the `ping` field, as a method (Mori/nxrth
+/// bot:getPing() — the same number as the `ping` field, as a method (Mori/nxrth
 /// spell it as a call).
 int botGetPing(lua_State* lua) { return botPing(lua); }
 
-/// bot:isWearing(itemId) â€” true when the item occupies any equipment slot.
+/// bot:isWearing(itemId) — true when the item occupies any equipment slot.
 int botIsWearing(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
     if (bot == nullptr) {
@@ -437,7 +437,7 @@ int botIsWearing(lua_State* lua) {
     return 1;
 }
 
-/// bot:collectObject(uid) â€” picks up one dropped item by its uid. The object's
+/// bot:collectObject(uid) — picks up one dropped item by its uid. The object's
 /// own pixel position is read from the bot's world, so only the uid is needed.
 int botCollectObject(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
@@ -466,7 +466,7 @@ int botIsInTile(lua_State* lua) {
     return 1;
 }
 
-/// bot:wear(itemId[, slot]) / bot:use(itemId) â€” equip an item.
+/// bot:wear(itemId[, slot]) / bot:use(itemId) — equip an item.
 int botWear(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
     if (bot == nullptr) {
@@ -493,7 +493,7 @@ int botTrash(lua_State* lua) {
     return pushStatus(lua, bot->trash(static_cast<uint16_t>(luaL_checkinteger(lua, 2))));
 }
 
-/// bot:fastTrash(itemId, count) â€” same as trash; the count is accepted and
+/// bot:fastTrash(itemId, count) — same as trash; the count is accepted and
 /// ignored because the wire verb trashes the stack.
 int botFastTrash(lua_State* lua) { return botTrash(lua); }
 
@@ -561,7 +561,7 @@ int botActivate(lua_State* lua) {
                                              static_cast<int32_t>(luaL_checkinteger(lua, 3))));
 }
 
-/// bot:enter([pass]) â€” Lucifer enters the door on the bot's own tile. That is a
+/// bot:enter([pass]) — Lucifer enters the door on the bot's own tile. That is a
 /// tile activate on the player's position, which is what `activateTile` sends.
 int botEnter(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
@@ -575,7 +575,7 @@ int botEnter(lua_State* lua) {
     return pushStatus(lua, bot->activateTile(player->x, player->y));
 }
 
-/// bot:retrieve(x, y[, count]) â€” pull items out of a sucker machine. This is the
+/// bot:retrieve(x, y[, count]) — pull items out of a sucker machine. This is the
 /// `dialog_return` sequence Lucifer scripts send by hand; the count is accepted
 /// but the engine's retrieve takes all, because the dialog only offers one
 /// amount per open.
@@ -608,7 +608,7 @@ int botSetDirection(lua_State* lua) {
     return pushStatus(lua, bot->setDirection(lua_toboolean(lua, 2) != 0));
 }
 
-/// bot:getPath(x, y) â€” the tile path to (x, y) as an array of {x, y} tables, or
+/// bot:getPath(x, y) — the tile path to (x, y) as an array of {x, y} tables, or
 /// nil when no route exists. Read-only: it does not move the bot (Mori getPath).
 /// The walking form is `bot:findPath(x, y)`.
 int botGetPath(lua_State* lua) {
@@ -645,7 +645,7 @@ int botGetPath(lua_State* lua) {
     return 1;
 }
 
-/// bot:findPath(x, y) â€” walk to an absolute tile and return once the bot is
+/// bot:findPath(x, y) — walk to an absolute tile and return once the bot is
 /// there (or the walk fails). Lucifer's name for the movement primitive; it
 /// used to be an alias of getPath, which only computed the route, so a script
 /// that hits a tile right after the call acted from the old position and
@@ -703,7 +703,7 @@ int botFindPath(lua_State* lua) {
     return lua_yieldk(lua, 1, static_cast<lua_KContext>(index), findPathContinuation);
 }
 
-/// bot:findWorldPath(x, y) â€” Lucifer's world-level path. The engine has one
+/// bot:findWorldPath(x, y) — Lucifer's world-level path. The engine has one
 /// pathfinder and this form walks the whole route synchronously with a single
 /// pacing attempt per step; prefer `bot:findPath`, which keeps its destination
 /// and reports only once the bot is there.
@@ -716,7 +716,7 @@ int botFindWorldPath(lua_State* lua) {
                                        static_cast<int32_t>(luaL_checkinteger(lua, 3))));
 }
 
-/// bot:clearConsole() â€” empties the bot's own log ring.
+/// bot:clearConsole() — empties the bot's own log ring.
 int botClearConsole(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
     if (bot != nullptr) {
@@ -725,7 +725,7 @@ int botClearConsole(lua_State* lua) {
     return 0;
 }
 
-/// bot:sendPacket(type, text) â€” a raw text action. Accepts Lucifer's numeric
+/// bot:sendPacket(type, text) — a raw text action. Accepts Lucifer's numeric
 /// packet type (2 Text, 3 GameMessage) as the first argument. A single string
 /// argument is also accepted (the final packet type is then 2), which is the
 /// older SylphieJS spelling.
@@ -760,7 +760,7 @@ float tableFloat(lua_State* lua, int index, const char* key, float fallback = 0.
     return value;
 }
 
-/// bot:sendRaw(packet) â€” sends a GameUpdatePacket built by a script. The table
+/// bot:sendRaw(packet) — sends a GameUpdatePacket built by a script. The table
 /// is the one GameUpdatePacket.new() returns; the named fields map onto the
 /// packet header the engine already sends.
 int botSendRaw(lua_State* lua) {
@@ -792,7 +792,7 @@ int botSendRaw(lua_State* lua) {
     return pushStatus(lua, bot->connection().sendUpdate(update));
 }
 
-/// bot:getWorld() â€” this bot's world userdata (nil when not in a world).
+/// bot:getWorld() — this bot's world userdata (nil when not in a world).
 int botGetWorld(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
     if (bot == nullptr || !bot->hasWorld()) {
@@ -818,7 +818,7 @@ int botGetWorld(lua_State* lua) {
     return 1;
 }
 
-/// bot:getInventory() â€” the inventory object for this bot.
+/// bot:getInventory() — the inventory object for this bot.
 int botGetInventory(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
     if (bot == nullptr) {
@@ -839,7 +839,7 @@ int botGetInventory(lua_State* lua) {
     return 1;
 }
 
-/// bot:getLog() / bot:getConsole() â€” a { content, contents } view of the bot's
+/// bot:getLog() / bot:getConsole() — a { content, contents } view of the bot's
 /// own log ring, plus append/clear. Appending writes to the bot's log, so the
 /// console and the per-bot log never disagree.
 int botGetLog(lua_State* lua) {
@@ -866,10 +866,10 @@ int botGetLogContent(lua_State* lua) {
     return botGetLog(lua);
 }
 
-/// bot:getConsole() â€” same shape as getLog. Lucifer's console is the same text.
+/// bot:getConsole() — same shape as getLog. Lucifer's console is the same text.
 int botGetConsole(lua_State* lua) { return botGetLog(lua); }
 
-/// bot:getLogin() â€” { mac, rid }. The engine stores no mac/rid in a
+/// bot:getLogin() — { mac, rid }. The engine stores no mac/rid in a
 /// script-visible field, so they are reported empty rather than invented.
 int botGetLogin(lua_State* lua) {
     lua_newtable(lua);
@@ -880,7 +880,7 @@ int botGetLogin(lua_State* lua) {
     return 1;
 }
 
-/// bot:getProxy() â€” the live proxy path of this bot, host:port or empty.
+/// bot:getProxy() — the live proxy path of this bot, host:port or empty.
 int botGetProxy(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
     const std::string label = bot == nullptr ? std::string() : bot->snapshot().activeProxy;
@@ -888,7 +888,7 @@ int botGetProxy(lua_State* lua) {
     return 1;
 }
 
-/// bot:getPlaytime() â€” seconds since this session started.
+/// bot:getPlaytime() — seconds since this session started.
 int botGetPlaytime(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
     const uint64_t ms = bot == nullptr ? 0 : bot->uptimeMs();
@@ -896,12 +896,12 @@ int botGetPlaytime(lua_State* lua) {
     return 1;
 }
 
-/// bot:getAge() / bot:getActiveTime() â€” the engine does not track an account
+/// bot:getAge() / bot:getActiveTime() — the engine does not track an account
 /// age or a formatted active time, so both return the session uptime in
 /// seconds. Reporting a real number that exists beats an invented one.
 int botGetAge(lua_State* lua) { return botGetPlaytime(lua); }
 
-/// bot:getActiveTime() â€” Lucifer returns a HH:MM:SS string.
+/// bot:getActiveTime() — Lucifer returns a HH:MM:SS string.
 int botGetActiveTime(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
     const uint64_t seconds = (bot == nullptr ? 0 : bot->uptimeMs()) / 1000;
@@ -917,21 +917,21 @@ int botGetActiveTime(lua_State* lua) {
     return 1;
 }
 
-/// bot:getSignal() â€” the latest geiger signal. Not tracked by the engine, so it
+/// bot:getSignal() — the latest geiger signal. Not tracked by the engine, so it
 /// returns nil rather than a fabricated coordinate.
 int botGetSignal(lua_State* lua) {
     lua_pushnil(lua);
     return 1;
 }
 
-/// bot:getCaptcha() â€” the captcha link if one arrived. The engine has no captcha
+/// bot:getCaptcha() — the captcha link if one arrived. The engine has no captcha
 /// surface, so it returns nil.
 int botGetCaptcha(lua_State* lua) {
     lua_pushnil(lua);
     return 1;
 }
 
-/// bot:setSkin(id) â€” Lucifer sets which of the six default skins the bot wears.
+/// bot:setSkin(id) — Lucifer sets which of the six default skins the bot wears.
 /// The server reads the skin from the login identity, not a packet, so this is
 /// accepted and stored in the config for the next reconnect. Returns true.
 int botSetSkin(lua_State* lua) {
@@ -947,7 +947,7 @@ int botSetSkin(lua_State* lua) {
     return 1;
 }
 
-/// bot:setCountry(cc) â€” Lucifer applies it on the next connect. The engine
+/// bot:setCountry(cc) — Lucifer applies it on the next connect. The engine
 /// carries no per-bot country field yet, so this is accepted and reported as a
 /// no-op that succeeds.
 int botSetCountry(lua_State* lua) {
@@ -956,14 +956,14 @@ int botSetCountry(lua_State* lua) {
     return 1;
 }
 
-/// bot:setMac / bot:setRid / bot:updateBot â€” accepted; the engine logs in with
+/// bot:setMac / bot:setRid / bot:updateBot — accepted; the engine logs in with
 /// the token/password identity and does not rewrite mac/rid at runtime.
 int botNoOpOk(lua_State* lua) {
     lua_pushboolean(lua, 1);
     return 1;
 }
 
-/// bot:runScript(content) â€” runs another chunk in this script's environment.
+/// bot:runScript(content) — runs another chunk in this script's environment.
 /// The engine's runtime starts one cooperative body per script, so a nested
 /// body cannot run here; it reports that rather than silently doing nothing.
 int botRunScript(lua_State* lua) {
@@ -973,7 +973,7 @@ int botRunScript(lua_State* lua) {
     return 2;
 }
 
-/// bot:stopScript() â€” stops nothing; a script stops itself by returning.
+/// bot:stopScript() — stops nothing; a script stops itself by returning.
 int botStopScript(lua_State* lua) {
     static_cast<void>(lua);
     return 0;
@@ -985,7 +985,7 @@ int getBot(lua_State* lua) {
         lua_pushnil(lua);
         return 1;
     }
-    // getBot(nameOrId) â€” Lucifer allows a name. Fall back to the bound bot.
+    // getBot(nameOrId) — Lucifer allows a name. Fall back to the bound bot.
     if (lua_isstring(lua, 1) && context->bots != nullptr) {
         bot::Bot* other = context->bots->find(lua_tostring(lua, 1));
         if (other != nullptr && other != context->bot) {
@@ -1004,7 +1004,7 @@ int getBot(lua_State* lua) {
     return pushObject(lua, kMetatable, static_cast<int>(context->bot->id()));
 }
 
-/// getBots() â€” every bot the manager owns, each a Bot userdata. Lucifer scripts
+/// getBots() — every bot the manager owns, each a Bot userdata. Lucifer scripts
 /// iterate this to find their own name among the fleet.
 int getBots(lua_State* lua) {
     ScriptContext* context = fetchContext(lua);
@@ -1105,7 +1105,7 @@ int botJitterMs(lua_State* lua) {
                           "jitterms");
 }
 
-/// bot:pacing() â€” the live settings of this bot, in the same keys the config
+/// bot:pacing() — the live settings of this bot, in the same keys the config
 /// file uses. A dead reference returns nil rather than an empty table, which
 /// would read as "configured to nothing".
 int botPacing(lua_State* lua) {
@@ -1131,7 +1131,7 @@ int botPacing(lua_State* lua) {
     return 1;
 }
 
-/// bot:autofarm(true|false) â€” the AutoFarm master switch, the same composite
+/// bot:autofarm(true|false) — the AutoFarm master switch, the same composite
 /// task the Enabled switch queues: PresetLibrary::build("auto-farm") on, and
 /// cancelTaskNamed off. Not a field write (bot.auto_farm.enabled would set a
 /// field nothing reads); it is the same task toggle the panel makes.
@@ -1343,7 +1343,7 @@ int compatRotationNewIndex(lua_State* lua) {
     return 0;
 }
 
-/// bot:autocollect(true|false) â€” the AutoCollect filter of the farm config.
+/// bot:autocollect(true|false) — the AutoCollect filter of the farm config.
 /// Config overwrites it live: the composite farm task re-reads it every tick,
 /// so a farm already running picks it up without being re-queued. The change
 /// persists through the same one-door save as the sliders.

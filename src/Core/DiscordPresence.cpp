@@ -397,7 +397,7 @@ void DiscordPresence::run(std::string appId) {
                 continue;
             }
 
-            // Discord dictates the heartbeat cadence, so honour it â€” but never go
+            // Discord dictates the heartbeat cadence, so honour it — but never go
             // below our floor.
             int64_t interval = 0;
             if (const auto parsed = JsonValue::parse(payload); parsed.hasValue()) {

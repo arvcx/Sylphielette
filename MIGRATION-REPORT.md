@@ -1,4 +1,4 @@
-﻿# MIGRATION-REPORT: MSVC â†’ xollvm (Release-only)
+﻿# MIGRATION-REPORT: MSVC → xollvm (Release-only)
 
 **Status: IN PROGRESS.** Written while the work runs; the final numbers are
 filled in as each step completes. Everything here was measured on this machine
@@ -9,20 +9,20 @@ filled in as each step completes. Everything here was measured on this machine
 | Item | Value |
 |---|---|
 | xollvm | **v0.12.0** (`und3ath/xollvm`, tag `v0.12.0`) |
-| Artifact | `xollvm-windows-llvm22-Release.7z` (125.1 MB) â†’ `C:\xollvm` |
+| Artifact | `xollvm-windows-llvm22-Release.7z` (125.1 MB) → `C:\xollvm` |
 | clang | **clang version 22.1.8** (LLVM 22), target `x86_64-pc-windows-msvc` |
-| Extraction | `tar.exe` (bsdtar reads 7z) â€” 7-Zip and winget are absent on this machine |
+| Extraction | `tar.exe` (bsdtar reads 7z) — 7-Zip and winget are absent on this machine |
 | Branch | `feat/xollvm-release-toolchain` |
 
 ## 2. Project classification (Step 1)
 
 15 projects under `vs/`, plus `Zephyr.sln` (6 of them) and the repo-root
 `Directory.Build.props`. The `third_party/imgui/examples/*` projects are
-vendored examples and are **not** part of this solution â€” untouched.
+vendored examples and are **not** part of this solution — untouched.
 
 | Project | Category | Obfuscated? |
 |---|---|---|
-| `vs/ZephyrEngine.vcxproj` | project-owned, **sensitive** (licence, integrity, protocol, scripting, automation) | **yes** (annotations, see Â§5) |
+| `vs/ZephyrEngine.vcxproj` | project-owned, **sensitive** (licence, integrity, protocol, scripting, automation) | **yes** (annotations, see §5) |
 | `vs/ZephyrUI.vcxproj` | project-owned, UI / hot path (ImGui + D3D11) | no |
 | `vs/Zephyr.vcxproj` | project-owned, the app shell | no |
 | `vs/GLFW.vcxproj`, `vs/ImGui.vcxproj` | vendored third-party | no |
@@ -32,7 +32,7 @@ vendored examples and are **not** part of this solution â€” untouched.
 
 None of the toolset, runtime, exception or RTTI settings live in the
 `.vcxproj` files: every one of them comes from `Directory.Build.props`. That
-is why adding a configuration is a small, uniform change (see Â§4).
+is why adding a configuration is a small, uniform change (see §4).
 
 ## 3. Toolchain facts, measured
 
@@ -47,12 +47,12 @@ is why adding a configuration is a small, uniform change (see Â§4).
     /OPT:ICF /DYNAMICBASE /DEBUG:NONE /MP /Oi /Oy /GF /permissive-`
   * rejected **as compiler flags** (they are linker flags, so this is
     expected): `/LTCG /HIGHENTROPYVA /NXCOMPAT /MANIFEST`
-* The xollvm Windows package ships **clang + opt only** â€” no `lld-link.exe`.
+* The xollvm Windows package ships **clang + opt only** — no `lld-link.exe`.
   The link therefore stays MSVC's `link.exe` (which accepts `/LTCG`,
   `/HIGHENTROPYVA`, `/NXCOMPAT`, `/MANIFEST`, `/GUARD:CF`, `/Brepro`).
   Consequence: `/GL` + `/LTCG` cannot be used for the clang-compiled
   objects, so the ReleaseXollvm configuration turns whole-program
-  optimisation **off** (see Â§4).
+  optimisation **off** (see §4).
 * Both annotation spellings reach `llvm.global.annotations` (verified in the
   emitted IR): `__attribute__((annotate("obf: ...")))` and
   `[[clang::annotate("obf: ...")]]`.
@@ -66,7 +66,7 @@ mapping for every project). The `Debug` and `Release` configurations are
 
 `OutDir`/`IntDir` are already parameterised by `$(Configuration)` in every
 project, so the new configuration writes to `build-vs\x64\ReleaseXollvm\` and
-`build-vs\obj\<project>\x64\ReleaseXollvm\` â€” no object mixing with the MSVC
+`build-vs\obj\<project>\x64\ReleaseXollvm\` — no object mixing with the MSVC
 Release build.
 
 ## 5. Deviations from the plan (and why)
@@ -75,21 +75,21 @@ Release build.
    The Visual Studio "LLVM (clang-cl)" component is not installed
    (`VC\Tools\Llvm\x64\bin` has only clang-format and clang-tidy), and the
    installer needs elevation, which an unattended session does not have
-   (`vs_installer.exe modify â€¦` returned exit 87, and the session is not
+   (`vs_installer.exe modify …` returned exit 87, and the session is not
    elevated). The plan says to stop and report in that case rather than retry
    indefinitely.
-   **What was done instead â€” the hybrid, which is strictly safer for the
+   **What was done instead — the hybrid, which is strictly safer for the
    plan's own safety rules:** everything is still compiled by MSVC with the
    full Release hardening (CFG included), and the **sensitive translation
    units are compiled a second time by clang-cl + xollvm**; the obfuscated
    objects replace the plain ones in `ZephyrEngine.lib`
    (`tools/xollvm-protect.ps1`). Consequences:
-   * the existing `Release` configuration is not modified (rule 2) âœ“
-   * Control Flow Guard is **not** lost (rule 6) âœ“ â€” and the obfuscated
+   * the existing `Release` configuration is not modified (rule 2) ⌓
+   * Control Flow Guard is **not** lost (rule 6) ⌓ — and the obfuscated
      objects are CFG-instrumented too, because clang-cl supports `/guard:cf`
-   * the third-party code is never obfuscated (rule 5) âœ“
+   * the third-party code is never obfuscated (rule 5) ⌓
    * the linker, the MSVC STL, the runtime and the Authenticode step stay
-     exactly as they are âœ“
+     exactly as they are ⌓
    What it costs: the obfuscated objects are not whole-program optimised
    (`/GL` off in this configuration), and the toolchain split has to be
    maintained by hand.
@@ -153,17 +153,17 @@ units with clang-cl 22 + xollvm, substitutes those objects into the static
 library and relinks. On the files where the obfuscator runs, it works:
 
 * `ZephyrEngine.lib` rebuilt with 10 obfuscated objects, **no LNK4006**
-  (the plain objects of the same units are removed from the member list â€”
+  (the plain objects of the same units are removed from the member list —
   otherwise the plain symbols win and nothing is obfuscated at all),
-* the exe grew 15 502 848 â†’ 16 398 848 bytes (the obfuscated code is bigger),
-* the leak report dropped **111 â†’ 96** feature strings,
+* the exe grew 15 502 848 → 16 398 848 bytes (the obfuscated code is bigger),
+* the leak report dropped **111 → 96** feature strings,
 * the relinked binaries passed the same six suites.
 
 **But the xollvm obfuscator crashes (an LLVM `PLEASE submit a bug report`
-backtrace) on several of Zephyr's larger translation units** â€” `Bot.cpp`,
+backtrace) on several of Zephyr's larger translation units** — `Bot.cpp`,
 `UIManager.cpp` and friends. The pipeline skips a file whose compile crashes,
 so those units stay plain and their strings stay readable. That is why the
-final number in Â§7.3 is 111 rather than the 96 the working subset reaches.
+final number in §7.3 is 111 rather than the 96 the working subset reaches.
 
 This is a bug in the obfuscator (or in the pass combination), not in Zephyr:
 the crash happens inside clang while lowering the annotated function. The
@@ -194,7 +194,7 @@ does is fixed and already mirrored from `make-release.ps1`:
 2. run `tools/xollvm-protect.ps1 -Relink` (obfuscate, rebuild the library,
    relink),
 3. sign the **protected** binary (`tools/sign-zephyr.ps1`, `ARVC_PFX_PASSWORD`
-   from the environment â€” never a literal),
+   from the environment — never a literal),
 4. `tools/make-release.ps1` last, so the manifest hashes the bytes that are
    actually shipped.
 
@@ -234,10 +234,10 @@ configuration the next step runs in.
    materially; the target is under 40 feature strings.
 3. Sign the protected binary, then `make-release.ps1`.
 4. If the whole solution on clang-cl is wanted, install the VS LLVM
-   component (one administrator command, Â§5) and switch
+   component (one administrator command, §5) and switch
    `PlatformToolset` to `LLVM` with `LLVMInstallDir = C:\xollvm`.
 
-## 10. Phase 2 â€” the crash bisection (`PHASE2-crash-bisection.md`)
+## 10. Phase 2 — the crash bisection (`PHASE2-crash-bisection.md`)
 
 ### 10.1 What actually crashed (the earlier attribution was wrong)
 
@@ -262,7 +262,7 @@ Exception Code: 0xC0000005
 ```
 
 So the access violation is in **LLVM's own backend** while emitting
-`BotConnection::connectOnce` â€” not inside an obfuscation pass.
+`BotConnection::connectOnce` — not inside an obfuscation pass.
 
 ### 10.2 The bisection (Section 1 of the phase plan)
 
@@ -284,7 +284,7 @@ and the file is compiled plainly by MSVC as before.
 ### 10.3 The bigger problem: `strenc` corrupts the strings at runtime
 
 With `strenc` enabled on the whole sensitive set the leak report improved a
-lot â€” **111 â†’ 44 feature strings** â€” and the build linked cleanly, but **six
+lot — **111 → 44 feature strings** — and the build linked cleanly, but **six
 tests failed**:
 
 ```
@@ -347,12 +347,12 @@ runtime. Per the phase plan, the recommendation is therefore:
   `Prologue/Epilogue Insertion & Frame Finalization`, for every annotated
   function in that unit, while `mba` on the same unit is fine; (ii) with the
   crashes avoided, `strenc` still leaves every string literal encrypted at
-  runtime â€” the prebuilt Windows toolchain ships no decoder.
+  runtime — the prebuilt Windows toolchain ships no decoder.
 * **(b) Interim state, clearly documented as such:** the control-flow passes
   on the six functions above, everything else plain. The leak moves from 111
   to 93 feature strings and the *code* of the licence, integrity, protocol,
   automation and farming paths is obfuscated, but **the strings are in the
-  clear** â€” the feature map is still readable with `strings`. This is not a
+  clear** — the feature map is still readable with `strings`. This is not a
   final GO: shipping it means accepting that the product's shape is visible in
   the binary, and that is the owner's call, not the toolchain's.
 

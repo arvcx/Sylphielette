@@ -182,8 +182,8 @@ void SwitchPanel::draw(PanelContext& context) {
         // Just the split this page filters by. The online and in-world counts
         // were here too, which is what the status bar already prints: at 720px
         // the line was cut mid-word rather than stating anything.
-        textEllipsizedCurrent(countLabel(stats.total, "bot") + " Â· " +
-                                  countLabel(proxied, "proxied", "proxied") + " Â· " +
+        textEllipsizedCurrent(countLabel(stats.total, "bot") + " · " +
+                                  countLabel(proxied, "proxied", "proxied") + " · " +
                                   countLabel(direct, "direct", "direct"),
                               StatusKind::Idle);
     }
@@ -577,13 +577,13 @@ void SwitchPanel::importAccounts(PanelContext& context, const std::string& text)
     std::string summary = created == 0 ? std::string("No accounts imported")
                                        : "Imported " + countLabel(created, "account");
     if (skipped > 0) {
-        summary += " Â· " + std::to_string(skipped) + " skipped";
+        summary += " · " + std::to_string(skipped) + " skipped";
     }
     if (created > 0) {
         status_ = summary;
         notify(summary, StatusKind::Success);
     } else {
-        status_ = firstError.empty() ? summary : summary + " Â· " + firstError;
+        status_ = firstError.empty() ? summary : summary + " · " + firstError;
         notify(status_, StatusKind::Warning);
     }
 }
