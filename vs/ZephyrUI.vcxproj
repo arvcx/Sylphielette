@@ -17,8 +17,8 @@
     <ZephyrRoot Condition="'$(ZephyrRoot)'==''">$([MSBuild]::GetDirectoryNameOfFileAbove($(MSBuildThisFileDirectory), Zephyr.sln))\</ZephyrRoot>
   </PropertyGroup>
   <PropertyGroup><OutDir>$(ZephyrRoot)build-vs\$(Platform)\$(Configuration)\</OutDir><IntDir>$(ZephyrRoot)build-vs\obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir><TargetName>ZephyrUI</TargetName></PropertyGroup>
-  <ItemGroup><ClCompile Include="$(ZephyrRoot)src\UI\**\*.cpp" /></ItemGroup>
-  <ItemGroup><ClInclude Include="$(ZephyrRoot)src\UI\**\*.hpp" /></ItemGroup>
+  <ItemGroup><ClCompile Include="$(ZephyrSourceRoot)\UI\**\*.cpp" /></ItemGroup>
+  <ItemGroup><ClInclude Include="$(ZephyrSourceRoot)\UI\**\*.hpp" /></ItemGroup>
   <ItemDefinitionGroup>
     <ClCompile>
       <PreprocessorDefinitions>ZEPHYR_HAVE_WEBVIEW2;%(PreprocessorDefinitions)</PreprocessorDefinitions>

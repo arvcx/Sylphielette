@@ -28,7 +28,7 @@
          artifact that is actually sold ï¿½ is unaffected. -->
     <ClCompile><PreprocessorDefinitions Condition="'$(Configuration)'=='Release'">ZEPHYR_REQUIRE_ELEVATION;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
   </ItemDefinitionGroup>
-  <ItemGroup><ClCompile Include="$(ZephyrRoot)src\main.cpp" /></ItemGroup>
+  <ItemGroup><ClCompile Include="$(ZephyrSourceRoot)\main.cpp" /></ItemGroup>
   <ItemGroup><ResourceCompile Include="Zephyr.rc" /></ItemGroup>
   <!-- Fonts are embedded (see Zephyr.rc), but UIFonts searches a folder beside
        the exe first so a developer can swap a face without a rebuild. That folder

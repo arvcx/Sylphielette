@@ -29,7 +29,7 @@
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="$(ZephyrRoot)src\Bot\*.cpp;$(ZephyrRoot)src\Bot\Automation\*.cpp;$(ZephyrRoot)src\Bot\Farming\*.cpp;$(ZephyrRoot)src\Bot\Pathfinding\*.cpp;$(ZephyrRoot)src\Bot\World\*.cpp;$(ZephyrRoot)src\Commands\*.cpp;$(ZephyrRoot)src\Core\*.cpp;$(ZephyrRoot)src\Game\Inventory\*.cpp;$(ZephyrRoot)src\Game\Items\*.cpp;$(ZephyrRoot)src\Game\Net\*.cpp;$(ZephyrRoot)src\Game\Players\*.cpp;$(ZephyrRoot)src\Game\Render\*.cpp;$(ZephyrRoot)src\Game\Text\*.cpp;$(ZephyrRoot)src\Game\World\*.cpp;$(ZephyrRoot)src\Network\*.cpp;$(ZephyrRoot)src\Protocol\*.cpp;$(ZephyrRoot)src\Scripting\*.cpp;$(ZephyrRoot)src\Scripting\Bindings\*.cpp" />
+    <ClCompile Include="$(ZephyrSourceRoot)\Bot\*.cpp;$(ZephyrSourceRoot)\Bot\Automation\*.cpp;$(ZephyrSourceRoot)\Bot\Farming\*.cpp;$(ZephyrSourceRoot)\Bot\Pathfinding\*.cpp;$(ZephyrSourceRoot)\Bot\World\*.cpp;$(ZephyrSourceRoot)\Commands\*.cpp;$(ZephyrSourceRoot)\Core\*.cpp;$(ZephyrSourceRoot)\Game\Inventory\*.cpp;$(ZephyrSourceRoot)\Game\Items\*.cpp;$(ZephyrSourceRoot)\Game\Net\*.cpp;$(ZephyrSourceRoot)\Game\Players\*.cpp;$(ZephyrSourceRoot)\Game\Render\*.cpp;$(ZephyrSourceRoot)\Game\Text\*.cpp;$(ZephyrSourceRoot)\Game\World\*.cpp;$(ZephyrSourceRoot)\Network\*.cpp;$(ZephyrSourceRoot)\Protocol\*.cpp;$(ZephyrSourceRoot)\Scripting\*.cpp;$(ZephyrSourceRoot)\Scripting\Bindings\*.cpp" />
     <!-- /sdl (Release, Directory.Build.props) promotes enet's long-standing
          C4703 "potentially uninitialized pointer" warnings to errors. The
          vendored C is compiled with its existing behavior; only the SDL
@@ -40,7 +40,7 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="$(ZephyrRoot)src\*.hpp;$(ZephyrRoot)src\Bot\*.hpp;$(ZephyrRoot)src\Bot\Automation\*.hpp;$(ZephyrRoot)src\Bot\Farming\*.hpp;$(ZephyrRoot)src\Bot\Pathfinding\*.hpp;$(ZephyrRoot)src\Bot\World\*.hpp;$(ZephyrRoot)src\Commands\*.hpp;$(ZephyrRoot)src\Core\*.hpp;$(ZephyrRoot)src\Game\Inventory\*.hpp;$(ZephyrRoot)src\Game\Items\*.hpp;$(ZephyrRoot)src\Game\Net\*.hpp;$(ZephyrRoot)src\Game\Players\*.hpp;$(ZephyrRoot)src\Game\Render\*.hpp;$(ZephyrRoot)src\Game\Text\*.hpp;$(ZephyrRoot)src\Game\World\*.hpp;$(ZephyrRoot)src\Network\*.hpp;$(ZephyrRoot)src\Protocol\*.hpp;$(ZephyrRoot)src\Scripting\*.hpp;$(ZephyrRoot)src\Scripting\Bindings\*.hpp" />
+    <ClInclude Include="$(ZephyrSourceRoot)\*.hpp;$(ZephyrSourceRoot)\Bot\*.hpp;$(ZephyrSourceRoot)\Bot\Automation\*.hpp;$(ZephyrSourceRoot)\Bot\Farming\*.hpp;$(ZephyrSourceRoot)\Bot\Pathfinding\*.hpp;$(ZephyrSourceRoot)\Bot\World\*.hpp;$(ZephyrSourceRoot)\Commands\*.hpp;$(ZephyrSourceRoot)\Core\*.hpp;$(ZephyrSourceRoot)\Game\Inventory\*.hpp;$(ZephyrSourceRoot)\Game\Items\*.hpp;$(ZephyrSourceRoot)\Game\Net\*.hpp;$(ZephyrSourceRoot)\Game\Players\*.hpp;$(ZephyrSourceRoot)\Game\Render\*.hpp;$(ZephyrSourceRoot)\Game\Text\*.hpp;$(ZephyrSourceRoot)\Game\World\*.hpp;$(ZephyrSourceRoot)\Network\*.hpp;$(ZephyrSourceRoot)\Protocol\*.hpp;$(ZephyrSourceRoot)\Scripting\*.hpp;$(ZephyrSourceRoot)\Scripting\Bindings\*.hpp" />
     <ClInclude Include="$(ZephyrRoot)third_party\enet\include\enet\*.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

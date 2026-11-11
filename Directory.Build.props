@@ -10,6 +10,12 @@
     <!-- Manifest mode installs into $(ZephyrRoot)vcpkg_installed -->
     <VcpkgInstalledDir Condition="'$(VcpkgInstalledDir)'==''">$(ZephyrRoot)vcpkg_installed</VcpkgInstalledDir>
     <VcpkgUseStatic>true</VcpkgUseStatic>
+    <!-- The root the first-party sources are compiled from. The protected
+         build points this at a rewritten copy of src/ (its string literals
+         are encrypted there, see tools/encrypt-literals.js); the copy mirrors
+         the tree, so every relative include keeps resolving. The default is
+         the tree itself, so Debug and Release are unaffected. -->
+    <ZephyrSourceRoot Condition="'$(ZephyrSourceRoot)'==''">$(ZephyrRoot)src</ZephyrSourceRoot>
   </PropertyGroup>
 
   <PropertyGroup>
@@ -26,7 +32,7 @@
 
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>$(ZephyrRoot)src;$(ZephyrRoot)third_party\enet\include;$(ZephyrRoot)third_party\enet;$(ZephyrRoot)third_party\glfw\include;$(ZephyrRoot)third_party\imgui;$(ZephyrRoot)third_party\imgui\backends;$(VcpkgInstalledDir)\$(VcpkgTriplet)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ZephyrSourceRoot);$(ZephyrRoot)third_party\enet\include;$(ZephyrRoot)third_party\enet;$(ZephyrRoot)third_party\glfw\include;$(ZephyrRoot)third_party\imgui;$(ZephyrRoot)third_party\imgui\backends;$(VcpkgInstalledDir)\$(VcpkgTriplet)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>WIN32;_WINDOWS;WINVER=0x0601;_WIN32_WINNT=0x0601;_WIN32_IE=0x0601;NTDDI_VERSION=NTDDI_WIN7;NOMINMAX;WIN32_LEAN_AND_MEAN;_CRT_SECURE_NO_WARNINGS;_WINSOCK_DEPRECATED_NO_WARNINGS;_CRT_NONSTDC_NO_WARNINGS;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <!-- /MT: bundle the MSVC runtime so the exe runs on Windows 7 / Server 2012
            without needing the VC++ Redistributable installed. -->
