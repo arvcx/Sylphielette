@@ -51,7 +51,6 @@ private:
     uint64_t scannedRevision_ = 0;
     uint32_t scannedPlayers_ = 0;
     double lastScanAt_ = 0.0;
-    double intervalSec_ = 1.0;
     bool autoRefresh_ = true;
     bool forceScan_ = false;
 

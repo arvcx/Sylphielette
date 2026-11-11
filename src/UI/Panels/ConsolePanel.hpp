@@ -57,7 +57,6 @@ private:
     std::string source_;
     bool autoScroll_ = true;
     bool paused_ = false;
-    bool follow_ = true;
     /// Timestamp column (PRD C-7). On by default: a log line without a clock
     /// cannot be correlated with anything the user saw happen, and reading one
     /// off the log file is not an answer they can act on.

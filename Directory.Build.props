@@ -16,6 +16,15 @@
          the tree, so every relative include keeps resolving. The default is
          the tree itself, so Debug and Release are unaffected. -->
     <ZephyrSourceRoot Condition="'$(ZephyrSourceRoot)'==''">$(ZephyrRoot)src</ZephyrSourceRoot>
+    <!-- The configurations that produce the artifact that is actually shipped:
+         Release (the plain MSVC build) and ReleaseXollvm (the protected one,
+         with the strings encrypted and the sensitive code obfuscated). They
+         have to behave the same way for the user, so the settings that
+         separate a shipping build from a development build are keyed off this
+         and not off the configuration name. Debug is exempt: it is the only
+         verification path this repository has (the app has to start, and it has
+         to start without a UAC prompt, or nothing here can be checked). -->
+    <ZephyrShippingBuild Condition="'$(Configuration)'=='Release' or '$(Configuration)'=='ReleaseXollvm'">true</ZephyrShippingBuild>
   </PropertyGroup>
 
   <PropertyGroup>

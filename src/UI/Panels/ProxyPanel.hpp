@@ -90,7 +90,6 @@ private:
     std::string newPort_;
     std::string newUser_;
     std::string newPassword_;
-    std::string importText_;
     bool showImport_ = false;
     std::string importMessage_;
 
