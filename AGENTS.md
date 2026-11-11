@@ -22,10 +22,35 @@ itself in memory for anyone who asks, and it breaks Authenticode).
   protected file or the shipped binary is unsigned), then the report again.
   Both stages are opt-in and neither touches the engine code.
 
-The part that actually removes the feature map is still missing: the strings
-themselves are in the clear. Encrypting them is a source-level change (a
-runtime decoder plus a build step that rewrites the literals), and it is the
-step worth doing before spending money on a protector.
+The part that actually removes the feature map is now done, and it is a
+source-level change as this file said it would be:
+
+- `tools/encrypt-literals.js` rewrites the string literals of a **copy** of
+  `src/` into encrypted blobs, and `src/Core/EncryptedString.hpp` decodes them
+  at runtime into a per-literal **static** string. The git tree keeps the
+  plain literals, so the sources stay readable; `Debug` and `Release` never
+  see the copy; the protected build compiles it through the new
+  `ZephyrSourceRoot` property. The whole program is compiled from the copy,
+  which is what makes a literal that lives in a header encrypted in every
+  translation unit that uses it.
+- The decoder decodes into a static string and not into a stack buffer on
+  purpose: the obfuscator's own string pass decrypts into a **per-call stack
+  buffer**, so a `const char*` that outlives the call dangles (measured: a
+  literal returned across a translation-unit boundary comes back as
+  `literal-0d<3 garbage bytes>`), and a literal read during static
+  initialisation is never decoded at all. Its default cipher does not decode
+  on the prebuilt Windows toolchain either (`cipher=aes` does). Reported
+  upstream: und3ath/xollvm#39.
+- What is left of the obfuscator is the **control-flow** protection of six
+  sensitive functions (licence, integrity, protocol, presets, place-and-break,
+  farming), compiled by clang-cl + xollvm and substituted into the library.
+- `tools/leak-report.js` reads the RSDS record of the PE debug directory
+  instead of grepping for a `.pdb` path: the old check matched the vendored
+  OpenSSL's compiler command line, which is not a path to this project's build
+  tree.
+
+Measured on this machine: the MSVC `Release` build gives away **111** feature
+strings, the protected build **13**, and the build tree path is in neither.
 
 ## 2026-11-10 (d): the place-and-break grid is 5x5
 

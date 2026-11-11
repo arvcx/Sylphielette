@@ -357,3 +357,152 @@ runtime. Per the phase plan, the recommendation is therefore:
   the binary, and that is the owner's call, not the toolchain's.
 
 **Nothing is signed and nothing is shipped from this phase.**
+
+## 11. The feature map, removed at the source level
+
+### 11.1 What the obfuscator's own string pass is (and is not)
+
+The phase-2 report concluded that `strenc` "ships no runtime decoder". That
+conclusion was **wrong**, and the correction matters: the decoder is embedded
+in the plugin (`aes_stub/`), it does work, and with it the leak report went
+from 111 to 44 feature strings.
+
+The real reason the strings came back encrypted was the **cipher**: the
+default is ChaCha20 (`useChaCha = true` in `ObfuscationConfig`, "takes
+precedence over useAES in dispatch"), and on this build the ChaCha20 and the
+XOR paths produce ciphertext the runtime cannot turn back into the original
+bytes. `cipher=aes` works. Measured with a standalone reproducer:
+
+| spec | result |
+|---|---|
+| `obf: strenc` (default = ChaCha20) | garbage |
+| `obf: strenc(minlen=4,cipher=xor)` | garbage |
+| `obf: strenc(minlen=4,cipher=aes)` | correct |
+
+With `cipher=aes` on 21 translation units the leak report measured **38**
+feature strings and **all six suites stayed green**.
+
+`strenc` is nevertheless not used in the shipped build, for two reasons that
+are properties of the pass, not of this project:
+
+* it decrypts into a **per-call stack buffer**, so a `const char*` that
+  outlives the call dangles. Measured: a literal returned across a
+  translation-unit boundary comes back as `literal-0d<3 garbage bytes>`
+  instead of `literal-value-D`.
+* a literal that is read during **static initialisation** is never decoded:
+  the decryption constructor has priority zero, which on a COFF target does
+  not put it ahead of other translation units' dynamic initialisers.
+
+Both are reported upstream with minimal reproducers:
+**https://github.com/und3ath/xollvm/issues/39**.
+
+### 11.2 The source-level encryption
+
+The repository's own notes already named the right step: "Encrypting them is
+a source-level change (a runtime decoder plus a build step that rewrites the
+literals)". That is what this is.
+
+**`src/Core/EncryptedString.hpp`** is the decoder. A literal is decoded into a
+**function-local static** (one per literal, through the tag), so the pointer
+stays valid for the life of the process and the first use is thread safe.
+The ciphertext is the literal XORed with a per-literal keystream; the key is
+in the binary, so this is obfuscation and not cryptography, and it says so in
+the header. A literal that takes part in a concatenation is decoded as a
+`std::string` instead, because `"a" + ptr` is not an expression C++ accepts
+and a type that converts to both `const char*` and `std::string` would make
+every comparison with it ambiguous.
+
+**`tools/encrypt-literals.js`** is the build step. It lexes a source file
+(comments, raw strings, character literals, digit separators and preprocessor
+lines are all handled), merges adjacent literals the way C++ does, tracks the
+braces so that a literal in a nested braced initialiser is still judged by
+the declaration that owns it, and rewrites every literal that can be a runtime
+value into
+
+```cpp
+zephyr::core::enc::d<41>("\260\313...", 11, 0x8f2a13c7u)
+```
+
+Literals that cannot be a runtime value are left alone and counted:
+`constexpr` initialisers, `static_assert`, attribute arguments (the `obf:`
+specifications are literals themselves), `case` labels, `sizeof`, the
+address of a literal, a character array initialiser, and a linkage
+specifier.
+
+**The shadow tree.** The git tree keeps the plain literals, so the sources
+stay readable and the `Release` build is untouched. The protected build
+compiles a **copy** of the tree (`build-vs\strcrypt\gen<N>\src`) in which the
+literals are encrypted. The copy mirrors the tree, so every relative include
+keeps resolving, and the whole program is compiled from it: a literal that
+lives in a header is encrypted in every translation unit that uses it, which
+is what makes the difference between "the string is gone" and "the string is
+gone in one object file".
+
+The copy is reached through one property, `ZephyrSourceRoot`, which defaults
+to `$(ZephyrRoot)src` in `Directory.Build.props` and is set to the shadow tree
+by `tools/xollvm-protect.ps1`. The `Debug` and `Release` configurations never
+see the copy.
+
+**The pipeline** (`tools/xollvm-protect.ps1`) does, in order: encrypt, build
+the configuration from the copy, compile the six sensitive translation units
+with clang-cl + xollvm and substitute those objects into the library, relink,
+and measure. Two things in it are load-bearing and were both wrong first:
+
+* the relink builds the **application project**, not the solution. A
+  solution build compiles the engine project whatever `BuildProjectReferences`
+  says, which rebuilt the library from the plain objects and silently undid
+  the whole substitution.
+* the obfuscated objects are compiled from the **shadow tree**, not from the
+  repository. Compiling the original source put the plaintext straight back
+  into the binary (measured: 49 feature strings instead of 13).
+
+### 11.3 The leak report
+
+`tools/leak-report.js` now reads the **RSDS record** of the PE debug
+directory instead of grepping the image for a `.pdb` path. The old check
+matched the vendored OpenSSL's compiler command line (`cl.exe /Zi
+/Fdossl_static.pdb`), which is not a path to this project's build tree; the
+build tree itself never leaked (`Zephyr.pdb` is not in the image, and the
+release linker is told not to emit symbols).
+
+### 11.4 The numbers
+
+| Binary | Size | Feature strings | PDB path | Tests |
+|---|---|---|---|---|
+| `build-vs\x64\Release\Zephyr.exe` (MSVC) | 15 502 848 | 111 | none | 6 suites green |
+| `ReleaseXollvm`, control-flow passes only | 16 521 728 | 93 | none | 6 suites green |
+| `ReleaseXollvm`, + `strenc(cipher=aes)` | 17 066 496 | 38 | none | 6 suites green |
+| **`ReleaseXollvm`, + encrypted literals** | **16 851 968** | **13** | **none** | **6 suites green** |
+
+6 754 literals are encrypted across 267 files. What is left in the image:
+
+* six **RTTI type names** (`.?AVMaladyTask@bot@zephyr@@` and friends). The
+  class names are in the binary because the type information is; `/GR-` is
+  deliberately not enabled, because the tree uses `dynamic_cast` and 43
+  exception sites.
+* six **`constexpr` constants**: the Lua API names in the syntax highlighter's
+  table, the `OnSendToServer` CallFunction name, and one JSON sample. A
+  constant expression cannot be decoded at runtime without turning the
+  variable into a runtime-initialised one, which the build does not do
+  (the static-initialisation-order hazard is not worth six strings).
+
+### 11.5 GO / NO-GO
+
+**GO for the protected build, with one thing still open.** The leak is
+materially below the plan's target (< 40), the build tree path does not leak,
+every suite passes on the protected binaries, and the existing `Release`
+configuration is untouched and still builds.
+
+Still open, and it is a human decision:
+
+* **Nothing is signed.** The plan's rule is that a binary is signed only after
+  the full suite passes; the suite does pass now, so `tools/sign-zephyr.ps1`
+  with `ARVC_PFX_PASSWORD` is the next step, and then
+  `tools/make-release.ps1` (last, so the manifest hashes the shipped bytes).
+* **The obfuscator is a partial protection.** Six functions carry the
+  control-flow passes (licence, integrity, protocol, presets, PnB, farming).
+  The rest of the code is compiled by MSVC with the release hardening, which
+  is what the plan's own classification asked for.
+* **The key is in the binary.** The string encryption removes the readable
+  feature map; it does not stop a reverser who has read
+  `src/Core/EncryptedString.hpp`.
