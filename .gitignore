@@ -43,3 +43,7 @@ bots.json
 
 # Local AI-assistant settings, machine specific.
 /.qoder/
+
+# Archives of the UI folder left in the tree by an earlier session. They are
+# not source and they do not belong in a commit.
+/src/*.zip
