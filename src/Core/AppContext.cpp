@@ -25,10 +25,16 @@ void AppContext::setStorageRoot(std::string root) {
 }
 
 std::string AppContext::configPath() const {
-    // A `config.json` beside the executable is this layout's user-facing config
-    // (the `zephyrlette` folder: exe + items.dat + scripts/ + config.json). When
-    // it is there it wins, and it is also the file the app writes back to, so an
-    // edit in it cannot be shadowed by a stale copy in the profile above.
+    // The settings file is `config.json` beside the executable, and it is
+    // always there: the layout this app ships in is exe + items.dat +
+    // scripts/ + config.json, and a user who edits that file has to be able to
+    // find it. It holds the settings and nothing else -- the app version, the
+    // licence server and the other internal values are compiled in.
+    //
+    // A profile that already has one (an older build wrote
+    // <root>/config/zephyr.json) is moved beside the executable rather than
+    // left to compete with it: two files that both claim to be the settings
+    // is how an edit goes missing.
     const std::string exeDir = Storage::executableDirectory();
     if (!exeDir.empty()) {
         std::error_code error;
@@ -39,19 +45,26 @@ std::string AppContext::configPath() const {
         error.clear();
         const std::filesystem::path profile =
             std::filesystem::path(storage.path("config/zephyr.json"));
-        if (!std::filesystem::is_regular_file(profile, error)) {
-            // Fresh machine: nothing is configured anywhere yet, so the first
-            // launch writes the curated template beside the exe and the folder
-            // stays self-contained from the start (a clean VPS ships exe +
-            // items.dat + scripts/ + config.json, no AppData spelunking). An
-            // existing profile keeps winning as it always has, and an exe
-            // directory that is not writable falls back to the profile path
-            // with the same defaults in memory.
+        if (std::filesystem::is_regular_file(profile, error)) {
+            // The old profile is the user's settings: carry them over instead
+            // of starting from the defaults.
+            std::string carried;
+            if (storage.readFile(profile.string(), carried).isOk()) {
+                if (storage.writeFileAtomic(beside.string(), carried).isOk()) {
+                    return beside.string();
+                }
+            }
+        } else {
+            // Fresh machine: write the settings file with every setting at its
+            // default, so the file beside the executable is the whole truth
+            // from the first start.
             if (storage.writeFileAtomic(beside.string(), freshInstallConfigText()).isOk()) {
                 return beside.string();
             }
         }
     }
+    // An executable directory that cannot be written (a read-only install)
+    // still leaves the app working: the profile path holds the settings.
     return storage.path("config/zephyr.json");
 }
 
@@ -98,8 +111,7 @@ void AppContext::noteLicenseRefused(std::string reason) {
 }
 
 void AppContext::restoreLicense() {
-    const std::string server =
-        config.getString("license.activation_url", core::defaultLicenseServer());
+    const std::string server = core::licenseServerUrl(secrets);
     net::LicenseService service(license, secrets, http, server);
     const net::LicenseState state = service.restoreStored();
     // A license refused at startup is a lock, not a soft state: there is nothing

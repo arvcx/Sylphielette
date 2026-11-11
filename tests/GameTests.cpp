@@ -5383,26 +5383,28 @@ LUM_TEST(GrowtopiaLogin, aSetUrlBeforeLogonFailIsAnUpdateNotASlowdown) {
 // Config: the file on disk only holds what differs from the compiled defaults
 // ---------------------------------------------------------------------------
 
-LUM_TEST(Config, savesOnlyWhatDiffersFromTheDefaults) {
+LUM_TEST(Config, writesEverySettingAndNothingElse) {
     core::Config config;
     config.setInt("bots.max_bots", 999);
     config.setBool("proxy.force_direct", true);
     config.setString("logging.file_name", "custom.log");
     const std::string text = config.serialize();
 
-    // Changed values are written...
+    // Every setting is in the file. The file is meant to be read and edited
+    // by hand, so a setting that is not in it is a setting nobody can find.
     LUM_CHECK(text.find("\"max_bots\": 999") != std::string::npos);
     LUM_CHECK(text.find("\"force_direct\": true") != std::string::npos);
     LUM_CHECK(text.find("\"file_name\": \"custom.log\"") != std::string::npos);
-    // ...while hardcoded things stay out of the file whatever they hold in
-    // memory: the version, the presence identity, untouched sections.
+    LUM_CHECK(text.find("\"tick_rate_ms\"") != std::string::npos);
+    LUM_CHECK(text.find("\"appearance\"") != std::string::npos);
+    // ...and the values that are not settings stay out of it whatever they
+    // hold in memory: the app version and the licence server, which is the
+    // owner's and not the user's to change.
     LUM_CHECK(text.find("\"version\"") == std::string::npos);
-    LUM_CHECK(text.find("\"discord\"") == std::string::npos);
-    LUM_CHECK(text.find("\"appearance\"") == std::string::npos);
     LUM_CHECK(text.find("\"license\"") == std::string::npos);
 
-    // A round trip loses nothing: loading the curated text merges it over the
-    // same defaults the original held.
+    // A round trip loses nothing: loading the text merges it over the same
+    // defaults the original held.
     core::Config round;
     LUM_CHECK(round.loadFromString(text).isOk());
     LUM_CHECK_EQ(round.getInt("bots.max_bots", 0), int64_t{999});
@@ -5415,13 +5417,11 @@ LUM_TEST(Config, keepsTheLinesTheUserLeftInTheFile) {
     core::Config config;
     LUM_CHECK(config.loadFromString("{ \"logging\": { \"level\": \"info\" } }").isOk());
     const std::string text = config.serialize();
-    // The loaded line equals its default, but it was named by the user's file,
-    // so it stays discoverable instead of vanishing on the first save...
+    // The loaded line equals its default, and it is still in the file: the
+    // file holds every setting, so a value the user put there is still there.
     LUM_CHECK(text.find("\"logging\"") != std::string::npos);
     LUM_CHECK(text.find("\"level\": \"info\"") != std::string::npos);
-    // ...and nothing else leaked in.
-    LUM_CHECK(text.find("\"discord\"") == std::string::npos);
-    LUM_CHECK(text.find("\"appearance\"") == std::string::npos);
+    // The version is not a setting and never appears.
     LUM_CHECK(text.find("\"version\"") == std::string::npos);
 }
 
@@ -5435,16 +5435,21 @@ LUM_TEST(Config, preservesSectionsTheDefaultsDoNotKnow) {
     LUM_CHECK(text.find("\"flag\": 1") != std::string::npos);
 }
 
-LUM_TEST(Config, theFreshInstallTemplateIsSmallAndParses) {
+LUM_TEST(Config, theFreshInstallTemplateHoldsEverySettingAndParses) {
     const std::string text = core::freshInstallConfigText();
-    // The knobs a fresh VPS operator actually reaches for...
+    // The knobs an operator actually reaches for...
     LUM_CHECK(text.find("pathfinding_max_nodes") != std::string::npos);
     LUM_CHECK(text.find("tick_rate_ms") != std::string::npos);
     LUM_CHECK(text.find("max_bots") != std::string::npos);
-    // ...and none of the hardcoded things: presence, version, internal limits.
-    LUM_CHECK(text.find("\"discord\"") == std::string::npos);
+    // ...and every other setting too: the file is meant to be read and edited
+    // by hand, so a setting that is not in it cannot be found.
+    LUM_CHECK(text.find("\"discord\"") != std::string::npos);
+    LUM_CHECK(text.find("\"appearance\"") != std::string::npos);
+    // But none of the hardcoded things: the presence identity, the version,
+    // the licence server.
     LUM_CHECK(text.find("\"app_id\"") == std::string::npos);
     LUM_CHECK(text.find("\"version\"") == std::string::npos);
+    LUM_CHECK(text.find("\"license\"") == std::string::npos);
     // Every listed key is a real default, so a fresh Config reads it cleanly.
     core::Config config;
     LUM_CHECK(config.loadFromString(text).isOk());

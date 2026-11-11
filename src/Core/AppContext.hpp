@@ -68,10 +68,11 @@ struct AppContext {
     /// Must run before the first read or write.
     void setStorageRoot(std::string root);
 
-    /// The config file: `<exeDir>/config.json` when such a file exists beside the
-    /// executable (the portable `zephyrlette` layout), otherwise
-    /// `<root>/config/zephyr.json`. Read and written through this one accessor,
-    /// so an edit in the exe-side file is the one the app saves back.
+    /// The settings file: `config.json` beside the executable. It is always
+    /// there (created on the first start, carrying an older profile's settings
+    /// across when there is one), and it is read and written through this one
+    /// accessor, so an edit in it is the one the app saves back. A directory
+    /// that cannot be written falls back to `<root>/config/zephyr.json`.
     [[nodiscard]] std::string configPath() const;
     [[nodiscard]] std::string logPath() const;
 

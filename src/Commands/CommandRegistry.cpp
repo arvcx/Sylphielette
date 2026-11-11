@@ -18,11 +18,9 @@ constexpr const char* kSubsystem = "commands";
 
 /// Loopback default, matching the login gate. The gate and this command must
 /// agree or a headless sign in would talk to a different server than the UI.
-/// The literal lives obfuscated in Core/LicenseEndpoint.cpp, not here.
-std::string licenseServerUrl(core::AppContext& context) {
-    const std::string configured = context.config.getString("license.activation_url", "");
-    return configured.empty() ? core::defaultLicenseServer() : configured;
-}
+/// The literal lives obfuscated in Core/LicenseEndpoint.cpp, not here, and the
+/// override lives in the secret store: the settings file beside the executable
+/// is the user's to edit, and the licence server is not theirs to change.
 }
 
 CommandResult CommandResult::success(std::string text) {
@@ -433,7 +431,7 @@ if (args[0] == "warp" && args[1] == "all") {
                          }
                          const std::string action = args.front();
                          net::LicenseService service(context.license, context.secrets, context.http,
-                                                     licenseServerUrl(context));
+                                                     core::licenseServerUrl(context.secrets));
 
                          if (action == "status") {
                              if (context.license.isActive()) {
@@ -475,9 +473,13 @@ if (args[0] == "warp" && args[1] == "all") {
                          if (action == "server") {
                              if (args.size() < 2) {
                                  return CommandResult::success("license server: " +
-                                                                licenseServerUrl(context));
+                                                                core::licenseServerUrl(context.secrets));
                              }
-                             context.config.setString("license.activation_url", args[1]);
+                             const core::Status stored =
+                                 core::setLicenseServerUrl(context.secrets, args[1]);
+                             if (!stored.isOk()) {
+                                 return CommandResult::failure(stored.error());
+                             }
                              return CommandResult::success("license server is " + args[1]);
                          }
 

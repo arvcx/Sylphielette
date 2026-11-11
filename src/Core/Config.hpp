@@ -96,16 +96,11 @@ private:
 
     mutable std::mutex mutex_;
     JsonValue root_;
-    /// The compiled-in schema, captured at construction. `serialize()` diffs
-    /// `root_` against this so a saved file only ever holds what differs from
-    /// the defaults -- presence flags, the version, internal timeouts and
-    /// everything else that is not a setting stay hardcoded in the binary.
+    /// The compiled-in schema, captured at construction. `serialize()` writes
+    /// the settings and nothing else: the presence identity, the version, the
+    /// internal limits and everything else that is not a setting stay hardcoded
+    /// in the binary, and the licence server is kept in the secret store.
     JsonValue defaults_;
-    /// Leaf paths that were present in the file that was loaded. They survive a
-    /// diff save even while their value equals the default, so the first-run
-    /// template stays discoverable instead of vanishing on the first write;
-    /// deleting a line from the file means "use the default" again.
-    std::set<std::string> pinnedPaths_;
     std::vector<std::pair<std::string, std::string>> overrides_;
     Listener listener_;
     mutable bool dirty_ = false;

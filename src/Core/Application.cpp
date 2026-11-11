@@ -579,8 +579,9 @@ void Application::maybeHeartbeatLicense() {
         return;
     }
 
-    const std::string server =
-        context_.config.getString("license.activation_url", core::defaultLicenseServer());
+    const std::string server = context_.secrets.available()
+                                   ? core::licenseServerUrl(context_.secrets)
+                                   : core::defaultLicenseServer();
     heartbeatInFlight_.store(true);
     const core::Status scheduled = context_.tasks.submit([this, server] {
         net::LicenseService service(context_.license, context_.secrets, context_.http, server);

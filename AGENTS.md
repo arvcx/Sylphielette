@@ -677,6 +677,17 @@ Use `EventBus::publishDeferred` for anything that reaches UI or a script.
   environment variable is the only override. The fonts and tile atlases are
   linked into the executable as resources (`vs\Zephyr.rc`,
   `vs\ZephyrAtlases.rc`), so nothing needs to be staged beside it.
+- **The settings are `config.json` beside the executable, and that file is
+  always there.** The app writes it on the first start (carrying an older
+  profile's `config/zephyr.json` across when there is one) and saves every
+  change back to it. It holds *every* setting with its current value, so it
+  can be read and edited by hand -- and nothing that is not a setting: the app
+  version, the presence identity, the protocol constants and the licence
+  server stay compiled in or in `SecureStorage`. The licence server in
+  particular is not a setting: a user who can edit that file could otherwise
+  point the licence check at a server of their own. The runtime state (the
+  bots, the proxy pool, the logs, the licence envelope) is elsewhere, under
+  `ZEPHYR_HOME`.
 
 ### UI structure
 

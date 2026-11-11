@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <string_view>
 
 namespace zephyr::core {
 
@@ -18,6 +19,12 @@ constexpr std::array<unsigned char, 20> kMasked = {
 };
 constexpr unsigned char kKey[] = {0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0x70, 0x71};
 
+// The key the override is stored under. The secret store is the same place the
+// license envelope and the bot passwords live: it is protected by DPAPI on
+// Windows and by file permissions elsewhere, so nothing in it is readable by
+// the person the file is handed to.
+constexpr std::string_view kServerKey = "license.server";
+
 } // namespace
 
 std::string defaultLicenseServer() {
@@ -27,6 +34,28 @@ std::string defaultLicenseServer() {
         out.push_back(static_cast<char>(kMasked[i] ^ kKey[i % (sizeof(kKey))]));
     }
     return out;
+}
+
+std::string licenseServerUrl(const SecureStorage& secrets) {
+    if (secrets.available()) {
+        const Result<std::string> stored = secrets.load(kServerKey);
+        if (stored.hasValue() && !stored.value().empty()) {
+            return stored.value();
+        }
+    }
+    return defaultLicenseServer();
+}
+
+Status setLicenseServerUrl(SecureStorage& secrets, std::string url) {
+    if (url.empty()) {
+        const Status erased = secrets.erase(kServerKey);
+        // Nothing stored is the state the caller asked for, not a failure.
+        if (!erased.isOk() && erased.error().code() == ErrorCode::BOT_CREDENTIALS_MISSING) {
+            return Status::ok();
+        }
+        return erased;
+    }
+    return secrets.store(kServerKey, url);
 }
 
 } // namespace zephyr::core

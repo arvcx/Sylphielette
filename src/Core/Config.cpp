@@ -1,4 +1,4 @@
-﻿#include "Core/Config.hpp"
+#include "Core/Config.hpp"
 
 #include "Core/Logger.hpp"
 #include "Core/Storage.hpp"
@@ -160,101 +160,12 @@ JsonValue makeUpdates() {
 
 JsonValue makeLicense() {
     JsonValue license = JsonValue::object();
-    // Only the server URL is configuration. The license itself is a signed
-    // envelope in SecureStorage, never a config key, so there is no plaintext
-    // license field here to leak into a synced config file.
-    license.set("activation_url", "");
+    // The licence server is not a setting. It is compiled in (obfuscated, so it
+    // does not appear in `strings`) and a build that has to point somewhere
+    // else keeps the override in the secret store. The licence itself is a
+    // signed envelope in SecureStorage, never a config key, so there is no
+    // plaintext license field here to leak into a file the user can edit.
     return license;
-}
-
-/// Deep equality for the diff below. JsonValue has no operator==; the
-/// alternative (comparing dumps) would also work but re-encodes both subtrees.
-bool jsonValueEqual(const JsonValue& a, const JsonValue& b) {
-    using Type = JsonValue::Type;
-    if (a.type() != b.type()) {
-        return false;
-    }
-    switch (a.type()) {
-    case Type::Null:
-        return true;
-    case Type::Bool:
-        return a.asBool() == b.asBool();
-    case Type::Int:
-    case Type::Double:
-        return a.asDouble() == b.asDouble();
-    case Type::String:
-        return a.asString() == b.asString();
-    case Type::Array: {
-        const auto& left = a.asArray();
-        const auto& right = b.asArray();
-        if (left.size() != right.size()) {
-            return false;
-        }
-        for (std::size_t i = 0; i < left.size(); ++i) {
-            if (!jsonValueEqual(left[i], right[i])) {
-                return false;
-            }
-        }
-        return true;
-    }
-    case Type::Object: {
-        const auto& left = a.asObject();
-        const auto& right = b.asObject();
-        if (left.size() != right.size()) {
-            return false;
-        }
-        for (const auto& [key, value] : left) {
-            const auto it = right.find(key);
-            if (it == right.end() || !jsonValueEqual(value, it->second)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    }
-    return false;
-}
-
-/// The curated copy written to disk: everything that differs from the compiled
-/// defaults, plus the leaves the loaded file named (pinned), plus any key the
-/// defaults do not know at all (a section a newer or older build wrote stays
-/// intact rather than being silently dropped). Returns Null when a subtree is
-/// identical to the defaults and nothing inside it is pinned.
-JsonValue diffConfig(const JsonValue& node, const JsonValue& base,
-                     const std::set<std::string>& pinned, const std::string& path) {
-    if (!node.isObject() || !base.isObject()) {
-        return jsonValueEqual(node, base) ? JsonValue() : node;
-    }
-    JsonValue out = JsonValue::object();
-    for (const auto& [key, value] : node.asObject()) {
-        const std::string childPath = path.empty() ? key : path + "." + key;
-        if (!base.contains(key)) {
-            out.set(key, value);
-            continue;
-        }
-        JsonValue sub = diffConfig(value, base[key], pinned, childPath);
-        if (!sub.isNull()) {
-            out.set(key, std::move(sub));
-        } else if (pinned.contains(childPath)) {
-            out.set(key, value);
-        }
-    }
-    // An unchanged object contributes nothing; returning it would print
-    // `"discord": {}` for every untouched section.
-    return out.asObject().empty() ? JsonValue() : out;
-}
-
-/// Records every leaf path of a parsed document, so a line the user left at
-/// its default value is still written back on the next save.
-void collectLeafPaths(const JsonValue& node, const std::string& path,
-                      std::set<std::string>& out) {
-    if (node.isObject()) {
-        for (const auto& [key, value] : node.asObject()) {
-            collectLeafPaths(value, path.empty() ? key : path + "." + key, out);
-        }
-        return;
-    }
-    out.insert(path);
 }
 
 } // namespace
@@ -334,13 +245,10 @@ Status Config::loadFromString(std::string_view json) {
 
     {
         std::lock_guard lock(mutex_);
-        // The pins come from the file as written, before the merge over
-        // defaults, so lines the user deliberately left at default values stay
-        // in the file across saves.
-        pinnedPaths_.clear();
-        collectLeafPaths(parsed.value(), "", pinnedPaths_);
         JsonValue defaults = root_;
-        // Merge file over defaults so partial files stay valid.
+        // Merge file over defaults so partial files stay valid: a file that
+        // names one setting keeps every other setting at its default, and a
+        // section a newer or older build wrote stays intact.
         for (const auto& [key, value] : parsed.value().asObject()) {
             if (value.isObject() && defaults[key].isObject()) {
                 JsonValue merged = defaults[key];
@@ -405,52 +313,53 @@ Status Config::save(const std::string& path) const {
 
 std::string Config::serialize() const {
     std::lock_guard lock(mutex_);
-    // Diff against the compiled schema: the file only ever holds what differs
-    // from the defaults plus the lines the user's own file named. Hardcoded
-    // values (version, presence identity, protocol constants) never appear.
-    return diffConfig(root_, defaults_, pinnedPaths_, "").dump(2) + "\n";
+    // The file beside the executable holds the settings and nothing else. The
+    // values that are not settings -- the app version, the presence identity,
+    // the protocol constants, the licence server -- are compiled into the
+    // binary or kept in the secret store, so a user who edits this file cannot
+    // talk the app into a different build or a different licence server.
+    //
+    // Every setting is written, not only the ones that differ: the file is
+    // meant to be read and edited by hand, and a setting that is not in it
+    // cannot be found.
+    JsonValue out = JsonValue::object();
+    for (const auto& [name, section] : defaults_.asObject()) {
+        if (!section.isObject()) {
+            continue;                      // the root's "version"
+        }
+        if (name == "license") {
+            continue;                      // the licence server is not a setting
+        }
+        out.set(name, root_[name]);
+    }
+    // A section this build does not know about belongs to a build that does:
+    // it is written back unchanged rather than silently erased, so a downgrade
+    // and an upgrade again do not lose the newer build's settings.
+    for (const auto& [name, section] : root_.asObject()) {
+        if (!section.isObject() || name == "license" || defaults_.contains(name)) {
+            continue;
+        }
+        out.set(name, section);
+    }
+    return
+        "// Zephyr settings.\n"
+        "//\n"
+        "// Every value in this file is a setting. The file is read when the app\n"
+        "// starts and written back when something changes, so a value you edit\n"
+        "// here survives the next run.\n"
+        "//\n"
+        "// The app version, the licence server and the other internal values are\n"
+        "// not in this file: they are compiled into the program.\n" +
+        out.dump(2) + "\n";
 }
 
 std::string freshInstallConfigText() {
     // Written beside the executable on a machine that has never run Zephyr
-    // (AppContext::configPath). Everything is at its default value on purpose:
-    // the knobs exist to be found and edited, and `Config::serialize` keeps
-    // them (pinned) instead of emptying the file on the first save. Anything
-    // not listed here -- Discord presence (compiled in via
-    // Core/DiscordConstants.hpp), the version, protocol identity, internal
-    // limits -- stays hardcoded and is deliberately absent.
-    return R"JSON(// Zephyr configuration.
-//
-// Only the knobs you are likely to change are listed. Every other value
-// (Discord presence, the version, protocol constants, internal limits) is a
-// compiled-in default and is deliberately not written here. Deleting a line
-// means "use the default".
-{
-  "appearance": {
-    "accent": "#D4D4DA",
-    "ui_scale": 1.0
-  },
-  "bots": {
-    "tick_rate_ms": 50,
-    "max_bots": 16,
-    "auto_start": false,
-    "reconnect_max_delay_ms": 60000,
-    "pathfinding_max_nodes": 20000
-  },
-  "network": {
-    "connect_timeout_ms": 10000
-  },
-  "assets": {
-    "game_asset_root": "",
-    "auto_detect": true
-  },
-  "logging": {
-    "level": "info"
-  }
+    // before (AppContext::configPath). The same content the app writes back:
+    // every setting with its default value, and nothing that is not a setting.
+    Config defaults;
+    return defaults.serialize();
 }
-)JSON";
-}
-
 Status Config::applyOverrides(const std::vector<std::pair<std::string, std::string>>& overrides) {
     {
         std::lock_guard lock(mutex_);

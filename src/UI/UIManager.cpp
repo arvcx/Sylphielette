@@ -113,11 +113,10 @@ constexpr int kGateWindowHeight = 360;
 constexpr double kIdleFrameSeconds = 0.1;
 constexpr double kRemoteFrameSeconds = 1.0 / 30.0;
 
-/// Where the license server lives when nothing is configured. Overridable with
-/// license.activation_url; a released build should point that at a host the
-/// user can actually reach, since the loopback default only works next to a
-/// server running on the same machine. The literal is obfuscated in
-/// Core/LicenseEndpoint.cpp so it does not appear in `strings`.
+/// Where the license server lives when nothing is configured. It is not a
+/// setting: the compiled-in endpoint is obfuscated in Core/LicenseEndpoint.cpp
+/// so it does not appear in `strings`, and an override lives in the secret
+/// store, not in the settings file the user edits.
 
 } // namespace
 
@@ -331,8 +330,10 @@ void UIManager::syncLicenseServer() {
     if (context_.app == nullptr) {
         return;
     }
-    const std::string configured =
-        context_.app->config.getString("license.activation_url", core::defaultLicenseServer());
+    // The endpoint is the compiled-in default unless the secret store holds an
+    // override. It is deliberately not a setting: the settings file beside the
+    // executable belongs to the user, and the licence server does not.
+    const std::string configured = core::licenseServerUrl(context_.app->secrets);
     licenseService_->setBaseUrl(configured.empty() ? core::defaultLicenseServer() : configured);
     loginController_.setServerUrl(licenseServerUrl());
 }

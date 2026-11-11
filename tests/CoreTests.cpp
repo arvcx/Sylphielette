@@ -7,6 +7,7 @@
 #include "Core/Error.hpp"
 #include "Core/EventBus.hpp"
 #include "Core/Json.hpp"
+#include "Core/LicenseEndpoint.hpp"
 #include "Core/Logger.hpp"
 #include "Core/Storage.hpp"
 #include "Core/TaskManager.hpp"
@@ -1400,8 +1401,49 @@ LUM_TEST(UiSources, noPanelPassesAStringBufferToImGui) {
 // Configuration invariants
 // ---------------------------------------------------------------------------
 
-LUM_TEST(Config, everySchemaKeyIsReadByTheCode) {
-    // A configuration key that nothing reads is a setting that cannot do
+LUM_TEST(Config, theSettingsFileHoldsTheSettingsAndNothingElse) {
+    // The file beside the executable is the user's: it holds the settings, so
+    // they can be found and changed by hand, and nothing that is not a
+    // setting, so it cannot be used to point the app somewhere else.
+    const std::string text = freshInstallConfigText();
+    LUM_CHECK(text.find("\"bots\"") != std::string::npos);
+    LUM_CHECK(text.find("\"max_bots\"") != std::string::npos);
+    LUM_CHECK(text.find("\"logging\"") != std::string::npos);
+    LUM_CHECK(text.find("\"appearance\"") != std::string::npos);
+    // The app version and the licence server are not in it.
+    LUM_CHECK(text.find("\"version\"") == std::string::npos);
+    LUM_CHECK(text.find("\"license\"") == std::string::npos);
+    LUM_CHECK(text.find("activation_url") == std::string::npos);
+    LUM_CHECK(text.find("13.55.183.221") == std::string::npos);
+}
+
+LUM_TEST(License, theServerOverrideLivesInTheSecretStoreAndNotInTheSettings) {
+    // A user who can edit the settings file could point the licence check at
+    // a server of their own, so the endpoint is compiled in and an override
+    // lives in the secret store with the envelope and the passwords.
+    TempDir dir("license-server");
+    SecureStorage secrets(dir.path() + "/secrets.json");
+
+    // Nothing stored: the compiled-in default.
+    LUM_CHECK_EQ(licenseServerUrl(secrets), defaultLicenseServer());
+
+    // An override is stored in the secret store...
+    LUM_CHECK(setLicenseServerUrl(secrets, "http://example.invalid").isOk());
+    LUM_CHECK_EQ(licenseServerUrl(secrets), std::string("http://example.invalid"));
+
+    // ...and the settings file never sees it.
+    Config config;
+    config.resetToDefaults();
+    const std::string text = config.serialize();
+    LUM_CHECK(text.find("example.invalid") == std::string::npos);
+    LUM_CHECK(text.find("activation_url") == std::string::npos);
+
+    // Clearing it returns the build to its own endpoint.
+    LUM_CHECK(setLicenseServerUrl(secrets, "").isOk());
+    LUM_CHECK_EQ(licenseServerUrl(secrets), defaultLicenseServer());
+}
+
+LUM_TEST(Config, everySchemaKeyIsReadByTheCode) {    // A configuration key that nothing reads is a setting that cannot do
     // anything: the file lists it, the user edits it, and nothing happens.
     // The schema had 28 such keys, and the file written on a fresh install
     // shipped seven of them, so the invariant is checked by reading the

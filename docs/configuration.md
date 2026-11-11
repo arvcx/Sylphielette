@@ -1,30 +1,52 @@
 # Configuration
 
-The state tree lives under `ZEPHYR_HOME`, or the platform user-data directory
-when that variable is absent. `config/zephyr.json` holds the settings; it is
-written when a setting changes and on exit.
+The settings live in **`config.json` beside the executable**. That file is
+always there: the app writes it on the first start, and it is where every
+change is saved. The folder this app ships in is self-contained --
+
+```
+Zephyr.exe
+config.json        the settings
+items.dat          the item catalogue
+scripts/           the Lua scripts
+```
+
+-- so a VPS is a folder and a file to copy, and there is nothing to look for
+in `%LOCALAPPDATA%`.
 
 There is **no command line**: the flags the early builds had (`--root`,
 `--config`, `--set`, `--exec`, `--headless`) are gone, and every invocation
-without a flag exits with the usage text. Two mechanisms change settings:
+without a flag exits with the usage text. The settings change in two ways:
 
-- **Persistent** — edit `config/zephyr.json`, or use the **Settings** panel and
-  the switches on the panels themselves.
-- **Per run** — the Settings page and the panel switches write to the file and
-  save it, so the change survives the next start.
+- **By hand** — edit `config.json` and start the app. The file is read at
+  start and written back when something changes, so a value you edit survives
+  the next run.
+- **From the interface** — the **Settings** page and the switches on the
+  panels write to the same file and save it.
 
 Keys are addressed as `section.key`. An unknown key is not an error: it is
 stored and preserved, so a configuration written by a newer build survives a
 downgrade.
 
-The file only ever holds what **differs from the compiled-in defaults**, plus
-the lines the user's own file named. A line the user deleted goes back to the
-default; a line the user left at its default stays in the file so it stays
-discoverable.
+**What is in the file:** the settings, all of them, with their current values.
+The file is meant to be read and edited, so a setting that is not in it is a
+setting nobody can find.
+
+**What is not in the file:** the app version, the presence identity, the
+protocol constants and the licence server. Those are compiled into the binary
+or kept in the secret store, so editing the file cannot talk the app into a
+different build or a different licence server. The licence server is not a
+setting at all: it is compiled in (obfuscated, so it does not appear in
+`strings`) and a build that has to talk to another host keeps the override in
+`SecureStorage`.
 
 Every key in the tables below is read by the code. A key that nothing reads is
 a setting that cannot do anything, and `Config.everySchemaKeyIsReadByTheCode`
 in `CoreTests` fails when one appears.
+
+The state *beside* the settings -- the bots, the proxy pool, the logs, the
+licence envelope -- lives under `ZEPHYR_HOME`, or the platform user-data
+directory when that variable is absent.
 
 ## general
 
@@ -166,14 +188,20 @@ and `update check` returns `UPDATE_DISABLED`. See
 
 ## license
 
-| Key | Type | Default | Meaning |
-| --- | --- | --- | --- |
-| `activation_url` | string | *(empty)* | License server base URL. Empty uses the production endpoint compiled into the app. |
+The licence server is **not** a setting. It is compiled into the binary
+(`src/Core/LicenseEndpoint.hpp`, obfuscated so it does not appear in
+`strings`), and a build that has to talk to another host keeps the override
+in `SecureStorage` under `license.server` -- the `license server <url>`
+command writes it there.
 
-The license is **not** a config key. A code is exchanged with the server once,
-and the signed envelope that comes back is written to `SecureStorage` under
-`license.envelope`, which on Linux is a `0600` file in the config directory and
-on Windows is DPAPI. Nothing readable ends up in `zephyr.json`.
+It is not in `config.json` on purpose: that file belongs to the user, and the
+licence server does not.
+
+The licence itself is not a config key either. A code is exchanged with the
+server once, and the signed envelope that comes back is written to
+`SecureStorage` under `license.envelope`, which on Linux is a `0600` file in
+the config directory and on Windows is DPAPI. Nothing readable ends up in
+`config.json`.
 
 The flow on first launch is: the window shows a login gate, you paste the code
 from your Discord DM, the app posts it to `<activation_url>/v1/activate`, the
@@ -183,9 +211,8 @@ app verifies the signature with the public key compiled into
 envelope **offline**, with no network request, so a machine that cannot reach
 the server still starts.
 
-`Settings ▸ License` shows the same state, redeems a code, edits
-`activation_url`, and clears this PC. Clearing removes the stored envelope, not
-just the in-memory license.
+`Settings ▸ License` shows the same state, redeems a code and clears this PC.
+Clearing removes the stored envelope, not just the in-memory license.
 
 ### What the license controls
 
