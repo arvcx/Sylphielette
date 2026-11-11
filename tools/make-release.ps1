@@ -6,18 +6,18 @@
 # release; this script is the gate that says so in one place.
 #
 # Prerequisites:
-#   - Release build present (build-vs\x64\Release\Zephyr.exe)
+#   - the release build present (build-vs\x64\Release\Zephyr.exe by default;
+#     pass -Exe for the protected build in build-vs\x64\ReleaseXollvm)
 #   - ARVC_PFX_PASSWORD set, tools\Arvc.pfx present (Authenticode)
 #   - ARVC_RELEASE_KEY set to the release private key PEM (manifest signing);
 #     the license server's license_private.pem is the current keypair
 #
 # Usage:
-#   powershell -ExecutionPolicy Bypass -File tools\make-release.ps1 [-OutDir dist\release]
-#
-# Output (in -OutDir): release-manifest.json, RELEASE-INVENTORY.txt
+#   powershell -ExecutionPolicy Bypass -File tools\make-release.ps1 [-OutDir dist\release] [-Exe <path>]
 
 param(
-    [string]$OutDir = ""
+    [string]$OutDir = "",
+    [string]$Exe = ""
 )
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot | Split-Path -Parent
@@ -25,10 +25,13 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $root "dist\release"
 }
 
-$exe = Join-Path $root "build-vs\x64\Release\Zephyr.exe"
-if (-not (Test-Path -LiteralPath $exe)) {
-    throw "not found: $exe - build Release first"
+if ([string]::IsNullOrWhiteSpace($Exe)) {
+    $Exe = Join-Path $root "build-vs\x64\Release\Zephyr.exe"
 }
+if (-not (Test-Path -LiteralPath $Exe)) {
+    throw "not found: $Exe - build the release first"
+}
+$exe = (Resolve-Path -LiteralPath $Exe).Path
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 

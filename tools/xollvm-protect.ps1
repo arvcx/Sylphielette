@@ -257,9 +257,13 @@ if ($Relink) {
 }
 
 $node = Get-Command node -ErrorAction SilentlyContinue
+$leakOk = $true
 if ($node) {
     Write-Host "== leak report ==" -ForegroundColor Cyan
     & $node.Source (Join-Path $root "tools\leak-report.js") (Join-Path $buildDir "Zephyr.exe")
+    # The report exits 1 when the image still gives away too much, or when the
+    # build tree path is in it. Either way this build is not a protected one.
+    $leakOk = ($LASTEXITCODE -eq 0)
 }
 
 # The older shadow generations are pruned, and only the ones older than this
@@ -277,3 +281,8 @@ if (-not $SkipEncrypt -and (Test-Path $shadowRootBase)) {
     }
 }
 Write-Host "done" -ForegroundColor Green
+if (-not $leakOk) {
+    Write-Host "the image still gives away too much: this build is not a protected one" -ForegroundColor Red
+    exit 1
+}
+exit 0

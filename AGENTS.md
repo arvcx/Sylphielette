@@ -503,6 +503,29 @@ Test binaries take a substring of `Suite.name` as `argv[1]`:
 Sockets and ports are shared, so every suite is `RUN_SERIAL TRUE` with a 180s
 timeout. Tests must not reach the public internet.
 
+### The protected release build
+
+`tools\build-release-olllvm.bat` is the entry point, and the order inside it
+is not a preference:
+
+1. `tools\xollvm-protect.ps1` -- the string literals are encrypted, the tree
+   is compiled from the rewritten copy, the sensitive translation units are
+   compiled a second time with clang-cl + xollvm and put into the library,
+   and the image is relinked.
+2. The six suites, on the protected binaries. **A binary that has not passed
+   them is not shipped.** The harness exits 1 whether it passes or fails, so
+   the verdict is the "N passed, 0 failed" line, not the exit code.
+3. `tools\make-release.ps1` -- the signature goes on the protected image (the
+   protector rewrites it, so a signature from before the protection is
+   worthless) and the manifest hashes the bytes that are actually shipped.
+   `ARVC_PFX_PASSWORD` and `ARVC_RELEASE_KEY` come from the environment; the
+   password is never stored in the repository. Without them the build stops
+   after the tests and says the binary is not signed.
+
+The xollvm toolchain lives in `C:\xollvm` by default (`XOLLVM_DIR` overrides
+it). The obfuscated objects come from a *second* clang-cl compile of the same
+rewritten source, so the encrypted literals are in those objects too.
+
 ### Verifying UI changes
 
 There **is** a UI test suite now: `tests/UITests.cpp` (17 cases). It drives the
