@@ -281,6 +281,8 @@ ScriptContext LuaManager::buildContext(LuaScript& script) {
     context.items = items_;
     context.scriptName = script.name();
     context.scriptRoot = runtimeConfig().scriptRoot;
+    context.allowFileIo = runtimeConfig().allowFileIo;
+    context.allowHttp = runtimeConfig().allowHttp;
     context.botId = script.botId();
     if (bots_ != nullptr && script.botId() != 0) {
         context.bot = bots_->find(script.botId());

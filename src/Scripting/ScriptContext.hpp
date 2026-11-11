@@ -46,6 +46,12 @@ struct ScriptContext {
     LuaEventDispatcher* events = nullptr;
     std::string scriptName;
     std::string scriptRoot;
+    /// The sandbox switches the configuration file owns (`scripts.allow_file_io`
+    /// and `scripts.allow_http`). They are read into the context because the
+    /// bindings are what enforce them, and a switch the runtime never asks
+    /// about is a switch that does nothing.
+    bool allowFileIo = true;
+    bool allowHttp = true;
     uint32_t botId = 0;
 };
 

@@ -32,6 +32,14 @@ ScriptContext* contextOf(lua_State* lua) { return fetchContext(lua); }
 /// manager resumes scripts between ticks, which is when callbacks are drained.
 int httpGet(lua_State* lua) {
     ScriptContext* context = contextOf(lua);
+    if (context != nullptr && !context->allowHttp) {
+        // scripts.allow_http is off: the script may not reach the network. The
+        // user's decision comes before the build's own capability.
+        lua_pushboolean(lua, 0);
+        lua_pushstring(lua, "http is disabled by the configuration");
+        lua_pushstring(lua, "");
+        return 3;
+    }
     if (context == nullptr || context->http == nullptr || context->tasks == nullptr) {
         lua_pushboolean(lua, 0);
         lua_pushstring(lua, "http is disabled in this build");
@@ -67,6 +75,12 @@ int httpGet(lua_State* lua) {
 /// http.post(url, body [, contentType])
 int httpPost(lua_State* lua) {
     ScriptContext* context = contextOf(lua);
+    if (context != nullptr && !context->allowHttp) {
+        lua_pushboolean(lua, 0);
+        lua_pushstring(lua, "http is disabled by the configuration");
+        lua_pushstring(lua, "");
+        return 3;
+    }
     if (context == nullptr || context->http == nullptr || context->tasks == nullptr) {
         lua_pushboolean(lua, 0);
         lua_pushstring(lua, "http is disabled in this build");
@@ -102,6 +116,13 @@ int httpPost(lua_State* lua) {
 /// readFile(path) – restricted to the script root.
 int readFile(lua_State* lua) {
     ScriptContext* context = contextOf(lua);
+    if (context != nullptr && !context->allowFileIo) {
+        // scripts.allow_file_io is off: the script may not touch the disk. The
+        // user's decision comes before the build's own capability.
+        lua_pushnil(lua);
+        lua_pushstring(lua, "file access is disabled by the configuration");
+        return 2;
+    }
     if (context == nullptr || context->scriptRoot.empty()) {
         lua_pushnil(lua);
         lua_pushstring(lua, "file access is disabled");
@@ -135,6 +156,11 @@ int readFile(lua_State* lua) {
 /// writeFile(path, contents) – same boundary as readFile.
 int writeFile(lua_State* lua) {
     ScriptContext* context = contextOf(lua);
+    if (context != nullptr && !context->allowFileIo) {
+        lua_pushboolean(lua, 0);
+        lua_pushstring(lua, "file access is disabled by the configuration");
+        return 2;
+    }
     if (context == nullptr || context->scriptRoot.empty()) {
         lua_pushboolean(lua, 0);
         lua_pushstring(lua, "file access is disabled");

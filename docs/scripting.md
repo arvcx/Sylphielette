@@ -68,8 +68,9 @@ script stop <name>
 script reload <name>
 ```
 
-`scripts.autorun` exists in `config.json` but nothing reads it — a script runs
-when the page or the command says so.
+A script runs when the page or the command says so. There is no "run every
+script at startup" key: the scheduler is a button and a command, so a script
+never starts behind the user's back.
 
 A script **stops by itself when it is finished**: once its chunk returns and it
 has nothing left waiting — no `sleep()` it is suspended in, no `listen()` or
@@ -485,11 +486,12 @@ Verbs the engine cannot back report honestly rather than pretending:
 | --- | --- | --- |
 | `scripts.instruction_budget` | `2000000` | Instructions per resume; `0` disables the hook |
 | `scripts.script_root` | `scripts` | The root `file.read`/`file.write` are confined to, under the storage root |
+| `scripts.allow_file_io` | `true` | Whether `file.read` / `file.write` are allowed at all |
+| `scripts.allow_http` | `true` | Whether `http.get` / `http.post` are allowed at all |
 
-These are read but currently change nothing: `scripts.autorun`,
-`scripts.allow_file_io`, `scripts.allow_http`, `scripts.allow_console`. Write a
-script that needs them to be real rather than trusting the name. Memory is capped
-in code (`LuaRuntime.hpp`), not by a config key.
+Turning a permission off makes the call refuse with a message rather than
+removing the module, so a script that asks for something it may not have gets
+an answer it can report.
 
 ## Errors
 

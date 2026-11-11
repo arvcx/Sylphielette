@@ -121,6 +121,11 @@ JsonValue makeLogging() {
     // lost the log leading up to a disconnect; 5000 is the default and the page
     // floors it at 100 so a hand-edited config cannot turn the ring off.
     logging.set("ui_capacity", 5000);
+    // The Console page's two view preferences. They are here because the page
+    // reads them once and writes them back; a preference the runtime never
+    // asks about is a preference that does not survive a restart.
+    logging.set("ui_autoscroll", true);
+    logging.set("ui_timestamps", true);
     return logging;
 }
 

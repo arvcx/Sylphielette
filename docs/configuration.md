@@ -1,29 +1,36 @@
 # Configuration
 
-The state tree lives under the root passed with `--root`, or the platform user
-data directory when the flag is absent. `config/zephyr.json` is written on exit
-and on every `save` command. `--config` loads a different file instead.
+The state tree lives under `ZEPHYR_HOME`, or the platform user-data directory
+when that variable is absent. `config/zephyr.json` holds the settings; it is
+written when a setting changes and on exit.
 
-Two mechanisms change settings:
+There is **no command line**: the flags the early builds had (`--root`,
+`--config`, `--set`, `--exec`, `--headless`) are gone, and every invocation
+without a flag exits with the usage text. Two mechanisms change settings:
 
-- **Persistent** — edit the file, or use the **Settings** panel in the UI.
-- **Per run** — `--set section.key value` on the command line, applied on top of
-  the stored document without writing it back.
+- **Persistent** — edit `config/zephyr.json`, or use the **Settings** panel and
+  the switches on the panels themselves.
+- **Per run** — the Settings page and the panel switches write to the file and
+  save it, so the change survives the next start.
 
 Keys are addressed as `section.key`. An unknown key is not an error: it is
 stored and preserved, so a configuration written by a newer build survives a
 downgrade.
 
+The file only ever holds what **differs from the compiled-in defaults**, plus
+the lines the user's own file named. A line the user deleted goes back to the
+default; a line the user left at its default stays in the file so it stays
+discoverable.
+
+Every key in the tables below is read by the code. A key that nothing reads is
+a setting that cannot do anything, and `Config.everySchemaKeyIsReadByTheCode`
+in `CoreTests` fails when one appears.
+
 ## general
 
-| Key | Type | Default | Meaning |
-| --- | --- | --- | --- |
-| `language` | string | `en` | UI language |
-| `start_minimized` | bool | `false` | Start hidden in the tray |
-| `minimize_to_tray` | bool | `false` | Closing the window hides instead of exits |
-| `confirm_on_exit` | bool | `true` | Ask before quitting |
-| `theme` | string | `dark` | `dark` or `light` |
-| `first_run` | bool | `true` | Cleared after the first successful start |
+The section is empty. There is no language switch (the interface is English),
+one theme (graphite, `src/UI/UITheme.hpp`) and no window behaviour to
+configure.
 
 ## appearance
 
@@ -32,74 +39,82 @@ downgrade.
 | `ui_scale` | number | `1.0` | Widget scale multiplier |
 | `accent` | string | `#D4D4DA` | Accent colour, `#RRGGBB`. Overrides the theme's neutral accent at runtime; a stale value here silently keeps the old accent |
 | `font_scale` | number | `1.0` | Font scale multiplier |
-| `show_fps` | bool | `true` | Show the frame rate overlay |
-| `rounding` | number | `4.0` | Corner rounding in pixels |
-| `compact_rows` | bool | `false` | Tighter row height |
+| `rounding` | number | `8.0` | Corner rounding in pixels |
+| `compact_rows` | bool | `true` | Tighter row height |
+
+## assets
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `game_asset_root` | string | *(empty)* | The game's own install directory. Empty means "detect it" |
+| `auto_detect` | bool | `true` | Look for the install when the root is empty |
+| `atlas_load_budget` | int | `2` | Sprite atlases loaded per frame |
+| `atlas_cache_size` | int | `512` | Composites kept in the sprite cache |
+
+The tile atlases are compiled into the executable, so a machine with no install
+still draws real sprites; nothing is downloaded at run time.
 
 ## network
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `login_server` | string | `growtopia1.com` | Login host |
-| `login_port` | int | `1701` | Login port |
-| `game_port` | int | `1702` | Game port |
-| `http_port` | int | `80` | HTTP port for the plain proxy |
-| `connect_timeout_ms` | int | `10000` | Connect timeout |
-| `read_timeout_ms` | int | `15000` | Read timeout |
-| `keepalive_ms` | int | `4000` | Keep-alive ping interval |
-| `socks5_host` | string | *(empty)* | SOCKS5 host; empty means direct |
-| `socks5_port` | int | `1080` | SOCKS5 port |
-| `socks5_user` | string | *(empty)* | SOCKS5 username |
-| `enable_tcp_nodelay` | bool | `true` | Disable Nagle's algorithm |
+| `connect_timeout_ms` | int | `10000` | How long a bot waits for the game socket to connect |
+
+There is no host or port key: the address comes from the `server_data`
+handshake, and a value offered here would be a guess that quietly sends a bot
+to the wrong machine.
 
 ## proxy
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `http_enabled` | bool | `true` | Plain HTTP listener |
-| `http_host` | string | `127.0.0.1` | Bind address |
-| `http_port` | int | `18080` | Bind port |
-| `https_enabled` | bool | `false` | HTTPS `CONNECT` listener |
-| `https_port` | int | `18443` | Bind port |
-| `tcp_enabled` | bool | `false` | Raw TCP listener |
-| `tcp_port` | int | `18081` | Bind port |
-| `tcp_upstream_host` | string | *(empty)* | Upstream host for the TCP listener |
-| `tcp_upstream_port` | int | `1701` | Upstream port for the TCP listener |
-| `capture_packets` | bool | `true` | Keep decoded packets for the inspector |
-| `packet_retention` | int | `10000` | Ring buffer size for captured packets |
-| `mitm_enabled` | bool | `false` | Reserved; TLS is never terminated |
-| `mitm_hosts` | string | *(empty)* | Reserved; comma separated |
+| `force_direct` | bool | `false` | The Google sign-in fetches its entry URL directly, ignoring the proxies |
 
-`mitm_enabled` and `mitm_hosts` are read for forward compatibility and have no
-effect. The HTTPS proxy forwards `CONNECT` tunnels as opaque bytes and cannot
-read or modify TLS traffic.
+The proxy pool itself is not configuration: it lives in
+`config/proxy_pool.json`, with the passwords in `SecureStorage`.
+
+## ui
+
+The view preferences of the panels. They change what a page shows and never
+what the app does.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `fleet_online_only` | bool | `false` | The fleet page hides the bots that are offline |
+| `players_local_only` | bool | `false` | The player list shows the bot's own player only |
+| `growscan_auto` | bool | `true` | The GrowScan page rescans when the world changes |
+| `growscan_only_gems` | bool | `false` | The GrowScan page shows the gem drops only |
 
 ## bots
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `tick_rate_ms` | int | `50` | Per-bot tick interval |
-| `max_bots` | int | `16` | Concurrent session ceiling |
-| `auto_reconnect` | bool | `true` | Reconnect after a drop |
-| `reconnect_delay_ms` | int | `5000` | First reconnect delay |
-| `reconnect_max_delay_ms` | int | `60000` | Backoff ceiling |
-| `default_world` | string | `FARM` | World joined when a bot names none |
-| `remember_credentials` | bool | `true` | Store credentials in `SecureStorage` |
-| `pathfinding_max_nodes` | int | `20000` | Node ceiling for path searches |
+| `tick_rate_ms` | int | `50` | The bot manager's tick interval |
+| `max_bots` | int | `16` | The user's own guard rail on concurrent bots |
+| `auto_start` | bool | `false` | Start the saved bots on launch |
+| `reconnect_max_delay_ms` | int | `60000` | The ceiling for the backoff between two automatic login attempts |
+| `remember_credentials` | bool | `true` | Offer to store a new bot's password in `SecureStorage` |
+| `pathfinding_max_nodes` | int | `20000` | The pathfinder's safety valve on a huge world |
+
+The per-bot settings live in the bot's own profile (`bots/bots.json`), not
+here: whether a bot reconnects, how long it waits, whether it leaves the world
+for a moderator, its pacing and its proxy are all per bot. A global switch
+over them would silently undo what the user chose for one bot.
 
 ## scripts
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `autorun` | bool | `false` | Run every script at startup |
-| `instruction_budget` | int | `2000000` | Lua instructions per resume slice |
-| `allow_file_io` | bool | `true` | Expose the `file` module |
-| `allow_http` | bool | `true` | Expose the `http` module |
-| `allow_console` | bool | `true` | Expose `console.log` |
-| `script_root` | string | `scripts` | Directory scanned for scripts |
+| `instruction_budget` | int | `2000000` | Lua instructions per resume slice; `0` disables the hook |
+| `allow_file_io` | bool | `true` | Let a script read and write files under `script_root` |
+| `allow_http` | bool | `true` | Let a script reach the network |
+| `script_root` | string | `scripts` | The directory scanned for scripts |
 
-Turning a permission off removes the module from the sandbox, so a script cannot
-reach it by name.
+Turning a permission off makes the call refuse with a message, rather than
+removing the module: a script that asks for something it may not have gets an
+answer it can report, not a silent nil.
+
+Memory is capped in code (`LuaRuntime.hpp`), not by a configuration key.
 
 ## logging
 
@@ -111,24 +126,31 @@ reach it by name.
 | `max_file_bytes` | int | `4194304` | Rotate at this size |
 | `max_files` | int | `5` | Rotated files to keep |
 | `console_sink` | bool | `true` | Mirror records to the terminal |
-| `ui_sink` | bool | `true` | Mirror records to the console panel |
 | `ui_capacity` | int | `5000` | Records kept in the Console page ring buffer (floored at 100) |
+| `ui_autoscroll` | bool | `true` | The Console page follows the newest record |
+| `ui_timestamps` | bool | `true` | The Console page shows the time of each record |
+
+A release build floors the level at `info`, whatever the file says: the debug
+stream carries licence and handshake internals.
+
+## discord
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `show_party` | bool | `true` | Show the party size in the presence |
+
+The presence's own identity (application id, large image) is compiled in
+(`src/Core/DiscordConstants.hpp`) and is not configuration.
 
 ## storage
 
-| Key | Type | Default | Meaning |
-| --- | --- | --- | --- |
-| `root` | string | *(empty)* | State root; `--root` wins over this |
-| `keep_days` | int | `14` | Retention for cached data |
+The section is empty. The state root is `ZEPHYR_HOME` or the platform
+directory, and the log files rotate by count (`logging.max_files`), not by age.
 
 ## advanced
 
-| Key | Type | Default | Meaning |
-| --- | --- | --- | --- |
-| `verbose_protocol` | bool | `false` | Log every packet field |
-| `packet_capture_raw` | bool | `true` | Keep raw bytes alongside decoded packets |
-| `thread_count` | int | `0` | Worker threads; `0` means hardware concurrency |
-| `assert_on_error` | bool | `false` | Abort on an internal invariant failure |
+The section is empty. The packet log, the verbosity and the error handling are
+per bot (the packet gates in the bot's own profile) or compiled in.
 
 ## updates
 
@@ -161,20 +183,9 @@ app verifies the signature with the public key compiled into
 envelope **offline**, with no network request, so a machine that cannot reach
 the server still starts.
 
-The GUI shows the gate until a stored license verifies. `--headless` and
-`--exec` are not gated: they are what CI and provisioning use. Redeeming from a
-terminal instead of the gate is the same exchange:
-
-```sh
-Zephyr --headless --exec 'license signin LUM-XXXX-XXXX-XXXX'
-Zephyr --headless --exec 'license status'
-Zephyr --headless --exec 'license signout'
-Zephyr --headless --exec 'license server https://licenses.example.com'
-```
-
 `Settings ▸ License` shows the same state, redeems a code, edits
 `activation_url`, and clears this PC. Clearing removes the stored envelope, not
-just the in memory license.
+just the in-memory license.
 
 ### What the license controls
 
@@ -192,30 +203,3 @@ raise what was paid for.
 A `max_bots` that is not an integer is rejected outright rather than being read
 as `0`. Reading it as `0` would turn a typo in the minting tool into an
 unlimited license, which is the one direction a mistake must not go.
-
-## Command line
-
-```sh
-Zephyr --root /srv/zephyr --set network.game_port 1702 --set logging.level debug
-Zephyr --headless --set bots.max_bots 4
-Zephyr --set updates.manifest_url https://example.invalid/manifest.json
-```
-
-## Driving it from a script
-
-`--exec` runs a console command after startup and prints the result. Repeat it to
-run several, and note the non-zero exit on failure:
-
-```sh
-Zephyr --exec 'update check' --exec 'update status'
-```
-
-The frame loop is pumped between commands, so background work started by one
-command has settled before the next one reads its result.
-
-`--set` takes two arguments, `key` then `value`, so a value that contains a space
-needs no quoting tricks:
-
-```sh
-Zephyr --set general.language id --set proxy.tcp_upstream_host localhost
-```

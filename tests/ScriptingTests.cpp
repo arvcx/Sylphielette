@@ -1635,8 +1635,58 @@ LUM_TEST(LuciferCompat, readAndWriteForwardToTheSandboxedFileApi) {
     lua_pop(lua, 1);
 }
 
-LUM_TEST(LuciferCompat, addBotAcceptsTheTableFormAndRefusesTheEmptyOne) {
-    // addBot({name=..., token=...}) is the shape Lucifer documents. The refusal
+LUM_TEST(Scripting, theSandboxSwitchesRefuseWhenTheConfigurationForbidsIt) {
+    // scripts.allow_file_io and scripts.allow_http were read into the runtime
+    // configuration and nothing ever asked about them, so both switches did
+    // nothing: a script read and wrote files, and reached the network, with
+    // the permission off. The refusal is the whole point of the switch.
+    zephyr::scripting::LuaScript fileScript("sandbox-file", R"(
+        contents, why = file.read("note.txt")
+        written, writeWhy = file.write("note.txt", "hello")
+    )",
+                                           zephyr::scripting::ScriptRuntimeConfig{});
+    zephyr::scripting::ScriptContext fileContext;
+    fileContext.scriptName = "sandbox-file";
+    // A root, so only the switch can refuse: without one the file API says
+    // "disabled" for a different reason.
+    fileContext.scriptRoot = ".";
+    fileContext.allowFileIo = false;
+    LUM_CHECK(fileScript.load(fileContext).isOk());
+
+    lua_State* lua = fileScript.runtime()->state();
+    lua_getglobal(lua, "contents");
+    LUM_CHECK(lua_isnil(lua, -1));
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "why");
+    const char* why = lua_tostring(lua, -1);
+    LUM_CHECK(why != nullptr && std::string(why).find("disabled") != std::string::npos);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "written");
+    // file.write answers (false, why): a boolean, not a nil.
+    LUM_CHECK(lua_isboolean(lua, -1) && !lua_toboolean(lua, -1));
+    lua_pop(lua, 1);
+
+    zephyr::scripting::LuaScript httpScript("sandbox-http", R"(
+        ok, why = http.get("https://example.invalid")
+    )",
+                                            zephyr::scripting::ScriptRuntimeConfig{});
+    zephyr::scripting::ScriptContext httpContext;
+    httpContext.scriptName = "sandbox-http";
+    httpContext.allowHttp = false;
+    LUM_CHECK(httpScript.load(httpContext).isOk());
+
+    lua = httpScript.runtime()->state();
+    lua_getglobal(lua, "ok");
+    // http.get answers (false, why): a boolean, not a nil.
+    LUM_CHECK(lua_isboolean(lua, -1) && !lua_toboolean(lua, -1));
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "why");
+    const char* httpWhy = lua_tostring(lua, -1);
+    LUM_CHECK(httpWhy != nullptr && std::string(httpWhy).find("disabled") != std::string::npos);
+    lua_pop(lua, 1);
+}
+
+LUM_TEST(LuciferCompat, addBotAcceptsTheTableFormAndRefusesTheEmptyOne) {    // addBot({name=..., token=...}) is the shape Lucifer documents. The refusal
     // paths matter more than the success one here: a bot manager that is absent
     // must be reported, not dereferenced, and a table with neither secret must
     // say so instead of creating a guest account this build cannot log in.
