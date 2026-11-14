@@ -54,8 +54,12 @@ constexpr int pageCount() {
 bool beginHost();
 void endHost();
 
-/// Draws the main tabs and Tools menu and returns the selected page.
-Page drawTopNavigation(Page current);
+constexpr bool isToolsPage(Page page) {
+    return page == Page::World || page == Page::Console || page == Page::GrowScan;
+}
+
+/// Draws the main tabs and returns the selected page.
+Page drawTopNavigation(Page current, Page lastTool = Page::World);
 bool navigationTab(const char* label, const ImVec2& size, bool active);
 
 /// The page header: the page's name and its one-line purpose, on one baseline.

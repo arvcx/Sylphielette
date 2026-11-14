@@ -21,7 +21,7 @@ namespace zephyr::ui {
 namespace {
 
 const PageDescriptor kPages[] = {
-    {Page::Bots, "Bots", icon::Bots, "", "Accounts, sessions and per-bot controls."},
+    {Page::Bots, "Bots", icon::Bots, "", ""},
     {Page::List, "List", icon::List, "", "Every bot in one table, with live state."},
     {Page::Executor, "Executor", icon::Executor, "", "Lua scripts: write, run and watch them."},
     {Page::Console, "Console", icon::Console, "", "Server lines, chat and the wire."},
@@ -37,13 +37,13 @@ constexpr int kPageCount = static_cast<int>(sizeof(kPages) / sizeof(kPages[0]));
 
 
 
-ImVec4 rgba(const float* color, float alpha = 1.0f) {
-    return ImVec4(color[0], color[1], color[2], alpha);
+ImVec4 rgba(const ImVec4& color, float alpha = 1.0f) {
+    return ImVec4(color.x, color.y, color.z, alpha);
 }
 
-ImVec4 mix(const float* from, const float* to, float t) {
-    return ImVec4(from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t,
-                  from[2] + (to[2] - from[2]) * t, 1.0f);
+ImVec4 mix(const ImVec4& from, const ImVec4& to, float t) {
+    return ImVec4(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t,
+                  from.z + (to.z - from.z) * t, 1.0f);
 }
 
 /// Pushes the widget column width so the widget fills the rest of the row.
@@ -58,7 +58,7 @@ struct FormRow {
 /// never leaks onto a neighbouring widget.
 void labelColumn(const char* label, const char* hint) {
     const Palette p = palette();
-    ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.text));
+    ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textPrimary));
     ImGui::TextUnformatted(label);
     ImGui::PopStyleColor();
     if (hint != nullptr) {
@@ -158,7 +158,7 @@ bool motionButton(const char* id, const char* glyph, const char* text, bool enab
     const float rounding = style.FrameRounding;
 
     ImVec4 fill = mix(p.surfaceOverlay, p.surfaceHover, shade);
-    ImVec4 ink = enabled ? mix(p.textMuted, p.text, shade) : mix(p.textDim, p.textMuted, shade);
+    ImVec4 ink = enabled ? mix(p.textMuted, p.textPrimary, shade) : mix(p.textDim, p.textMuted, shade);
     if (variant == ButtonVariant::Primary) {
         // Not full-brightness white: the accent is a near-white grey, and at
         // full strength a Primary read as a hole in the dark UI. A 7% step
@@ -170,13 +170,13 @@ bool motionButton(const char* id, const char* glyph, const char* text, bool enab
         if (dip > 0.01f) {
             fill = mix(p.accentActive, p.accentHover, shade * 0.5f);
         }
-        ink = rgba(p.background);
+        ink = rgba(p.accentInk);
         if (!enabled) {
             fill = mix(p.surfaceOverlay, p.surfaceHover, 0.4f);
             ink = rgba(p.textDim);
         }
     } else if (variant == ButtonVariant::Destructive) {
-        fill = ImVec4(p.error[0], p.error[1], p.error[2], 0.16f + 0.12f * shade);
+        fill = ImVec4(p.error.x, p.error.y, p.error.z, 0.16f + 0.12f * shade);
         ink = rgba(p.error);
         if (!enabled) {
             fill = rgba(p.surfaceOverlay);
@@ -184,7 +184,7 @@ bool motionButton(const char* id, const char* glyph, const char* text, bool enab
         }
     } else if (variant == ButtonVariant::Quiet) {
         fill = shade > 0.01f ? rgba(p.surfaceHover, 0.6f * shade) : ImVec4(0, 0, 0, 0);
-        ink = enabled ? mix(p.textMuted, p.text, shade) : rgba(p.textDim);
+        ink = enabled ? mix(p.textMuted, p.textPrimary, shade) : rgba(p.textDim);
     }
     draw->AddRectFilled(min, max, ImGui::ColorConvertFloat4ToU32(fill), rounding);
     // Keyboard focus is visible on every variant. Quiet (the ghost) gets a
@@ -243,7 +243,7 @@ void pageHeader(Page page) {
     float titleRight = 0.0f;
     {
         TextStyleScope scope(TextStyle::H1);
-        ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.text));
+        ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textPrimary));
         ImGui::TextUnformatted(descriptor.label);
         titleAscent = ImGui::GetFontBaked()->Ascent;
         titleTop = ImGui::GetItemRectMin().y;
@@ -286,7 +286,7 @@ bool navigationTab(const char* label, const ImVec2& size, bool active) {
     ImGui::PushStyleColor(ImGuiCol_Button, active ? rgba(p.surfaceActive) : ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, rgba(p.surfaceHover));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, rgba(p.surfaceActive));
-    ImGui::PushStyleColor(ImGuiCol_Text, active ? rgba(p.text) : rgba(p.textMuted));
+    ImGui::PushStyleColor(ImGuiCol_Text, active ? rgba(p.textPrimary) : rgba(p.textMuted));
     const bool clicked = ImGui::Button(label, size);
     ImGui::PopStyleColor(4);
     ImGui::PopStyleVar();
@@ -303,10 +303,9 @@ bool navigationTab(const char* label, const ImVec2& size, bool active) {
     return clicked;
 }
 
-Page drawTopNavigation(Page current) {
+Page drawTopNavigation(Page current, Page lastTool) {
     constexpr Page mainPages[] = {Page::Bots, Page::List, Page::Executor,
                                   Page::Proxy, Page::Switch, Page::Database};
-    constexpr Page tools[] = {Page::World, Page::Console, Page::GrowScan};
     constexpr int tabCount = 8;
 
     Page selected = current;
@@ -333,15 +332,8 @@ Page drawTopNavigation(Page current) {
     }
 
     if (index++ % perRow != 0) ImGui::SameLine();
-    const bool toolActive = std::find(std::begin(tools), std::end(tools), current) != std::end(tools);
-    if (button(icon::Wrench, "Tools", toolActive)) ImGui::OpenPopup("##tools");
-    if (ImGui::BeginPopup("##tools")) {
-        for (const Page page : tools) {
-            if (ImGui::MenuItem(pageDescriptor(page).label, nullptr, page == current)) {
-                selected = page;
-            }
-        }
-        ImGui::EndPopup();
+    if (button(icon::Wrench, "Tools", isToolsPage(current))) {
+        selected = lastTool;
     }
 
     if (index % perRow != 0) ImGui::SameLine();
@@ -533,7 +525,7 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
                           ImGui::ColorConvertFloat4ToU32(rgba(p.accent, 0.8f)), rounding, 0, 1.0f);
         }
         ImFont* font = rowFont(selected);
-        const ImVec4 colour = selected ? rgba(p.text) : mix(p.textMuted, p.text, shade * 0.6f);
+        const ImVec4 colour = selected ? rgba(p.textPrimary) : mix(p.textMuted, p.textPrimary, shade * 0.6f);
         // Every label shares one baseline, centred in the same row height.
         draw->AddText(font, ImGui::GetFontSize(),
                       ImVec2(x + padX, origin.y + (rowHeight - ImGui::GetFontSize()) * 0.5f),
@@ -560,7 +552,7 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
 
 void formSection(const char* title) {
     const Palette p = palette();
-    ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.text));
+    ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textPrimary));
     BoldScope bold;
     ImGui::TextUnformatted(title);
     ImGui::PopStyleColor();

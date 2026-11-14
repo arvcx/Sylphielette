@@ -148,8 +148,8 @@ void drawNotifications() {
         ImGui::SetNextWindowBgAlpha(1.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, eased);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, activeTheme().rounding + 2.0f);
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(p.surfaceRaised[0], p.surfaceRaised[1],
-                                                       p.surfaceRaised[2], 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(p.surfaceRaised.x, p.surfaceRaised.y,
+                                                       p.surfaceRaised.z, 1.0f));
         const bool visible = ImGui::Begin("##toast", nullptr,
                                           ImGuiWindowFlags_NoDecoration |
                                               ImGuiWindowFlags_NoMove |

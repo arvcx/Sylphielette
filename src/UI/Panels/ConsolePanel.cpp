@@ -194,8 +194,8 @@ void ConsolePanel::draw(PanelContext& context) {
             const bool active = subTab_ == i;
             if (active) {
                 ImGui::PushStyleColor(ImGuiCol_Button,
-                                      ImVec4(palette().accent[0], palette().accent[1],
-                                             palette().accent[2], 0.85f));
+                                      ImVec4(palette().accent.x, palette().accent.y,
+                                             palette().accent.z, 0.85f));
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.06f, 1.0f));
             }
             if (ImGui::SmallButton(kTabs[i])) subTab_ = i;
@@ -405,13 +405,13 @@ void ConsolePanel::draw(PanelContext& context) {
 
     const Palette p = palette();
     ImGui::PushStyleColor(ImGuiCol_ChildBg,
-                          ImVec4(p.editorBg[0], p.editorBg[1], p.editorBg[2], 1.0f));
+                          ImVec4(p.editorBg.x, p.editorBg.y, p.editorBg.z, 1.0f));
     const bool consoleLogOpen =
         total > 0 && ImGui::BeginChild("##consolelog", ImVec2(0.0f, 0.0f),
                                        ImGuiChildFlags_Borders);
     if (consoleLogOpen) {
         pushMono();
-        const ImVec4 levelColor(p.editorGutter[0], p.editorGutter[1], p.editorGutter[2], 1.0f);
+        const ImVec4 levelColor(p.editorGutter.x, p.editorGutter.y, p.editorGutter.z, 1.0f);
 
         // C-10: only the rows on screen are drawn. Without this a 5000 line
         // buffer costs 5000 widget submissions every frame, which is the freeze

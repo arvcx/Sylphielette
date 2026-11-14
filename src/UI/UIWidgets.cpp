@@ -6,6 +6,7 @@
 #include <cfloat>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -14,6 +15,7 @@
 #include <imgui.h>
 
 #include "UI/UIIcons.hpp"
+#include "Bot/Bot.hpp"
 
 #if defined(_WIN32)
 // windows.h defines min/max macros that collide with std::min/max and with the
@@ -40,33 +42,53 @@
 
 namespace zephyr::ui {
 
+std::string licenseExpiryText(int64_t epochSeconds) {
+    if (epochSeconds <= 0) {
+        return "never";
+    }
+    const std::time_t when = static_cast<std::time_t>(epochSeconds);
+    std::tm parts{};
+#ifdef _WIN32
+    if (localtime_s(&parts, &when) != 0) {
+        return "unreadable";
+    }
+#else
+    if (localtime_r(&when, &parts) == nullptr) {
+        return "unreadable";
+    }
+#endif
+    char buffer[32];
+    return std::strftime(buffer, sizeof(buffer), "%Y-%m-%d", &parts) != 0 ? buffer : "unreadable";
+}
+
 namespace {
 
 /// Returns by value: handing out a pointer into a local palette would leave the
 /// caller with a dangling reference.
 std::array<float, 4> colorFor(StatusKind kind) {
-    const Palette p = palette();
-    const float* color = p.text;
+    const ThemePalette& p = zephyr::ui::activeTheme().palette;
+    float c[4] = { p.textPrimary.x, p.textPrimary.y, p.textPrimary.z, p.textPrimary.w };
     switch (kind) {
     case StatusKind::Success:
-        color = p.checkOk;
+        c[0] = p.checkOk.x; c[1] = p.checkOk.y; c[2] = p.checkOk.z; c[3] = p.checkOk.w;
         break;
     case StatusKind::Running:
-        color = p.success;
+        c[0] = p.success.x; c[1] = p.success.y; c[2] = p.success.z; c[3] = p.success.w;
         break;
     case StatusKind::Warning:
-        color = p.warning;
+        c[0] = p.warning.x; c[1] = p.warning.y; c[2] = p.warning.z; c[3] = p.warning.w;
         break;
     case StatusKind::Error:
-        color = p.error;
+        c[0] = p.error.x; c[1] = p.error.y; c[2] = p.error.z; c[3] = p.error.w;
         break;
     case StatusKind::Idle:
-        color = p.textMuted;
+        c[0] = p.textMuted.x; c[1] = p.textMuted.y; c[2] = p.textMuted.z; c[3] = p.textMuted.w;
         break;
     case StatusKind::Neutral:
+        // keep the default (textPrimary)
         break;
     }
-    return std::array<float, 4>{color[0], color[1], color[2], color[3]};
+    return std::array<float, 4>{c[0], c[1], c[2], c[3]};
 }
 
 /// Sentence case for a label the caller wrote in lowercase. The panels mix
@@ -230,7 +252,7 @@ void sectionHeader(const std::string& title, const std::string& hint) {
 }
 
 void sectionLabel(const std::string& title, const std::string& hint, SectionLevel level) {
-    const Palette p = palette();
+    const ThemePalette& p = zephyr::ui::activeTheme().palette;
     const TextStyle style = level == SectionLevel::Page
                                 ? TextStyle::H1
                                 : (level == SectionLevel::Card ? TextStyle::H2
@@ -247,7 +269,7 @@ void sectionLabel(const std::string& title, const std::string& hint, SectionLeve
     ImVec2 titleMax;
     {
         TextStyleScope scope(style);
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.text[0], p.text[1], p.text[2], 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.textPrimary.x, p.textPrimary.y, p.textPrimary.z, 1.0f));
         ImGui::TextUnformatted(title.c_str());
         titleAscent = ImGui::GetFontBaked()->Ascent;
         titleMin = ImGui::GetItemRectMin();
@@ -260,7 +282,7 @@ void sectionLabel(const std::string& title, const std::string& hint, SectionLeve
         const float captionAscent = ImGui::GetFontBaked()->Ascent;
         ImGui::SetCursorScreenPos(ImVec2(
             titleMax.x + ImGui::GetStyle().ItemSpacing.x, titleMin.y + titleAscent - captionAscent));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.textMuted.x, p.textMuted.y, p.textMuted.z, 1.0f));
         ImGui::TextUnformatted(hint.c_str());
         ImGui::PopStyleColor();
     }
@@ -278,8 +300,8 @@ void propertyRow(const std::string& key, const std::string& value, StatusKind ki
     const float rowStart = ImGui::GetCursorPosX();
     const float width = ImGui::GetContentRegionAvail().x;
     const ImVec4 valueColour = statusColor(kind);
-    const Palette p = palette();
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f));
+    const ThemePalette& p = zephyr::ui::activeTheme().palette;
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.textMuted.x, p.textMuted.y, p.textMuted.z, 1.0f));
     ImGui::TextUnformatted(label.c_str());
     ImGui::PopStyleColor();
     const float gap = ImGui::GetStyle().ItemSpacing.x;
@@ -313,7 +335,7 @@ bool confirmAction(const char* id, bool& open, const std::string& title,
         ImGui::TextUnformatted(body.c_str());
         ImGui::PopTextWrapPos();
         ImGui::Dummy(ImVec2(0.0f, space(1)));
-        const Palette p = palette();
+        const ThemePalette& p = zephyr::ui::activeTheme().palette;
         // A decision's buttons sit together at the right edge, destructive last:
         // a Cancel/Do pair split across the dialog is the layout that makes a
         // user click the wrong one. Widths come from the labels, not literals,
@@ -331,12 +353,12 @@ bool confirmAction(const char* id, bool& open, const std::string& title,
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(p.error[0], p.error[1], p.error[2], 0.22f));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(p.error.x, p.error.y, p.error.z, 0.22f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
-                              ImVec4(p.error[0], p.error[1], p.error[2], 0.34f));
+                              ImVec4(p.error.x, p.error.y, p.error.z, 0.34f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive,
-                              ImVec4(p.error[0], p.error[1], p.error[2], 0.42f));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.error[0], p.error[1], p.error[2], 1.0f));
+                              ImVec4(p.error.x, p.error.y, p.error.z, 0.42f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.error.x, p.error.y, p.error.z, 1.0f));
         if (ImGui::Button(confirmLabel.c_str(), ImVec2(confirmWidth, 0.0f))) {
             confirmed = true;
             ImGui::CloseCurrentPopup();
@@ -349,7 +371,7 @@ bool confirmAction(const char* id, bool& open, const std::string& title,
 
 void badge(const std::string& text, StatusKind kind) {
     const std::array<float, 4> color = colorFor(kind);
-    const Palette p = palette();
+    const ThemePalette& p = zephyr::ui::activeTheme().palette;
     static_cast<void>(p);
     // A badge is a compact pill: rounded, but not with the full control radius,
     // which on a two-pixel-tall chip reads as a lozenge. It derives from the one
@@ -580,14 +602,14 @@ ImVec4 statusColor(StatusKind kind) {
 }
 
 void mutedText(const std::string& text, bool wrap) {
-    const Palette p = palette();
+    const ThemePalette& p = zephyr::ui::activeTheme().palette;
     if (wrap) {
         // Wrapping against the current window's content edge, which inside a
         // card is the card's own width: a half-width card clips an unwrapped
         // sentence at its border, mid-word.
         ImGui::PushTextWrapPos(0.0f);
     }
-    ImGui::TextColored(ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f), "%s", text.c_str());
+    ImGui::TextColored(ImVec4(p.textMuted.x, p.textMuted.y, p.textMuted.z, 1.0f), "%s", text.c_str());
     if (wrap) {
         ImGui::PopTextWrapPos();
     }
@@ -657,6 +679,83 @@ ImTextureID emojiTextureFor(char32_t codepoint) {
 
 } // namespace
 
+void worldSelectMenu(bot::Bot& bot, std::string& worldName, std::string& status) {
+    ImGui::PushID(static_cast<int>(bot.id()));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(12, 45, 62, 255));
+    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(61, 111, 134, 255));
+    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(241, 247, 252, 255));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(32, 71, 91, 255));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(66, 106, 127, 255));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(35, 72, 90, 255));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(space(4), space(3)));
+    if (ImGui::BeginChild("world_select", ImVec2(0, 0),
+                         ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+        const bool joining = bot.state() == bot::BotState::EnteringWorld;
+        const auto enter = [&](const std::string& name) {
+            if (name.empty()) return;
+            const auto result = bot.warp(name);
+            status = result.isOk() ? std::string{} : result.error().toString();
+        };
+        sectionHeader("World Name");
+        char input[33]{};
+        worldName.copy(input, sizeof(input) - 1);
+        const char* enterLabel = joining ? "Entering..." : "Enter";
+        const float enterWidth = ImGui::CalcTextSize(enterLabel).x + space(6);
+        ImGui::SetNextItemWidth(-enterWidth - ImGui::GetStyle().ItemSpacing.x);
+        ImGui::BeginDisabled(joining);
+        const bool submit = ImGui::InputTextWithHint("##world_name", "Enter a world name",
+                                                    input, sizeof(input),
+                                                    ImGuiInputTextFlags_EnterReturnsTrue);
+        worldName = input;
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(35, 90, 119, 255));
+        ImGui::BeginDisabled(worldName.find_first_not_of(" \t") == std::string::npos);
+        const bool clicked = ImGui::Button(enterLabel, ImVec2(enterWidth, 0));
+        ImGui::EndDisabled();
+        ImGui::PopStyleColor();
+        if (!joining && (submit || clicked)) enter(worldName);
+
+        const auto menu = bot.worldMenu();
+        const auto section = [&](const char* title, const std::vector<std::string>& worlds,
+                                 ImU32 color) {
+            if (worlds.empty()) return;
+            ImGui::PushID(title);
+            ImGui::Spacing();
+            sectionHeader(title);
+            ImGui::PushStyleColor(ImGuiCol_Button, color);
+            const float maxWidth = ImGui::GetContentRegionAvail().x;
+            const float right = ImGui::GetCursorScreenPos().x + maxWidth;
+            for (size_t i = 0; i < worlds.size(); ++i) {
+                const auto& name = worlds[i];
+                const auto label = ellipsize(name, std::min(maxWidth * 0.8f, space(38)));
+                if (i != 0 && ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x +
+                        ImGui::CalcTextSize(label.c_str()).x + ImGui::GetStyle().FramePadding.x * 2 <
+                        right) {
+                    ImGui::SameLine();
+                }
+                ImGui::PushID(static_cast<int>(i));
+                if (ImGui::Button(label.c_str())) {
+                    worldName = name;
+                    enter(name);
+                }
+                if (label != name) setTooltip(name);
+                ImGui::PopID();
+            }
+            ImGui::PopStyleColor();
+            ImGui::PopID();
+        };
+        section("Top Worlds", menu.top, IM_COL32(106, 59, 127, 255));
+        section("My Worlds", menu.owned, IM_COL32(26, 108, 76, 255));
+        section("Recently Visited Worlds", menu.recent, IM_COL32(71, 94, 115, 255));
+        ImGui::EndDisabled();
+        if (!status.empty()) growtopiaText(status, IM_COL32(255, 214, 136, 255));
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(6);
+    ImGui::PopID();
+}
+
 bool growtopiaText(const std::string& text, ImU32 base, float maxWidth) {
     ImFont* font = ImGui::GetFont();
     const float fontSize = ImGui::GetFontSize();
@@ -682,8 +781,10 @@ bool growtopiaText(const std::string& text, ImU32 base, float maxWidth) {
 
     float x = origin.x;
     float y = origin.y;
+    float usedWidth = 0.0f;
     bool cut = false;
     const auto wrap = [&]() {
+        usedWidth = std::max(usedWidth, x - origin.x);
         x = origin.x;
         y += lineHeight;
     };
@@ -808,22 +909,24 @@ bool growtopiaText(const std::string& text, ImU32 base, float maxWidth) {
         // "there is more", not part of what the server coloured. Skipped when
         // the column is too narrow for them, which is what ellipsize() does too.
         draw->AddText(font, fontSize, ImVec2(x, y), base, dots, dots + 3);
+        x += dotsWidth;
     }
 
     // The item's height is what the caller's cursor has to advance by, and its
     // width is the text's: nothing here goes through ImGui's item system, so a
     // zero-height dummy would let the next line overlap this one.
-    ImGui::Dummy(ImVec2(0.0f, y - origin.y + lineHeight));
+    ImGui::Dummy(ImVec2(std::min(std::max(0.0f, right - origin.x),
+                                std::max(usedWidth, x - origin.x)), y - origin.y + lineHeight));
     return cut;
 }
 
 bool beginCard(const std::string& id, const std::string& title, float width) {
-    const Palette p = palette();
+    const ThemePalette& p = zephyr::ui::activeTheme().palette;
     ImGui::PushID(id.c_str());
     ImGui::PushStyleColor(ImGuiCol_ChildBg,
-                          ImVec4(p.surfaceRaised[0], p.surfaceRaised[1], p.surfaceRaised[2], 1.0f));
+                          ImVec4(p.surfaceRaised.x, p.surfaceRaised.y, p.surfaceRaised.z, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_Border,
-                          ImVec4(p.border[0], p.border[1], p.border[2], 1.0f));
+                          ImVec4(p.border.x, p.border.y, p.border.z, 1.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, activeTheme().rounding);
 
     // A content-sized child window, not a group with a rect hand-drawn behind it.
@@ -933,7 +1036,7 @@ float toggleSwitchWidth(const std::string& label) {
 }
 
 bool toggleSwitch(const std::string& id, const std::string& label, bool& value, float width) {
-    const Palette p = palette();
+    const ThemePalette& p = zephyr::ui::activeTheme().palette;
     const float rowHeight = ImGui::GetFrameHeight();
     const float trackWidth = toggleTrackWidth();
     const float trackHeight = toggleTrackHeight();
@@ -966,7 +1069,7 @@ bool toggleSwitch(const std::string& id, const std::string& label, bool& value, 
     // other possibly-long string in the app follows.
     const std::string shown = ellipsize(label, std::max(1.0f, rowWidth - trackWidth - space(2)));
     draw->AddText(ImVec2(origin, textY),
-                  ImGui::ColorConvertFloat4ToU32(ImVec4(p.text[0], p.text[1], p.text[2], alpha)),
+                  ImGui::ColorConvertFloat4ToU32(ImVec4(p.textPrimary.x, p.textPrimary.y, p.textPrimary.z, alpha)),
                   shown.c_str());
     if (shown != label && hovered) {
         ImGui::SetTooltip("%s", label.c_str());
@@ -980,17 +1083,17 @@ bool toggleSwitch(const std::string& id, const std::string& label, bool& value, 
                           cursor.y + (rowHeight - trackHeight) * 0.5f);
     const ImVec2 trackMax(trackMin.x + trackWidth, trackMin.y + trackHeight);
 
-    const ImVec4 trackOff(p.surfaceOverlay[0], p.surfaceOverlay[1], p.surfaceOverlay[2], 1.0f);
-    const ImVec4 trackOn(p.accent[0], p.accent[1], p.accent[2], 1.0f);
+    const ImVec4 trackOff(p.surfaceOverlay.x, p.surfaceOverlay.y, p.surfaceOverlay.z, 1.0f);
+    const ImVec4 trackOn(p.accent.x, p.accent.y, p.accent.z, 1.0f);
     ImVec4 track = mixColor(trackOff, trackOn, eased);
     if (hovered) {
-        track = mixColor(track, ImVec4(p.text[0], p.text[1], p.text[2], 1.0f), 0.10f);
+        track = mixColor(track, ImVec4(p.textPrimary.x, p.textPrimary.y, p.textPrimary.z, 1.0f), 0.10f);
     }
     track.w *= alpha;
     draw->AddRectFilled(trackMin, trackMax, ImGui::ColorConvertFloat4ToU32(track), trackRadius);
 
-    const ImVec4 knobOff(p.textDim[0], p.textDim[1], p.textDim[2], 1.0f);
-    const ImVec4 knobOn(p.background[0], p.background[1], p.background[2], 1.0f);
+    const ImVec4 knobOff(p.textDim.x, p.textDim.y, p.textDim.z, 1.0f);
+    const ImVec4 knobOn(p.background.x, p.background.y, p.background.z, 1.0f);
     const float knobX = trackMin.x + trackRadius + (trackWidth - trackHeight) * eased;
     ImVec4 knob = mixColor(knobOff, knobOn, eased);
     knob.w *= alpha;
@@ -1003,7 +1106,7 @@ bool toggleSwitch(const std::string& id, const std::string& label, bool& value, 
 
 bool delaySlider(const std::string& id, const std::string& label, int& value, int minMs, int maxMs,
                  float labelWidth) {
-    const Palette p = palette();
+    const ThemePalette& p = zephyr::ui::activeTheme().palette;
     const ImGuiStyle& style = ImGui::GetStyle();
     // The label column is the widest label of the group, so a stack of sliders
     // shares one track start. It never takes more than 60% of the row: a card
@@ -1016,7 +1119,7 @@ bool delaySlider(const std::string& id, const std::string& label, int& value, in
 
     ImGui::AlignTextToFramePadding();
     ImGui::PushStyleColor(ImGuiCol_Text,
-                          ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f));
+                          ImVec4(p.textMuted.x, p.textMuted.y, p.textMuted.z, 1.0f));
     ImGui::TextUnformatted(label.c_str());
     ImGui::PopStyleColor();
     ImGui::SameLine(column);
@@ -1056,7 +1159,7 @@ bool reachGrid(const std::string& id, const std::vector<GridCell>& cells, int co
     if (cellSize <= 0.0f) {
         cellSize = space(7);
     }
-    const Palette p = palette();
+    const ThemePalette& p = zephyr::ui::activeTheme().palette;
     // A fraction of the one rounding value, the same way a badge derives its own:
     // a cell is small, and the full control radius on a square that size reads as
     // a lozenge.
@@ -1064,16 +1167,16 @@ bool reachGrid(const std::string& id, const std::vector<GridCell>& cells, int co
     // A quarter of the row spacing. The cells have to touch for the lit cells to
     // read as one shape, which is the whole information the grid carries.
     const float gap = std::max(1.0f, ImGui::GetStyle().ItemSpacing.x * 0.25f);
-    const ImVec4 litFill(p.accent[0], p.accent[1], p.accent[2], 0.35f);
-    const ImVec4 litBorder(p.accent[0], p.accent[1], p.accent[2], 0.55f);
-    const ImVec4 emptyFill(p.surfaceOverlay[0], p.surfaceOverlay[1], p.surfaceOverlay[2], 1.0f);
-    const ImVec4 emptyBorder(p.border[0], p.border[1], p.border[2], 1.0f);
-    const ImVec4 hoverFill(p.surfaceHover[0], p.surfaceHover[1], p.surfaceHover[2], 1.0f);
+    const ImVec4 litFill(p.accent.x, p.accent.y, p.accent.z, 0.35f);
+    const ImVec4 litBorder(p.accent.x, p.accent.y, p.accent.z, 0.55f);
+    const ImVec4 emptyFill(p.surfaceOverlay.x, p.surfaceOverlay.y, p.surfaceOverlay.z, 1.0f);
+    const ImVec4 emptyBorder(p.border.x, p.border.y, p.border.z, 1.0f);
+    const ImVec4 hoverFill(p.surfaceHover.x, p.surfaceHover.y, p.surfaceHover.z, 1.0f);
     // A glyph on a filled cell has to be darker than the fill, and a glyph on an
     // empty one lighter than the frame. The accent is light in this theme, so
     // "on the fill" means the window's own background colour.
-    const ImVec4 onFill(p.background[0], p.background[1], p.background[2], 1.0f);
-    const ImVec4 onEmpty(p.text[0], p.text[1], p.text[2], 1.0f);
+    const ImVec4 onFill(p.background.x, p.background.y, p.background.z, 1.0f);
+    const ImVec4 onEmpty(p.textPrimary.x, p.textPrimary.y, p.textPrimary.z, 1.0f);
     // BeginDisabled() dims by multiplying GetStyle().Alpha; the cells are drawn
     // by hand, so the alpha has to be applied here or a disabled ring looks
     // exactly like an enabled one.
@@ -1179,7 +1282,7 @@ void emptyState(const std::string& title, const std::string& hint, const char* g
     const float block = std::clamp(available.y * 0.3f, 0.0f, 120.0f);
     ImGui::Dummy(ImVec2(0.0f, block * 0.5f + 6.0f * (1.0f - eased)));
 
-    const Palette p = palette();
+    const ThemePalette& p = zephyr::ui::activeTheme().palette;
     const float width = ImGui::GetContentRegionAvail().x;
     // A faint disc behind the glyph, so the icon reads as a deliberate mark
     // rather than a stray character floating above the text.
@@ -1192,13 +1295,13 @@ void emptyState(const std::string& title, const std::string& hint, const char* g
         const float centreX = pos.x + (width - size) * 0.5f;
         const ImVec2 centre(centreX + size * 0.5f, pos.y + size * 0.5f);
         ImGui::GetWindowDrawList()->AddCircleFilled(
-            centre, size * 0.5f, ImGui::ColorConvertFloat4ToU32(ImVec4(p.textDim[0], p.textDim[1],
-                                                                     p.textDim[2], 0.12f)),
+            centre, size * 0.5f, ImGui::ColorConvertFloat4ToU32(ImVec4(p.textDim.x, p.textDim.y,
+                                                                     p.textDim.z, 0.12f)),
             24);
         const ImVec2 textSize = ImGui::CalcTextSize(glyph);
         ImGui::GetWindowDrawList()->AddText(
             ImVec2(centreX + (size - textSize.x) * 0.5f, pos.y + (size - textSize.y) * 0.5f),
-            ImGui::ColorConvertFloat4ToU32(ImVec4(p.text[0], p.text[1], p.text[2],
+            ImGui::ColorConvertFloat4ToU32(ImVec4(p.textPrimary.x, p.textPrimary.y, p.textPrimary.z,
                                                   1.0f)),
             glyph);
         // Advance past the disc. Without this the title lands inside it, because
@@ -1226,7 +1329,7 @@ void emptyState(const std::string& title, const std::string& hint, const char* g
         // title/hint hierarchy is carried by size, not by dimming the only
         // sentence explaining the state. The glyph takes the same step, so
         // the disc, title and hint read as one message.
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.text[0], p.text[1], p.text[2],
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.textPrimary.x, p.textPrimary.y, p.textPrimary.z,
                                                     1.0f));
         drawCentredWrapped(detail, wrapWidth);
         ImGui::PopStyleColor();
@@ -1254,7 +1357,7 @@ void emptyState(const std::string& title, const std::string& hint, const char* g
 
 bool numberField(const std::string& id, const std::string& label, int& value,
                  int minValue, int maxValue, int step) {
-    const Palette p = palette();
+    const ThemePalette& p = zephyr::ui::activeTheme().palette;
     const float rowHeight = ImGui::GetFrameHeight();
     const float origin = ImGui::GetCursorScreenPos().x;
     const float rowWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x);
@@ -1279,7 +1382,7 @@ bool numberField(const std::string& id, const std::string& label, int& value,
     const float textY = ImGui::GetCursorScreenPos().y + (rowHeight - ImGui::GetFontSize()) * 0.5f;
     ImGui::GetWindowDrawList()->AddText(
         ImVec2(origin, textY),
-        ImGui::ColorConvertFloat4ToU32(ImVec4(p.text[0], p.text[1], p.text[2], 1.0f)),
+        ImGui::ColorConvertFloat4ToU32(ImVec4(p.textPrimary.x, p.textPrimary.y, p.textPrimary.z, 1.0f)),
         shown.c_str());
 
     bool changed = false;

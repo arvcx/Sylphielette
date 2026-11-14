@@ -1,98 +1,143 @@
 #pragma once
 
-// Zephyr visual theme.
+// Zephyr visual theme system.
 //
-// Graphite: near-black surfaces with a grey ramp. The accent is a light neutral
-// grey rather than a hue, so the whole interface stays monochrome and colour on
-// screen continues to mean status rather than decoration.
+// Six preset themes: Dark, Light, Blue, Red, Purple, Green.
 //
-// Two things this deliberately does not do. It is not pure black: #000000
-// makes a panel read as a hole and a 1px border on it invisible, so the darkest
-// surface still has somewhere to go. And the status family keeps its hues
-// (cyan / amber / red) instead of being greyed out: they carry meaning, and a
-// grey "failed" is not worth the tidier ramp.
+// Everything a panel draws comes from here. The palette is one struct of
+// ImVec4 tokens; the six presets are six functions that fill it; applyTheme()
+// pushes the result into ImGui's style. A theme switch therefore touches this
+// file and nothing else.
 //
-// Colours are plain floats so a theme switch only touches this file. The hex
-// comment on each is the token it came from, which is what makes a mismatch
-// against the palette a one line diff rather than a guess.
+// The hex comment on each token is the source of truth -- a mismatch against
+// the palette is a one-line diff rather than a guess.
+//
+// Coloured themes (Blue, Red, Purple, Green) use dark neutral backgrounds with
+// a subtle tint toward the hue. The entire interface does not become bright
+// blue/red/purple/green: accents appear only on interactive elements (buttons,
+// tabs, selections), never as a dominant wall colour.
+//
+// Design tokens: a 4px spacing grid, corner radii derived from an 8px base,
+// a four-step type scale, and the control heights. See the token functions
+// below.
 
 #include <cstdint>
 #include <string>
 
-struct ImVec4;
+#include <imgui.h>
 
 namespace zephyr::ui {
 
+// ---------------------------------------------------------------------------
+// Theme preset enumeration -- the six predefined themes the user can select.
+// ---------------------------------------------------------------------------
+enum class ThemePreset {
+    Dark,
+    Light,
+    Blue,
+    Red,
+    Purple,
+    Green
+};
+
+/// The number of presets, and the value an out-of-range index is clamped to.
+constexpr int kThemePresetCount = 6;
+constexpr ThemePreset kDefaultThemePreset = ThemePreset::Dark;
+
+/// The preset name as the user sees it. The index is the preset's value, so
+/// the Settings selector and the persistence layer cannot disagree about which
+/// name belongs to which theme.
+const char* themePresetName(ThemePreset preset);
+/// The preset for a name, case-insensitively. Returns false for an unknown
+/// name so the caller can fall back to the default rather than guess.
+bool themePresetFromName(const std::string& name, ThemePreset& out);
+
+// ---------------------------------------------------------------------------
+// Per-palette tokens. Colours are ImVec4 (rgba) stored as four floats.
+// ---------------------------------------------------------------------------
+struct ThemePalette {
+    // Surfaces -- the steps between them carry the hierarchy.
+    ImVec4 background;      // main window bg
+    ImVec4 surface;         // child/panel surfaces
+    ImVec4 surfaceElevated; // raised panels/cards
+    ImVec4 surfaceOverlay;  // frames, inputs, buttons
+    ImVec4 surfaceHover;    // hover state
+    ImVec4 surfaceActive;   // selected / interacting state
+    ImVec4 surfaceRaised;   // a surface lifted off its parent (toast, chip)
+
+    // Lines.
+    ImVec4 border;          // general border
+    ImVec4 borderStrong;    // focus ring / strong divider
+
+    // Interaction accents -- used sparingly, never as a dominant colour.
+    ImVec4 accent;          // primary action / selected
+    ImVec4 accentHover;     // button / control hover
+    ImVec4 accentActive;    // button pressed
+    ImVec4 accentPressed;   // button pressed, deeper still
+    ImVec4 accentSoft;      // accent at low alpha (selection wash, resize grip)
+    /// The ink on a primary (accent-filled) button.
+    ///
+    /// Every preset's accent is light enough to need a dark label, and the
+    /// label colour is a token rather than the background because the Light
+    /// theme's background is near-white: white-on-blue is 3.7:1, and the
+    /// near-black the other themes use is 5.1:1 on the same blue.
+    ImVec4 accentInk;
+    /// The glow colour for the active indicator and focus halos. Kept apart
+    /// from `accent` because its alpha is meaningful: at full strength it
+    /// would be a solid bar.
+    ImVec4 glow;
+
+    // Status hues -- meaning must not be replaced by the accent colour.
+    ImVec4 success;         // positive action / good
+    ImVec4 warning;         // caution
+    ImVec4 error;           // destructive / failed
+    ImVec4 checkOk;         // check mark / positive small indication
+    ImVec4 info;            // informational text (world tile labels, etc.)
+
+    // Live/connected state, separate from the neutral interaction accent.
+    ImVec4 live;
+    ImVec4 liveSoft;
+
+    // Text hierarchy.
+    ImVec4 textPrimary;     // primary text (on backgrounds)
+    ImVec4 textSecondary;   // secondary text (labels, captions)
+    ImVec4 textMuted;       // disabled / de-emphasised
+    ImVec4 textDim;         // dimmed text (hint, placeholder)
+
+    // Code / editor surfaces.
+    ImVec4 editorBg;        // code editor background
+    ImVec4 editorGutter;    // code editor gutter
+    ImVec4 editorCurrentLine; // current editor line highlight
+    ImVec4 editorSelection; // editor selection background
+    ImVec4 editorCaret;     // editor caret cursor
+
+    // Depth.
+    ImVec4 shadow;          // surface drop shadow
+};
+
+/// The palette the panels read. This is the same type the presets fill, so a
+/// theme switch is a copy rather than a conversion.
+using Palette = ThemePalette;
+
+// ---------------------------------------------------------------------------
+// Full theme state -- the active preset, its palette, and the layout tokens.
+// ---------------------------------------------------------------------------
 struct Theme {
-    // Surfaces. The steps between them are what carries hierarchy now that the
-    // hue is gone: each is at least ~8% lighter than the one below it, so a
-    // frame on a panel on the window is readable without a border.
-    float background[4] = {0.043f, 0.043f, 0.051f, 1.0f};     // bg      #0B0B0D window
-    float surface[4] = {0.067f, 0.067f, 0.078f, 1.0f};        // surface #111114 child
-    float surfaceRaised[4] = {0.090f, 0.090f, 0.106f, 1.0f};  // panel   #17171B
-    float surfaceOverlay[4] = {0.125f, 0.125f, 0.153f, 1.0f}; // frame   #202027
-    float surfaceHover[4] = {0.153f, 0.153f, 0.184f, 1.0f};   // hover   #27272F
-    float surfaceActive[4] = {0.192f, 0.192f, 0.227f, 1.0f};  // selected #31313A
+    /// The currently active preset -- persisted in settings and restored at
+    /// launch.
+    ThemePreset preset = ThemePreset::Dark;
 
-    // Lines
-    float border[4] = {0.169f, 0.169f, 0.200f, 1.0f};         // border #2B2B33
-    float borderStrong[4] = {0.557f, 0.557f, 0.604f, 0.50f};  // focus ring
+    /// The palette for the active preset.
+    ThemePalette palette;
 
-    /// Drop shadow for a raised surface (popup, card border, floating menu).
-    /// Pure black rather than a step of `background`: the point of a shadow is
-    /// that it reads as *absence of light*, not as another surface colour, and
-    /// a near-black background (#0B0B0D) at low alpha would have just looked
-    /// like a second, blurrier border in the same hue. Kept low alpha (0.35) so
-    /// it stays a one-pixel depth cue -- ImGui offsets BorderShadow by a single
-    /// pixel down-right -- rather than a halo competing with the real border.
-    float shadow[4] = {0.0f, 0.0f, 0.0f, 0.35f};
-
-    // Text
-    float text[4] = {0.929f, 0.929f, 0.945f, 1.0f};           // text     #EDEDF1
-    float textMuted[4] = {0.690f, 0.690f, 0.729f, 1.0f};      // muted    #B0B0BA
-    float textDim[4] = {0.525f, 0.525f, 0.565f, 1.0f};        // disabled #868690
-
-    // Neutral interaction accent: selection, focus and primary actions.
-    float accent[4] = {0.831f, 0.831f, 0.855f, 1.0f};         // #D4D4DA
-    float accentHover[4] = {0.914f, 0.914f, 0.933f, 1.0f};    // #E9E9EE
-    float accentActive[4] = {0.702f, 0.702f, 0.737f, 1.0f};   // #B3B3BC
-    float accentSoft[4] = {0.831f, 0.831f, 0.855f, 0.18f};
-
-    /// The glow colour for the active sidebar indicator and focus halos.
-    /// Kept separate from `accent` because its alpha is meaningful: at full
-    /// strength it would be a solid bar.
-    float glow[4] = {1.000f, 1.000f, 1.000f, 0.16f};          // white glow
-
-    // Status hues never substitute for labels or icons.
-    float success[4] = {0.290f, 0.827f, 0.937f, 1.0f};       // positive cyan #4AD3EF
-    float warning[4] = {0.984f, 0.749f, 0.141f, 1.0f};       // warn    #FBBF24
-    float error[4] = {0.957f, 0.247f, 0.369f, 1.0f};         // danger  #F43F5E
-    float checkOk[4] = {0.259f, 0.820f, 0.396f, 1.0f};       // green   #42D165
-    /// Text that is not a state: another player's name label on the world
-    /// canvas. That is drawn over game art rather than over this theme, so it
-    /// has to stay legible on any sprite, and it has to stay distinguishable
-    /// from the local player's label, which uses the accent.
-    float info[4] = {0.682f, 0.722f, 0.776f, 1.0f};          // #AEB8C6 cool grey
-    /// Live/connected state, kept separate from the neutral interaction accent.
-    float live[4] = {0.290f, 0.827f, 0.937f, 1.0f};           // positive cyan
-    float liveSoft[4] = {0.290f, 0.827f, 0.937f, 0.20f};
-
-    // Code surfaces
-    float editorBg[4] = {0.051f, 0.051f, 0.063f, 1.0f};       // #0D0D10 recessed well
-    float editorGutter[4] = {0.459f, 0.459f, 0.498f, 1.0f};   // #75757F
-    float editorCurrentLine[4] = {0.114f, 0.114f, 0.133f, 1.0f}; // #1D1D22
-    float editorSelection[4] = {0.831f, 0.831f, 0.855f, 0.20f};
-    float editorCaret[4] = {0.925f, 0.925f, 0.945f, 1.0f};
-
-    // Metrics
+    // Layout tokens. These live on the Theme rather than the palette because
+    // they are the same for every preset: the presets change colour, not
+    // geometry.
     //
     // These are designed, not ImGui's defaults. The stock 10/10/12 spacing
     // makes a tool feel like a form, because every row eats a third of its
     // height in padding. The numbers here fit a table-driven tool: enough
     // separation to scan, not enough to scroll past a dozen rows.
-    // Metrics: an 8px rounding and an 8px grid. Held at 8 rather than 10: a
-    // 10px radius on a 28px control reads as a lozenge, and the design system
-    // derives badge/control/card radii from this one value.
     float rounding = 8.0f;
     float itemSpacing = 9.0f;
     float framePadding = 9.0f;
@@ -103,10 +148,9 @@ struct Theme {
     bool compactRows = true;
 };
 
-/// The type scale. The UI is a dense tool, but a tool still needs hierarchy:
-/// a page title, a card title, body text and captions are four different jobs,
-/// and drawing all of them at 13.5px (the state before 2026-10-31n) made every
-/// page read as one flat wall of labels.
+// ---------------------------------------------------------------------------
+// Type scale for text hierarchy.
+// ---------------------------------------------------------------------------
 enum class TextStyle : uint8_t {
     Caption,
     Body,
@@ -114,9 +158,6 @@ enum class TextStyle : uint8_t {
     H1,
     Display,
 };
-
-/// Pixel size for a style at the current font scale and DPI.
-float textSize(TextStyle style);
 
 /// Pushes the face and size for a style; pops in the destructor, so a caller
 /// cannot leave a font on the stack. Bold faces are used for H1/H2 when loaded.
@@ -127,7 +168,11 @@ struct TextStyleScope {
     TextStyleScope& operator=(const TextStyleScope&) = delete;
 };
 
-/// Layout tokens, in pixels at the current DPI.
+// ---------------------------------------------------------------------------
+// Token helpers -- layout measurements at the current DPI.
+// ---------------------------------------------------------------------------
+/// Pixel size for a style at the current font scale and DPI.
+float textSize(TextStyle style);
 float rowHeightToken();
 float toolbarRowHeight();
 float headerHeight();
@@ -135,54 +180,52 @@ float statusBarHeight();
 /// One spacing step (4 px grid) at the current DPI.
 float space(int steps);
 
-/// Applies the theme to ImGui. Call once after context creation and whenever the
-/// appearance settings change. Safe to call repeatedly: the style is rebuilt from
-/// the theme, so dpiScale never compounds.
+// ---------------------------------------------------------------------------
+// Theme management.
+// ---------------------------------------------------------------------------
+/// Apply the active theme to ImGui. Safe to call repeatedly -- the style is
+/// rebuilt from the theme, so dpiScale never compounds.
 void applyTheme(const Theme& theme);
 
 /// The active theme (mutable so Settings can tweak it live).
 Theme& activeTheme();
 
+/// The active palette. Returned by value: handing out a pointer into the
+/// live theme would leave the caller with a dangling reference the moment a
+/// preset is applied.
+Palette palette();
+
 /// Default UI font size in pixels at 1.0 scale.
 float baseFontSize();
 
-/// Parses "#RRGGBB" into an ImGui colour.
+/// Parse "#RRGGBB" into an ImGui colour (output is four floats in [0,1]).
 void colorFromHex(const std::string& hex, float out[4]);
 
-/// Named colours used across the panels.
-struct Palette {
-    float background[4];
-    float surface[4];
-    float accent[4];
-    float success[4];
-    float checkOk[4];
-    float warning[4];
-    float error[4];
-    float info[4];
-    float textMuted[4];
-    float border[4];
-    float surfaceRaised[4];
-    float surfaceOverlay[4];
-    float text[4];
-    float surfaceHover[4];
-    float surfaceActive[4];
-    float editorBg[4];
-    float editorGutter[4];
-    float editorCurrentLine[4];
-    float editorSelection[4];
-    float editorCaret[4];
-    float textDim[4];
-    float accentHover[4];
-    float accentActive[4];
-    float accentSoft[4];
-    float live[4];
-    float liveSoft[4];
-    /// Glow colour, for the active sidebar indicator and focus halos.
-    float glow[4];
-    /// Drop shadow for a raised surface. See Theme::shadow.
-    float shadow[4];
-};
+// ---------------------------------------------------------------------------
+// Per-preset colour definitions.
+//
+// Each function returns a ThemePalette filled with the colours for the given
+// preset. The background/surface values are the "base" -- coloured themes tint
+// accents only, not the entire UI.
+//
+// The Light theme uses a very pale background so text remains legible without
+// forcing a bright wall of colour. Blue/Red/Purple/Green use dark neutral
+// backgrounds with a subtle tint toward the hue, so the accent colour still
+// reads as an accent and not the dominant scheme.
+// ---------------------------------------------------------------------------
+ThemePalette darkPalette();
+ThemePalette lightPalette();
+ThemePalette bluePalette();
+ThemePalette redPalette();
+ThemePalette purplePalette();
+ThemePalette greenPalette();
 
-Palette palette();
+/// Resolve a palette for the given preset.
+ThemePalette resolveActivePalette(ThemePreset preset);
+
+/// True when every preset meets the WCAG AA minimum for normal text (4.5:1)
+/// against its own background. Checked by the test suite, so a palette edit
+/// that drops a theme below the minimum fails the build rather than shipping.
+bool validateContrast();
 
 } // namespace zephyr::ui

@@ -1,6 +1,7 @@
 #include "TestHarness.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <cctype>
@@ -11,21 +12,28 @@
 #include <string>
 
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <vector>
 
 #include "UI/UIChrome.hpp"
 #include "UI/UIIcons.hpp"
+#include "UI/UIManager.hpp"
 #include "UI/UITheme.hpp"
 
 #include "Core/License.hpp"
+#include "Core/AppContext.hpp"
+#include "Bot/BotManager.hpp"
 #include "Core/Storage.hpp"
 #include "Core/TaskManager.hpp"
 #include "Network/HttpClient.hpp"
 #include "Network/LicenseService.hpp"
 #include "Protocol/GameUpdatePacket.hpp"
+#include "Protocol/Serialization.hpp"
+#include "Scripting/LuaManager.hpp"
 #include "UI/Components/DataTable.hpp"
+#include "UI/Components/ThemeSelector.hpp"
 #include "UI/Components/WorldCanvas.hpp"
 #include "UI/Login/GrowIdGenerator.hpp"
 #include "UI/Login/LoginController.hpp"
@@ -33,6 +41,7 @@
 #include "UI/Login/LoginView.hpp"
 #include "UI/Panels/AccountFile.hpp"
 #include "UI/Panels/BotStatusText.hpp"
+#include "UI/Panels/WorldPage.hpp"
 #include "UI/UIWidgets.hpp"
 
 // Widget tests, driven through a real ImGui context with no window.
@@ -56,6 +65,35 @@
 // nothing.
 
 using namespace zephyr::ui;
+
+namespace zephyr::ui {
+
+struct UIManagerTestAccess {
+    static void applyPendingTheme(UIManager& manager) { manager.applyPendingTheme(); }
+};
+
+struct WorldPageTestAccess {
+    static void drawWaitingWrench(WorldPage& page, PanelContext& context, bool open) {
+        if (open) {
+            page.wrenchUntil_ = ImGui::GetTime() + 5.0;
+            ImGui::OpenPopup("##world_wrench");
+        }
+        page.drawWrenchDialog(context, nullptr);
+    }
+
+    static void fillLongWrench(WorldPage& page, const bot::Bot& bot) {
+        page.wrenchBotId_ = bot.id();
+        page.wrenchWorld_ = bot.world().name();
+        page.wrenchDialog_.sequence = 1;
+        page.wrenchDialog_.title = "Edit World Lock";
+        for (int i = 0; i < 32; ++i) {
+            const std::string label = "Option " + std::to_string(i);
+            page.wrenchDialog_.checkboxes.push_back({label, label, false});
+        }
+    }
+};
+
+} // namespace zephyr::ui
 
 namespace {
 
@@ -135,7 +173,168 @@ std::function<void()> focusing(Draw draw) {
     };
 }
 
+/// Real items.dat and world bytes for renderer regressions. Both parsers keep
+/// the fixture on the game's item and tile flags.
+void writeItemName(zephyr::protocol::ByteWriter& writer, uint32_t id, const char* name) {
+    constexpr char key[] = "PBG892FXX982ABC*";
+    const std::string text(name);
+    writer.writeU16(static_cast<uint16_t>(text.size()));
+    for (size_t i = 0; i < text.size(); ++i) {
+        writer.writeU8(static_cast<uint8_t>(text[i] ^ key[(id % 16 + i) % 16]));
+    }
+}
+
+void writeEmptyString(zephyr::protocol::ByteWriter& writer) {
+    writer.writeU16(0);
+}
+
+std::unique_ptr<zephyr::game::ItemDatabase> rendererItems() {
+    zephyr::protocol::ByteWriter writer;
+    writer.writeU16(11);
+    writer.writeU32(2);
+    for (uint32_t id : {2u, 3u}) {
+        // Each item names its own sheet: the seed's tree composite reads
+        // tiles_page1 (kTreeAtlas) whatever the item says, so the plain dirt
+        // block is kept on another page or the two routes cannot be told apart.
+        const char* sheet = id == 3 ? "tiles_page1.rttex" : "tiles_page2.rttex";
+        const size_t sheetLength = std::strlen(sheet);
+        writer.writeU32(id);
+        writer.writeU16(0);
+        writer.writeU8(id == 3 ? zephyr::game::itemType::kSeed
+                               : zephyr::game::itemType::kForegroundBlock);
+        writer.writeU8(0);
+        writeItemName(writer, id, id == 3 ? "Dirt Seed" : "Dirt");
+        writer.writeU16(static_cast<uint16_t>(sheetLength));
+        writer.writeBytes(sheet, sheetLength);
+        writer.writeU32(0);
+        writer.writeU8(0);
+        writer.writeU32(0);
+        writer.writeU8(0);
+        writer.writeU8(0);
+        writer.writeU8(0);
+        writer.writeU8(0);
+        writer.writeU8(0);
+        writer.writeU8(6);
+        writer.writeU32(0);
+        writer.writeU8(0);
+        writer.writeU16(0);
+        writer.writeU8(0);
+        writeEmptyString(writer);
+        writer.writeU32(0);
+        writer.writeU32(0);
+        for (int i = 0; i < 4; ++i) {
+            writeEmptyString(writer);
+        }
+        writer.writeU8(1);
+        writer.writeU8(2);
+        writer.writeU8(3);
+        writer.writeU8(4);
+        writer.writeU32(0xFFFFFFFFu);
+        writer.writeU32(0xFFFFFFFFu);
+        writer.writeU32(0);
+        writer.writeU32(60);
+        writer.writeU16(0);
+        writer.writeU16(0);
+        for (int i = 0; i < 3; ++i) {
+            writeEmptyString(writer);
+        }
+        for (int i = 0; i < 80; ++i) {
+            writer.writeU8(0);
+        }
+        writeEmptyString(writer);
+    }
+    const std::vector<uint8_t> bytes = writer.take();
+    auto items = std::make_unique<zephyr::game::ItemDatabase>();
+    LUM_CHECK(items->loadFromBuffer(bytes).isOk());
+    return items;
+}
+
+void loadRendererWorld(zephyr::bot::Bot& bot) {
+    zephyr::protocol::ByteWriter writer;
+    writer.writeU16(zephyr::game::kMinMapVersion);
+    writer.writeU32(0);
+    writer.writeU16(4);
+    writer.writeBytes("TEST", 4);
+    writer.writeU32(4);
+    writer.writeU32(4);
+    writer.writeU32(16);
+    for (int i = 0; i < 5; ++i) {
+        writer.writeU8(0);
+    }
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            // (0,0) is a freshly planted seed, (1,0) is the same seed grown
+            // into a crop. The two take different sprite routes, which is
+            // what the assertion below pins.
+            const bool seedTile = y == 0 && (x == 0 || x == 1);
+            writer.writeU16(seedTile ? 3 : 2);
+            writer.writeU16(0);
+            writer.writeU16(0);
+            writer.writeU16(y == 0 && x == 0 ? zephyr::game::tileFlags::kIsSeedling : 0);
+        }
+    }
+    for (int i = 0; i < 12; ++i) {
+        writer.writeU8(0);
+    }
+    writer.writeU32(1);
+    writer.writeU32(1);
+    writer.writeU16(2);
+    writer.writeF32(72.0f);
+    writer.writeF32(112.0f);
+    writer.writeU8(1);
+    writer.writeU8(0);
+    writer.writeU32(1);
+    writer.writeU16(0);
+    writer.writeU8(0);
+    writer.writeU8(0);
+    writer.writeU16(0);
+    const std::vector<uint8_t> bytes = writer.take();
+    LUM_CHECK(bot.loadWorldData(bytes).isOk());
+}
+
 } // namespace
+
+LUM_TEST(WorldPage, wrenchModalKeepsTheImGuiStyleStacksBalanced) {
+    ImGuiFixture imgui;
+    zephyr::core::AppContext app;
+    PanelContext context;
+    context.app = &app;
+    WorldPage page;
+    const auto originalText = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+    const auto originalPadding = ImGui::GetStyle().WindowPadding;
+    imgui.run([&] {
+        WorldPageTestAccess::drawWaitingWrench(page, context, true);
+        LUM_CHECK(ImGui::IsPopupOpen("##world_wrench"));
+        LUM_CHECK_EQ(ImGui::GetStyleColorVec4(ImGuiCol_Text).x, originalText.x);
+        LUM_CHECK_EQ(ImGui::GetStyle().WindowPadding.x, originalPadding.x);
+    });
+    imgui.run([&] {
+        WorldPageTestAccess::drawWaitingWrench(page, context, false);
+        LUM_CHECK(ImGui::IsPopupOpen("##world_wrench"));
+    });
+}
+
+LUM_TEST(WorldPage, expandedWrenchDialogStaysCenteredAndCanScroll) {
+    ImGuiFixture imgui;
+    ImGui::GetIO().DisplaySize = ImVec2(700.0f, 440.0f);
+    const auto items = rendererItems();
+    zephyr::bot::Bot bot(1, zephyr::bot::BotConfig{}, nullptr, items.get());
+    loadRendererWorld(bot);
+    PanelContext context;
+    WorldPage page;
+    imgui.run([&] { WorldPageTestAccess::drawWaitingWrench(page, context, true); });
+    WorldPageTestAccess::fillLongWrench(page, bot);
+    imgui.run([&] { page.drawWrenchDialog(context, &bot); }, 3);
+    const auto& popups = ImGui::GetCurrentContext()->OpenPopupStack;
+    LUM_CHECK_EQ(popups.Size, 1);
+    if (popups.Size != 1 || popups[0].Window == nullptr) return;
+    const auto* window = popups[0].Window;
+    const auto* viewport = ImGui::GetMainViewport();
+    LUM_CHECK(window->Pos.y >= viewport->WorkPos.y);
+    LUM_CHECK(window->Pos.y + window->Size.y <= viewport->WorkPos.y + viewport->WorkSize.y);
+    LUM_CHECK(std::fabs(window->Pos.y + window->Size.y * 0.5f - viewport->GetWorkCenter().y) <= 1.0f);
+    LUM_CHECK(window->ScrollMax.y > 0.0f);
+}
 
 LUM_TEST(Navigation, settingsOpensAsAPageAtBothWidths) {
     for (const float width : {1120.0f, 560.0f}) {
@@ -579,6 +778,83 @@ LUM_TEST(BotStatusText, aHoldTokenBecomesAReadableLabel) {
 // shows its arguments, which is the half a packet view exists for. Both are
 // asserted through a real Bot because the gates are an atomic the network thread
 // reads, not a field the caller can poke.
+LUM_TEST(WorldCanvas, dropsKeepTheirPixelOffsetAndSeedlingsUseSeedSprites) {
+    ImGuiFixture fixture;
+    const auto items = rendererItems();
+    LUM_CHECK(items != nullptr);
+    if (items == nullptr) return;
+    zephyr::bot::Bot bot(1, zephyr::bot::BotConfig{}, nullptr, items.get());
+    loadRendererWorld(bot);
+    LUM_CHECK(bot.hasWorld());
+    AtlasTextures atlas;
+    atlas.setCapacity(4);
+    WorldCanvas canvas;
+    WorldCanvasState state;
+    state.showMissingIds = true;
+    state.dropScale = 0.52f;
+    ImVec2 origin;
+    ImVec2 available;
+    atlas.pump(16); // resolve the missing fixture files before measuring fallback geometry
+    const ImDrawList* recorded = nullptr;
+    fixture.run([&]() {
+        canvas.draw(bot, state, atlas, 0);
+        // The fixture only draws the one child. Its full name is derived from
+        // the parent ID, stable across the test process.
+        for (ImGuiWindow* window : ImGui::GetCurrentContext()->Windows) {
+            if (std::strstr(window->Name, "/##worldcanvas_") != nullptr) {
+                recorded = window->DrawList;
+                origin = window->DC.CursorStartPos;
+                available = ImVec2(window->Size.x - window->WindowPadding.x * 2.0f,
+                                   window->Size.y - window->WindowPadding.y * 2.0f);
+                break;
+            }
+        }
+    });
+    LUM_CHECK(recorded != nullptr);
+    if (recorded == nullptr) return;
+    const ImDrawList& drawList = *recorded;
+
+    // The smaller icon stays centred on the original sprite's pixel position.
+    const ImVector<ImDrawVert>& drop = drawList.VtxBuffer;
+    LUM_CHECK(drop.Size >= 4);
+    const float fit = std::min(available.x, available.y / 4.0f);
+    const float tile = std::min(std::max(fit, kMinTilePixels), kMaxTilePixels);
+    const float drawnX = (available.x - tile * 4.0f) * 0.5f;
+    const float drawnY = (available.y - tile * 4.0f) * 0.5f;
+    const float dropSize = tile * state.dropScale;
+    const float inset = (tile - dropSize) * 0.5f;
+    const float expectedX = origin.x + drawnX + (72.0f / 32.0f) * tile + inset;
+    const float expectedY = origin.y + drawnY + (112.0f / 32.0f) * tile + inset;
+    if (drop.Size >= 4) {
+        // Every index, not every fourth one: grid lines are two-vertex
+        // primitives, so the vertex buffer is not quad-aligned.
+        bool found = false;
+        for (int i = 0; i + 2 < drop.Size && !found; ++i) {
+            found = std::fabs(drop.Data[i].pos.x - expectedX) < 0.02f &&
+                    std::fabs(drop.Data[i].pos.y - expectedY) < 0.02f &&
+                    std::fabs(drop.Data[i + 1].pos.x - expectedX - dropSize) < 0.02f &&
+                    std::fabs(drop.Data[i + 2].pos.y - expectedY - dropSize) < 0.02f;
+        }
+        LUM_CHECK_MSG(found, "the drop lost its fractional world-pixel position");
+    }
+
+    // The two atlas requests are the whole point of the seedling fix. A tile
+    // flagged as a seedling asks for the seed sheet; a grown crop asks for the
+    // tree sheet. The fixture binary links no atlas resources, so both requests
+    // end up in the failure list -- and a regression that routed the seedling
+    // through the tree composite would leave the seed sheet unasked for.
+    atlas.pump(16);
+    const std::vector<std::string> failures = atlas.failures();
+    bool seed = false;
+    bool tree = false;
+    for (const std::string& failure : failures) {
+        seed = seed || failure == zephyr::game::kSeedAtlas;
+        tree = tree || failure == zephyr::game::kTreeAtlas;
+    }
+    LUM_CHECK_MSG(seed, "the seedling did not ask for the seed sheet");
+    LUM_CHECK_MSG(tree, "the grown crop did not ask for the tree sheet");
+}
+
 LUM_TEST(WireLog, aFrameIsRecordedOnlyWhenItsGateIsOn) {
     zephyr::core::EventBus bus;
     zephyr::game::ItemDatabase items;
@@ -667,6 +943,62 @@ LUM_TEST(WorldCanvas, theScrollOffsetStopsAtTheWorldEdge) {
     LUM_CHECK_EQ(WorldCanvas::scrolledOffset(0.0f, -500.0f, 900.0f, 700.0f), -100.0f);
     // One axis only: a tall world does not move sideways.
     LUM_CHECK_EQ(WorldCanvas::scrolledOffset(0.0f, 30.0f, 700.0f, 900.0f), 0.0f);
+}
+
+LUM_TEST(WorldCanvas, followCameraAppliesZoomFloorAndStopsAtTheWorldEdge) {
+    ImGuiFixture fixture;
+    ImGui::GetIO().DisplaySize = ImVec2(240.0f, 240.0f);
+    const auto items = rendererItems();
+    zephyr::bot::Bot bot(1, zephyr::bot::BotConfig{}, nullptr, items.get());
+    loadRendererWorld(bot);
+    bot.players().setLocalPlayer(1);
+    AtlasTextures atlas;
+    WorldCanvas canvas;
+    WorldCanvasState state;
+    state.allowZoom = true;
+    state.followPlayer = true;
+    state.minTilePixels = 100.0f;
+    state.minZoomTilePixels = 80.0f;
+    state.zoomFactor = 0.25f;
+
+    fixture.run([&] { canvas.draw(bot, state, atlas, 0); });
+    LUM_CHECK(std::fabs(state.zoomFactor - 0.8f) < 0.001f);
+    LUM_CHECK(state.panX > 0.0f);
+    LUM_CHECK(state.panY > 0.0f);
+    const float initialPanX = state.panX;
+
+    LUM_CHECK(bot.players().updatePosition(1, 3, 0, 0, 0, zephyr::game::PlayerState::Walking));
+    fixture.run([&] { canvas.draw(bot, state, atlas, 0); });
+    LUM_CHECK(std::fabs(state.panX + initialPanX) < 0.001f);
+    LUM_CHECK(state.panY > 0.0f);
+}
+
+LUM_TEST(WorldCanvas, leftPressOnAMapTileStaysHeldUntilRelease) {
+    ImGuiFixture fixture;
+    const auto items = rendererItems();
+    zephyr::bot::Bot bot(1, zephyr::bot::BotConfig{}, nullptr, items.get());
+    loadRendererWorld(bot);
+    AtlasTextures atlas;
+    WorldCanvas canvas;
+    WorldCanvasState state;
+    const auto draw = [&] { canvas.draw(bot, state, atlas, 0); };
+    fixture.run(draw, 2);
+
+    auto& io = ImGui::GetIO();
+    io.AddMousePosEvent(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f);
+    fixture.run(draw);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    fixture.run(draw);
+    LUM_CHECK(state.clickedX >= 0);
+    LUM_CHECK(state.holdingTile);
+
+    fixture.run(draw, 3);
+    LUM_CHECK_EQ(state.clickedX, -1);
+    LUM_CHECK(state.holdingTile);
+
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    fixture.run(draw);
+    LUM_CHECK(!state.holdingTile);
 }
 
 LUM_TEST(WorldCanvas, theVisibleTilesAreMeasuredFromTheCanvasOrigin) {
@@ -824,6 +1156,271 @@ LUM_TEST(Theme, theTypeScaleIsOrderedAndTheRadiusIsEight) {
     LUM_CHECK(h2 < h1);
     LUM_CHECK(h1 < display);
     LUM_CHECK(zephyr::ui::activeTheme().rounding == 8.0f);
+}
+
+// ---------------------------------------------------------------------------
+// The six preset themes.
+//
+// These exist because a theme that fails contrast is invisible: the text is
+// there, the widget is there, and the user sees a shape with nothing written
+// on it. There is no crash and nothing in a log, so a palette edit that drops
+// a theme below the minimum would ship silently.
+// ---------------------------------------------------------------------------
+
+LUM_TEST(Theme, everyPresetMeetsTheWcagAaContrastMinimum) {
+    // The check lives in the theme itself so the UI cannot disagree with the
+    // test about what "readable" means.
+    LUM_CHECK_MSG(zephyr::ui::validateContrast(),
+                  "a preset falls below the WCAG AA contrast minimum");
+}
+
+LUM_TEST(Theme, everyPresetCarriesTheColourItsNamePromises) {
+    // The theme specification fixes three colours per preset: the main
+    // background, the surface, and the primary accent. A preset that drifts
+    // from them is a preset with a different identity -- this is how the
+    // "Purple" theme ended up with a near-white silver accent and no purple
+    // anywhere on screen, while every other check still passed.
+    struct Anchor {
+        zephyr::ui::ThemePreset preset;
+        const char* background;
+        const char* surface;
+        const char* accent;
+    };
+    const Anchor anchors[] = {
+        {zephyr::ui::ThemePreset::Dark, "#0D0E11", "#17181D", "#D5D7DE"},
+        {zephyr::ui::ThemePreset::Light, "#F5F5F7", "#FFFFFF", "#3B82F6"},
+        {zephyr::ui::ThemePreset::Blue, "#0B101A", "#141D2B", "#4B91FF"},
+        {zephyr::ui::ThemePreset::Red, "#160E12", "#21171C", "#F06470"},
+        {zephyr::ui::ThemePreset::Purple, "#110F1A", "#1B1728", "#A78BFA"},
+        {zephyr::ui::ThemePreset::Green, "#0D1511", "#16211B", "#55C68A"},
+    };
+    for (const Anchor& anchor : anchors) {
+        const zephyr::ui::ThemePalette p = zephyr::ui::resolveActivePalette(anchor.preset);
+        float expected[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        zephyr::ui::colorFromHex(anchor.background, expected);
+        LUM_CHECK_MSG(std::fabs(p.background.x - expected[0]) < 0.004f &&
+                          std::fabs(p.background.y - expected[1]) < 0.004f &&
+                          std::fabs(p.background.z - expected[2]) < 0.004f,
+                      anchor.background);
+        zephyr::ui::colorFromHex(anchor.surface, expected);
+        LUM_CHECK_MSG(std::fabs(p.surface.x - expected[0]) < 0.004f &&
+                          std::fabs(p.surface.y - expected[1]) < 0.004f &&
+                          std::fabs(p.surface.z - expected[2]) < 0.004f,
+                      anchor.surface);
+        zephyr::ui::colorFromHex(anchor.accent, expected);
+        LUM_CHECK_MSG(std::fabs(p.accent.x - expected[0]) < 0.004f &&
+                          std::fabs(p.accent.y - expected[1]) < 0.004f &&
+                          std::fabs(p.accent.z - expected[2]) < 0.004f,
+                      anchor.accent);
+    }
+
+    // The accent is the colour a theme is named after, so it has to carry the
+    // hue: a Purple preset whose accent is a desaturated silver is a Dark
+    // preset with a different name, whatever its surfaces say. The check is on
+    // the dominant channel, because a hue is named by the channel that leads
+    // -- a green accent peaks in green, not in blue.
+    struct Hue {
+        zephyr::ui::ThemePreset preset;
+        int dominantChannel; // 0 red, 1 green, 2 blue
+        float saturation;    // the minimum spread between the channels
+    };
+    const Hue hues[] = {
+        {zephyr::ui::ThemePreset::Blue, 2, 0.30f},
+        {zephyr::ui::ThemePreset::Red, 0, 0.30f},
+        {zephyr::ui::ThemePreset::Purple, 2, 0.20f},
+        {zephyr::ui::ThemePreset::Green, 1, 0.30f},
+    };
+    for (const Hue& hue : hues) {
+        const zephyr::ui::ThemePalette p = zephyr::ui::resolveActivePalette(hue.preset);
+        const float channels[3] = {p.accent.x, p.accent.y, p.accent.z};
+        const float maxChannel = std::max({channels[0], channels[1], channels[2]});
+        const float minChannel = std::min({channels[0], channels[1], channels[2]});
+        LUM_CHECK_MSG(maxChannel - minChannel >= hue.saturation,
+                      "the accent carries no hue");
+        // The named channel has to be the one that leads.
+        LUM_CHECK_MSG(channels[hue.dominantChannel] >= maxChannel - 0.001f,
+                      "the accent leads with the wrong channel");
+    }
+}
+
+LUM_TEST(Theme, allSixPresetsAreDefinedAndDistinct) {
+    using zephyr::ui::ThemePreset;
+    const ThemePreset presets[] = {ThemePreset::Dark,   ThemePreset::Light,
+                                   ThemePreset::Blue,   ThemePreset::Red,
+                                   ThemePreset::Purple, ThemePreset::Green};
+    // Every preset has to define a background, a surface, an accent and the
+    // three text levels. A preset that left one of them at zero would draw
+    // something invisible.
+    for (const ThemePreset preset : presets) {
+        const zephyr::ui::ThemePalette p = zephyr::ui::resolveActivePalette(preset);
+        LUM_CHECK_MSG(p.background.w > 0.0f, "the background has no alpha");
+        LUM_CHECK_MSG(p.surface.w > 0.0f, "the surface has no alpha");
+        LUM_CHECK_MSG(p.accent.w > 0.0f, "the accent has no alpha");
+        LUM_CHECK_MSG(p.textPrimary.w > 0.0f, "the primary text has no alpha");
+        LUM_CHECK_MSG(p.textSecondary.w > 0.0f, "the secondary text has no alpha");
+        LUM_CHECK_MSG(p.textMuted.w > 0.0f, "the muted text has no alpha");
+        // A surface that is darker than the background reads as a hole, and a
+        // border that is the same colour as the surface is not a border.
+        LUM_CHECK_MSG(p.surface.x != p.background.x, "the surface is the background");
+        LUM_CHECK_MSG(p.border.x != p.surface.x, "the border is the surface");
+    }
+    // Two presets that resolve to the same palette are two names for one
+    // theme, which is how a "Blue" preset that is really the Dark one ships.
+    for (size_t i = 0; i < std::size(presets); ++i) {
+        for (size_t j = i + 1; j < std::size(presets); ++j) {
+            const zephyr::ui::ThemePalette a = zephyr::ui::resolveActivePalette(presets[i]);
+            const zephyr::ui::ThemePalette b = zephyr::ui::resolveActivePalette(presets[j]);
+            const bool same = a.background.x == b.background.x &&
+                              a.background.y == b.background.y &&
+                              a.accent.x == b.accent.x && a.accent.y == b.accent.y;
+            LUM_CHECK_MSG(!same, "two presets resolve to the same colours");
+        }
+    }
+}
+
+LUM_TEST(Theme, thePresetNamesRoundTrip) {
+    // The name is what the settings file would hold, and the index is what it
+    // holds today. Both must name the same theme, or the file and the UI
+    // disagree about which theme is selected.
+    for (int i = 0; i < zephyr::ui::kThemePresetCount; ++i) {
+        const auto preset = static_cast<zephyr::ui::ThemePreset>(i);
+        const std::string name = zephyr::ui::themePresetName(preset);
+        LUM_CHECK(!name.empty());
+        zephyr::ui::ThemePreset parsed = zephyr::ui::ThemePreset::Dark;
+        LUM_CHECK(zephyr::ui::themePresetFromName(name, parsed));
+        LUM_CHECK(parsed == preset);
+        // The name is matched case-insensitively, so a hand-edited settings
+        // file is not case sensitive.
+        std::string upper = name;
+        for (char& c : upper) {
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        }
+        LUM_CHECK(zephyr::ui::themePresetFromName(upper, parsed));
+        LUM_CHECK(parsed == preset);
+    }
+    // An unknown name is refused rather than guessed at: a stale settings file
+    // must not silently open a different theme.
+    zephyr::ui::ThemePreset parsed = zephyr::ui::ThemePreset::Dark;
+    LUM_CHECK(!zephyr::ui::themePresetFromName("chartreuse", parsed));
+}
+
+LUM_TEST(Theme, applyingAPresetChangesTheColoursImmediately) {
+    // The theme has to be live: the palette a panel reads is the palette that
+    // was applied, without a restart and without a second draw call.
+    //
+    // applyTheme() writes into ImGui's style, so it needs a context. The
+    // fixture provides one; without it the assert fires and the process stops
+    // on a message box rather than failing the test.
+    ImGuiFixture fixture;
+
+    const zephyr::ui::ThemePalette dark = zephyr::ui::resolveActivePalette(
+        zephyr::ui::ThemePreset::Dark);
+    const zephyr::ui::ThemePalette light = zephyr::ui::resolveActivePalette(
+        zephyr::ui::ThemePreset::Light);
+
+    zephyr::ui::Theme theme;
+    theme.preset = zephyr::ui::ThemePreset::Light;
+    theme.dpiScale = 1.0f;
+    zephyr::ui::applyTheme(theme);
+    LUM_CHECK(zephyr::ui::activeTheme().preset == zephyr::ui::ThemePreset::Light);
+    const zephyr::ui::Palette applied = zephyr::ui::palette();
+    LUM_CHECK(applied.background.x == light.background.x);
+    LUM_CHECK(applied.background.y == light.background.y);
+
+    // Back to Dark, and the palette follows. The preset is the only source of
+    // the colours: a copy held elsewhere cannot leave a stale palette behind.
+    theme.preset = zephyr::ui::ThemePreset::Dark;
+    zephyr::ui::applyTheme(theme);
+    LUM_CHECK(zephyr::ui::activeTheme().preset == zephyr::ui::ThemePreset::Dark);
+    const zephyr::ui::Palette back = zephyr::ui::palette();
+    LUM_CHECK(back.background.x == dark.background.x);
+    LUM_CHECK(back.background.y == dark.background.y);
+}
+
+LUM_TEST(Theme, switchingAfterTheWidgetStackUnwindsUpdatesTheBackground) {
+    ImGuiFixture fixture;
+    UIManager manager;
+    Theme dark;
+    dark.preset = ThemePreset::Dark;
+    applyTheme(dark);
+    const auto oldBackground = ImGui::GetStyleColorVec4(ImGuiCol_ChildBg);
+    fixture.run([&] {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(1, 0, 0, 1));
+        manager.setThemePreset(ThemePreset::Light);
+        LUM_CHECK_EQ(ImGui::GetStyleColorVec4(ImGuiCol_ChildBg).y, 0.0f);
+        ImGui::PopStyleColor();
+    });
+    LUM_CHECK_EQ(ImGui::GetStyleColorVec4(ImGuiCol_ChildBg).x, oldBackground.x);
+    UIManagerTestAccess::applyPendingTheme(manager);
+    const auto light = resolveActivePalette(ThemePreset::Light);
+    LUM_CHECK_EQ(ImGui::GetStyleColorVec4(ImGuiCol_ChildBg).x, light.surface.x);
+    LUM_CHECK_EQ(ImGui::GetStyleColorVec4(ImGuiCol_WindowBg).x, light.background.x);
+}
+
+LUM_TEST(Theme, theSelectorReportsThePresetThatWasClicked) {
+    // The selector is a real widget, so it is driven the way a user drives
+    // it: a click on a swatch. The grid's geometry comes back from the widget
+    // itself rather than being recomputed here, because a second copy of the
+    // layout is what drifts.
+    ImGuiFixture fixture;
+    zephyr::ui::ThemePreset chosen = zephyr::ui::ThemePreset::Dark;
+    bool reported = false;
+    ImVec2 cells[6] = {};
+
+    // The first frame establishes the layout.
+    fixture.run([&] {
+        reported = zephyr::ui::themePresetSelector("theme_test", chosen, cells);
+    });
+    LUM_CHECK(!reported);
+
+    // The second preset is the one after Dark.
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(cells[1].x + 20.0f, cells[1].y + 8.0f);
+    fixture.run([&] {
+        reported = zephyr::ui::themePresetSelector("theme_test", chosen, cells);
+    });          // hover
+    io.AddMouseButtonEvent(0, true);
+    fixture.run([&] {
+        reported = zephyr::ui::themePresetSelector("theme_test", chosen, cells);
+    });          // press
+    fixture.run([&] {
+        reported = zephyr::ui::themePresetSelector("theme_test", chosen, cells);
+    });          // hold
+    io.AddMouseButtonEvent(0, false);
+    fixture.run([&] {
+        reported = zephyr::ui::themePresetSelector("theme_test", chosen, cells);
+    });          // release: this is where the button must fire
+
+    LUM_CHECK_MSG(reported, "clicking a swatch reported nothing");
+    LUM_CHECK_MSG(chosen == zephyr::ui::ThemePreset::Light,
+                  "the click landed on the wrong preset");
+}
+
+LUM_TEST(Theme, theSelectorUsesTwoRowsWithoutStretchingAcrossThePage) {
+    ImGuiFixture fixture;
+    ThemePreset chosen = ThemePreset::Dark;
+    ImVec2 cells[6] = {};
+    fixture.run([&] { themePresetSelector("theme_grid", chosen, cells); });
+
+    // Coordinate comparisons, not a second copy of the grid's width formula.
+    LUM_CHECK_EQ(cells[0].y, cells[1].y);
+    LUM_CHECK_EQ(cells[1].y, cells[2].y);
+    LUM_CHECK(cells[3].y > cells[0].y);
+    LUM_CHECK_EQ(cells[3].y, cells[4].y);
+    LUM_CHECK_EQ(cells[4].y, cells[5].y);
+    LUM_CHECK_EQ(cells[3].x, cells[0].x);
+    LUM_CHECK(cells[1].x > cells[0].x);
+    LUM_CHECK(cells[2].x > cells[1].x);
+    LUM_CHECK(cells[2].x < ImGui::GetIO().DisplaySize.x);
+}
+
+LUM_TEST(License, expiryUsesTheTimestampAndNamesPerpetualLicenses) {
+    // A fixed zone makes the expected calendar date independent of this PC.
+    _putenv("TZ=UTC");
+    _tzset();
+    LUM_CHECK_EQ(licenseExpiryText(0), std::string("never"));
+    LUM_CHECK_EQ(licenseExpiryText(1798761600), std::string("2027-01-01"));
+    _tzset();
 }
 
 LUM_TEST(Icons, everyGlyphIsOneCodepointAndIsLoaded) {

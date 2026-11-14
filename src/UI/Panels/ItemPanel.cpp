@@ -38,9 +38,9 @@ static void drawItemSpecimen(AtlasTextures* atlas, const game::ItemDefinition* d
     constexpr int kCells = 4;
     const float cell = size / static_cast<float>(kCells);
     const ImU32 dark = ImGui::ColorConvertFloat4ToU32(
-        ImVec4(p.surface[0], p.surface[1], p.surface[2], 1.0f));
+        ImVec4(p.surface.x, p.surface.y, p.surface.z, 1.0f));
     const ImU32 light = ImGui::ColorConvertFloat4ToU32(
-        ImVec4(p.surfaceRaised[0], p.surfaceRaised[1], p.surfaceRaised[2], 1.0f));
+        ImVec4(p.surfaceRaised.x, p.surfaceRaised.y, p.surfaceRaised.z, 1.0f));
     for (int y = 0; y < kCells; ++y) {
         for (int x = 0; x < kCells; ++x) {
             draw->AddRectFilled(ImVec2(origin.x + x * cell, origin.y + y * cell),
@@ -49,7 +49,7 @@ static void drawItemSpecimen(AtlasTextures* atlas, const game::ItemDefinition* d
         }
     }
     draw->AddRect(origin, ImVec2(origin.x + size, origin.y + size),
-                  ImGui::ColorConvertFloat4ToU32(ImVec4(p.border[0], p.border[1], p.border[2], 1.0f)),
+                  ImGui::ColorConvertFloat4ToU32(ImVec4(p.border.x, p.border.y, p.border.z, 1.0f)),
                   8.0f, 0, 1.0f);
     const float pad = cell * 0.5f;
     const ImVec2 spriteOrigin{origin.x + pad, origin.y + pad};

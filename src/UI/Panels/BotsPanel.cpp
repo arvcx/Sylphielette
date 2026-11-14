@@ -727,8 +727,8 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
          !password_.empty()) ||
         (browserMode && !pendingLtokenKey_.empty()) ||
         (loginMode_ == static_cast<int>(LoginMode::Token) && !manualLtoken_.empty());
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(palette().accent[0], palette().accent[1],
-                                                  palette().accent[2], 0.85f));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(palette().accent.x, palette().accent.y,
+                                                  palette().accent.z, 0.85f));
     ImGui::BeginDisabled(!haveCredentials);
     const bool create = ImGui::Button("Create bot", ImVec2(-1.0f, 0.0f));
     ImGui::EndDisabled();

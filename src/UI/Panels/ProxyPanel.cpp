@@ -119,7 +119,7 @@ void warningCircle(const std::string& tooltip) {
     constexpr float kRadius = 4.0f;
     ImGui::GetWindowDrawList()->AddCircleFilled(
         ImVec2(pos.x + kRadius + 1.0f, centreY), kRadius,
-        ImGui::ColorConvertFloat4ToU32(ImVec4(p.warning[0], p.warning[1], p.warning[2], 1.0f)), 16);
+        ImGui::ColorConvertFloat4ToU32(ImVec4(p.warning.x, p.warning.y, p.warning.z, 1.0f)), 16);
     ImGui::Dummy(ImVec2(kRadius * 2.0f + 3.0f, ImGui::GetTextLineHeight()));
     if (!tooltip.empty()) {
         setTooltip(tooltip);

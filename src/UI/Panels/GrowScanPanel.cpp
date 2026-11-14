@@ -269,7 +269,7 @@ void GrowScanPanel::drawSummary(zephyr::bot::Bot& bot) {
             ImGui::SameLine(0.0f, 14.0f);
         }
         ImGui::PushStyleColor(ImGuiCol_Text,
-                              ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f));
+                              ImVec4(p.textMuted.x, p.textMuted.y, p.textMuted.z, 1.0f));
         ImGui::TextUnformatted(text);
         ImGui::PopStyleColor();
         ImGui::SameLine(0.0f, 4.0f);

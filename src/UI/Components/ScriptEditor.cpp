@@ -802,11 +802,12 @@ void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, f
     const ImVec2 pos = ImGui::GetCursorScreenPos();
 
     ImFont* font = monoFont();
-    const ImU32 plainColor = ImGui::GetColorU32(ImVec4(p.text[0], p.text[1], p.text[2], 1.0f));
+    const ImU32 plainColor = ImGui::GetColorU32(ImVec4(p.textPrimary.x, p.textPrimary.y,
+                                                        p.textPrimary.z, 1.0f));
     const ImU32 gutterColor =
-        ImGui::GetColorU32(ImVec4(p.editorGutter[0], p.editorGutter[1], p.editorGutter[2], 1.0f));
+        ImGui::GetColorU32(ImVec4(p.editorGutter.x, p.editorGutter.y, p.editorGutter.z, 1.0f));
     const ImU32 lineColor =
-        ImGui::GetColorU32(ImVec4(p.border[0], p.border[1], p.border[2], 1.0f));
+        ImGui::GetColorU32(ImVec4(p.border.x, p.border.y, p.border.z, 1.0f));
 
     // Maps a byte offset within a line to its x, by measuring the real text
     // before it. Byte-offset-times-a-cell used to be good enough for a pure
@@ -826,7 +827,7 @@ void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, f
     // Fills a byte range across however many lines it spans. The selection and
     // the two mark kinds all share it, so every mark maps offsets to x exactly
     // the way the text does.
-    const auto fillRange = [&](int start, int end, const float (&color)[4]) {
+    const auto fillRange = [&](int start, int end, const ImVec4& color) {
         if (end <= start) {
             return;
         }
@@ -840,8 +841,7 @@ void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, f
             const float x0 = textX + xForOffset(lb, rowStart - lb);
             const float x1 = textX + xForOffset(lb, rowEnd - lb);
             drawList->AddRectFilled(ImVec2(x0, y), ImVec2(std::max(x1, x0 + 1.0f), y + height),
-                                    ImGui::GetColorU32(
-                                        ImVec4(color[0], color[1], color[2], color[3])));
+                                    ImGui::GetColorU32(color));
         }
     };
 
@@ -849,9 +849,9 @@ void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, f
     if (cursorLine_ >= firstLine && cursorLine_ <= lastLine) {
         const float y = pos.y + static_cast<float>(cursorLine_ - firstLine) * height;
         drawList->AddRectFilled(ImVec2(pos.x, y), ImVec2(pos.x + size.x, y + height),
-                                ImGui::GetColorU32(ImVec4(p.editorCurrentLine[0],
-                                                          p.editorCurrentLine[1],
-                                                          p.editorCurrentLine[2], 1.0f)));
+                                ImGui::GetColorU32(ImVec4(p.editorCurrentLine.x,
+                                                          p.editorCurrentLine.y,
+                                                          p.editorCurrentLine.z, 1.0f)));
     }
 
     // Errors, as a red line tint across the row plus a red gutter number. Drawn
@@ -864,7 +864,7 @@ void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, f
         }
         const float y = pos.y + static_cast<float>(line - firstLine) * height;
         drawList->AddRectFilled(ImVec2(pos.x, y), ImVec2(pos.x + size.x, y + height),
-                                ImGui::GetColorU32(ImVec4(p.error[0], p.error[1], p.error[2], 0.15f)));
+                                ImGui::GetColorU32(ImVec4(p.error.x, p.error.y, p.error.z, 0.15f)));
     }
 
     if (cursor_ != anchor_) {
@@ -888,7 +888,7 @@ void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, f
         const std::string number = std::to_string(line + 1);
         const ImU32 numberColor =
             lineHasError(line)
-                ? ImGui::GetColorU32(ImVec4(p.error[0], p.error[1], p.error[2], 1.0f))
+                ? ImGui::GetColorU32(ImVec4(p.error.x, p.error.y, p.error.z, 1.0f))
                 : gutterColor;
         drawList->AddText(font, fontSize,
                           ImVec2(pos.x + gutterWidth - kGutterPadding -
@@ -927,11 +927,15 @@ void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, f
             if (occurrence >= selectionStart && occurrenceEnd <= selectionEnd) {
                 continue;
             }
-            fillRange(occurrence, occurrenceEnd, lp.wordOccurrence);
+            fillRange(occurrence, occurrenceEnd,
+                       ImVec4(lp.wordOccurrence[0], lp.wordOccurrence[1], lp.wordOccurrence[2],
+                              lp.wordOccurrence[3]));
         }
         if (matchOpen_ >= 0) {
-            fillRange(matchOpen_, matchOpen_ + 1, lp.bracketMatch);
-            fillRange(matchClose_, matchClose_ + 1, lp.bracketMatch);
+            const ImVec4 bracket(lp.bracketMatch[0], lp.bracketMatch[1], lp.bracketMatch[2],
+                                 lp.bracketMatch[3]);
+            fillRange(matchOpen_, matchOpen_ + 1, bracket);
+            fillRange(matchClose_, matchClose_ + 1, bracket);
         }
     }
 
@@ -948,7 +952,7 @@ void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, f
                 // margin.
                 const float uy = pos.y + static_cast<float>(line - firstLine + 1) * height - 3.0f;
                 drawList->AddLine(ImVec2(textX, uy), ImVec2(textX + advance * 3.0f, uy),
-                                  ImGui::GetColorU32(ImVec4(p.error[0], p.error[1], p.error[2], 1.0f)),
+                                  ImGui::GetColorU32(ImVec4(p.error.x, p.error.y, p.error.z, 1.0f)),
                                   1.5f);
             }
             continue;
@@ -971,7 +975,7 @@ void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, f
             const float uy = pos.y + static_cast<float>(line - firstLine + 1) * height - 2.0f;
             const float ux1 = textX + xForOffset(start, end - start);
             drawList->AddLine(ImVec2(textX, uy), ImVec2(ux1, uy),
-                              ImGui::GetColorU32(ImVec4(p.error[0], p.error[1], p.error[2], 1.0f)),
+                              ImGui::GetColorU32(ImVec4(p.error.x, p.error.y, p.error.z, 1.0f)),
                               1.5f);
         }
     }
@@ -986,8 +990,8 @@ void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, f
         const float x = textX + xForOffset(lineBegin, cursor_ - lineBegin);
         const float y = pos.y + static_cast<float>(cursorLine_ - firstLine) * height;
         drawList->AddLine(ImVec2(x, y + 1.0f), ImVec2(x, y + height - 1.0f),
-                          ImGui::GetColorU32(ImVec4(p.editorCaret[0], p.editorCaret[1],
-                                                    p.editorCaret[2], p.editorCaret[3])),
+                          ImGui::GetColorU32(ImVec4(p.editorCaret.x, p.editorCaret.y,
+                                                    p.editorCaret.z, p.editorCaret.w)),
                           2.0f);
     }
 }
@@ -1024,7 +1028,7 @@ bool ScriptEditor::draw(const std::string& title, const Callbacks& callbacks, bo
     const float height = lineHeightFor(fontSize);
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg,
-                          ImVec4(p.editorBg[0], p.editorBg[1], p.editorBg[2], 1.0f));
+                          ImVec4(p.editorBg.x, p.editorBg.y, p.editorBg.z, 1.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, activeTheme().rounding);
     const bool visible =
         ImGui::BeginChild("##editor", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders,

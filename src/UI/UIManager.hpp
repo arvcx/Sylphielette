@@ -11,6 +11,7 @@
 // fallback.
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,7 @@
 #include "UI/Render/AtlasTextures.hpp"
 #include "UI/Render/BrandLogo.hpp"
 #include "UI/UIChrome.hpp"
+#include "UI/UITheme.hpp"
 
 struct ImGuiContext;
 
@@ -88,8 +90,11 @@ public:
 
     void focusPage(Page page);
     void refreshTheme();
+    void setThemePreset(zephyr::ui::ThemePreset preset);
+    void applyPendingTheme();
 
 private:
+    friend struct UIManagerTestAccess;
     bool processInput();
     void drawPage(Page page);
     void drawSettings();
@@ -133,6 +138,7 @@ private:
         StatusKind updateKind = StatusKind::Neutral;
         bool updateClickable = false;
         std::string licenseText;
+        std::string licenseExpiry;
         StatusKind licenseKind = StatusKind::Neutral;
     };
     [[nodiscard]] SettingsStatus settingsStatus() const;
@@ -194,6 +200,7 @@ private:
 
     GLFWwindow* window_ = nullptr;
     ImGuiContext* imguiContext_ = nullptr;
+    std::optional<ThemePreset> pendingThemePreset_;
 
     /// .txt files dropped on the window since the last frame, in UTF-8. The
     /// GLFW drop callback appends; renderFrame hands them to the page that
@@ -277,6 +284,7 @@ private:
     login::LoginView loginView_{};
 
     Page page_ = Page::Bots;
+    Page lastTool_ = Page::World;
     float dpiScale_ = 1.0f;
     /// 0 forces the first refreshTheme() to build the atlas.
     float fontScale_ = 0.0f;

@@ -1,7 +1,6 @@
 #include "UI/LicenseDialog.hpp"
 
 #include <algorithm>
-#include <ctime>
 #include <utility>
 
 #include <imgui.h>
@@ -11,35 +10,6 @@
 #include "UI/UIWidgets.hpp"
 
 namespace zephyr::ui {
-
-namespace {
-
-/// Local time formatted as an absolute date, for the expiry row. Kept local
-/// rather than pulling a date library: the value is an epoch seconds and this is
-/// the only place in the dialog that has to show it as a date.
-std::string expiryText(int64_t epochSeconds) {
-    if (epochSeconds <= 0) {
-        return "never";
-    }
-    const std::time_t when = static_cast<std::time_t>(epochSeconds);
-    std::tm parts{};
-#ifdef _WIN32
-    if (localtime_s(&parts, &when) != 0) {
-        return "unreadable";
-    }
-#else
-    if (localtime_r(&when, &parts) == nullptr) {
-        return "unreadable";
-    }
-#endif
-    char buffer[32];
-    if (std::strftime(buffer, sizeof(buffer), "%Y-%m-%d", &parts) == 0) {
-        return "unreadable";
-    }
-    return buffer;
-}
-
-} // namespace
 
 void LicenseDialog::draw(std::shared_ptr<net::LicenseService> service, core::TaskManager& tasks) {
     if (service == nullptr) {
@@ -71,7 +41,7 @@ void LicenseDialog::draw(std::shared_ptr<net::LicenseService> service, core::Tas
     formSection("Current license");
     formValue("licensee", active.licensee.empty() ? "(unnamed)" : active.licensee);
     formValue("edition", active.edition.empty() ? "(unknown)" : active.edition);
-    formValue("expires", expiryText(active.expiresAt));
+    formValue("expires", licenseExpiryText(active.expiresAt));
     // The days-left row is the one a user actually reads. Three cases, each
     // stated plainly: perpetual, counting down, and lapsed.
     if (active.expiresAt <= 0) {

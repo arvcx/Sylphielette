@@ -57,6 +57,7 @@
 #include "UI/Panels/BotStatusText.hpp"
 #include "UI/Panels/GrowScanPanel.hpp"
 #include "UI/Panels/WorldPage.hpp"
+#include "UI/Components/ThemeSelector.hpp"
 #include "UI/LicenseDialog.hpp"
 #include "UI/Login/WebView2Runtime.hpp"
 #include "UI/UIAnim.hpp"
@@ -78,8 +79,8 @@ constexpr const char* kSubsystem = "ui";
 
 /// Theme token as an ImVec4, so the title bar's hand-drawn fills read like the
 /// rest of the theme code instead of raw float4 indices.
-ImVec4 rgba(const float* color, float alpha = 1.0f) {
-    return ImVec4(color[0], color[1], color[2], alpha);
+ImVec4 rgba(const ImVec4& color, float alpha = 1.0f) {
+    return ImVec4(color.x, color.y, color.z, alpha);
 }
 
 /// The window opens at this size in logical points, and is centred in the
@@ -312,7 +313,8 @@ Status UIManager::initialize(core::Application& application) {
         loginState_.expiredPrior = licenseService_->hasLapsedStoredCode();
     }
 
-    LUM_INFO(kSubsystem, "UI initialised (%d pages, fonts from %s)", pageCount(),
+    LUM_INFO(kSubsystem, "UI initialised (%d pages, theme '%s', fonts from %s)", pageCount(),
+             themePresetName(activeTheme().preset),
              resolvedFontDirectory().empty() ? "engine default" : resolvedFontDirectory().c_str());
     // A capability, not a preference: the Google sign-in pane needs a WebView2
     // Runtime, and a rented Windows Server is exactly the machine that does not
@@ -459,7 +461,7 @@ void UIManager::drawTitleBar() {
     if (window_ == nullptr) {
         return;
     }
-    const Palette p = palette();
+    const ThemePalette& p = zephyr::ui::activeTheme().palette;
     const float height = ImGui::GetFrameHeight();
 
     ImGui::PushID("titlebar");
@@ -520,7 +522,7 @@ void UIManager::drawTitleBar() {
                            ImVec2(markPos.x + textSize, markPos.y + textSize));
             textX += textSize + space(2);
         }
-        draw->AddText(ImVec2(textX, textY), ImGui::GetColorU32(rgba(p.text)), ZEPHYR_DISPLAY_NAME);
+        draw->AddText(ImVec2(textX, textY), ImGui::GetColorU32(rgba(p.textPrimary)), ZEPHYR_DISPLAY_NAME);
         textX += ImGui::CalcTextSize(ZEPHYR_DISPLAY_NAME).x + space(3);
 #ifdef NDEBUG
         constexpr const char* buildLabel = "v" ZEPHYR_VERSION_STRING;
@@ -554,7 +556,7 @@ void UIManager::drawTitleBar() {
         const ImVec2 glyphSize = ImGui::CalcTextSize(icon::WindowMinimize);
         draw->AddText(ImVec2(x + (buttonWidth - glyphSize.x) * 0.5f,
                              barPos.y + (barSize.y - glyphSize.y) * 0.5f),
-                      ImGui::ColorConvertFloat4ToU32(hovered ? rgba(p.text) : rgba(p.textMuted)),
+                      ImGui::ColorConvertFloat4ToU32(hovered ? rgba(p.textPrimary) : rgba(p.textMuted)),
                       icon::WindowMinimize);
         if (ImGui::IsItemClicked()) {
             glfwIconifyWindow(window_);
@@ -608,23 +610,46 @@ void UIManager::refreshTheme() {
     if (imguiContext_ == nullptr) {
         return;
     }
-    ImGui::SetCurrentContext(imguiContext_);
-    Theme theme;
+
+    // Read the theme preset from the settings file. An unknown or out-of-range
+    // value falls back to Dark rather than to "no theme": the presets are
+    // fixed, so a value that names a seventh theme is a stale config, not a
+    // request for something that does not exist.
+    ThemePreset preset = kDefaultThemePreset;
     const core::Config* config = context_.app != nullptr ? &context_.app->config : nullptr;
     if (config != nullptr) {
-        const float uiScale = static_cast<float>(config->getDouble("appearance.ui_scale", 1.0));
-        theme.fontScale = static_cast<float>(config->getDouble("appearance.font_scale", 1.0)) * uiScale;
-        theme.windowPadding *= uiScale;
-        theme.itemSpacing *= uiScale;
-        theme.framePadding *= uiScale;
-        theme.scrollbarSize *= uiScale;
-        theme.rounding = static_cast<float>(config->getDouble("appearance.rounding", 8.0));
-        theme.compactRows = config->getBool("appearance.compact_rows", false);
-        colorFromHex(config->getString("appearance.accent", "#D4D4DA"), theme.accent);
+        const int64_t stored = config->getInt("appearance.theme_preset",
+                                              static_cast<int>(kDefaultThemePreset));
+        if (stored >= 0 && stored < kThemePresetCount) {
+            preset = static_cast<ThemePreset>(static_cast<int>(stored));
+        } else {
+            LUM_WARN(kSubsystem, "unknown theme preset %lld; using Dark",
+                     static_cast<long long>(stored));
+        }
     }
-    theme.dpiScale = dpiScale_;
 
-    // A font size change needs a new atlas; a DPI change only rescales the style.
+    // The layout tokens are the same for every preset, so they come from the
+    // settings file and the preset only decides the colours.
+    Theme theme;
+    theme.preset = preset;
+    theme.fontScale = 1.0f;
+    theme.dpiScale = dpiScale_;
+    if (config != nullptr) {
+        // ui_scale is the user's own multiplier on the whole interface, and
+        // font_scale the multiplier on the type alone. Both are applied to the
+        // theme's metrics, so 1.0 means "exactly as designed".
+        const float uiScale = static_cast<float>(config->getDouble("appearance.ui_scale", 1.0));
+        const float scale = uiScale > 0.0f ? uiScale : 1.0f;
+        theme.fontScale = static_cast<float>(config->getDouble("appearance.font_scale", 1.0)) * scale;
+        theme.windowPadding *= scale;
+        theme.itemSpacing *= scale;
+        theme.framePadding *= scale;
+        theme.scrollbarSize *= scale;
+        theme.rounding = static_cast<float>(config->getDouble("appearance.rounding", 8.0));
+        theme.compactRows = config->getBool("appearance.compact_rows", true);
+    }
+
+    // Font reload if scale changed.
     if (std::fabs(theme.fontScale - fontScale_) > 0.001f) {
         fontScale_ = theme.fontScale;
         std::vector<std::string> roots;
@@ -642,6 +667,38 @@ void UIManager::refreshTheme() {
         buildTitle();
         glfwSetWindowTitle(window_, title_.c_str());
     }
+}
+
+/// Switch the active theme preset and persist the selection in the config file.
+///
+/// Apply the style at the start of the next frame, when no widgets have
+/// temporary style overrides on the ImGui stacks.
+void UIManager::setThemePreset(ThemePreset preset) {
+    const int value = static_cast<int>(preset);
+    if (value < 0 || value >= kThemePresetCount) {
+        return;
+    }
+    // The config lives on the AppContext, not on Application: the context is
+    // the aggregate the UI reads, and the settings file is one of its members.
+    core::AppContext* app = context_.app;
+    if (app != nullptr) {
+        app->config.setInt("appearance.theme_preset", value);
+        const Status saved = app->config.save(app->configPath());
+        if (!saved) {
+            LUM_WARN(kSubsystem, "failed to save theme preset: %s",
+                     saved.error().toString().c_str());
+        }
+    }
+    pendingThemePreset_ = preset;
+}
+
+void UIManager::applyPendingTheme() {
+    if (!pendingThemePreset_) return;
+
+    Theme theme = activeTheme();
+    theme.preset = *pendingThemePreset_;
+    pendingThemePreset_.reset();
+    applyTheme(theme);
 }
 
 Status UIManager::createCommandRegistry() {
@@ -946,15 +1003,20 @@ UIManager::SettingsStatus UIManager::settingsStatus() const {
         }
     }
 
-    // License summary (PRD L-2, L-3). The licensee name is the useful part, so it
-    // leads; the days left follow because that is the number a user checks, and
-    // the bot cap after that.
+    // License summary (PRD L-2, L-3). The card shows identity and bot cap first,
+    // then a separate absolute expiry date alongside the remaining-day status.
     if (licenseService_ != nullptr) {
         const net::LicenseState active = licenseService_->describeActive();
         if (active.active) {
             std::string line = active.licensee.empty() ? active.edition : active.licensee;
             if (line.empty()) {
                 line = "licensed";
+            }
+            status.licenseExpiry = licenseExpiryText(active.expiresAt);
+            status.licenseText = line;
+            if (active.maxBots > 0) {
+                line += " · " + std::to_string(active.maxBots) +
+                        (active.maxBots == 1 ? " bot" : " bots");
             }
             if (active.expiresAt > 0) {
                 if (active.daysRemaining < 0) {
@@ -968,9 +1030,8 @@ UIManager::SettingsStatus UIManager::settingsStatus() const {
                     status.licenseKind = active.daysRemaining <= 7 ? StatusKind::Warning
                                                                     : StatusKind::Success;
                 }
-            } else if (active.maxBots > 0) {
-                line += " · " + std::to_string(active.maxBots) +
-                        (active.maxBots == 1 ? " bot" : " bots");
+            } else {
+                status.licenseKind = StatusKind::Success;
             }
             // The offline case still wins the colour: a license that cannot be
             // confirmed is a different warning from one that is running out.
@@ -1102,6 +1163,7 @@ bool UIManager::renderFrame() {
         activeTheme().compactRows != context_.app->config.getBool("appearance.compact_rows", false)) {
         refreshTheme();
     }
+    applyPendingTheme();
 
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplGlfw_NewFrame();
@@ -1166,8 +1228,8 @@ bool UIManager::renderFrame() {
         loginView_.setScale(dpiScale_);
         drawLicenseGate();
         const Palette gateColors = ::zephyr::ui::palette();
-        presentFrame(gateColors.background[0], gateColors.background[1],
-                     gateColors.background[2]);
+        presentFrame(gateColors.background.x, gateColors.background.y,
+                     gateColors.background.z);
         // After present, never inside the ImGui frame: a resize delivered
         // mid-frame would move io.DisplaySize under the layout that was just
         // built. The next frame starts at the new size.
@@ -1182,7 +1244,7 @@ bool UIManager::renderFrame() {
     drawTitleBar();
     // Global navigation chooses the workspace; page-local tabs start directly
     // underneath it, without a second page-title strip.
-    page_ = drawTopNavigation(page_);
+    page_ = drawTopNavigation(page_, lastTool_);
     ImGui::Separator();
     // A .txt dropped on the window belongs to the page that knows how to read
     // it. Anywhere else it is a mistake worth naming rather than a file that
@@ -1263,8 +1325,8 @@ bool UIManager::renderFrame() {
         licenseDialog_->draw(licenseService_, context_.app->tasks);
     }
 
-    const Palette colors = ::zephyr::ui::palette();
-    presentFrame(colors.background[0], colors.background[1], colors.background[2]);
+    const ThemePalette& colors = zephyr::ui::activeTheme().palette;
+    presentFrame(colors.background.x, colors.background.y, colors.background.z);
     return !windowShouldClose_;
 }
 
@@ -1284,14 +1346,14 @@ std::string UIManager::licenseRefusalText() const {
 
 void UIManager::drawLicenseGate() {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const Palette colors = palette();
+    const ThemePalette& colors = zephyr::ui::activeTheme().palette;
 
     // The gate owns the whole viewport: there is nothing to dock it into, and
     // the app behind it does not exist yet.
     ImGui::SetNextWindowPos(viewport->WorkPos);
     ImGui::SetNextWindowSize(viewport->WorkSize);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(colors.background[0], colors.background[1],
-                                                    colors.background[2], colors.background[3]));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(colors.background.x, colors.background.y,
+                                                    colors.background.z, colors.background.w));
     // Zero window padding so the title bar reaches the top-right corner and the
     // card centres against the full window width, not an inset region.
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
@@ -1319,7 +1381,16 @@ void UIManager::drawPage(Page page) {
     // The page's own name and purpose, above everything the page draws. It is
     // the same line on every page, so it is drawn here rather than in each
     // panel: a panel that forgot it would be the one page without a title.
-    pageHeader(page);
+    if (isToolsPage(page)) {
+        constexpr Page tools[] = {Page::World, Page::Console, Page::GrowScan};
+        const char* labels[] = {pageDescriptor(tools[0]).label, pageDescriptor(tools[1]).label,
+                                pageDescriptor(tools[2]).label};
+        const int current = page == Page::World ? 0 : page == Page::Console ? 1 : 2;
+        const int pressed = sectionTabs("tools_sections", current, labels, IM_ARRAYSIZE(tools));
+        if (pressed >= 0) page = tools[pressed];
+        page_ = lastTool_ = page;
+    }
+    if (page != Page::Bots) pageHeader(page);
     switch (page) {
     case Page::Bots: {
         const char* sections[] = {"Fleet", "Players"};
@@ -1398,9 +1469,9 @@ void UIManager::drawSettings() {
     core::AppContext& app = *context_.app;
     const SettingsStatus status = settingsStatus();
 
-    const auto toggle = [&](const char* key, const char* label, bool fallback) {
+    const auto toggle = [&](const char* key, const char* label, bool fallback, float width = 0.0f) {
         bool value = app.config.getBool(key, fallback);
-        if (toggleSwitch(key, label, value)) {
+        if (toggleSwitch(key, label, value, width)) {
             app.config.setBool(key, value);
             const Status saved = app.config.save(app.configPath());
             if (!saved) {
@@ -1409,10 +1480,26 @@ void UIManager::drawSettings() {
             }
         }
     };
+    // The theme selector. Six fixed presets: the user picks one, and cannot
+    // edit a colour, create a theme or import one (REWORKUI.md 4.4). Each
+    // option carries a colour preview, the theme's name and a checkmark when
+    // it is the selected one -- the checkmark rather than the colour alone,
+    // because a colour is not a state a colour-blind user can read.
+    const auto themeSelector = [&] {
+        ThemePreset chosen = activeTheme().preset;
+        if (themePresetSelector("settings_theme", chosen)) {
+            setThemePreset(chosen);
+        }
+    };
+
     const auto preferences = [&] {
         if (beginCard("settings_appearance", "Appearance")) {
-            toggle("appearance.compact_rows", "Compact rows", false);
-            toggle("appearance.animate", "Animations", true);
+            themeSelector();
+            ImGui::Separator();
+            const float rowWidth = (ImGui::GetContentRegionAvail().x - space(2)) * 0.5f;
+            toggle("appearance.compact_rows", "Compact rows", false, rowWidth);
+            ImGui::SameLine(0.0f, space(2));
+            toggle("appearance.animate", "Animations", true, rowWidth);
         }
         endCard();
 
@@ -1439,6 +1526,7 @@ void UIManager::drawSettings() {
             } else {
                 textEllipsized(status.licenseText, ImGui::GetContentRegionAvail().x,
                                status.licenseKind);
+                formValue("Expires at", status.licenseExpiry, status.licenseKind);
                 if (actionButton(icon::User, "Manage license", licenseDialog_ != nullptr)) {
                     licenseDialog_->open();
                 }
@@ -1523,8 +1611,8 @@ void UIManager::drawCommandPalette() {
     }
     const bool visible = ImGui::Begin("##command_palette", nullptr, flags);
     if (visible) {
-        const Palette p = palette();
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.textDim[0], p.textDim[1], p.textDim[2], 1.0f));
+        const ThemePalette& p = zephyr::ui::activeTheme().palette;
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(p.textDim.x, p.textDim.y, p.textDim.z, 1.0f));
         ImGui::TextUnformatted(icon::label(icon::Console, "Command"));
         ImGui::PopStyleColor();
         ImGui::SameLine();

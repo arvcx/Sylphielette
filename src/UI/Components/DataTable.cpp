@@ -14,8 +14,8 @@ namespace zephyr::ui {
 
 namespace {
 
-ImVec4 rgba(const float* color, float alpha = 1.0f) {
-    return ImVec4(color[0], color[1], color[2], alpha);
+ImVec4 rgba(const ImVec4& color, float alpha = 1.0f) {
+    return ImVec4(color.x, color.y, color.z, alpha);
 }
 
 /// Storage for the sort state, keyed by table id.
@@ -225,7 +225,7 @@ void DataTable::applyHeaderClicks(ImDrawList* draw) {
         const std::string label = ellipsize(column.label, max.x - textX - style.CellPadding.x);
         draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(textX, min.y + style.CellPadding.y),
                       ImGui::ColorConvertFloat4ToU32(
-                          rgba(active ? p.text : (hovered ? p.textMuted : p.textDim))),
+                          rgba(active ? p.textPrimary : (hovered ? p.textMuted : p.textDim))),
                       label.c_str());
         if (hovered) {
             // A header that had to be ellipsised still has to say what it is.

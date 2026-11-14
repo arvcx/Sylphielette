@@ -50,19 +50,31 @@ directory when that variable is absent.
 
 ## general
 
-The section is empty. There is no language switch (the interface is English),
-one theme (graphite, `src/UI/UITheme.hpp`) and no window behaviour to
-configure.
+The section is empty. There is no language switch (the interface is English)
+and no window behaviour to configure. The theme is chosen in Settings, not
+here: see `appearance.theme_preset`.
 
 ## appearance
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `ui_scale` | number | `1.0` | Widget scale multiplier |
-| `accent` | string | `#D4D4DA` | Accent colour, `#RRGGBB`. Overrides the theme's neutral accent at runtime; a stale value here silently keeps the old accent |
 | `font_scale` | number | `1.0` | Font scale multiplier |
 | `rounding` | number | `8.0` | Corner rounding in pixels |
 | `compact_rows` | bool | `true` | Tighter row height |
+| `theme_preset` | int | `0` | Which of the six themes: 0 Dark, 1 Light, 2 Blue, 3 Red, 4 Purple, 5 Green |
+| `animate` | bool | `true` | Interface animations |
+
+`theme_preset` is the whole theme mechanism: the app reads it at startup and
+opens in that theme, and Settings writes it when a theme is picked. An
+unknown value falls back to Dark rather than to "no theme", because the six
+presets are fixed and a value naming a seventh is a stale file, not a
+request.
+
+There is deliberately **no** accent colour key. The presets own their
+colours and the user picks one of them; a key that overrode the accent would
+have overridden it for every preset, and the themes would have differed only
+in their background.
 
 ## assets
 

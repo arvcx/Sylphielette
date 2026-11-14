@@ -13,7 +13,13 @@
 
 #include <imgui.h>
 
+namespace zephyr::bot {
+class Bot;
+}
+
 namespace zephyr::ui {
+
+void worldSelectMenu(bot::Bot& bot, std::string& worldName, std::string& status);
 
 enum class StatusKind : uint8_t {
     Neutral = 0,
@@ -23,6 +29,9 @@ enum class StatusKind : uint8_t {
     Error,
     Idle,
 };
+
+/// Unix expiry seconds as a local YYYY-MM-DD date; "never" for a perpetual license.
+[[nodiscard]] std::string licenseExpiryText(int64_t epochSeconds);
 
 /// Coloured dot plus optional label. Returns true on click.
 

@@ -399,14 +399,14 @@ void FleetPanel::draw(PanelContext& context) {
             ImDrawList* draw = ImGui::GetWindowDrawList();
             draw->AddRectFilled(origin, ImVec2(origin.x + cellWidth, origin.y + rowHeight),
                                 ImGui::ColorConvertFloat4ToU32(
-                                    ImVec4(p.surfaceRaised[0], p.surfaceRaised[1],
-                                           p.surfaceRaised[2], 1.0f)),
+                                    ImVec4(p.surfaceRaised.x, p.surfaceRaised.y,
+                                           p.surfaceRaised.z, 1.0f)),
                                 activeTheme().rounding);
 
             const float textY = origin.y + (rowHeight - ImGui::GetTextLineHeight()) * 0.5f;
             draw->AddText(ImVec2(origin.x + 9.0f, textY),
                           ImGui::ColorConvertFloat4ToU32(
-                              ImVec4(p.textMuted[0], p.textMuted[1], p.textMuted[2], 1.0f)),
+                              ImVec4(p.textMuted.x, p.textMuted.y, p.textMuted.z, 1.0f)),
                           label.c_str());
 
             const float valueWidth = ImGui::CalcTextSize(value.c_str()).x;

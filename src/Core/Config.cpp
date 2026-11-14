@@ -18,7 +18,6 @@ JsonValue makeGeneral() {
 JsonValue makeAppearance() {
     JsonValue appearance = JsonValue::object();
     appearance.set("ui_scale", 1.0);
-    appearance.set("accent", "#D4D4DA");
     appearance.set("font_scale", 1.0);
     // The theme's own metrics are the baseline; these are multipliers on top of
     // them, so 1.0 means "exactly as designed" rather than "ImGui defaults".
@@ -26,6 +25,18 @@ JsonValue makeAppearance() {
     // Compact on by default. A table-driven tool shows far more per screen
     // this way, and the theme's own metrics already guarantee legibility.
     appearance.set("compact_rows", true);
+    // Animations on by default. The setting is honoured by the panels and by
+    // the theme's tween clock, so the file carries it rather than leaving it
+    // to a default nobody can see.
+    appearance.set("animate", true);
+    // Which of the six presets the app opens in. Dark is the default.
+    //
+    // There is deliberately no accent colour here any more. The presets own
+    // the accent (REWORKUI.md 4: the user picks a theme and cannot edit its
+    // colours), and a key that overrode the accent would have overridden it
+    // for every preset -- the schema's own default would have won over all
+    // six, and the themes would have differed only in their background.
+    appearance.set("theme_preset", 0);
     return appearance;
 }
 

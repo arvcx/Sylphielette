@@ -222,9 +222,13 @@ const LuaPalette& luaPalette() {
         // hue: they sit under the text and must not compete with it. `colorFromHex`
         // writes alpha 1.0, so the alpha is assigned rather than parsed.
         const Palette base = palette();
-        std::copy(base.accent, base.accent + 4, p.bracketMatch);
+        p.bracketMatch[0] = base.accent.x;
+        p.bracketMatch[1] = base.accent.y;
+        p.bracketMatch[2] = base.accent.z;
         p.bracketMatch[3] = 0.16f;
-        std::copy(base.accent, base.accent + 4, p.wordOccurrence);
+        p.wordOccurrence[0] = base.accent.x;
+        p.wordOccurrence[1] = base.accent.y;
+        p.wordOccurrence[2] = base.accent.z;
         p.wordOccurrence[3] = 0.08f;
         return p;
     }();
