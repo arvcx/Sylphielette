@@ -25,6 +25,8 @@ private:
     /// page.
     void drawBotBinding(PanelContext& context, float comboWidth = 150.0f);
     void createScript(PanelContext& context);
+    void importScript(PanelContext& context);
+    void exportScript(PanelContext& context);
 
     [[nodiscard]] bool isRunning(PanelContext& context) const;
 

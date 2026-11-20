@@ -45,6 +45,9 @@ namespace zephyr::bot {
 /// can report where a slow login is rather than showing nothing for 20 seconds.
 class GrowtopiaAuthenticator {
 public:
+    explicit GrowtopiaAuthenticator(game::GrowtopiaConstants constants = game::growtopiaConstants())
+        : constants_(std::move(constants)) {}
+
     /// Country code sent in the login packets, e.g. "us".
     void setCountry(std::string country) { country_ = std::move(country); }
     [[nodiscard]] const std::string& country() const noexcept { return country_; }
@@ -195,6 +198,7 @@ private:
                                                         const std::string& meta,
                                                         game::LoginFailure& failure);
 
+    const game::GrowtopiaConstants constants_;
     std::string country_ = "us";
     ProgressFn progress_;
     std::optional<net::Socks5Options> proxy_;

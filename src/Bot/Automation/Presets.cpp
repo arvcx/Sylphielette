@@ -7,6 +7,7 @@
 #include "Bot/Bot.hpp"
 #include "Bot/Automation/AutoBuyWlTask.hpp"
 #include "Bot/Automation/PlaceBreakTask.hpp"
+#include "Bot/Automation/DirtFarmTask.hpp"
 #include "Bot/Farming/FarmingEngine.hpp"
 #include "Bot/Farming/NoTileFarming.hpp"
 #include "Core/Logger.hpp"
@@ -49,9 +50,10 @@ int32_t tileChebyshev(int32_t ax, int32_t ay, int32_t bx, int32_t by) {
 CollectProfile collectProfileFrom(const Bot& bot) {
     CollectProfile profile;
     profile.range = bot.collectRangeTiles();
-    const BotConfig::AutoFarmSettings& autoFarm = bot.config().autoFarm;
+    const auto autoFarm = bot.autoFarmSettings();
     profile.collectGems = !autoFarm.ignoreGems;
     profile.collectEssences = !autoFarm.ignoreEssences;
+    profile.blacklist = autoFarm.itemBlacklist;
     return profile;
 }
 
@@ -125,12 +127,17 @@ core::Status AutoCollectTask::start(Bot& bot) {
                   bot.world().name().c_str(), profile_.world.c_str());
     }
     sent_.clear();
+    walkingUid_ = 0;
     stats_ = CollectStats{};
     return Status::ok();
 }
 
 bool AutoCollectTask::filtered(const game::DroppedItem& item) const {
     if (item.uid == 0) {
+        return true;
+    }
+    if (!allowedItems_.empty() && std::find(allowedItems_.begin(), allowedItems_.end(),
+                                           item.itemId) == allowedItems_.end()) {
         return true;
     }
     if (std::find(profile_.blacklist.begin(), profile_.blacklist.end(), item.itemId) !=
@@ -175,6 +182,7 @@ TaskState AutoCollectTask::update(Bot& bot, uint64_t now) {
     if (!bot.hasWorld()) {
         return TaskState::Waiting;
     }
+    if (followBotSettings_) profile_ = collectProfileFrom(bot);
     ++stats_.ticks;
 
     const game::Player* player = bot.localPlayer();
@@ -196,19 +204,40 @@ TaskState AutoCollectTask::update(Bot& bot, uint64_t now) {
         if (std::find(sent_.begin(), sent_.end(), item.uid) != sent_.end()) {
             continue;
         }
-        if (tileChebyshev(player->x, player->y, item.tileX(), item.tileY()) > range) {
-            continue;
-        }
         if (filtered(item)) {
+            if (item.uid == walkingUid_) {
+                walkingUid_ = 0;
+                bot.stopWalk();
+            }
             ++stats_.skipped;
             continue;
         }
+        if (walkingUid_ != 0 && item.uid != walkingUid_) continue;
         const bool currency = item.itemId == kGemItemId || isEssence(item.itemId);
         if (bagFull && !currency) {
             ++stats_.skipped;
             continue;
         }
         ++found;
+        if (tileChebyshev(player->x, player->y, item.tileX(), item.tileY()) > range) {
+            // Selection range and pickup reach are different settings: walk to
+            // every eligible drop, then collect it on arrival.
+            walkingUid_ = item.uid;
+            // walkPath retains its destination: a paced step or another
+            // substep pumps that same walk, and the selected uid never changes.
+            const core::Status walked = bot.walkPath(item.tileX(), item.tileY());
+            if (pacedOut(walked)) {
+                return TaskState::Waiting;
+            }
+            if (!walked.isOk()) {
+                LUM_DEBUG(kSubsystem, "auto-collect: %s (uid %u)",
+                          walked.error().toString().c_str(), item.uid);
+                walkingUid_ = 0;
+                ++stats_.skipped;
+            }
+            return TaskState::Waiting;
+        }
+        walkingUid_ = 0;
         if (!collect(bot, item, now)) {
             // Paced out. Stop rather than burning the rest of the tick.
             nextActionAtMs_ = bot.pacer().readyAt(ActionKind::Tile);
@@ -219,6 +248,7 @@ TaskState AutoCollectTask::update(Bot& bot, uint64_t now) {
     }
 
     if (found == 0) {
+        walkingUid_ = 0;
         ++stats_.passes;
         // The world has nothing in range, so keep the slate clean: an object we
         // collected must become collectable again if it reappears, and sent_
@@ -276,7 +306,7 @@ TaskState AutoFarmTask::update(Bot& bot, uint64_t now) {
     // disagree.
     if (bot.config().autoFarm.autoCollect && bot.hasWorld() && collector_ == nullptr &&
         collectionError_.empty()) {
-        auto collector = std::make_shared<AutoCollectTask>(collectProfileFrom(bot));
+        auto collector = std::make_shared<AutoCollectTask>(collectProfileFrom(bot), std::vector<uint16_t>{}, true);
         if (const core::Status status = collector->start(bot); !status.isOk()) {
             collectionError_ = status.error().toString();
         } else {
@@ -294,7 +324,6 @@ TaskState AutoFarmTask::update(Bot& bot, uint64_t now) {
     if (!bot.config().autoFarm.autoCollect) {
         collector_.reset();
     } else if (collector_ != nullptr) {
-        collector_->setProfile(collectProfileFrom(bot));
         // A completed collect (full bag, nothing left) is not the end of the
         // farm: the farm keeps running and the collector restarts its Waiting
         // loop on the next tick. Only start() is the collector's gate.
@@ -468,11 +497,19 @@ core::Status MaladyTask::start(Bot& bot) {
         return Error(ErrorCode::BOT_INVALID_STATE, "malady already active: " + active);
     }
     const std::string& world = bot.world().name();
-    if (!bot.hasWorld() || settings_.world.empty() ||
-        !std::equal(world.begin(), world.end(), settings_.world.begin(), settings_.world.end(),
-                    [](unsigned char a, unsigned char b) {
-                        return std::toupper(a) == std::toupper(b);
-                    })) {
+    // The two names have to be the same length before they are compared.
+    // std::equal() over the world's own range would compare only as many
+    // characters as the world name has, so a preset configured for "STARTX"
+    // would have matched a bot standing in "START" -- and the task would then
+    // have run its cure routine in the wrong world.
+    const bool sameWorld =
+        bot.hasWorld() && !settings_.world.empty() &&
+        world.size() == settings_.world.size() &&
+        std::equal(world.begin(), world.end(), settings_.world.begin(),
+                   [](unsigned char a, unsigned char b) {
+                       return std::toupper(a) == std::toupper(b);
+                   });
+    if (!sameWorld) {
         return Error(ErrorCode::BOT_NO_WORLD, "enter the world in the malady preset");
     }
     activeWorld_ = world;
@@ -618,7 +655,7 @@ Result<std::vector<TaskPtr>> buildNoTileFarm(const Bot& bot) {
 Result<std::vector<TaskPtr>> buildAutoCollect(const Bot& bot) {
     // The user's own settings, not a default profile: a Collect queued from here
     // is the same collect the AutoFarm tab's card edits.
-    return std::vector<TaskPtr>{std::make_shared<AutoCollectTask>(collectProfileFrom(bot))};
+    return std::vector<TaskPtr>{std::make_shared<AutoCollectTask>(collectProfileFrom(bot), std::vector<uint16_t>{}, true)};
 }
 
 Result<std::vector<TaskPtr>> buildAutoWarpLoop(const Bot& bot) {
@@ -687,7 +724,7 @@ Result<std::vector<TaskPtr>> buildPlaceBreak(const Bot& bot) {
             .with("mask", "0");
     }
     return std::vector<TaskPtr>{std::make_shared<PlaceBreakTask>(
-        config.placeBreakItem, config.placeBreakMask, config.pnbPunchMs, config.pnbPlaceMs)};
+        config.placeBreakItem, config.placeBreakMask, 0, 0)};
 }
 
 } // namespace
@@ -703,6 +740,10 @@ const std::vector<PresetLibrary::Preset>& PresetLibrary::all() {
          buildAutoFish},
         {"place-break", "place the chosen block on the selected tiles and break it again",
          buildPlaceBreak},
+        {"dirt-farm", "dig and plant below the White Door, harvest Dirt, and build above",
+         [](const Bot&) -> Result<std::vector<TaskPtr>> {
+             return std::vector<TaskPtr>{std::make_shared<DirtFarmTask>(DirtFarmTask::Completion{}, true)};
+         }},
         {"auto-buy-wl", "buy a world lock from the vending world and drop it", buildAutoBuyWl},
     };
     return presets;

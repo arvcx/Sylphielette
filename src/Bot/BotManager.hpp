@@ -174,6 +174,7 @@ public:
     core::Status load();
 
 private:
+    core::Result<uint32_t> create(const BotConfig& config, std::string_view ltoken);
     void attach(Bot& bot);
     core::Result<BotPtr> prepareProxy(uint32_t botId, bool reconnecting = false);
     void tickReconnect(const BotPtr& bot, uint64_t now);

@@ -3,10 +3,15 @@
 // Bot detail: overview, session, world, inventory, players, automation, logs.
 
 #include "UI/PanelContext.hpp"
+#include "UI/Panels/WorldPage.hpp"
 #include "UI/UIWidgets.hpp"
 
 #include "Bot/Automation/ChatSpamTask.hpp"
 #include "Bot/Bot.hpp"
+
+#include <array>
+#include <optional>
+#include <unordered_map>
 
 namespace zephyr::ui {
 
@@ -30,18 +35,24 @@ private:
     /// rather than a second copy of its numbers.
     void drawSession(zephyr::bot::Bot& bot, PanelContext& context);
     void drawWorld(zephyr::bot::Bot& bot, PanelContext& context);
+    void drawWorldControls(zephyr::bot::Bot& bot, PanelContext& context);
+    void drawAutomationStats(zephyr::bot::Bot& bot);
     void drawInventory(zephyr::bot::Bot& bot);
+    void drawInventoryItemAction(zephyr::bot::Bot& bot);
     void drawPlayers(zephyr::bot::Bot& bot);
     /// Sub-tabs over the bot's automations: PnB (place and break, with the
     /// position grid first), AutoPlant, AutoFishing and the chat spammer.
     void drawAutomation(zephyr::bot::Bot& bot, PanelContext& context);
+    void drawAutoGeiger(zephyr::bot::Bot& bot, PanelContext& context);
     /// The Automation sub-tabs. `farmTab` selects which of the two task cards
     /// draws: false = the place-and-break grid card (the Farm tab), true = the
     /// auto-farm card (the Auto Farm tab). They were one tab until
     /// 2026-11-05c and the farm card's "PnB Settings" title made its Enabled
     /// switch read as a place-and-break control.
     void drawFarm(zephyr::bot::Bot& bot, PanelContext& context);
+    void drawDirtFarm(zephyr::bot::Bot& bot, PanelContext& context);
     void drawAutoPlant(zephyr::bot::Bot& bot);
+    void drawPlantHarvest(zephyr::bot::Bot& bot, PanelContext& context);
     void drawAutoFishing(zephyr::bot::Bot& bot, PanelContext& context);
     void drawRotation(zephyr::bot::Bot& bot, PanelContext& context);
     void drawFactory(zephyr::bot::Bot& bot, PanelContext& context);
@@ -56,14 +67,32 @@ private:
     /// about what a legal proxy is.
     void applyProxyEdit(zephyr::bot::Bot& bot, PanelContext& context);
     void drawLogs(zephyr::bot::Bot& bot, PanelContext& context);
+    void drawSay(const char* id, zephyr::bot::Bot& bot);
 
     int tab_ = 0;
+    int worldTab_ = 0;
+    struct WorldHotbar {
+        std::array<uint16_t, 2> blocks{};
+        int activeSlot = 0;
+    };
+    std::unordered_map<uint32_t, WorldHotbar> worldHotbars_;
+    WorldCanvasState controlsCanvas_;
+    WorldPage controlsWrench_;
+    uint32_t worldControlBotId_ = 0;
+    double breakHeldSince_ = -1.0;
+    std::string manualWorld_;
+    int32_t manualNetId_ = 0;
+    double manualMoveAt_ = 0.0;
+    float manualVerticalSpeed_ = 0.0f;
+    bool manualJumpPending_ = false;
+    std::string worldControlStatus_;
     /// Which automation sub-tab is showing: farming, planting, fishing.
     int automationTab_ = 0;
     /// Which log sub-tab is showing: 0 = all, 1 = the in-game stream
     /// (broadcasts/chat), 2 = the console stream (login steps, proxy, scripts),
     /// 3 = the wire (every frame read or sent).
     int logTab_ = 0;
+    uint32_t packetCaptureBotId_ = 0;
     uint32_t cachedLogBotId_ = 0;
     int cachedLogTab_ = -1;
     uint64_t cachedLogRevision_ = 0;
@@ -79,7 +108,6 @@ private:
     std::string sayText_;
     /// The last say outcome, shown next to the field.
     std::string sayStatus_;
-    StatusKind sayStatusKind_ = StatusKind::Neutral;
 
     /// The outcome of the last Overview action (connect, leave, warp, a step).
     /// One slot rather than one per control: a user presses one thing at a time,
@@ -90,6 +118,8 @@ private:
     /// survives a frame. Warping asks for the name because a warp is a world
     /// *change* and a stale field would send the bot where nobody asked.
     std::string warpWorld_;
+    std::string worldMenuName_;
+    std::string worldMenuStatus_;
 
     /// The Move by Chat card on Overview. Seeded once per bot from
     /// bot.config().chatOwner (same rule as pnbItemText_): reseeding every
@@ -136,6 +166,7 @@ private:
     /// seed the user chose and nothing else (ReplantTask refuses a non-seed).
     uint16_t plantSeedId_ = 0;
     uint32_t rotationBotId_ = 0;
+    int rotationTab_ = 0;
     std::string rotationFarms_;
     std::string rotationHome_;
     std::string rotationStorage_;
@@ -144,6 +175,9 @@ private:
     int rotationFarmSeconds_ = 120;
     int rotationHomeSeconds_ = 30;
     int rotationSeedDropAmount_ = 100;
+    int rotationSeedThreshold_ = 0;
+    int rotationRestSeconds_ = 0;
+    int rotationGemLimit_ = 0;
     std::string rotationStatus_;
     StatusKind rotationStatusKind_ = StatusKind::Neutral;
     /// The last Plant outcome on that tab.
@@ -155,25 +189,9 @@ private:
     /// runs a collect with them and reports the queue outcome. Session state
     /// rather than config, the same rule as the chat spammer's.
     uint32_t collectBotId_ = 0;
+    std::string collectBlacklistText_;
     std::string collectStatus_;
     StatusKind collectStatusKind_ = StatusKind::Neutral;
-
-    /// The AutoFarm Settings card on the AutoFarm tab. Enabled is run state
-    /// (a task in the queue), not config; the last toggle/queue outcome is the
-    /// one line of session text that is.
-    std::string autoFarmStatus_;
-    StatusKind autoFarmStatusKind_ = StatusKind::Neutral;
-
-    /// The Auto Buy World Lock card on the Farm tab. The gems floor, vending
-    /// world and drop target are the bot's own config (seeded once per bot,
-    /// like the chat spammer); only the last toggle/queue outcome is session
-    /// state here. Running is derived from the task queue, not from config.
-    uint32_t autoBuyWlBotId_ = 0;
-    int autoBuyWlGems_ = 2000;
-    std::string autoBuyWlVendingWorld_;
-    std::string autoBuyWlDrop_;
-    std::string autoBuyWlStatus_;
-    StatusKind autoBuyWlStatusKind_ = StatusKind::Neutral;
 
     /// The AutoFishing card. Bait choice lives in the bot's own config (it is a
     /// bag id, like the plant seed), so only the last queue outcome is session
@@ -185,15 +203,25 @@ private:
     /// state: the wire answer is what it reports, not a value the panel keeps.
     std::string inventoryStatus_;
     StatusKind inventoryStatusKind_ = StatusKind::Neutral;
-    /// Destructive inventory verbs ask first: the whole stack leaves the bag, and
-    /// an accidental click is not recoverable.
-    bool confirmDrop_ = false;
-    bool confirmTrash_ = false;
-    int dropCount_ = 1;
+    struct InventoryItemAction {
+        uint32_t botId;
+        uint16_t itemId;
+        int amount;
+        bool trash;
+    };
+    std::optional<InventoryItemAction> inventoryItemAction_;
 
     /// The Place-and-break card on the Farm tab. The mask and the block id are
     /// the bot's own config; only the last Start/Stop outcome is session state.
     std::string pnbStatus_;
+    std::string dirtFarmStatus_;
+    std::unordered_map<uint32_t, std::array<char, 2048>> dirtFarmWebhookUrls_;
+    struct DirtFarmWorldOptions {
+        int length = 6;
+        bool noNumbers = false;
+        std::string storageWorld;
+    };
+    std::unordered_map<uint32_t, DirtFarmWorldOptions> dirtFarmWorldOptions_;
     StatusKind pnbStatusKind_ = StatusKind::Neutral;
     /// The persistent action strip's warp target, seeded once per bot from its
     /// configured world (the same rule as every other editor on this page).

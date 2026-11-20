@@ -75,6 +75,7 @@ public:
     // Pump the socket and emit events for state changes.
     // Call from network thread or reactor timer.
     void service();
+    [[nodiscard]] std::optional<protocol::GamePacket> receivePacket();
 
     // Reactor attachment (delegates to socket).
     void attach(Reactor* reactor) { socket_.attach(reactor); }

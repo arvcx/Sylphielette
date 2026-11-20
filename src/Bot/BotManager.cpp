@@ -59,6 +59,10 @@ void BotManager::attach(Bot& bot) {
 }
 
 core::Result<uint32_t> BotManager::create(const BotConfig& config) {
+    return create(config, {});
+}
+
+core::Result<uint32_t> BotManager::create(const BotConfig& config, std::string_view ltoken) {
     // Functional gate, independent of the UI: a process that failed the
     // integrity check cannot create bots, whether or not the license gate was
     // patched to hide itself. Same fact, enforced where the work happens.
@@ -81,30 +85,27 @@ core::Result<uint32_t> BotManager::create(const BotConfig& config) {
     const int64_t maxBots = licenseCap > 0
                                 ? std::min(configCap > 0 ? configCap : licenseCap, licenseCap)
                                 : (configCap > 0 ? configCap : std::numeric_limits<int64_t>::max());
-    {
-        std::lock_guard lock(mutex_);
-        if (static_cast<int64_t>(bots_.size()) >= maxBots) {
-            // Say which cap stopped them. "bot limit reached" against a paid
-            // license is the worst possible answer, because the fix is to buy
-            // more rather than to edit a number in a text file.
-            const bool licenseLimited = licenseCap > 0 && maxBots == licenseCap;
-            return Error(licenseLimited ? ErrorCode::LICENSE_BOT_LIMIT_EXCEEDED
-                                        : ErrorCode::PROXY_LIMIT_EXCEEDED,
-                         licenseLimited ? "this license covers " + std::to_string(licenseCap) +
-                                              " bot(s); ask the seller for more"
-                                        : "bot limit reached")
-                .with("limit", std::to_string(maxBots))
-                .with("config_limit", std::to_string(configCap))
-                .with("license_limit",
-                      licenseCap > 0 ? std::to_string(licenseCap) : "unlimited");
+    std::unique_lock lock(mutex_);
+    if (static_cast<int64_t>(bots_.size()) >= maxBots) {
+        const bool licenseLimited = licenseCap > 0 && maxBots == licenseCap;
+        return Error(licenseLimited ? ErrorCode::LICENSE_BOT_LIMIT_EXCEEDED
+                                    : ErrorCode::PROXY_LIMIT_EXCEEDED,
+                     licenseLimited ? "this license covers " + std::to_string(licenseCap) +
+                                          " bot(s); ask the seller for more"
+                                    : "bot limit reached")
+            .with("limit", std::to_string(maxBots))
+            .with("config_limit", std::to_string(configCap))
+            .with("license_limit",
+                  licenseCap > 0 ? std::to_string(licenseCap) : "unlimited");
+    }
+    for (const auto& existing : bots_) {
+        const auto current = existing->configSnapshot();
+        if (!config.name.empty() && current.name == config.name) {
+            return Error(ErrorCode::BOT_EXISTS, "a bot with that name already exists")
+                .with("name", config.name);
         }
-        if (!config.name.empty()) {
-            for (const auto& existing : bots_) {
-                if (existing->name() == config.name) {
-                    return Error(ErrorCode::BOT_EXISTS, "a bot with that name already exists")
-                        .with("name", config.name);
-                }
-            }
+        if (!ltoken.empty() && current.ltokenKey == config.ltokenKey) {
+            return Error(ErrorCode::BOT_EXISTS, "a bot already uses this token credential key");
         }
     }
 
@@ -136,10 +137,15 @@ core::Result<uint32_t> BotManager::create(const BotConfig& config) {
     auto bot = std::make_shared<Bot>(id, effective, bus_, items_);
     attach(*bot);
 
-    {
-        std::lock_guard lock(mutex_);
-        bots_.push_back(bot);
+    if (!ltoken.empty()) {
+        const core::Status stored = secureStorage_->store(effective.ltokenKey, ltoken);
+        if (!stored.isOk()) {
+            lock.unlock();
+            return stored.error();
+        }
     }
+    bots_.push_back(bot);
+    lock.unlock();
 
     // Store the password in SecureStorage so the bot can retrieve it on start or
     // reconnect without needing the env var again. If the command provided it via
@@ -196,13 +202,9 @@ core::Result<uint32_t> BotManager::createFromToken(std::string username, const s
             storedToken = creds.ltoken;
         }
     }
-    const core::Status stored = secureStorage_->store(config.ltokenKey, storedToken);
-    if (!stored.isOk()) {
-        return stored.error();
-    }
     // The password is deliberately left empty: this bot signs in with the token.
     config.password.clear();
-    return create(config);
+    return create(config, storedToken);
 }
 
 void BotManager::removeProxy(const std::string& host, uint16_t port, const std::string& user) {
@@ -320,9 +322,13 @@ std::string BotManager::uniqueTokenBotName() const {
     std::lock_guard lock(mutex_);
     for (uint32_t n = 1;; ++n) {
         const std::string candidate = "token_bot" + std::to_string(n);
+        const std::string tokenKey = "ltoken.bot." + candidate;
         const bool taken = std::any_of(bots_.begin(), bots_.end(),
-                                       [&candidate](const BotPtr& bot) {
-                                           return bot->name() == candidate;
+                                       [&](const BotPtr& bot) {
+                                           const auto config = bot->configSnapshot();
+                                           return config.name == candidate ||
+                                                  config.username == candidate ||
+                                                  config.ltokenKey == tokenKey;
                                        });
         if (!taken) {
             return candidate;
@@ -886,6 +892,8 @@ core::Status BotManager::save() const {
         // setting, not a task: whether it is running is session state, the same
         // rule as the farm and the chat spammer.
         entry.set("auto_tutorial", config.autoTutorial);
+        entry.set("auto_accept_lock_access", config.autoAcceptLockAccess);
+        entry.set("auto_enter_portal", config.autoEnterPortal);
         // The password is never written here: it lives in SecureStorage.
         entry.set("credential_key", config.credentialKey);
         // The SecureStorage key for a browser-obtained ltoken, not the token
@@ -928,6 +936,11 @@ core::Status BotManager::save() const {
             farm.set("auto_collect", config.autoFarm.autoCollect);
             farm.set("ignore_gems", config.autoFarm.ignoreGems);
             farm.set("ignore_essences", config.autoFarm.ignoreEssences);
+            core::JsonValue blacklist = core::JsonValue::array();
+            for (const uint16_t id : config.autoFarm.itemBlacklist) {
+                blacklist.push(static_cast<int64_t>(id));
+            }
+            farm.set("collect_blacklist", std::move(blacklist));
             entry.set("auto_farm", std::move(farm));
         }
         // Auto-fishing: the bait to throw and the water tile to throw it at.
@@ -939,6 +952,16 @@ core::Status BotManager::save() const {
             fish.set("tile_x", static_cast<int64_t>(config.autoFish.tileX));
             fish.set("tile_y", static_cast<int64_t>(config.autoFish.tileY));
             entry.set("auto_fish", std::move(fish));
+        }
+        {
+            const auto& settings = config.autoGeiger;
+            core::JsonValue geiger = core::JsonValue::object();
+            geiger.set("hunt_world", settings.huntWorld);
+            geiger.set("pickup_world", settings.pickupWorld);
+            geiger.set("loot_world", settings.lootWorld);
+            geiger.set("loot_item_ids", settings.lootItemIds);
+            geiger.set("recharge_minutes", settings.rechargeMinutes);
+            entry.set("auto_geiger", std::move(geiger));
         }
         // A 9-bit mask replaced the single-cell `place_break_x`/`place_break_y`
         // pair (and before that the one-number `place_break_up_tiles`). Both old
@@ -977,6 +1000,11 @@ core::Status BotManager::save() const {
         entry.set("rotation_farm_seconds", static_cast<int64_t>(config.rotationFarmSeconds));
         entry.set("rotation_home_seconds", static_cast<int64_t>(config.rotationHomeSeconds));
         entry.set("rotation_seed_drop_amount", static_cast<int64_t>(config.rotationSeedDropAmount));
+        entry.set("rotation_seed_storage_threshold", static_cast<int64_t>(config.rotationSeedStorageThreshold));
+        entry.set("rotation_rest_seconds", static_cast<int64_t>(config.rotationRestSeconds));
+        entry.set("rotation_gem_limit", static_cast<int64_t>(config.rotationGemLimit));
+        entry.set("rotation_ignore_plant", config.rotationIgnorePlant);
+        entry.set("rotation_pnb_in_home", config.rotationPnbInHome);
         const auto& factory = config.factory;
         core::JsonValue factoryJson = core::JsonValue::object();
         factoryJson.set("world", factory.world);
@@ -993,6 +1021,13 @@ core::Status BotManager::save() const {
         factoryJson.set("drop_y", factory.dropY);
         factoryJson.set("threshold", static_cast<int64_t>(factory.threshold));
         entry.set("factory", std::move(factoryJson));
+        const auto& plantHarvest = config.plantHarvest;
+        core::JsonValue plantHarvestJson = core::JsonValue::object();
+        plantHarvestJson.set("farm", plantHarvest.farm);
+        plantHarvestJson.set("storage", plantHarvest.storage);
+        plantHarvestJson.set("deposit", plantHarvest.deposit);
+        plantHarvestJson.set("seed", static_cast<int64_t>(plantHarvest.seed));
+        entry.set("plant_harvest", std::move(plantHarvestJson));
         const auto& malady = config.malady;
         core::JsonValue maladyJson = core::JsonValue::object();
         maladyJson.set("target", malady.target);
@@ -1099,6 +1134,8 @@ core::Status BotManager::load() {
         config.autoDisconnectModThreshold = static_cast<uint32_t>(std::clamp<int64_t>(
             entry.getInt("auto_disconnect_mod_threshold", 0), 0, 64));
         config.autoTutorial = entry.getBool("auto_tutorial", false);
+        config.autoAcceptLockAccess = entry.getBool("auto_accept_lock_access", false);
+        config.autoEnterPortal = entry.getBool("auto_enter_portal", false);
         config.pacing = ActionPacer::settingsFromJson(entry["pacing"]);
         // The chat spammer. A missing object keeps the defaults, so an old
         // bots.json loads unchanged; the interval is clamped because a hand-edited
@@ -1121,7 +1158,7 @@ core::Status BotManager::load() {
             }
         }
         config.collectRangeTiles = static_cast<int32_t>(std::clamp<int64_t>(
-            entry.getInt("collect_range_tiles", 3), 1, BotConfig::kMaxCollectRangeTiles));
+            entry.getInt("collect_range_tiles", 5), 1, BotConfig::kMaxCollectRangeTiles));
         // The AutoFarm switches. A missing object keeps the defaults (collect
         // gems and essences, no auto-collect), so every bots.json written
         // before this existed loads unchanged.
@@ -1129,6 +1166,14 @@ core::Status BotManager::load() {
             config.autoFarm.autoCollect = farm.getBool("auto_collect", false);
             config.autoFarm.ignoreGems = farm.getBool("ignore_gems", false);
             config.autoFarm.ignoreEssences = farm.getBool("ignore_essences", false);
+            if (const core::JsonValue& blacklist = farm["collect_blacklist"]; blacklist.isArray()) {
+                for (const core::JsonValue& id : blacklist.asArray()) {
+                    const int64_t value = id.asInt(-1);
+                    if (value > 0 && value <= 65535) {
+                        config.autoFarm.itemBlacklist.push_back(static_cast<uint16_t>(value));
+                    }
+                }
+            }
         }
         // Auto-fishing. A missing object leaves the task unconfigured (-1 tile,
         // no bait), which is what makes the preset say what it needs instead of
@@ -1140,9 +1185,27 @@ core::Status BotManager::load() {
             config.autoFish.tileX = static_cast<int32_t>(fish.getInt("tile_x", -1));
             config.autoFish.tileY = static_cast<int32_t>(fish.getInt("tile_y", -1));
         }
+        if (const auto& geiger = entry["auto_geiger"]; geiger.isObject()) {
+            auto& settings = config.autoGeiger;
+            settings.huntWorld = geiger.getString("hunt_world", "");
+            settings.pickupWorld = geiger.getString("pickup_world", "");
+            settings.lootWorld = geiger.getString("loot_world", "");
+            settings.lootItemIds = geiger.getString("loot_item_ids", "");
+            settings.rechargeMinutes = static_cast<int32_t>(
+                std::clamp<int64_t>(geiger.getInt("recharge_minutes", 30), 1, 60));
+        }
         // The auto-warp-loop world list. Missing means empty, which is not an
         // error: the preset then says how many worlds it needs instead of the bot
         // failing to load.
+        const auto plantHarvestJson = entry["plant_harvest"];
+        if (plantHarvestJson.isObject()) {
+            auto& plan = config.plantHarvest;
+            plan.farm = plantHarvestJson.getString("farm", "");
+            plan.storage = plantHarvestJson.getString("storage", "");
+            plan.deposit = plantHarvestJson.getString("deposit", "");
+            plan.seed = static_cast<uint16_t>(std::clamp<int64_t>(
+                plantHarvestJson.getInt("seed", 0), 0, 65535));
+        }
         const auto factoryJson = entry["factory"];
         if (factoryJson.isObject()) {
             auto& factory = config.factory;
@@ -1190,6 +1253,14 @@ core::Status BotManager::load() {
             entry.getInt("rotation_home_seconds", 30), 10, 3600));
         config.rotationSeedDropAmount = static_cast<uint32_t>(std::clamp<int64_t>(
             entry.getInt("rotation_seed_drop_amount", 100), 1, 200));
+        config.rotationSeedStorageThreshold = static_cast<uint32_t>(std::clamp<int64_t>(
+            entry.getInt("rotation_seed_storage_threshold", 0), 0, 200));
+        config.rotationRestSeconds = static_cast<uint32_t>(std::clamp<int64_t>(
+            entry.getInt("rotation_rest_seconds", 0), 0, 3600));
+        config.rotationGemLimit = static_cast<uint32_t>(std::clamp<int64_t>(
+            entry.getInt("rotation_gem_limit", 0), 0, 1000000000));
+        config.rotationIgnorePlant = entry.getBool("rotation_ignore_plant", false);
+        config.rotationPnbInHome = entry.getBool("rotation_pnb_in_home", true);
         if (const core::JsonValue& worlds = entry["rotation_worlds"]; worlds.isArray()) {
             for (const core::JsonValue& name : worlds.asArray()) {
                 const std::string text = name.asString();

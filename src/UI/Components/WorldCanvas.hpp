@@ -14,6 +14,7 @@
 // the world's read lock, because the network thread writes the same array.
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -72,6 +73,9 @@ struct WorldCanvasState {
     /// <1 further out. The draw normalises it to what it actually applied, so
     /// the readout cannot claim a zoom the tile clamp refused.
     float zoomFactor = 1.0f;
+    float minZoomTilePixels = kMinZoomTilePixels;
+    /// Keep the local player in view, with the camera stopping at world edges.
+    bool followPlayer = false;
     /// When false the wheel only scrolls and `zoomFactor` is ignored. The main
     /// World page owns the zoom; the bot detail picture is a fixed fit and pins
     /// this off, the same way it owns `allowClick`.
@@ -88,7 +92,10 @@ struct WorldCanvasState {
     bool gameLook = false;
     bool showGrid = true;
     bool showDrops = true;
+    /// Dropped sprites may be smaller than terrain without shifting their centre.
+    float dropScale = 1.0f;
     bool showPlayers = true;
+    bool showPlayerWrenches = false;
     bool showWalkable = false;
     /// Draw the item id on tiles that have no sprite.
     bool showMissingIds = true;
@@ -99,6 +106,9 @@ struct WorldCanvasState {
     /// dozens of atlases. Players fall back to coloured markers. 0 = off, true =
     /// draw flat blocks everywhere sprites would normally be.
     bool flatBlocks = false;
+    /// Runtime-only: set by draw() from the application's Performance setting.
+    /// Kept separate so turning the setting off never erases the local toggle.
+    bool performanceMode = false;
     int32_t selectedX = -1;
     int32_t selectedY = -1;
     int32_t hoverX = -1;
@@ -107,6 +117,11 @@ struct WorldCanvasState {
     /// tile, so the page can path the bot there. -1 means no click.
     int32_t clickedX = -1;
     int32_t clickedY = -1;
+    int32_t clickedWrenchNetId = 0;
+    int32_t rightClickedX = -1;
+    int32_t rightClickedY = -1;
+    /// True while a left press that began on the canvas remains over a tile.
+    bool holdingTile = false;
     /// Set by the canvas while a direction key on the on-map pad is held or
     /// tapped: a single tile step in that direction. (0,0) is no movement.
     int32_t stepDx = 0;
@@ -134,12 +149,10 @@ struct WorldCanvasState {
 
 class WorldCanvas {
 public:
-    /// Draws the canvas for one bot. `atlas` supplies the sprite textures.
-    void draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasTextures& atlas);
-    /// Same, but the load budget is not taken from the atlas cache default.
+    /// Draws the canvas for one bot. `atlas` supplies the sprite textures;
     /// `budget` is how many queued atlases may be decoded this frame.
     void draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasTextures& atlas,
-              size_t budget);
+              size_t budget = 2, bool performanceMode = false);
 
     /// Draws an empty placeholder with a real explanation.
     void drawEmpty(const std::string& hint);
@@ -188,23 +201,13 @@ private:
     void drawTileGrid(zephyr::bot::Bot& bot, const WorldCanvasState& state, AtlasTextures& atlas,
                       const ImVec2& origin, float tile, int32_t firstX, int32_t firstY, int32_t lastX,
                       int32_t lastY) const;
-    void drawEntities(zephyr::bot::Bot& bot, const WorldCanvasState& state, AtlasTextures& atlas,
+    void drawEntities(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasTextures& atlas,
                       const ImVec2& origin, float tile, int32_t firstX, int32_t firstY, int32_t lastX,
                       int32_t lastY) const;
-    /// Draws one player: the items they are wearing, composited slot by slot, or
-    /// a marker when nothing wearable resolves (block mode, an empty avatar, or
-    /// a sprite that is not resident yet).
-    ///
-    /// UNVERIFIED: the back-to-front layer order below, and the missing body --
-    /// a player wearing nothing has no skin, hair or face item to draw, so they
-    /// fall back to the marker. The slot *numbering* is verified from GTPS
-    /// (AGENTS.md 5.7); the order is a plausible guess that no reference in this
-    /// tree recovers, and it needs a screenshot of a real player to check. If a
-    /// character renders with the wrong layers overlapping, `kDrawOrder` is what
-    /// to change, not the slot mapping.
-    void drawCharacter(const zephyr::game::Player& player, AtlasTextures& atlas,
-                       const zephyr::game::ItemDatabase* items, const ImVec2& origin, float tile,
-                       bool isLocal, bool flatBlocks) const;
+    /// Draws the body and worn clothing, or a marker in flat-block mode.
+    bool drawCharacter(const game::Player& player, AtlasTextures& atlas, const ImVec2& origin,
+                       float tile, bool flatBlocks, bool showWrench,
+                       const game::ItemDatabase* items) const;
 
     /// Adds one sprite from an atlas to the draw list. The ref is a crop of its
     /// atlas -- the request already cut it out -- so the quad is the whole
@@ -217,7 +220,8 @@ private:
     /// Block-mode tile: a category-coloured square, optionally labelled with the
     /// item id. `actionType` selects the category; 0 falls back to background.
     static void addCategoryBlock(ImDrawList* drawList, uint16_t itemId, uint8_t actionType,
-                                 const ImVec2& topLeft, float size, bool showId);
+                                 const ImVec2& topLeft, float size, bool showId,
+                                 std::optional<game::BgraColor> colour = std::nullopt);
 };
 
 } // namespace zephyr::ui

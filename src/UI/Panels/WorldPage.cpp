@@ -1,5 +1,6 @@
 #include "UI/Panels/WorldPage.hpp"
 #include "UI/UIChrome.hpp"
+#include "UI/PanelSettings.hpp"
 #include "UI/UITheme.hpp"
 #include "UI/UIWidgets.hpp"
 
@@ -12,6 +13,7 @@
 
 #include "Bot/BotManager.hpp"
 #include "Core/Application.hpp"
+#include "Game/Text/ColorCodes.hpp"
 #include "Game/World/WeatherType.hpp"
 #include "UI/Render/EmbeddedAtlases.hpp"
 #include "UI/UIIcons.hpp"
@@ -25,6 +27,21 @@ namespace {
 constexpr float kInspectorWidth = 320.0f;
 constexpr float kInspectorMaxFraction = 0.42f;
 constexpr float kMinInspectorWidth = 220.0f;
+constexpr char kWrenchPopup[] = "##world_wrench";
+
+bool isWrenchable(const game::Tile& tile, const game::ItemDatabase* items, uint16_t itemId) {
+    const auto* item = items != nullptr ? items->find(itemId) : nullptr;
+    if (item != nullptr && item->sourceVersion != 0) {
+        return item->hasFlag(game::itemFlags::kWrenchable);
+    }
+    // The fallback catalogues have no property flags. Use the tile data for
+    // the common editable objects until the real items.dat is loaded.
+    constexpr uint16_t mainDoor = 6;
+    return itemId != mainDoor &&
+           (tile.isDoor() || tile.isSign() || tile.isLock() ||
+            tile.extraKind == game::tileExtra::kDisplayBlock ||
+            tile.extraKind == game::tileExtra::kVendingMachine);
+}
 
 /// True when the renderer can draw real sprites: either the disk asset root
 /// holds atlases, or the executable carries the embedded set. The two are not the
@@ -87,12 +104,24 @@ void WorldPage::draw(PanelContext& context) {
             }
             drawAssetStatus(context);
         } else {
-            drawToolbar(context, *bot);
-
+            if (bot->hasWorld() &&
+                actionButton(icon::SignOut, "Leave world", true,
+                             "Leave the current world and stay connected")) {
+                const auto left = bot->leaveWorld();
+                worldMenuStatus_.clear();
+                walkStatus_ = left.isOk() ? std::string{} : left.error().toString();
+                walkStatusKind_ = StatusKind::Warning;
+            }
             if (!bot->hasWorld()) {
-                emptyState("Bot is not in a world", "Warp it into a world to see the map.");
+                if (bot->state() == bot::BotState::Connected ||
+                    bot->state() == bot::BotState::EnteringWorld) {
+                    worldSelectMenu(*bot, worldMenuName_, worldMenuStatus_);
+                } else {
+                    emptyState("Bot is not in a world", "The map appears after the bot enters a world.");
+                }
                 drawAssetStatus(context);
             } else {
+                drawToolbar(context, *bot);
                 const float available = ImGui::GetContentRegionAvail().x;
                 const float inspectorWidth =
                     std::clamp(available * kInspectorMaxFraction, kMinInspectorWidth, kInspectorWidth);
@@ -106,6 +135,7 @@ void WorldPage::draw(PanelContext& context) {
                 // flags, but pinning showGrid off here means the same answer
                 // whether the page or the canvas is asked.
                 state_.gameLook = gameLook_;
+                state_.dropScale = gameLook_ ? 0.52f : 1.0f;
                 state_.showGrid = showGrid_ && !gameLook_;
                 state_.showDrops = showDrops_;
                 state_.showPlayers = showPlayers_;
@@ -116,7 +146,7 @@ void WorldPage::draw(PanelContext& context) {
                 // embedded; now it would hide the very sprites the exe carries.
                 const bool noSprites =
                     context.atlas == nullptr || !spritesAvailable(*context.atlas);
-                state_.flatBlocks = flatBlocks_ || noSprites;
+                state_.flatBlocks = noSprites;
                 // This page owns the click: the canvas publishes a tile and the
                 // handler below walks the bot there. Declared every frame because
                 // the bot detail page draws the same canvas read-only.
@@ -134,11 +164,12 @@ void WorldPage::draw(PanelContext& context) {
                 // under the wheel rather than shrinking past legibility.
                 state_.minTilePixels = kMinTilePixels;
 
+                state_.rightClickedX = -1;
                 if (context.atlas != nullptr) {
                     const size_t budget = static_cast<size_t>(std::max<int64_t>(
                         1, app.config.getInt("assets.atlas_load_budget", 2)));
                     WorldCanvas canvas;
-                    canvas.draw(*bot, state_, *context.atlas, budget);
+                    canvas.draw(*bot, state_, *context.atlas, budget, context.performanceMode);
                 } else {
                     emptyState("Sprite cache unavailable");
                 }
@@ -152,7 +183,7 @@ void WorldPage::draw(PanelContext& context) {
                 {
                     const ImVec2 winPos = ImGui::GetWindowPos();
                     const ImVec2 winSize = ImGui::GetWindowSize();
-                    const char* legend = "click to walk  ·  drag to pan  ·  wheel zoom";
+                    const char* legend = "Left click: Walk  |  Right click: Wrench  |  Wheel: Zoom";
                     const ImVec2 text = ImGui::CalcTextSize(legend);
                     const ImVec2 pad(8.0f, 4.0f);
                     const ImVec2 pill(text.x + pad.x * 2.0f, text.y + pad.y * 2.0f);
@@ -162,13 +193,11 @@ void WorldPage::draw(PanelContext& context) {
                     const Palette p = palette();
                     ImGui::GetWindowDrawList()->AddRectFilled(
                         min, max,
-                        ImGui::ColorConvertFloat4ToU32(
-                            ImVec4(p.background[0], p.background[1], p.background[2], 0.72f)),
+                        ImGui::ColorConvertFloat4ToU32(p.background),
                         activeTheme().rounding);
                     ImGui::GetWindowDrawList()->AddText(
                         ImVec2(min.x + pad.x, min.y + pad.y),
-                        ImGui::ColorConvertFloat4ToU32(
-                            ImVec4(p.text[0], p.text[1], p.text[2], 1.0f)),
+                        ImGui::ColorConvertFloat4ToU32(p.textPrimary),
                         legend);
                 }
 
@@ -180,6 +209,14 @@ void WorldPage::draw(PanelContext& context) {
                 // step per tick, so one click covers the whole route instead of
                 // one tile. Punch/place/drop stay on the bot detail panel: those
                 // change the world, and nothing here may do that.
+                if (state_.rightClickedX >= 0) {
+                    const auto sent = requestWrench(*bot, state_.rightClickedX, state_.rightClickedY);
+                    if (!sent.isOk()) {
+                        walkStatus_ = sent.error().toString();
+                        walkStatusKind_ = StatusKind::Warning;
+                    }
+                }
+
                 if (state_.clickedX >= 0) {
                     state_.selectedX = state_.clickedX;
                     state_.selectedY = state_.clickedY;
@@ -208,7 +245,407 @@ void WorldPage::draw(PanelContext& context) {
             }
         }
     }
+    drawWrenchDialog(context, bot);
     endPanelPage();
+}
+
+core::Status WorldPage::requestWrench(zephyr::bot::Bot& bot, int32_t x, int32_t y, bool approach) {
+    if (wrenchUntil_ != 0.0 || wrenchDialog_.sequence != 0) {
+        return core::Status::ok();
+    }
+    const auto& world = bot.world().world();
+    uint16_t itemId = 0;
+    const uint64_t generation = bot.worldGeneration();
+    {
+        const auto lock = world.readGuard();
+        if (const auto* tile = world.tile(x, y)) {
+            itemId = tile->foreground != 0 ? tile->foreground : tile->background;
+            if (itemId != 0 && !isWrenchable(*tile, bot.items(), itemId)) {
+                return core::Error(core::ErrorCode::INVALID_ARGUMENT, "This block cannot be wrenched.");
+            }
+        }
+    }
+    if (itemId == 0) {
+        return core::Status::ok();
+    }
+    const auto baseline = bot.lastDialog().sequence;
+    const auto denialBaseline = bot.lastWrenchDenial().sequence;
+    const auto sent = bot.wrench(x, y, approach);
+    if (!sent.isOk()) {
+        return sent;
+    }
+    wrenchX_ = x;
+    wrenchY_ = y;
+    wrenchPlayerNetId_ = 0;
+    wrenchItemId_ = itemId;
+    openWrenchDialog(bot, generation, baseline, denialBaseline);
+    return sent;
+}
+
+core::Status WorldPage::requestPlayerWrench(zephyr::bot::Bot& bot, int32_t netId) {
+    if (wrenchUntil_ != 0.0 || wrenchDialog_.sequence != 0) return core::Status::ok();
+    if (!bot.hasWorld() || netId <= 0 || bot.players().find(netId) == nullptr) {
+        return core::Error(core::ErrorCode::PLAYER_NOT_FOUND, "The player is no longer in this world.");
+    }
+    const auto generation = bot.worldGeneration();
+    const auto baseline = bot.lastDialog().sequence;
+    const auto denialBaseline = bot.lastWrenchDenial().sequence;
+    const auto sent = bot.wrenchPlayer(static_cast<uint32_t>(netId));
+    if (!sent.isOk()) return sent;
+
+    wrenchPlayerNetId_ = netId;
+    wrenchItemId_ = 0;
+    openWrenchDialog(bot, generation, baseline, denialBaseline);
+    return sent;
+}
+
+void WorldPage::openWrenchDialog(const zephyr::bot::Bot& bot, uint64_t generation,
+                                 uint64_t sequence, uint64_t denialSequence) {
+    wrenchBotId_ = bot.id();
+    wrenchWorld_ = bot.world().name();
+    wrenchWorldGeneration_ = generation;
+    wrenchSequence_ = sequence;
+    wrenchDenialSequence_ = denialSequence;
+    wrenchUntil_ = ImGui::GetTime() + 5.0;
+    waitingForFollowup_ = false;
+    wrenchStatus_.clear();
+    ImGui::OpenPopup(kWrenchPopup);
+}
+
+void WorldPage::drawWrenchDialog(PanelContext& context, zephyr::bot::Bot* bot) {
+    if (wrenchUntil_ == 0.0 && wrenchDialog_.sequence == 0 && wrenchStatus_.empty()) return;
+    const auto* viewport = ImGui::GetWindowViewport();
+    const float width = std::min(textSize(TextStyle::Body) * 48.0f, viewport->WorkSize.x * 0.84f);
+    const float height = std::max(1.0f, viewport->WorkSize.y - space(8));
+    // The pending dialog grows when the server replies. Reapply the pivot using
+    // the current size so the expanded form stays inside the viewport.
+    ImGui::SetNextWindowPos(viewport->GetWorkCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0), ImVec2(width, height));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(space(6), space(5)));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(space(3), space(2)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, space(2));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(17, 77, 87, 238));
+    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(117, 202, 196, 255));
+    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, IM_COL32(6, 22, 29, 150));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, IM_COL32(11, 53, 61, 155));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, IM_COL32(101, 172, 170, 255));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, IM_COL32(136, 204, 197, 255));
+    ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, IM_COL32(169, 230, 219, 255));
+    const bool open = ImGui::BeginPopupModal(kWrenchPopup, nullptr,
+        ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar |
+            ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove);
+    if (!open) {
+        ImGui::PopStyleColor(7);
+        ImGui::PopStyleVar(4);
+        wrenchUntil_ = 0.0;
+        waitingForFollowup_ = false;
+        wrenchDialog_ = {};
+        wrenchStatus_.clear();
+        return;
+    }
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(space(3), space(1)));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, space(1));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(245, 252, 249, 255));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(12, 52, 64, 255));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(28, 80, 90, 255));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(37, 96, 103, 255));
+    ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(19, 60, 70, 255));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(33, 87, 95, 255));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(12, 48, 57, 255));
+    ImGui::PushStyleColor(ImGuiCol_Header, IM_COL32(19, 60, 70, 255));
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32(33, 87, 95, 255));
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, IM_COL32(12, 48, 57, 255));
+    ImGui::PushStyleColor(ImGuiCol_Separator, IM_COL32(117, 202, 196, 130));
+    ImGui::PushStyleColor(ImGuiCol_CheckMark, IM_COL32(173, 231, 122, 255));
+
+    auto* frame = ImGui::GetWindowDrawList();
+    const bool sameWorld = bot != nullptr && bot->id() == wrenchBotId_ && bot->hasWorld() &&
+                           bot->worldGeneration() == wrenchWorldGeneration_ &&
+                           bot->world().name() == wrenchWorld_;
+    bool canReply = false;
+    bool followupTimedOut = false;
+    if (!sameWorld) {
+        wrenchUntil_ = 0.0;
+        waitingForFollowup_ = false;
+        wrenchDialog_ = {};
+        wrenchStatus_ = "The bot left the world.";
+    } else {
+        const auto latest = bot->lastDialog();
+        const bool waiting = wrenchUntil_ > ImGui::GetTime();
+        if (latest.sequence > wrenchSequence_ && (waiting || wrenchDialog_.sequence != 0)) {
+            wrenchSequence_ = latest.sequence;
+            const auto coordinateMatches = [&](const char* key, int32_t value) {
+                const auto entry = std::find_if(latest.embedded.begin(), latest.embedded.end(),
+                    [&](const auto& field) { return field.first == key; });
+                return entry == latest.embedded.end() || entry->second == std::to_string(value);
+            };
+            const auto isNetId = [](const auto& field) {
+                return field.first == "netID" || field.first == "netid" || field.first == "netId";
+            };
+            const bool hasNetId = std::any_of(latest.embedded.begin(), latest.embedded.end(), isNetId);
+            const auto playerId = std::to_string(wrenchPlayerNetId_);
+            const bool netIdsMatch = std::all_of(latest.embedded.begin(), latest.embedded.end(),
+                [&](const auto& field) { return !isNetId(field) || field.second == playerId; });
+            // Follow-ups may omit the target fields of the original wrench menu.
+            const bool targetMatches = wrenchPlayerNetId_ > 0
+                ? (hasNetId || waitingForFollowup_) && netIdsMatch
+                : !hasNetId && coordinateMatches("tilex", wrenchX_) && coordinateMatches("tiley", wrenchY_) &&
+                    coordinateMatches("x", wrenchX_) && coordinateMatches("y", wrenchY_);
+            const bool matches = targetMatches && latest.name != "drop_item" &&
+                latest.name != "trash_item" && (waitingForFollowup_ || latest.name != "acceptaccess");
+            if (matches) {
+                wrenchDialog_ = latest;
+                wrenchStatus_.clear();
+                wrenchUntil_ = 0.0;
+                waitingForFollowup_ = false;
+                ImGui::SetScrollY(0.0f);
+            }
+        }
+        if (wrenchUntil_ > 0.0) {
+            const auto denial = bot->lastWrenchDenial();
+            if (denial.sequence != wrenchDenialSequence_) {
+                wrenchUntil_ = 0.0;
+                waitingForFollowup_ = false;
+                wrenchStatus_ = denial.text;
+            }
+        }
+        if (wrenchUntil_ > 0.0 && ImGui::GetTime() >= wrenchUntil_) {
+            wrenchUntil_ = 0.0;
+            followupTimedOut = waitingForFollowup_;
+            if (!followupTimedOut) {
+                wrenchStatus_ = wrenchPlayerNetId_ > 0 ? "No player wrench menu received."
+                                                      : "No dialog received from this tile.";
+            }
+            waitingForFollowup_ = false;
+        }
+        canReply = wrenchDialog_.sequence != 0 && latest.sequence == wrenchDialog_.sequence &&
+                   !wrenchDialog_.name.empty();
+    }
+
+    const auto close = [&] {
+        wrenchUntil_ = 0.0;
+        waitingForFollowup_ = false;
+        wrenchDialog_ = {};
+        wrenchStatus_.clear();
+        ImGui::CloseCurrentPopup();
+    };
+    const bool hasDialog = wrenchDialog_.sequence != 0;
+    const auto drawIcon = [&](uint16_t itemId, float size) {
+        const auto* items = bot != nullptr ? bot->items() : nullptr;
+        if (context.atlas != nullptr && items != nullptr && itemId != 0) {
+            auto state = AtlasTextures::EntryState::Missing;
+            const auto sprite = context.atlas->acquireSprite(*items, itemId, state);
+            if (sprite.ready()) {
+                const auto& platform = ImGui::GetPlatformIO();
+                if (platform.DrawCallback_SetSamplerNearest) frame->AddCallback(platform.DrawCallback_SetSamplerNearest);
+                ImGui::Image(ImTextureRef(sprite.texture), ImVec2(size, size));
+                if (platform.DrawCallback_SetSamplerLinear) frame->AddCallback(platform.DrawCallback_SetSamplerLinear);
+                return true;
+            }
+        }
+        return false;
+    };
+    {
+        const uint16_t itemId = wrenchDialog_.iconItemId != 0 ? wrenchDialog_.iconItemId : wrenchItemId_;
+        const auto* items = bot != nullptr ? bot->items() : nullptr;
+        const TextStyleScope heading(TextStyle::Display);
+        if (drawIcon(itemId, ImGui::GetTextLineHeight())) {
+            ImGui::SameLine();
+        }
+        const auto* item = items != nullptr ? items->find(itemId) : nullptr;
+        const std::string title = !wrenchDialog_.title.empty() ? wrenchDialog_.title
+                                  : item != nullptr ? item->name
+                                  : wrenchPlayerNetId_ > 0 ? "Player wrench menu" : "Wrench";
+        growtopiaText(title, IM_COL32(207, 255, 237, 255));
+    }
+    ImGui::Separator();
+
+    const auto dialogButton = [](const std::string& label, bool cancel, bool large = true) {
+        const TextStyleScope buttonText(large ? TextStyle::H2 : TextStyle::Body);
+        const ImVec2 buttonSize(0.0f, std::max(space(9), ImGui::GetFrameHeight()));
+        if (cancel) return ImGui::Button(label.c_str(), buttonSize);
+        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(173, 231, 122, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(199, 247, 155, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(147, 205, 100, 255));
+        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(22, 44, 33, 255));
+        const bool clicked = ImGui::Button(label.c_str(), buttonSize);
+        ImGui::PopStyleColor(4);
+        return clicked;
+    };
+
+    if (hasDialog) {
+        ImGui::PushID(static_cast<int>(wrenchDialog_.sequence));
+        const uint32_t rgb = game::colorCodeRgb(wrenchDialog_.defaultColor).value_or(0xF5FCF9);
+        const ImU32 bodyColor = IM_COL32((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 255);
+        const auto drawInput = [&](zephyr::bot::DialogRequest::Field& input) {
+            const TextStyleScope body(TextStyle::H2);
+            const auto label = game::colorStripped(input.placeholder);
+            if (input.playerPicker) {
+                const auto id = label + "##" + input.callback;
+                const auto players = bot != nullptr ? bot->players().snapshot()
+                                                    : std::vector<const game::Player*>{};
+                const auto selected = std::find_if(players.begin(), players.end(), [&](const auto* player) {
+                    return player != nullptr && std::to_string(player->netId) == input.value;
+                });
+                const std::string preview = selected == players.end() ? label : game::colorStripped((*selected)->name);
+                if (ImGui::BeginCombo(id.c_str(), preview.c_str())) {
+                    if (ImGui::Selectable("None", input.value.empty())) input.value.clear();
+                    for (const auto* player : players) {
+                        if (player == nullptr || player->netId <= 0) continue;
+                        const auto netId = std::to_string(player->netId);
+                        const auto name = game::colorStripped(player->name) + "##" + netId;
+                        if (ImGui::Selectable(name.c_str(), input.value == netId)) input.value = netId;
+                    }
+                    ImGui::EndCombo();
+                }
+                return;
+            }
+            const float shortWidth = ImGui::GetFontSize() *
+                (2.5f + 0.6f * std::min<uint16_t>(input.maxLength, 12));
+            const bool inlineField = input.maxLength > 0 && input.maxLength <= 12;
+            if (!label.empty()) {
+                const float avail = ImGui::GetContentRegionAvail().x;
+                growtopiaText(input.placeholder, bodyColor);
+                if (inlineField && ImGui::CalcTextSize(label.c_str()).x + shortWidth +
+                                       ImGui::GetStyle().ItemSpacing.x <= avail) {
+                    ImGui::SameLine();
+                }
+            }
+            ImGuiInputTextFlags flags = input.password ? ImGuiInputTextFlags_Password : 0;
+            if (input.callback == "buyamount") flags |= ImGuiInputTextFlags_CharsDecimal;
+            if (textField(input.callback, input.value, {}, flags,
+                          inlineField ? shortWidth : ImGui::GetContentRegionAvail().x) &&
+                input.maxLength != 0 && input.value.size() > input.maxLength) {
+                size_t end = input.maxLength;
+                while ((static_cast<unsigned char>(input.value[end]) & 0xC0) == 0x80) --end;
+                input.value.resize(end);
+            }
+        };
+        const auto drawCheckbox = [](zephyr::bot::DialogRequest::Checkbox& check) {
+            const auto label = game::colorStripped(check.label) + "##" + check.callback;
+            ImGui::Checkbox(label.c_str(), &check.checked);
+        };
+        const auto drawAction = [&](const zephyr::bot::DialogRequest::Button& button, size_t i,
+                                    bool large = true) {
+            const auto label = game::colorStripped(button.label) + "##" + std::to_string(i);
+            if (!dialogButton(label, false, large)) return;
+            std::string fields;
+            const auto add = [&](std::string_view key, std::string_view value, bool embedded = false) {
+                if (key.empty() || key.find_first_of("|\r\n") != std::string_view::npos ||
+                    value.find_first_of("|\r\n") != std::string_view::npos) return false;
+                fields += std::string(key) + '|' + std::string(value) + (embedded ? "|\n" : "\n");
+                return true;
+            };
+            bool valid = true;
+            for (const auto& [key, value] : wrenchDialog_.embedded) valid &= add(key, value, true);
+            const auto& choice = button.legacy ? button.label : button.id;
+            if (!button.id.empty()) valid &= add("buttonClicked", choice);
+            for (const auto& input : wrenchDialog_.inputs) {
+                if (!input.playerPicker || !input.value.empty()) valid &= add(input.callback, input.value);
+            }
+            for (const auto& check : wrenchDialog_.checkboxes) valid &= add(check.callback, check.checked ? "1" : "0");
+            if (!valid) {
+                wrenchStatus_ = "Dialog fields cannot contain line breaks or |.";
+                return;
+            }
+            const auto denialBaseline = bot->lastWrenchDenial().sequence;
+            const auto sent = bot->replyToWrenchDialog(wrenchDialog_.sequence, fields);
+            if (sent.isOk()) {
+                wrenchSequence_ = wrenchDialog_.sequence;
+                wrenchDialog_.sequence = 0;
+                wrenchDenialSequence_ = denialBaseline;
+                wrenchUntil_ = ImGui::GetTime() + 5.0;
+                waitingForFollowup_ = true;
+                wrenchStatus_.clear();
+                ImGui::SetScrollY(0.0f);
+            } else {
+                wrenchStatus_ = sent.error().toString();
+            }
+        };
+        using Row = zephyr::bot::DialogRequest::Row;
+        bool completed = false;
+        for (const auto& row : wrenchDialog_.rows) {
+            if (wrenchDialog_.sequence == 0) break;
+            switch (row.kind) {
+            case Row::Kind::Text: {
+                const TextStyleScope body(row.large ? TextStyle::H1 : TextStyle::H2);
+                if (drawIcon(row.icon, ImGui::GetTextLineHeight())) ImGui::SameLine();
+                growtopiaText(row.text, bodyColor);
+                break;
+            }
+            case Row::Kind::Spacer:
+                ImGui::Dummy(ImVec2(0.0f, space(row.large ? 4 : 2)));
+                break;
+            case Row::Kind::Input:
+                ImGui::BeginDisabled(!canReply);
+                drawInput(wrenchDialog_.inputs[row.index]);
+                ImGui::EndDisabled();
+                break;
+            case Row::Kind::Checkbox:
+                ImGui::BeginDisabled(!canReply);
+                drawCheckbox(wrenchDialog_.checkboxes[row.index]);
+                ImGui::EndDisabled();
+                break;
+            case Row::Kind::Button:
+                ImGui::BeginDisabled(!canReply);
+                if (drawIcon(row.icon, space(7))) ImGui::SameLine();
+                drawAction(wrenchDialog_.buttons[row.index], row.index, row.large);
+                ImGui::EndDisabled();
+                break;
+            }
+        }
+        if (wrenchDialog_.rows.empty()) {
+            if (!wrenchDialog_.displayText.empty()) {
+                const TextStyleScope body(TextStyle::H2);
+                growtopiaText(wrenchDialog_.displayText, bodyColor);
+            }
+            ImGui::BeginDisabled(!canReply);
+            for (auto& input : wrenchDialog_.inputs) drawInput(input);
+            for (auto& check : wrenchDialog_.checkboxes) drawCheckbox(check);
+            ImGui::EndDisabled();
+        }
+        ImGui::Spacing();
+        const std::string cancel = game::colorStripped(wrenchDialog_.cancelLabel);
+        const bool showClose = !cancel.empty() || wrenchDialog_.quickExit ||
+                               wrenchDialog_.buttons.empty() || !canReply;
+        bool haveFooterButton = false;
+        if (!completed && wrenchDialog_.sequence != 0 && showClose) {
+            completed = dialogButton(cancel.empty() ? "Close##cancel" : cancel + "##cancel", true);
+            haveFooterButton = true;
+        }
+        const auto& buttons = wrenchDialog_.buttons;
+        ImGui::BeginDisabled(!canReply);
+        for (size_t i = 0; i < buttons.size() && !completed && wrenchDialog_.sequence != 0; ++i) {
+            if (!buttons[i].footer && !wrenchDialog_.rows.empty()) continue;
+            const float remaining = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x -
+                                    ImGui::GetItemRectMax().x;
+            {
+                const TextStyleScope buttonText(TextStyle::H2);
+                const float need = ImGui::CalcTextSize(game::colorStripped(buttons[i].label).c_str()).x +
+                                   2 * ImGui::GetStyle().FramePadding.x + ImGui::GetStyle().ItemSpacing.x;
+                if (haveFooterButton && need <= remaining) ImGui::SameLine();
+            }
+            drawAction(buttons[i], i);
+            haveFooterButton = true;
+        }
+        ImGui::EndDisabled();
+        ImGui::PopID();
+        if (completed) close();
+        if (!canReply && !wrenchDialog_.name.empty()) ImGui::TextUnformatted("This dialog is no longer active.");
+    }
+    if (wrenchUntil_ > 0.0) {
+        ImGui::TextUnformatted("Waiting for server dialog...");
+    }
+    if (!wrenchStatus_.empty()) growtopiaText(wrenchStatus_, IM_COL32(255, 214, 136, 255));
+    if (followupTimedOut || (!hasDialog && dialogButton("Close##wrench_dialog", true)) ||
+        ImGui::IsKeyPressed(ImGuiKey_Escape, false)) close();
+    ImGui::PopStyleColor(12);
+    ImGui::PopStyleVar(3);
+    ImGui::EndPopup();
+    ImGui::PopStyleColor(7);
+    ImGui::PopStyleVar(4);
 }
 
 void WorldPage::drawToolbar(PanelContext& context, zephyr::bot::Bot& bot) {
@@ -297,8 +734,10 @@ void WorldPage::drawToolbar(PanelContext& context, zephyr::bot::Bot& bot) {
             ImGui::Checkbox("Players", &showPlayers_);
             ImGui::Checkbox("Drops", &showDrops_);
             ImGui::Checkbox("Walkable", &showWalkable_);
-            ImGui::Checkbox("Flat blocks", &flatBlocks_);
-            setTooltip("Draw each tile as a flat coloured square instead of rttex sprites -- no atlas decoding, lighter on low-spec and RDP");
+            if (context.app != nullptr &&
+                ImGui::Checkbox("Simplified world rendering", &context.performanceMode)) {
+                persistBool(*context.app, "appearance.performance_mode", context.performanceMode);
+            }
             ImGui::Separator();
             ImGui::Checkbox("Tile inspector", &showInspector_);
             setTooltip("The right-hand panel that describes the tile under the pointer");

@@ -25,6 +25,7 @@ const char* toString(EventType type) noexcept {
     case EventType::BotConnected: return "bot_connected";
     case EventType::BotDisconnected: return "bot_disconnected";
     case EventType::BotError: return "bot_error";
+    case EventType::ClientIdentityConfirmed: return "client_identity_confirmed";
     case EventType::WorldEntered: return "world_entered";
     case EventType::WorldLeft: return "world_left";
     case EventType::WorldUpdated: return "world_updated";

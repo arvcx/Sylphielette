@@ -25,7 +25,6 @@ enum class Page : uint8_t {
     Console,
     World,
     Proxy,
-    Switch,
     Database,
     GrowScan,
     Settings,
@@ -118,7 +117,8 @@ float actionBarHeight();
 /// Segmented selector for pages that host more than one existing panel. The
 /// underline slides between the labels. Returns the index of the button
 /// pressed this frame, or -1.
-int sectionTabs(const char* id, int current, const char* const labels[], int count);
+int sectionTabs(const char* id, int current, const char* const labels[], int count,
+                bool fillWidth = false);
 
 // ---------------------------------------------------------------------------
 // Settings form helpers

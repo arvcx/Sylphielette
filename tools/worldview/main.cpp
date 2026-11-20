@@ -190,8 +190,8 @@ std::vector<uint8_t> buildWorldBlob(const WorldIds& ids, std::vector<std::string
 
     const auto foregroundAt = [&ids](int32_t x, int32_t y) -> uint16_t {
         if (y == kGroundRow) {
-            if (x == 8 || x == 17) {
-                return ids.seedFg; // a planted tree
+            if (x == 8 || x == 17 || x == 20) {
+                return ids.seedFg; // a planted tree, or the seedling below
             }
             return ids.grassFg;
         }
@@ -216,12 +216,14 @@ std::vector<uint8_t> buildWorldBlob(const WorldIds& ids, std::vector<std::string
             writer.writeU16(foreground);
             writer.writeU16(ids.floorBg);
             writer.writeU16(0); // parent index
-            writer.writeU16(0); // flags
+            writer.writeU16(x == 20 && y == kGroundRow ? zephyr::game::tileFlags::kIsSeedling : 0);
             if (foreground != 0) {
                 ++drawnLayers;
             }
         }
     }
+    notes.push_back("seedling: tile 20," + std::to_string(kGroundRow) +
+                    " uses " + zephyr::game::kSeedAtlas + "; grown trees composite " + zephyr::game::kTreeAtlas);
     notes.push_back("world: WORLDVIEW " + std::to_string(kWorldWidth) + "x" +
                     std::to_string(kWorldHeight) + ", " +
                     std::to_string(kWorldWidth * kWorldHeight) + " tiles, " +
@@ -242,8 +244,8 @@ std::vector<uint8_t> buildWorldBlob(const WorldIds& ids, std::vector<std::string
     writer.writeU32(2);
     for (uint32_t i = 0; i < 2; ++i) {
         writer.writeU16(ids.dropId);
-        writer.writeF32(static_cast<float>(drops[i].x) * 32.0f + 16.0f);
-        writer.writeF32(static_cast<float>(drops[i].y) * 32.0f + 16.0f);
+        writer.writeF32(static_cast<float>(drops[i].x) * 32.0f + 16.0f + (i == 0 ? 8.0f : 0.0f));
+        writer.writeF32(static_cast<float>(drops[i].y) * 32.0f + 16.0f + (i == 0 ? 0.0f : 8.0f));
         writer.writeU8(1); // count
         writer.writeU8(0); // flags
         writer.writeU32(i + 1);
@@ -300,7 +302,15 @@ void countLayers(const Bot& bot, const ItemDatabase& items, AtlasTextures& atlas
             const bool isTree =
                 item != nullptr && item->isSeedItem() && zephyr::game::treeSpriteRects(*item, trunk, leaves);
             if (isTree) {
-                if (atlas.acquireTree(*item, trunk, leaves, state).ready()) {
+                if (tile->isSeedling()) {
+                    const zephyr::game::SeedSprite seed = zephyr::game::seedSprite(*item);
+                    const zephyr::game::SpriteRect icon{seed.base.x, seed.base.y, seed.base.size};
+                    if (resolves(atlas.acquireSprite(*item, icon, state))) {
+                        ++out.sprite;
+                    } else {
+                        ++out.block;
+                    }
+                } else if (atlas.acquireTree(*item, trunk, leaves, state).ready()) {
                     ++out.sprite;
                     continue;
                 }
@@ -359,6 +369,7 @@ std::vector<std::string> distinctTextureFiles(const ItemDatabase& items, const W
     }
     if (ids.seedFg != 0) {
         add(zephyr::game::kTreeAtlas);
+        add(zephyr::game::kSeedAtlas);
     }
     return files;
 }

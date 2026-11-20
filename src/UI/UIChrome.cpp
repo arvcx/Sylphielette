@@ -1,6 +1,7 @@
 #include "UI/UIChrome.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
@@ -27,7 +28,6 @@ const PageDescriptor kPages[] = {
     {Page::Console, "Console", icon::Console, "", "Server lines, chat and the wire."},
     {Page::World, "World", icon::World, "", "The world map and what is standing in it."},
     {Page::Proxy, "Proxy", icon::Proxy, "", "SOCKS5 proxies for the fleet, and their health."},
-    {Page::Switch, "Switch", icon::Switch, "", "Move bots between worlds."},
     {Page::Database, "Database", icon::Database, "", "The item catalogue and the game files on disk."},
     {Page::GrowScan, "GrowScan", icon::ViewError, "", "Find seeds and blocks on the ground."},
     {Page::Settings, "Settings", icon::Settings, "", "Appearance, startup, licence and updates."},
@@ -44,29 +44,6 @@ ImVec4 rgba(const ImVec4& color, float alpha = 1.0f) {
 ImVec4 mix(const ImVec4& from, const ImVec4& to, float t) {
     return ImVec4(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t,
                   from.z + (to.z - from.z) * t, 1.0f);
-}
-
-/// Pushes the widget column width so the widget fills the rest of the row.
-struct FormRow {
-    FormRow() {
-        ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * (1.0f - kLabelColumnFraction));
-    }
-    ~FormRow() { ImGui::PopItemWidth(); }
-};
-
-/// Left column of a settings row: the label, with its own hover tooltip so a hint
-/// never leaks onto a neighbouring widget.
-void labelColumn(const char* label, const char* hint) {
-    const Palette p = palette();
-    ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textPrimary));
-    ImGui::TextUnformatted(label);
-    ImGui::PopStyleColor();
-    if (hint != nullptr) {
-        setTooltip(hint);
-    }
-    ImGui::SameLine();
-    ImGui::SameLine(ImGui::GetContentRegionAvail().x * kLabelColumnFraction -
-                    ImGui::GetStyle().ItemSpacing.x);
 }
 
 void hintTooltip(const char* hint) {
@@ -136,8 +113,7 @@ bool motionButton(const char* id, const char* glyph, const char* text, bool enab
     }
 
     ImGui::BeginDisabled(!enabled);
-    ImGui::InvisibleButton(id, size);
-    const bool pressed = enabled && ImGui::IsItemClicked();
+    const bool pressed = ImGui::InvisibleButton(id, size, ImGuiButtonFlags_EnableNav);
     const bool hovered = ImGui::IsItemHovered();
     const bool held = hovered && ImGui::IsMouseDown(0);
     const bool focused = ImGui::IsItemFocused();
@@ -145,7 +121,7 @@ bool motionButton(const char* id, const char* glyph, const char* text, bool enab
 
     // Eased hover, so the fill arrives rather than appearing. The key is the
     // label, which is stable per button.
-    const std::string key = "btn." + std::string(id);
+    const std::string key = "btn." + std::to_string(ImGui::GetID(id));
     const float hover = anim::value(key + ".h", hovered && enabled ? 1.0f : 0.0f, 16.0f);
     // The press is a short dip back towards the resting fill, which reads as
     // the button absorbing the click.
@@ -160,13 +136,7 @@ bool motionButton(const char* id, const char* glyph, const char* text, bool enab
     ImVec4 fill = mix(p.surfaceOverlay, p.surfaceHover, shade);
     ImVec4 ink = enabled ? mix(p.textMuted, p.textPrimary, shade) : mix(p.textDim, p.textMuted, shade);
     if (variant == ButtonVariant::Primary) {
-        // Not full-brightness white: the accent is a near-white grey, and at
-        // full strength a Primary read as a hole in the dark UI. A 7% step
-        // towards the background keeps it the lightest control without glare.
         fill = mix(p.accent, p.accentHover, shade);
-        fill.x *= 0.93f;
-        fill.y *= 0.93f;
-        fill.z *= 0.93f;
         if (dip > 0.01f) {
             fill = mix(p.accentActive, p.accentHover, shade * 0.5f);
         }
@@ -204,12 +174,14 @@ bool motionButton(const char* id, const char* glyph, const char* text, bool enab
     ImFont* font = rowFont(shade > 0.5f || variant == ButtonVariant::Primary);
     const float fontSize = ImGui::GetFontSize();
     const float textWidth = pairWidth(glyph, text, gap);
-    float x = min.x + (max.x - min.x - textWidth) * 0.5f;
+    float x = min.x + std::max(style.FramePadding.x, (max.x - min.x - textWidth) * 0.5f);
     const float baseline = min.y + (max.y - min.y - fontSize) * 0.5f;
     const ImU32 colourU32 = ImGui::ColorConvertFloat4ToU32(colour);
+    draw->PushClipRect(min, max, true);
     draw->AddText(font, fontSize, ImVec2(x, baseline), colourU32, glyph);
     x += ImGui::CalcTextSize(glyph).x + gap;
     draw->AddText(font, fontSize, ImVec2(x, baseline), colourU32, text);
+    draw->PopClipRect();
     return pressed;
 }
 
@@ -234,34 +206,15 @@ void pageHeader(Page page) {
     const PageDescriptor& descriptor = pageDescriptor(page);
     const Palette p = palette();
 
-    // The name and its purpose share one baseline. The purpose is a caption
-    // and the name is a title, so a purpose set *under* the name read as a
-    // second heading; beside it, it reads as what it is: a one-line answer to
-    // "what is this page for".
-    float titleAscent = 0.0f;
-    float titleTop = 0.0f;
-    float titleRight = 0.0f;
     {
-        TextStyleScope scope(TextStyle::H1);
+        TextStyleScope scope(TextStyle::Display);
         ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textPrimary));
         ImGui::TextUnformatted(descriptor.label);
-        titleAscent = ImGui::GetFontBaked()->Ascent;
-        titleTop = ImGui::GetItemRectMin().y;
-        titleRight = ImGui::GetItemRectMax().x;
         ImGui::PopStyleColor();
     }
     if (descriptor.subtitle != nullptr && descriptor.subtitle[0] != '\0') {
-        TextStyleScope caption(TextStyle::Caption);
-        const float captionAscent = ImGui::GetFontBaked()->Ascent;
-        ImGui::SetCursorScreenPos(ImVec2(titleRight + space(2), titleTop + titleAscent - captionAscent));
-        ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textMuted));
-        ImGui::TextUnformatted(descriptor.subtitle);
-        ImGui::PopStyleColor();
+        ImGui::SetItemTooltip("%s", descriptor.subtitle);
     }
-    // One step of breathing room before the page's own content. No rule: the
-    // navigation bar already draws one, and two rules a few pixels apart read
-    // as a mistake.
-    ImGui::Dummy(ImVec2(0.0f, space(1)));
 }
 
 bool beginHost() {
@@ -304,9 +257,22 @@ bool navigationTab(const char* label, const ImVec2& size, bool active) {
 }
 
 Page drawTopNavigation(Page current, Page lastTool) {
-    constexpr Page mainPages[] = {Page::Bots, Page::List, Page::Executor,
-                                  Page::Proxy, Page::Switch, Page::Database};
-    constexpr int tabCount = 8;
+    struct NavItem {
+        const char* glyph;
+        const char* label;
+        Page target;
+        bool active;
+    };
+    const auto item = [&](Page page) {
+        const auto& descriptor = pageDescriptor(page);
+        return NavItem{descriptor.glyph, descriptor.label, page, page == current};
+    };
+    const std::array entries{
+        item(Page::Bots), item(Page::List), item(Page::Executor), item(Page::Proxy),
+        item(Page::Database),
+        NavItem{icon::Wrench, "Tools", lastTool, isToolsPage(current)}, item(Page::Settings),
+    };
+    constexpr std::size_t tabCount = std::tuple_size_v<decltype(entries)>;
 
     Page selected = current;
     ImGui::PushID("top_navigation");
@@ -314,31 +280,27 @@ Page drawTopNavigation(Page current, Page lastTool) {
 
     const float available = ImGui::GetContentRegionAvail().x;
     const float gap = ImGui::GetStyle().ItemSpacing.x;
-    const float minWidth = ImGui::CalcTextSize(icon::label(icon::Database, "Database")).x
-                           + ImGui::GetStyle().FramePadding.x * 2.0f;
-    const int perRow = available >= tabCount * minWidth + (tabCount - 1) * gap
-                           ? tabCount : tabCount / 2;
-    const float width = (available - (perRow - 1) * gap) / perRow;
-    const ImVec2 size(width, ImGui::GetFrameHeight() + space(1));
-    const auto button = [&](const char* glyph, const char* label, bool active) {
-        return navigationTab(icon::label(glyph, label), size, active);
-    };
-
-    int index = 0;
-    for (const Page page : mainPages) {
-        if (index++ % perRow != 0) ImGui::SameLine();
-        const auto& descriptor = pageDescriptor(page);
-        if (button(descriptor.glyph, descriptor.label, page == current)) selected = page;
+    std::array<float, tabCount> widths{};
+    float total = gap * static_cast<float>(tabCount - 1);
+    float widest = 0.0f;
+    for (std::size_t i = 0; i < tabCount; ++i) {
+        widths[i] = ImGui::CalcTextSize(icon::label(entries[i].glyph, entries[i].label)).x + space(4);
+        total += widths[i];
+        widest = std::max(widest, widths[i]);
     }
-
-    if (index++ % perRow != 0) ImGui::SameLine();
-    if (button(icon::Wrench, "Tools", isToolsPage(current))) {
-        selected = lastTool;
-    }
-
-    if (index % perRow != 0) ImGui::SameLine();
-    if (button(icon::Settings, "Settings", current == Page::Settings)) {
-        selected = Page::Settings;
+    const std::size_t perRow = available >= total ? tabCount
+                               : available >= 4 * widest + 3 * gap ? 4 : 2;
+    const float columns = static_cast<float>(perRow);
+    const float equalWidth = (available - (columns - 1.0f) * gap) / columns;
+    const float height = ImGui::GetFrameHeight() + space(1);
+    for (std::size_t i = 0; i < tabCount; ++i) {
+        if (i % perRow != 0) ImGui::SameLine();
+        const float width = perRow == tabCount ? widths[i] + (available - total) / columns
+                                              : equalWidth;
+        const auto& entry = entries[i];
+        if (navigationTab(icon::label(entry.glyph, entry.label), ImVec2(width, height), entry.active)) {
+            selected = entry.target;
+        }
     }
     ImGui::PopStyleVar();
     ImGui::PopID();
@@ -346,8 +308,12 @@ Page drawTopNavigation(Page current, Page lastTool) {
 }
 
 bool beginContentRegion() {
-    return ImGui::BeginChild("##content", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None,
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(space(2), space(2)));
+    const bool visible = ImGui::BeginChild("##content", ImVec2(0.0f, 0.0f),
+                             ImGuiChildFlags_AlwaysUseWindowPadding,
                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar();
+    return visible;
 }
 
 void endContentRegion() { ImGui::EndChild(); }
@@ -398,18 +364,14 @@ bool actionButton(const char* glyph, const char* label, bool enabled, const char
 bool beginPanelPage(const char* id) { return beginPanelPage(id, ImVec2(0.0f, 0.0f)); }
 
 bool beginPanelPage(const char* id, const ImVec2& size) {
-    // Every page's inner padding comes from the theme's spacing scale, not from
-    // whatever the surrounding child happened to inherit. That is what makes
-    // Bots, Bot detail, Automation and the rest share one edge inset.
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(space(2), space(2)));
-    ImGui::PushID(id);
-    return ImGui::BeginChild("##page", size, ImGuiChildFlags_None);
+    return beginPanelPage(id, size, ImGuiWindowFlags_None);
 }
 
 bool beginPanelPage(const char* id, const ImVec2& size, ImGuiWindowFlags flags) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(space(2), space(2)));
     ImGui::PushID(id);
-    return ImGui::BeginChild("##page", size, ImGuiChildFlags_None, flags);
+    return ImGui::BeginChild("##page", size, ImGuiChildFlags_None,
+                             flags | ImGuiWindowFlags_NoBackground);
 }
 
 void endPanelPage() {
@@ -418,7 +380,7 @@ void endPanelPage() {
     ImGui::PopStyleVar();
 }
 
-int sectionTabs(const char* id, int current, const char* const labels[], int count) {
+int sectionTabs(const char* id, int current, const char* const labels[], int count, bool fillWidth) {
     if (count <= 0) {
         return -1;
     }
@@ -435,7 +397,7 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
     for (int i = 0; i < count; ++i) {
         total += ImGui::CalcTextSize(labels[i]).x + padX * 2.0f + gap;
     }
-    if (total > ImGui::GetContentRegionAvail().x - 4.0f) {
+    if (!fillWidth && total > ImGui::GetContentRegionAvail().x - 4.0f) {
         ImGui::PushID(id);
         ImGui::SetNextItemWidth(std::min(260.0f, ImGui::GetContentRegionAvail().x));
         const int safe = std::clamp(current, 0, count - 1);
@@ -465,7 +427,13 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
     ImDrawList* draw = ImGui::GetWindowDrawList();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const float fullLeft = origin.x;
-    const float fullRight = ImGui::GetContentRegionMax().x;
+    const float stripWidth = ImGui::GetContentRegionAvail().x;
+    const float fullRight = fullLeft + stripWidth;
+    const float tabGap = fillWidth ? std::min(gap, stripWidth / count * 0.1f) : gap;
+    const float equalWidth = (stripWidth - tabGap * (count - 1)) / count;
+    const auto tabWidth = [&](int index) {
+        return fillWidth ? equalWidth : ImGui::CalcTextSize(labels[index]).x + padX * 2.0f;
+    };
     const std::string key = std::string(id) + ".tab";
 
     // The selected position is computed from the labels *before* drawing, so the
@@ -476,11 +444,11 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
     float selectedX = fullLeft;
     float selectedWidth = 0.0f;
     for (int i = 0; i < count; ++i) {
-        const float width = ImGui::CalcTextSize(labels[i]).x + padX * 2.0f;
+        const float width = tabWidth(i);
         if (i == safe) {
             selectedWidth = width;
         } else if (i < safe) {
-            selectedX += width + gap;
+            selectedX += width + tabGap;
         }
     }
 
@@ -502,11 +470,11 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
     float x = fullLeft;
     for (int i = 0; i < count; ++i) {
         const bool selected = i == safe;
-        const float width = ImGui::CalcTextSize(labels[i]).x + padX * 2.0f;
+        const float width = tabWidth(i);
         ImGui::SetCursorScreenPos(ImVec2(x, origin.y));
         ImGui::PushID(i);
-        ImGui::InvisibleButton("##tab", ImVec2(width, rowHeight));
-        const bool clicked = ImGui::IsItemClicked();
+        const bool clicked =
+            ImGui::InvisibleButton("##tab", ImVec2(width, rowHeight), ImGuiButtonFlags_EnableNav);
         const bool hovered = ImGui::IsItemHovered();
         const bool focused = ImGui::IsItemFocused();
         ImGui::PopID();
@@ -527,14 +495,19 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
         ImFont* font = rowFont(selected);
         const ImVec4 colour = selected ? rgba(p.textPrimary) : mix(p.textMuted, p.textPrimary, shade * 0.6f);
         // Every label shares one baseline, centred in the same row height.
-        draw->AddText(font, ImGui::GetFontSize(),
-                      ImVec2(x + padX, origin.y + (rowHeight - ImGui::GetFontSize()) * 0.5f),
-                      ImGui::ColorConvertFloat4ToU32(colour), labels[i]);
+        const float fontSize = ImGui::GetFontSize();
+        const float textWidth = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, labels[i]).x;
+        const float textOffset = fillWidth ? std::max(0.0f, (width - textWidth) * 0.5f) : padX;
+        const ImVec4 textClip(x, origin.y, x + width, origin.y + rowHeight);
+        draw->AddText(font, fontSize,
+                      ImVec2(x + textOffset, origin.y + (rowHeight - fontSize) * 0.5f),
+                      ImGui::ColorConvertFloat4ToU32(colour), labels[i], nullptr, 0.0f,
+                      fillWidth ? &textClip : nullptr);
 
         if (clicked) {
             pressed = i;
         }
-        x += width + gap;
+        x += width + tabGap;
     }
 
     ImGui::EndChild();
@@ -560,9 +533,15 @@ void formSection(const char* title) {
 }
 
 void formValue(const char* label, const std::string& value, StatusKind kind) {
-    FormRow row;
-    labelColumn(label, nullptr);
-    coloredText(value, kind);
+    const float rowWidth = ImGui::GetContentRegionAvail().x;
+    const float valueColumn = std::max(rowWidth * kLabelColumnFraction,
+                                      ImGui::CalcTextSize(label).x + space(3));
+    const float rowStart = ImGui::GetCursorPosX();
+    mutedText(label);
+    if (rowWidth - valueColumn >= space(16)) {
+        ImGui::SameLine(rowStart + valueColumn);
+    }
+    coloredText(value, kind, true);
 }
 
 } // namespace zephyr::ui

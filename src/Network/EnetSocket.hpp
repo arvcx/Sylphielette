@@ -7,6 +7,7 @@
 // Reactor as the TCP login socket.
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -98,6 +99,9 @@ public:
     /// every service tick.
     [[nodiscard]] std::vector<uint8_t> takeExtended();
 
+    /// Takes one complete channel-zero ENet message.
+    [[nodiscard]] std::vector<uint8_t> takePacket();
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -106,7 +110,8 @@ private:
     EnetOptions options_{};
     std::string peer_;
     std::string lastError_;
-    std::vector<uint8_t> receiveQueue_;
+    std::deque<std::vector<uint8_t>> receiveQueue_;
+    size_t receiveOffset_ = 0;
     std::vector<uint8_t> lastExtended_;
     Reactor* reactor_ = nullptr;
     Reactor::TimerId serviceTimer_ = 0;

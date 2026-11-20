@@ -5,19 +5,27 @@
 #include <cstdio>
 #include <cstring>
 #include <cctype>
+#include <array>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
+#include <chrono>
 
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <enet/enet.h>
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
+#include <zlib.h>
 
 #include "UI/UIChrome.hpp"
+#include "UI/FramePacing.hpp"
 #include "UI/UIIcons.hpp"
 #include "UI/UIManager.hpp"
 #include "UI/UITheme.hpp"
@@ -43,6 +51,8 @@
 #include "UI/Panels/BotStatusText.hpp"
 #include "UI/Panels/WorldPage.hpp"
 #include "UI/UIWidgets.hpp"
+#include "UI/Login/BrowserSignIn.hpp"
+#include "UI/Login/CdpWebSocket.hpp"
 
 // Widget tests, driven through a real ImGui context with no window.
 //
@@ -84,6 +94,7 @@ struct WorldPageTestAccess {
     static void fillLongWrench(WorldPage& page, const bot::Bot& bot) {
         page.wrenchBotId_ = bot.id();
         page.wrenchWorld_ = bot.world().name();
+        page.wrenchWorldGeneration_ = bot.worldGeneration();
         page.wrenchDialog_.sequence = 1;
         page.wrenchDialog_.title = "Edit World Lock";
         for (int i = 0; i < 32; ++i) {
@@ -91,6 +102,25 @@ struct WorldPageTestAccess {
             page.wrenchDialog_.checkboxes.push_back({label, label, false});
         }
     }
+
+    static void waitForWrench(WorldPage& page, const bot::Bot& bot) {
+        page.wrenchBotId_ = bot.id();
+        page.wrenchWorld_ = bot.world().name();
+        page.wrenchWorldGeneration_ = bot.worldGeneration();
+        page.wrenchDenialSequence_ = bot.lastWrenchDenial().sequence;
+        page.wrenchUntil_ = ImGui::GetTime() + 5.0;
+        ImGui::OpenPopup("##world_wrench");
+    }
+
+    static std::string_view wrenchStatus(const WorldPage& page) { return page.wrenchStatus_; }
+
+    static void waitForPlayerWrench(WorldPage& page, const bot::Bot& bot, int32_t netId) {
+        page.wrenchPlayerNetId_ = netId;
+        page.openWrenchDialog(bot, bot.worldGeneration(), bot.lastDialog().sequence,
+                              bot.lastWrenchDenial().sequence);
+    }
+
+    static const bot::DialogRequest& wrenchDialog(const WorldPage& page) { return page.wrenchDialog_; }
 };
 
 } // namespace zephyr::ui
@@ -188,20 +218,64 @@ void writeEmptyString(zephyr::protocol::ByteWriter& writer) {
     writer.writeU16(0);
 }
 
-std::unique_ptr<zephyr::game::ItemDatabase> rendererItems() {
+struct TemporaryDirectory {
+    std::filesystem::path path = std::filesystem::temp_directory_path() /
+        ("zephyr-ui-renderer-" + std::to_string(std::rand()));
+    TemporaryDirectory() { std::filesystem::create_directories(path / "cache/game"); }
+    ~TemporaryDirectory() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+};
+
+void writeColourAtlas(const std::filesystem::path& path, bool bottomUp) {
+    // A 2x2 cell, two opaque-weighted hues. Transparent pixels must not dilute
+    // the sampled colour, and the source's bottom-up order must be preserved.
+    const std::array<uint8_t, 16> rgba = bottomUp
+        ? std::array<uint8_t, 16>{0, 255, 0, 128, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0}
+        : std::array<uint8_t, 16>{255, 0, 0, 255, 0, 255, 0, 127, 0, 0, 0, 0, 0, 0, 0, 0};
+    std::vector<uint8_t> raw(124, 0);
+    std::memcpy(raw.data(), "RTTXTR", 6);
+    raw[6] = 1;
+    raw[8] = 2; raw[12] = 2; raw[28] = 1;
+    std::uint32_t format = 5121;
+    std::memcpy(raw.data() + 16, &format, 4);
+    raw[32] = 1;
+    raw[100] = 2; raw[104] = 2;
+    std::uint32_t length = 16;
+    std::memcpy(raw.data() + 108, &length, 4);
+    raw.insert(raw.end(), rgba.begin(), rgba.end());
+    uLongf compressedSize = compressBound(static_cast<uLong>(raw.size()));
+    std::vector<uint8_t> compressed(compressedSize);
+    LUM_CHECK_EQ(compress(compressed.data(), &compressedSize, raw.data(),
+                          static_cast<uLong>(raw.size())),
+                 Z_OK);
+    compressed.resize(compressedSize);
+    std::vector<uint8_t> packed(32, 0);
+    std::memcpy(packed.data(), "RTPACK", 6);
+    packed[6] = 1; packed[16] = 1;
+    std::memcpy(packed.data() + 8, &compressedSize, 4);
+    const std::uint32_t rawSize = static_cast<std::uint32_t>(raw.size());
+    std::memcpy(packed.data() + 12, &rawSize, 4);
+    packed.insert(packed.end(), compressed.begin(), compressed.end());
+    std::ofstream file(path, std::ios::binary);
+    file.write(reinterpret_cast<const char*>(packed.data()), packed.size());
+    LUM_CHECK(file.good());
+}
+
+std::unique_ptr<zephyr::game::ItemDatabase> rendererItems(uint32_t wrenchableId = 0) {
     zephyr::protocol::ByteWriter writer;
     writer.writeU16(11);
-    writer.writeU32(2);
-    for (uint32_t id : {2u, 3u}) {
+    writer.writeU32(4);
+    for (uint32_t id : {2u, 3u, 36u, 4u}) {
         // Each item names its own sheet: the seed's tree composite reads
         // tiles_page1 (kTreeAtlas) whatever the item says, so the plain dirt
         // block is kept on another page or the two routes cannot be told apart.
-        const char* sheet = id == 3 ? "tiles_page1.rttex" : "tiles_page2.rttex";
+        const char* sheet = id == 3 ? "tiles_page1.rttex"
+                            : id == 36 ? "player_shirt.rttex" : "tiles_page2.rttex";
         const size_t sheetLength = std::strlen(sheet);
         writer.writeU32(id);
-        writer.writeU16(0);
+        writer.writeU16(id == wrenchableId ? zephyr::game::itemFlags::kWrenchable : 0);
         writer.writeU8(id == 3 ? zephyr::game::itemType::kSeed
-                               : zephyr::game::itemType::kForegroundBlock);
+                               : id == 36 ? zephyr::game::itemType::kClothing
+                                         : zephyr::game::itemType::kForegroundBlock);
         writer.writeU8(0);
         writeItemName(writer, id, id == 3 ? "Dirt Seed" : "Dirt");
         writer.writeU16(static_cast<uint16_t>(sheetLength));
@@ -216,7 +290,7 @@ std::unique_ptr<zephyr::game::ItemDatabase> rendererItems() {
         writer.writeU8(0);
         writer.writeU8(6);
         writer.writeU32(0);
-        writer.writeU8(0);
+        writer.writeU8(id == 36 ? zephyr::game::clothingSlot::kShirt : 0);
         writer.writeU16(0);
         writer.writeU8(0);
         writeEmptyString(writer);
@@ -312,6 +386,179 @@ LUM_TEST(WorldPage, wrenchModalKeepsTheImGuiStyleStacksBalanced) {
         WorldPageTestAccess::drawWaitingWrench(page, context, false);
         LUM_CHECK(ImGui::IsPopupOpen("##world_wrench"));
     });
+}
+
+LUM_TEST(WorldPage, rejectsOrdinaryBlocksAndShowsCurrentWrenchDenial) {
+    ImGuiFixture imgui;
+    const auto items = rendererItems(4);
+    zephyr::bot::Bot bot(1, zephyr::bot::BotConfig{}, nullptr, items.get());
+    loadRendererWorld(bot);
+    bot.world().world().tile(3, 2)->foreground = 4;
+    PanelContext context;
+    WorldPage page;
+    const auto sendConsole = [&](const char* text) {
+        zephyr::protocol::VariantList data;
+        data.push_back(zephyr::protocol::Variant("OnConsoleMessage"));
+        data.push_back(zephyr::protocol::Variant(text));
+        bot.dispatchPacket(zephyr::protocol::GameUpdatePacket::callFunction("OnConsoleMessage", data));
+    };
+    sendConsole("This tile is locked.");
+    imgui.run([&] {
+        const auto dirt = page.requestWrench(bot, 2, 2, false);
+        LUM_CHECK(!dirt.isOk());
+        if (!dirt.isOk()) LUM_CHECK_EQ(dirt.error().code(), zephyr::core::ErrorCode::INVALID_ARGUMENT);
+        const auto editable = page.requestWrench(bot, 3, 2, false);
+        LUM_CHECK(!editable.isOk());
+        if (!editable.isOk()) LUM_CHECK_EQ(editable.error().code(), zephyr::core::ErrorCode::PLAYER_NOT_FOUND);
+        LUM_CHECK(!ImGui::IsPopupOpen("##world_wrench"));
+        WorldPageTestAccess::waitForWrench(page, bot);
+        page.drawWrenchDialog(context, &bot);
+        LUM_CHECK(WorldPageTestAccess::wrenchStatus(page).empty());
+    });
+    sendConsole("You can't wrench this block.");
+    imgui.run([&] {
+        page.drawWrenchDialog(context, &bot);
+        LUM_CHECK(WorldPageTestAccess::wrenchStatus(page) == "You can't wrench this block.");
+    });
+}
+
+LUM_TEST(WorldPage, playerWrenchDisplaysTheRequestedPlayersMenu) {
+    ImGuiFixture imgui;
+    zephyr::bot::Bot bot(1, zephyr::bot::BotConfig{}, nullptr, nullptr);
+    loadRendererWorld(bot);
+    PanelContext context;
+    WorldPage page;
+    const auto sendDialog = [&](const char* body) {
+        zephyr::protocol::VariantList data;
+        data.push_back(zephyr::protocol::Variant("OnDialogRequest"));
+        data.push_back(zephyr::protocol::Variant(body));
+        bot.dispatchPacket(zephyr::protocol::GameUpdatePacket::callFunction("OnDialogRequest", data));
+    };
+
+    imgui.run([&] {
+        WorldPageTestAccess::waitForPlayerWrench(page, bot, 7);
+        page.drawWrenchDialog(context, &bot);
+    });
+    sendDialog("embed_data|tilex|2|\nend_dialog|lock_edit|Cancel|OK|\n");
+    imgui.run([&] {
+        page.drawWrenchDialog(context, &bot);
+        LUM_CHECK(WorldPageTestAccess::wrenchDialog(page).name.empty());
+    });
+    sendDialog("embed_data|netID|8|\nend_dialog|popup|Cancel||\n");
+    imgui.run([&] {
+        page.drawWrenchDialog(context, &bot);
+        LUM_CHECK(WorldPageTestAccess::wrenchDialog(page).name.empty());
+    });
+    sendDialog("embed_data|netID|7|\nembed_data|netID|7|\n"
+               "add_button|seed_diary_customization|Seed Diary|noflags|0|0|\n"
+               "end_dialog|popup|Cancel||\n");
+    imgui.run([&] {
+        page.drawWrenchDialog(context, &bot);
+        const auto& dialog = WorldPageTestAccess::wrenchDialog(page);
+        LUM_CHECK_EQ(dialog.name, "popup");
+        LUM_CHECK_EQ(dialog.embedded.size(), 2u);
+        LUM_CHECK_EQ(dialog.buttons.size(), 1u);
+        if (!dialog.buttons.empty()) LUM_CHECK_EQ(dialog.buttons[0].id, "seed_diary_customization");
+    });
+}
+
+LUM_TEST(WorldPage, wrenchButtonsChainServerDialogsWithoutReusingStaleTargets) {
+    using namespace zephyr::protocol;
+    ImGuiFixture imgui;
+    std::vector<std::string> outgoing;
+    zephyr::bot::BotConfig config;
+    config.pacing.tileMs = 0;
+    config.pacing.jitterMs = 0;
+    zephyr::bot::Bot bot(1, config, nullptr, nullptr);
+    loadRendererWorld(bot);
+    zephyr::game::Player player;
+    player.netId = 7;
+    player.name = "Other Player";
+    bot.players().add(player);
+
+    ENetAddress address{};
+    address.host = ENET_HOST_TO_NET_32(0x7F000001);
+    std::unique_ptr<ENetHost, decltype(&enet_host_destroy)> host(
+        enet_host_create(&address, 1, 2, 0, 0), &enet_host_destroy);
+    LUM_CHECK(host != nullptr);
+    if (!host) return;
+    LUM_CHECK_EQ(enet_host_compress_with_range_coder(host.get()), 0);
+    host->checksum = enet_crc32;
+    host->usingNewPacketForServer = 1;
+    auto& connection = bot.connection();
+    auto& socket = *connection.eventWrapper();
+    LUM_CHECK(socket.connect({"127.0.0.1", host->address.port}).isOk());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!socket.connected() && std::chrono::steady_clock::now() < deadline) {
+        ENetEvent event{};
+        if (enet_host_service(host.get(), &event, 1) > 0 && event.type == ENET_EVENT_TYPE_RECEIVE) {
+            enet_packet_destroy(event.packet);
+        }
+        socket.service();
+    }
+    LUM_CHECK(socket.connected());
+    if (!socket.connected()) return;
+    connection.setPacketSink([&](bool sent, const GamePacket& packet) {
+        if (sent && packet.netId() == netid::Text) outgoing.push_back(packet.asText());
+    });
+    connection.armPacketCapture(std::chrono::seconds(30));
+
+    PanelContext context;
+    WorldPage page;
+    const auto draw = [&] { page.drawWrenchDialog(context, &bot); };
+    const auto sendDialog = [&](const char* body) {
+        VariantList data;
+        data.push_back(Variant("OnDialogRequest"));
+        data.push_back(Variant(body));
+        bot.dispatchPacket(GameUpdatePacket::callFunction("OnDialogRequest", data));
+        imgui.run(draw, 2);
+    };
+    const auto click = [&](const char* label) {
+        const auto& popups = ImGui::GetCurrentContext()->OpenPopupStack;
+        LUM_CHECK_EQ(popups.Size, 1);
+        if (popups.Size != 1 || popups[0].Window == nullptr) return;
+        const int sequence = static_cast<int>(bot.lastDialog().sequence);
+        const ImGuiID dialogId = popups[0].Window->GetID(sequence);
+        ImGui::ActivateItemByID(ImHashStr(label, 0, dialogId));
+        imgui.run(draw);
+    };
+
+    imgui.run([&] {
+        LUM_CHECK(page.requestPlayerWrench(bot, player.netId).isOk());
+        draw();
+    });
+    sendDialog("embed_data|netID|7|\nadd_button|acceptlock|Accept Access|\nend_dialog|popup|Cancel||\n");
+    click("Accept Access##0");
+    LUM_CHECK_EQ(outgoing.size(), 2u);
+    sendDialog("embed_data|netID|8|\nend_dialog|acceptaccess|Cancel|Accept|\n");
+    LUM_CHECK_EQ(WorldPageTestAccess::wrenchDialog(page).sequence, 0u);
+    sendDialog("end_dialog|acceptaccess|Cancel|Accept|\n");
+    LUM_CHECK_EQ(WorldPageTestAccess::wrenchDialog(page).name, "acceptaccess");
+    LUM_CHECK_EQ(outgoing.size(), 2u);
+    click("Accept##0");
+    LUM_CHECK_EQ(outgoing.size(), 3u);
+    if (outgoing.size() == 3) {
+        LUM_CHECK_EQ(outgoing[0], "action|wrench\n|netid|7\n");
+        LUM_CHECK_EQ(outgoing[1], "action|dialog_return\ndialog_name|popup\nnetID|7|\nbuttonClicked|acceptlock\n");
+        LUM_CHECK_EQ(outgoing[2], "action|dialog_return\ndialog_name|acceptaccess\n");
+    }
+    LUM_CHECK_EQ(WorldPageTestAccess::wrenchDialog(page).sequence, 0u);
+    sendDialog("end_dialog|drop_item|Cancel|Drop|\n");
+    LUM_CHECK_EQ(WorldPageTestAccess::wrenchDialog(page).sequence, 0u);
+    sendDialog("add_button|more_settings|More settings|\nend_dialog|player_settings|Cancel||\n");
+    LUM_CHECK_EQ(WorldPageTestAccess::wrenchDialog(page).name, "player_settings");
+    click("More settings##0");
+    LUM_CHECK_EQ(outgoing.size(), 4u);
+    LUM_CHECK_EQ(outgoing.back(), "action|dialog_return\ndialog_name|player_settings\nbuttonClicked|more_settings\n");
+    sendDialog("end_dialog|player_settings_confirm|Cancel|Continue|\n");
+    LUM_CHECK_EQ(WorldPageTestAccess::wrenchDialog(page).name, "player_settings_confirm");
+    click("Continue##0");
+    LUM_CHECK_EQ(outgoing.size(), 5u);
+    ImGui::GetIO().DeltaTime = 6.0f;
+    imgui.run(draw);
+    LUM_CHECK(ImGui::GetCurrentContext()->OpenPopupStack.empty());
+    sendDialog("end_dialog|late_followup|Cancel|Continue|\n");
+    LUM_CHECK_EQ(WorldPageTestAccess::wrenchDialog(page).sequence, 0u);
 }
 
 LUM_TEST(WorldPage, expandedWrenchDialogStaysCenteredAndCanScroll) {
@@ -855,6 +1102,137 @@ LUM_TEST(WorldCanvas, dropsKeepTheirPixelOffsetAndSeedlingsUseSeedSprites) {
     LUM_CHECK_MSG(tree, "the grown crop did not ask for the tree sheet");
 }
 
+LUM_TEST(WorldCanvas, performanceColoursComeFromTheDecodedPixels) {
+    ImGuiFixture fixture;
+    TemporaryDirectory temp;
+    writeColourAtlas(temp.path / "cache/game/tiles_page2.rttex", true);
+    const auto items = rendererItems();
+    if (items == nullptr) return;
+    AtlasTextures atlas;
+    atlas.setAssetRoot(temp.path.string());
+    const auto* dirt = items->find(2);
+    const auto* seed = items->find(3);
+    AtlasTextures::EntryState state;
+    zephyr::game::BgraColor colour;
+    LUM_CHECK(!atlas.itemColour(*dirt, {0, 0, 2}, state, colour));
+    LUM_CHECK(state == AtlasTextures::EntryState::Pending);
+    atlas.pump();
+    LUM_CHECK(atlas.itemColour(*dirt, {0, 0, 2}, state, colour));
+    LUM_CHECK(state == AtlasTextures::EntryState::Resident);
+    LUM_CHECK_EQ(static_cast<int>(colour.r), 169);
+    LUM_CHECK_EQ(static_cast<int>(colour.g), 85);
+    LUM_CHECK_EQ(static_cast<int>(colour.b), 0);
+    LUM_CHECK_EQ(atlas.residentCount(), 0u);
+    atlas.setCapacity(4);
+    LUM_CHECK(atlas.itemColour(*dirt, {0, 0, 2}, state, colour));
+    LUM_CHECK(!atlas.itemColour(*seed, {0, 0, 2}, state, colour));
+    LUM_CHECK(state == AtlasTextures::EntryState::Pending);
+    atlas.pump();
+    LUM_CHECK(!atlas.itemColour(*seed, {0, 0, 2}, state, colour));
+    LUM_CHECK(state == AtlasTextures::EntryState::Missing);
+    LUM_CHECK(!atlas.itemColour(*seed, {0, 0, 2}, state, colour));
+    LUM_CHECK_EQ(atlas.queuedCount(), 0u);
+    LUM_CHECK_EQ(atlas.residentCount(), 0u);
+}
+
+LUM_TEST(WorldCanvas, performanceHidesSeedsAndDropsWithoutChangingLocalChoices) {
+    ImGuiFixture fixture;
+    const auto items = rendererItems();
+    if (items == nullptr) return;
+    zephyr::bot::Bot bot(1, zephyr::bot::BotConfig{}, nullptr, items.get());
+    loadRendererWorld(bot);
+    AtlasTextures atlas;
+    WorldCanvas canvas;
+    WorldCanvasState state;
+    const ImDrawList* recorded = nullptr;
+    fixture.run([&] {
+        canvas.draw(bot, state, atlas, 2, true);
+        for (ImGuiWindow* window : ImGui::GetCurrentContext()->Windows) {
+            if (std::strstr(window->Name, "/##worldcanvas_") != nullptr) recorded = window->DrawList;
+        }
+    });
+    LUM_CHECK(recorded != nullptr);
+    if (recorded == nullptr) return;
+    int runs = 0;
+    int tiles = 0;
+    const ImVec2 whiteUv = ImGui::GetDrawListSharedData()->TexUvWhitePixel;
+    for (int i = 0; i + 5 < recorded->IdxBuffer.Size; ++i) {
+        if (recorded->IdxBuffer[i] + 1 == recorded->IdxBuffer[i + 1] &&
+            recorded->IdxBuffer[i] + 2 == recorded->IdxBuffer[i + 2] &&
+            recorded->IdxBuffer[i] == recorded->IdxBuffer[i + 3] &&
+            recorded->IdxBuffer[i] + 2 == recorded->IdxBuffer[i + 4] &&
+            recorded->IdxBuffer[i] + 3 == recorded->IdxBuffer[i + 5]) {
+            const ImDrawVert& a = recorded->VtxBuffer[recorded->IdxBuffer[i]];
+            const ImDrawVert& c = recorded->VtxBuffer[recorded->IdxBuffer[i + 2]];
+            if (a.uv.x == whiteUv.x && a.uv.y == whiteUv.y &&
+                (c.pos.x - a.pos.x) > 4.0f && (c.pos.y - a.pos.y) > 4.0f) {
+                ++runs;
+                tiles += static_cast<int>(std::lround((c.pos.x - a.pos.x) / (c.pos.y - a.pos.y)));
+            }
+        }
+    }
+    LUM_CHECK_EQ(runs, 4);
+    LUM_CHECK_EQ(tiles, 14); // 16 tiles, minus two seeds; the drop is not drawn.
+    LUM_CHECK(!state.flatBlocks);
+}
+
+LUM_TEST(WorldCanvas, playersUseServerColoursAndCataloguedClothingLayers) {
+    ImGuiFixture fixture;
+    const auto items = rendererItems();
+    zephyr::bot::Bot bot(1, zephyr::bot::BotConfig{}, nullptr, items.get());
+    loadRendererWorld(bot);
+    zephyr::game::Player player;
+    player.netId = 7;
+    player.worldX = 32.0f;
+    player.worldY = 34.0f; // standing on the floor at the top of row 2
+    player.clothing[zephyr::game::clothingSlot::kShirt] = 36;
+    player.skinColor = 0x13345677u; // BGRA: r=0x56, g=0x34, b=0x13.
+    player.hairColor = 0x11223344u;
+    bot.players().add(player);
+
+    AtlasTextures atlas;
+    WorldCanvas canvas;
+    WorldCanvasState state;
+    const ImDrawList* recorded = nullptr;
+    float floorY = 0.0f;
+    float screenTile = 0.0f;
+    fixture.run([&]() {
+        canvas.draw(bot, state, atlas, 0);
+        for (ImGuiWindow* window : ImGui::GetCurrentContext()->Windows) {
+            if (std::strstr(window->Name, "/##worldcanvas_") != nullptr) {
+                recorded = window->DrawList;
+                // The fixture has four rows and the floor is at the map centre.
+                floorY = window->InnerRect.GetCenter().y;
+                screenTile = std::clamp(std::min(window->InnerRect.GetWidth(),
+                                                 window->InnerRect.GetHeight()) / 4.0f,
+                                        kMinTilePixels, kMaxTilePixels);
+                break;
+            }
+        }
+    });
+    LUM_CHECK(recorded != nullptr);
+    if (recorded != nullptr) {
+        float firstY = floorY;
+        float lastY = 0.0f;
+        for (int i = 0; i < recorded->VtxBuffer.Size; ++i) {
+            const ImDrawVert& vertex = recorded->VtxBuffer[i];
+            if (vertex.col == IM_COL32(0x56, 0x34, 0x13, 255)) {
+                firstY = std::min(firstY, vertex.pos.y);
+                lastY = std::max(lastY, vertex.pos.y);
+            }
+        }
+        LUM_CHECK_MSG(firstY < lastY, "the avatar did not use the server skin colour");
+        LUM_CHECK(std::fabs((firstY + lastY) * 0.5f - (floorY - screenTile * 0.5f)) < 4.0f);
+    }
+    LUM_CHECK(atlas.queuedCount() > 0);
+    atlas.pump(16);
+    bool shirt = false;
+    for (const std::string& failure : atlas.failures()) {
+        shirt = shirt || failure == "player_shirt.rttex";
+    }
+    LUM_CHECK_MSG(shirt, "the worn item never requested its catalogued clothing sheet");
+}
+
 LUM_TEST(WireLog, aFrameIsRecordedOnlyWhenItsGateIsOn) {
     zephyr::core::EventBus bus;
     zephyr::game::ItemDatabase items;
@@ -971,6 +1349,51 @@ LUM_TEST(WorldCanvas, followCameraAppliesZoomFloorAndStopsAtTheWorldEdge) {
     fixture.run([&] { canvas.draw(bot, state, atlas, 0); });
     LUM_CHECK(std::fabs(state.panX + initialPanX) < 0.001f);
     LUM_CHECK(state.panY > 0.0f);
+}
+
+LUM_TEST(WorldCanvas, playerWrenchTakesTheClickAwayFromTheTile) {
+    ImGuiFixture fixture;
+    auto& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(256.0f, 256.0f);
+    const auto items = rendererItems();
+    zephyr::bot::Bot bot(1, zephyr::bot::BotConfig{}, nullptr, items.get());
+    loadRendererWorld(bot);
+    zephyr::game::Player player;
+    player.netId = 7;
+    player.name = "Player";
+    player.worldX = 48.0f;
+    player.worldY = 96.0f - zephyr::game::kPlayerFeetOffsetPixels;
+    bot.players().add(player);
+    AtlasTextures atlas;
+    WorldCanvas canvas;
+    WorldCanvasState state;
+    state.gameLook = true;
+    state.flatBlocks = true;
+    state.showPlayerWrenches = true;
+    state.minZoomTilePixels = 64.0f;
+    const auto draw = [&] { canvas.draw(bot, state, atlas, 0); };
+    ImVec2 wrenchCenter;
+    fixture.run([&] {
+        const float nameWidth = ImGui::CalcTextSize(player.name.c_str()).x;
+        const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
+        const float height = ImGui::GetFontSize();
+        draw();
+        const ImVec2 center = ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()).GetCenter();
+        wrenchCenter = ImVec2(center.x + (nameWidth + gap) * 0.5f, center.y - height * 0.5f - 2.0f);
+    }, 2);
+
+    io.AddMousePosEvent(wrenchCenter.x, wrenchCenter.y);
+    fixture.run(draw);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    fixture.run(draw);
+    LUM_CHECK_EQ(state.clickedX, -1);
+    LUM_CHECK(!state.holdingTile);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    fixture.run(draw);
+    LUM_CHECK_EQ(state.clickedWrenchNetId, 7);
+    LUM_CHECK_EQ(state.clickedX, -1);
+    fixture.run(draw);
+    LUM_CHECK_EQ(state.clickedWrenchNetId, 0);
 }
 
 LUM_TEST(WorldCanvas, leftPressOnAMapTileStaysHeldUntilRelease) {
@@ -1304,6 +1727,28 @@ LUM_TEST(Theme, thePresetNamesRoundTrip) {
     LUM_CHECK(!zephyr::ui::themePresetFromName("chartreuse", parsed));
 }
 
+LUM_TEST(FramePacing, usesTheConfiguredForegroundCapAndSlowsBackgroundDrawing) {
+    const zephyr::core::Config config;
+    LUM_CHECK_EQ(config.getInt(kFrameLimitKey, 0), std::int64_t{kDefaultFrameLimit});
+    LUM_CHECK_EQ(clampFrameLimit(-50), kMinFrameLimit);
+    LUM_CHECK_EQ(clampFrameLimit(500), kMaxFrameLimit);
+    LUM_CHECK(frameInterval(30, true) == frameInterval(60, true) * 2);
+    LUM_CHECK(frameInterval(15, true) < frameInterval(15, false));
+    LUM_CHECK(frameInterval(144, false) == kBackgroundPumpInterval);
+}
+
+LUM_TEST(SettingsForm, longLabelsDoNotOverlapValues) {
+    ImGuiFixture fixture;
+    fixture.run([] {
+        constexpr const char* label = "Measured foreground frame rate with a longer label";
+        const ImVec2 start = ImGui::GetCursorScreenPos();
+        const float labelWidth = ImGui::CalcTextSize(label).x;
+        formValue(label, "30 FPS");
+        const ImVec2 value = ImGui::GetItemRectMin();
+        LUM_CHECK(value.y > start.y || value.x >= start.x + labelWidth);
+    }, 2);
+}
+
 LUM_TEST(Theme, applyingAPresetChangesTheColoursImmediately) {
     // The theme has to be live: the palette a panel reads is the palette that
     // was applied, without a restart and without a second draw call.
@@ -1569,6 +2014,29 @@ LUM_TEST(GrowId, aGeneratedNameLooksLikeAPlayersName) {
     LUM_CHECK_MSG(names.size() >= 490, "the generator is not drawing from the whole list");
 }
 
+LUM_TEST(AccountFile, bulkPasteKeepsFullBundlesAndRejectsPasswordLines) {
+    const std::string token(96, 'A');
+    const std::string bundle = token + "|11111111111111111111111111111111|00:11:22:33:44:55|NONE0";
+    const std::string keyed = "token:" + token + "|rid:11111111111111111111111111111111|mac:00:11:22:33:44:55";
+    const auto parsed = zephyr::ui::parseBulkTokens(
+        "# accounts\r\n" + token + "\r\nAlice|" + token + "\n" + bundle + "\n" +
+        "Bob|" + bundle + "\nLegacy|password\nCarol|" + keyed + "\n");
+    LUM_CHECK_EQ(parsed.accounts.size(), 5u);
+    LUM_CHECK_EQ(parsed.rejectedLines.size(), 1u);
+    if (parsed.accounts.size() != 5 || parsed.rejectedLines.size() != 1) return;
+    LUM_CHECK_EQ(parsed.rejectedLines.front(), 6u);
+    LUM_CHECK(parsed.accounts[0].name.empty());
+    LUM_CHECK_EQ(parsed.accounts[0].ltoken, token);
+    LUM_CHECK_EQ(parsed.accounts[1].name, "Alice");
+    LUM_CHECK_EQ(parsed.accounts[1].ltoken, token);
+    LUM_CHECK(parsed.accounts[2].name.empty());
+    LUM_CHECK_EQ(parsed.accounts[2].ltoken, bundle);
+    LUM_CHECK_EQ(parsed.accounts[3].name, "Bob");
+    LUM_CHECK_EQ(parsed.accounts[3].ltoken, bundle);
+    LUM_CHECK_EQ(parsed.accounts[4].name, "Carol");
+    LUM_CHECK_EQ(parsed.accounts[4].ltoken, keyed);
+}
+
 LUM_TEST(AccountFile, separatesTokensFromPasswordsAndReportsBadLines) {
     // The Switch page accepts a dropped/picked .txt. A line is either
     // `name|ltoken`, `user|password`, or a bare ltoken; the separator is the
@@ -1639,6 +2107,84 @@ LUM_TEST(AccountFile, separatesTokensFromPasswordsAndReportsBadLines) {
     if (longSecret.accounts.size() == 1) {
         LUM_CHECK(longSecret.accounts[0].isToken());
     }
+}
+
+LUM_TEST(CdpWebSocket, frameRoundTrip) {
+    const std::string payload = "{\"id\":1,\"method\":\"Network.enable\"}";
+    const std::vector<uint8_t> frame =
+        zephyr::ui::cdp::CdpWebSocket::frameText(payload);
+    LUM_CHECK(frame.size() > 2);
+    LUM_CHECK((frame[0] & 0x80u) != 0u);   // FIN
+    LUM_CHECK((frame[0] & 0x0Fu) == 0x1u); // text
+    LUM_CHECK((frame[1] & 0x80u) != 0u);   // masked client frame
+
+    size_t consumed = 0;
+    const auto parsed =
+        zephyr::ui::cdp::CdpWebSocket::parseServerFrame(frame.data(), frame.size(), &consumed);
+    LUM_CHECK(parsed.hasValue());
+    LUM_CHECK(consumed == frame.size());
+    LUM_CHECK(parsed.value().final);
+    LUM_CHECK(parsed.value().opcode == 0x1u);
+    LUM_CHECK(parsed.value().payload == payload);
+}
+
+LUM_TEST(CdpWebSocket, continuationFramesAreAssembled) {
+    const std::string part1 = "{\"id\":1,\"result\":";
+    const std::string part2 = "{\"ok\":true}}";
+    std::vector<uint8_t> stream;
+    {
+        uint8_t head[] = {0x00, static_cast<uint8_t>(part1.size())}; // continuation, not final
+        stream.insert(stream.end(), std::begin(head), std::end(head));
+        stream.insert(stream.end(), part1.begin(), part1.end());
+    }
+    {
+        uint8_t head[] = {0x80 | 0x1u, static_cast<uint8_t>(part2.size())}; // final text
+        stream.insert(stream.end(), std::begin(head), std::end(head));
+        stream.insert(stream.end(), part2.begin(), part2.end());
+    }
+    size_t consumed = 0;
+    const auto first =
+        zephyr::ui::cdp::CdpWebSocket::parseServerFrame(stream.data(), stream.size(), &consumed);
+    LUM_CHECK(first.hasValue());
+    LUM_CHECK(!first.value().final);
+    LUM_CHECK(first.value().opcode == 0x0u);
+    LUM_CHECK(first.value().payload == part1);
+    LUM_CHECK(consumed == 2 + part1.size());
+
+    const auto second = zephyr::ui::cdp::CdpWebSocket::parseServerFrame(
+        stream.data() + consumed, stream.size() - consumed, &consumed);
+    LUM_CHECK(second.hasValue());
+    LUM_CHECK(second.value().final);
+    LUM_CHECK(second.value().opcode == 0x1u);
+    LUM_CHECK(second.value().payload == part2);
+    LUM_CHECK(2 + part1.size() + consumed == stream.size());
+}
+
+LUM_TEST(CdpWebSocket, connectRefusedIsAnError) {
+    const auto ws = zephyr::ui::cdp::CdpWebSocket::connect("ws://127.0.0.1:1", 500);
+    LUM_CHECK(ws.hasError());
+}
+
+LUM_TEST(BrowserSignIn, unknownBrowserFailsFast) {
+    // An explicit ZEPHYR_CHROMIUM_PATH replaces the search entirely, so a
+    // machine that happens to have Chrome still gets a deterministic miss.
+    _putenv_s("ZEPHYR_CHROMIUM_PATH", "C:\\nonexistent\\zephyr-chrome\\chrome.exe");
+    zephyr::ui::BrowserSignIn signIn;
+    LUM_CHECK(signIn.start("https://example.com/", "user@example.com"));
+
+    zephyr::ui::GoogleSignInResult result;
+    int polls = 0;
+    while (polls++ < 1000) {
+        result = signIn.result();
+        if (result.state == zephyr::ui::GoogleSignInState::Failed ||
+            result.state == zephyr::ui::GoogleSignInState::Success) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    LUM_CHECK(result.state == zephyr::ui::GoogleSignInState::Failed);
+    LUM_CHECK(result.detail.find("no Chromium or Edge browser was found") !=
+              std::string::npos);
 }
 
 LUM_TEST_MAIN()

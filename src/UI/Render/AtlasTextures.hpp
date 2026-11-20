@@ -51,10 +51,12 @@ struct AtlasEntry {
 enum class AtlasSource {
     /// A file from the game asset directory, decoded as is.
     File,
-    /// A tree flattened from two sprites of another atlas.
-    Tree,
+    /// A seed or tree flattened from two sprites of another atlas.
+    Composite,
     /// A single sprite lifted out of another atlas, for drops and clothing.
     Sprite,
+    /// A sprite reduced to one CPU colour, for Performance mode.
+    Colour,
 };
 
 /// A texture plus the scale that turns pixel coordinates into UVs.
@@ -109,6 +111,11 @@ public:
     AtlasRef acquireSprite(const std::string& atlasKey, const game::SpriteRect& rect,
                            EntryState& state);
 
+    /// Alpha-weighted RGB from the item's real art; no texture upload. False
+    /// means unavailable or still decoding, never a colour invented for empty art.
+    [[nodiscard]] bool itemColour(const game::ItemDefinition& item, const game::SpriteRect& rect,
+                                  EntryState& state, game::BgraColor& colour);
+
     /// Decodes at most `budget` queued entries. Call once per frame.
     void pump(size_t budget = 2);
 
@@ -141,6 +148,9 @@ private:
 
     AtlasEntry* find(const std::string& key);
     static AtlasRef refOf(const AtlasEntry& entry);
+    AtlasRef acquireComposite(const char* atlas, const game::SpriteRect& base,
+                              const game::SpriteRect& overlay, const game::BgraColor& baseTint,
+                              const game::BgraColor& overlayTint, EntryState& state);
     void enqueue(Request request);
     bool decode(Request& request, game::AtlasImage& out);
     void evictIfNeeded();
@@ -151,9 +161,14 @@ private:
     ID3D11Device* device_ = nullptr;
     std::unordered_map<std::string, AtlasEntry> entries_;
     std::deque<Request> queue_;
+    std::unordered_map<std::string, game::BgraColor> colours_;
     std::vector<std::string> failures_;
     uint64_t clock_ = 0;
     size_t capacity_ = 512;
 };
+
+/// Alpha-weighted average of one catalogue sprite. Public for headless tests.
+[[nodiscard]] bool averageSpriteColour(const game::AtlasImage& atlas, const game::SpriteRect& rect,
+                                       game::BgraColor& out);
 
 } // namespace zephyr::ui

@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "Core/Logger.hpp"
+#include "Game/Render/AssetLocator.hpp"
 #include "Game/Render/SpriteAtlas.hpp"
 #include "UI/Render/EmbeddedAtlases.hpp"
 
@@ -15,9 +16,6 @@ namespace zephyr::ui {
 
 namespace {
 constexpr const char* kSubsystem = "ui.atlas";
-/// Subdirectory the client puts downloaded atlases in, relative to the root.
-constexpr const char* kCacheSubdir = "cache/game";
-
 /// Uploads one decoded atlas and returns its shader resource view, or nullptr.
 ///
 /// Immutable rather than dynamic: an atlas is written once when it is decoded and
@@ -73,6 +71,30 @@ void releaseEntry(AtlasEntry& entry) {
 
 } // namespace
 
+bool averageSpriteColour(const game::AtlasImage& atlas, const game::SpriteRect& rect,
+                         game::BgraColor& out) {
+    if (!rect.valid(atlas.width, atlas.height)) return false;
+    uint64_t red = 0, green = 0, blue = 0, weight = 0;
+    for (int y = rect.y; y < rect.y + rect.size; ++y) {
+        for (int x = rect.x; x < rect.x + rect.size; ++x) {
+            const size_t p = (static_cast<size_t>(y) * static_cast<size_t>(atlas.width) +
+                              static_cast<size_t>(x)) * 4u;
+            const uint32_t alpha = atlas.rgba[p + 3];
+            // Transparent padding must not darken the colour of the real art.
+            if (alpha < 128) continue;
+            red += atlas.rgba[p] * alpha;
+            green += atlas.rgba[p + 1] * alpha;
+            blue += atlas.rgba[p + 2] * alpha;
+            weight += alpha;
+        }
+    }
+    if (weight == 0) return false;
+    out = game::BgraColor{static_cast<uint8_t>(blue / weight),
+                         static_cast<uint8_t>(green / weight),
+                         static_cast<uint8_t>(red / weight), 255};
+    return true;
+}
+
 AtlasTextures::~AtlasTextures() { clear(); }
 
 void AtlasTextures::setDevice(ID3D11Device* device) {
@@ -101,21 +123,17 @@ bool AtlasTextures::assetRootUsable() const {
 }
 
 std::string AtlasTextures::resolvePath(const std::string& fileName) const {
-    if (assetRoot_.empty() || fileName.empty()) {
-        return {};
+    std::string path = game::findAtlasFile(assetRoot_, fileName);
+    if (!path.empty() || !fileName.starts_with("player_")) {
+        return path;
     }
-    namespace fs = std::filesystem;
-    const fs::path root(assetRoot_);
-    // The client caches what it has downloaded under cache/game, and a full
-    // install may also keep the sheets at the root of the asset tree.
-    const fs::path cached = root / kCacheSubdir / fileName;
-    std::error_code error;
-    if (fs::exists(cached, error)) {
-        return cached.string();
-    }
-    const fs::path direct = root / fileName;
-    if (fs::exists(direct, error)) {
-        return direct.string();
+    // A portable tile pack can be the selected root even on a machine with a
+    // full Growtopia install. Resolve missing avatar sheets from that install.
+    static const auto roots = game::candidateAssetRoots();
+    for (const auto& root : roots) {
+        if (root == assetRoot_) continue;
+        path = game::findAtlasFile(root, fileName);
+        if (!path.empty()) return path;
     }
     return {};
 }
@@ -201,12 +219,16 @@ AtlasRef AtlasTextures::acquire(const std::string& key, EntryState& state) {
 AtlasRef AtlasTextures::acquireTree(const game::ItemDefinition& seed,
                                       const game::SpriteRect& trunk, const game::SpriteRect& leaves,
                                       EntryState& state) {
-    // The key has to cover every input, because two seeds can share a trunk
-    // sprite and still be tinted differently.
+    return acquireComposite(game::kTreeAtlas, trunk, leaves, seed.baseColor, seed.overlayColor, state);
+}
+
+AtlasRef AtlasTextures::acquireComposite(const char* atlas, const game::SpriteRect& base,
+                                         const game::SpriteRect& overlay,
+                                         const game::BgraColor& baseTint,
+                                         const game::BgraColor& overlayTint, EntryState& state) {
     char key[160];
-    std::snprintf(key, sizeof(key), "tree:%s:%d,%d:%d,%d:%08x:%08x", seed.textureFile.c_str(),
-                  trunk.x, trunk.y, leaves.x, leaves.y, seed.baseColor.toRgb(),
-                  seed.overlayColor.toRgb());
+    std::snprintf(key, sizeof(key), "composite:%s:%d:%d,%d:%d,%d:%08x:%08x", atlas, base.size,
+                  base.x, base.y, overlay.x, overlay.y, baseTint.toRgb(), overlayTint.toRgb());
     if (AtlasEntry* entry = find(key); entry != nullptr) {
         state = EntryState::Resident;
         return refOf(*entry);
@@ -219,25 +241,30 @@ AtlasRef AtlasTextures::acquireTree(const game::ItemDefinition& seed,
     }
     Request request;
     request.key = key;
-    request.source = AtlasSource::Tree;
-    request.fileName = game::kTreeAtlas;
-    request.rect = trunk;
-    request.second = leaves;
-    request.tint = seed.baseColor;
-    request.secondTint = seed.overlayColor;
+    request.source = AtlasSource::Composite;
+    request.fileName = atlas;
+    request.rect = base;
+    request.second = overlay;
+    request.tint = baseTint;
+    request.secondTint = overlayTint;
     enqueue(std::move(request));
     state = EntryState::Pending;
     return {};
 }
 
 AtlasRef AtlasTextures::acquireSprite(const game::ItemDefinition& item, EntryState& state) {
+    if (item.isSeedItem()) {
+        const auto sprite = game::seedSprite(item);
+        return acquireComposite(game::kSeedAtlas, sprite.base, sprite.overlay,
+                                sprite.baseTint, sprite.overlayTint, state);
+    }
     return acquireSprite(item.textureFile, game::spriteRect(item), state);
 }
 
 AtlasRef AtlasTextures::acquireSprite(const game::ItemDatabase& items, uint32_t itemId,
                                       EntryState& state) {
     const game::ItemDefinition* item = items.find(itemId);
-    if (item == nullptr || item->textureFile.empty()) {
+    if (item == nullptr || (!item->isSeedItem() && item->textureFile.empty())) {
         state = EntryState::Missing;
         return {};
     }
@@ -273,7 +300,54 @@ AtlasRef AtlasTextures::acquireSprite(const std::string& atlasKey, const game::S
     return {};
 }
 
+std::string colourKey(const std::string& atlas, const game::SpriteRect& rect) {
+    char key[160];
+    std::snprintf(key, sizeof(key), "flat:%s:%d,%d", atlas.c_str(), rect.x, rect.y);
+    return key;
+}
+
+bool AtlasTextures::itemColour(const game::ItemDefinition& item, const game::SpriteRect& rect,
+                               EntryState& state, game::BgraColor& colour) {
+    const std::string key = colourKey(item.textureFile, rect);
+    const auto found = colours_.find(key);
+    if (found != colours_.end()) {
+        if (found->second.a != 0) {
+            state = EntryState::Resident;
+            colour = found->second;
+            return true;
+        }
+        state = EntryState::Missing;
+        return false;
+    }
+    Request request;
+    request.key = key;
+    request.source = AtlasSource::Colour;
+    request.fileName = item.textureFile;
+    request.rect = rect;
+    if (std::ranges::find_if(queue_, [&](const Request& q) { return q.key == key; }) == queue_.end()) {
+        queue_.push_back(std::move(request));
+    }
+    state = EntryState::Pending;
+    return false;
+}
+
 bool AtlasTextures::decode(Request& request, game::AtlasImage& out) {
+    if (request.source == AtlasSource::Colour) {
+        // Performance mode reads one region, not a resident crop or a GPU atlas.
+        Request file;
+        file.fileName = request.fileName;
+        game::AtlasImage atlas;
+        game::BgraColor colour;
+        if (!decode(file, atlas)) {
+            // Terminal lookup state must not enqueue a GPU texture upload.
+            return false;
+        }
+        out = {1, 1, {0, 0, 0, 0}};
+        if (averageSpriteColour(atlas, request.rect, colour)) {
+            out.rgba = {colour.r, colour.g, colour.b, 255};
+        }
+        return true;
+    }
     if (request.source != AtlasSource::File) {
         // Composites need their parent atlas decoded first; if it is not
         // resident yet the request goes back to the back of the queue.
@@ -284,11 +358,8 @@ bool AtlasTextures::decode(Request& request, game::AtlasImage& out) {
                     return false; // still queued upstream
                 }
             }
-            if (request.source == AtlasSource::Tree) {
-                // Trees always come from the one fixed atlas, so a parent that
-                // is not there will never appear: report it instead of
-                // spinning. "Not there" means neither on disk nor compiled in,
-                // because the embedded copy is a real parent too.
+            if (request.source == AtlasSource::Composite) {
+                // A missing composite atlas cannot supply either layer.
                 if (resolvePath(request.fileName).empty() && !isEmbeddedAtlas(request.fileName)) {
                     failures_.push_back(request.fileName);
                     return false;
@@ -296,9 +367,9 @@ bool AtlasTextures::decode(Request& request, game::AtlasImage& out) {
             }
             return false;
         }
-        if (request.source == AtlasSource::Tree) {
-            return game::compositeTree(parent->image, request.rect, request.second, request.tint,
-                                       request.secondTint, out);
+        if (request.source == AtlasSource::Composite) {
+            return game::compositeSprites(parent->image, request.rect, request.second, request.tint,
+                                          request.secondTint, out);
         }
         return game::copySprite(parent->image, request.rect, out);
     }
@@ -347,7 +418,10 @@ void AtlasTextures::pump(size_t budget) {
         queue_.pop_front();
         ++attempts;
 
-        if (entries_.find(request.key) != entries_.end()) {
+        if (request.source == AtlasSource::Colour && colours_.contains(request.key)) {
+            continue;
+        }
+        if (request.source != AtlasSource::Colour && entries_.find(request.key) != entries_.end()) {
             continue; // loaded by an earlier request in this same pass
         }
         game::AtlasImage image;
@@ -359,8 +433,12 @@ void AtlasTextures::pump(size_t budget) {
             // every composite was dropped on its first attempt. Only a parent
             // that has already been recorded as failed is given up on, which is
             // what stops an unresolvable name from spinning forever.
+            if (request.source == AtlasSource::Colour) {
+                colours_.emplace(request.key, game::BgraColor{0, 0, 0, 0});
+                continue;
+            }
             const bool dependencyFailed =
-                request.source != AtlasSource::File &&
+                (request.source == AtlasSource::Composite || request.source == AtlasSource::Sprite) &&
                 std::find(failures_.begin(), failures_.end(), request.fileName) != failures_.end();
             if (!dependencyFailed) {
                 queue_.push_back(std::move(request));
@@ -368,6 +446,11 @@ void AtlasTextures::pump(size_t budget) {
             continue;
         }
         if (image.empty()) {
+            continue;
+        }
+        if (request.key.starts_with("flat:")) {
+            colours_.emplace(request.key, game::BgraColor{image.rgba[2], image.rgba[1],
+                                                         image.rgba[0], image.rgba[3]});
             continue;
         }
 
@@ -421,6 +504,7 @@ void AtlasTextures::clear() {
     }
     entries_.clear();
     queue_.clear();
+    colours_.clear();
     failures_.clear();
     clock_ = 0;
 }

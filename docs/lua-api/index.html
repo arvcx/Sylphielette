@@ -190,7 +190,7 @@ end)</code></pre></div>
   <tr><td><code>getBotId()</code></td><td>Id of the bound bot, or <code>0</code></td></tr>
   <tr><td><code>addBot{ name=, ltoken= }</code></td><td>Create a bot from a token. <code>ltoken</code> may be spelled <code>token</code> or <code>secret</code>. Returns the bot object, or <code>nil, error</code></td></tr>
   <tr><td><code>addBot{ name=, password= }</code></td><td>Create a bot that signs in with GrowID + password</td></tr>
-  <tr><td><code>addBot("name")</code>, <code>addBot("name", "token")</code></td><td>String spellings</td></tr>
+  <tr><td><code>addBot("name", "password")</code></td><td>Positional GrowID and password form. Returns the bot object, or <code>nil, error</code>.</td></tr>
   <tr><td><code>removeBot([name])</code></td><td>Remove a bot (the bound one when unnamed). Returns boolean</td></tr>
   <tr><td><code>getUsername()</code></td><td>Bound bot's name, or <code>""</code></td></tr>
 </table>
@@ -310,8 +310,8 @@ Method names win over fields. You may store your own fields on the object.</p>
   <tr><td><code>bot:place(x, y, itemId)</code></td><td>Place a block</td></tr>
   <tr><td><code>bot:wrench(x, y)</code></td><td>Wrench a tile</td></tr>
   <tr><td><code>bot:wrenchPlayer(netId)</code></td><td>Wrench a player</td></tr>
-  <tr><td><code>bot:drop(itemId, count)</code> &middot; <code>bot:fastDrop(itemId)</code></td><td>Drop items (drop opens a confirm dialog and answers it)</td></tr>
-  <tr><td><code>bot:trash(itemId)</code> &middot; <code>bot:fastTrash(itemId)</code></td><td>Trash items</td></tr>
+  <tr><td><code>bot:drop(itemId[, count])</code> &middot; <code>bot:fastDrop(itemId[, count])</code></td><td>Drop the specified quantity in the current world. Omitting the count or passing 0 selects the current bag count.</td></tr>
+  <tr><td><code>bot:trash(itemId[, count])</code> &middot; <code>bot:fastTrash(itemId[, count])</code></td><td>Permanently delete the specified quantity. Omitting the count or passing 0 selects the current bag count.</td></tr>
   <tr><td><code>bot:wear(itemId[, slot])</code> &middot; <code>bot:use(itemId)</code></td><td>Wear clothing</td></tr>
   <tr><td><code>bot:unwear(itemId)</code></td><td>Remove a worn item</td></tr>
   <tr><td><code>bot:buy("item_pack")</code></td><td>Buy from a store pack</td></tr>
@@ -320,14 +320,14 @@ Method names win over fields. You may store your own fields on the object.</p>
   <tr><td><code>bot:say("text")</code></td><td>Chat (max 200 chars, paced)</td></tr>
   <tr><td><code>bot:dialogReturn(name[, fields])</code></td><td>Answer a dialog</td></tr>
 </table>
+<p>Drop and Trash wait for the matching server dialog before sending confirmation. A successful call means the request was sent. Wait for the bag to update before requesting another item action.</p>
 <p>Dialog example:</p>
 <div class="codeblock"><button class="copybtn">Copy</button><pre><code class="language-lua">function onDialog(e)
     if e.name == "popup" and string.find(e.buttons, "acceptlock", 1, true) then
         bot:dialogReturn("popup", "netID|12|\nbuttonClicked|acceptlock")
     end
 end</code></pre></div>
-<div class="note">Nothing answers a dialog automatically &mdash; a reply the bot did not choose would
-be a guess. A dialog name containing <code>|</code> or control characters is refused.</div>
+<div class="note">Use <code>dialogReturn</code> for custom dialogs. Dialog names may only contain printable characters other than <code>|</code>.</div>
 
 <h3 id="automation">Automation settings</h3>
 <table>
@@ -372,7 +372,8 @@ bot:autofarm(true)</code></pre></div>
 <code>setRid()</code>, <code>updateBot()</code>, <code>runScript()</code>, <code>stopScript()</code>.</p>
 <table>
   <tr><th>Call</th><th>Behaviour</th></tr>
-  <tr><td><code>bot:getSignal()</code> &middot; <code>bot:getCaptcha()</code></td><td>Return <code>nil</code></td></tr>
+  <tr><td><code>bot:getSignal()</code></td><td>Local Geiger reading <code>{ x, y, type, timestamp_ms }</code>, or <code>nil</code> before a reading in the current world. Coordinates are tiles, and the timestamp is monotonic.</td></tr>
+  <tr><td><code>bot:getCaptcha()</code></td><td>Returns <code>nil</code></td></tr>
   <tr><td><code>bot:runScript(content)</code></td><td>Returns <code>false</code> &mdash; one body per script; use a separate script file</td></tr>
   <tr><td><code>bot:stopScript()</code></td><td>Does nothing; a script stops by returning</td></tr>
   <tr><td><code>bot:getLogin()</code></td><td>Reports empty <code>mac</code>/<code>rid</code></td></tr>

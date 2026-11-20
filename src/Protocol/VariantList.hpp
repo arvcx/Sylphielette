@@ -86,6 +86,7 @@ public:
     [[nodiscard]] std::string keyAt(size_t index) const;
 
     [[nodiscard]] std::string toString() const;
+    [[nodiscard]] core::Status validateForWire(int depth = 0) const;
     void serialize(ByteWriter& writer) const;
     static Result<VariantList> parse(ByteReader& reader, int depth = 0);
 

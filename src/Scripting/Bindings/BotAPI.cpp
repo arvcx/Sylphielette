@@ -367,19 +367,24 @@ int botLeave(lua_State* lua) {
     return pushStatus(lua, bot->leaveWorld());
 }
 
-/// bot:drop(itemId[, count]). The engine's drop takes only the item id; the
-/// Lucifer count is accepted and ignored, because `action|drop` drops the whole
-/// stack the slot holds.
-int botDrop(lua_State* lua) {
+int botItemAction(lua_State* lua, bool trash) {
     bot::Bot* bot = resolveBot(lua, 1);
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    return pushStatus(lua, bot->drop(static_cast<uint16_t>(luaL_checkinteger(lua, 2))));
+    const lua_Integer id = luaL_checkinteger(lua, 2);
+    const lua_Integer count = luaL_optinteger(lua, 3, 0);
+    if (id <= 0 || id >= game::kEmptySlot || count < 0 || count > UINT32_MAX) {
+        return pushError(lua, ErrorCode::INVALID_ARGUMENT, "item id or amount is out of range");
+    }
+    const auto itemId = static_cast<uint16_t>(id);
+    const auto amount = static_cast<uint32_t>(count);
+    return pushStatus(lua, trash ? bot->trash(itemId, amount) : bot->drop(itemId, amount));
 }
 
-/// bot:fastDrop(itemId, count) — same as drop without the confirm dialog, which
-/// is what the plain drop already is on this engine.
+/// bot:drop(itemId[, count]). Omitting count keeps the whole-stack behavior.
+int botDrop(lua_State* lua) { return botItemAction(lua, false); }
+
 int botFastDrop(lua_State* lua) { return botDrop(lua); }
 
 int botState(lua_State* lua) {
@@ -485,16 +490,8 @@ int botUnwear(lua_State* lua) {
     return pushStatus(lua, bot->unwear(static_cast<uint16_t>(luaL_checkinteger(lua, 2))));
 }
 
-int botTrash(lua_State* lua) {
-    bot::Bot* bot = resolveBot(lua, 1);
-    if (bot == nullptr) {
-        return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
-    }
-    return pushStatus(lua, bot->trash(static_cast<uint16_t>(luaL_checkinteger(lua, 2))));
-}
+int botTrash(lua_State* lua) { return botItemAction(lua, true); }
 
-/// bot:fastTrash(itemId, count) — same as trash; the count is accepted and
-/// ignored because the wire verb trashes the stack.
 int botFastTrash(lua_State* lua) { return botTrash(lua); }
 
 int botWrench(lua_State* lua) {
@@ -917,10 +914,23 @@ int botGetActiveTime(lua_State* lua) {
     return 1;
 }
 
-/// bot:getSignal() — the latest geiger signal. Not tracked by the engine, so it
-/// returns nil rather than a fabricated coordinate.
+/// bot:getSignal() — latest local Geiger reading, or nil before the first reading.
 int botGetSignal(lua_State* lua) {
-    lua_pushnil(lua);
+    const auto* selected = resolveBot(lua, 1);
+    const auto signal = selected != nullptr ? selected->lastGeigerSignal() : std::nullopt;
+    if (!signal) {
+        lua_pushnil(lua);
+        return 1;
+    }
+    lua_createtable(lua, 0, 4);
+    lua_pushinteger(lua, signal->x);
+    lua_setfield(lua, -2, "x");
+    lua_pushinteger(lua, signal->y);
+    lua_setfield(lua, -2, "y");
+    lua_pushstring(lua, bot::toString(signal->area));
+    lua_setfield(lua, -2, "type");
+    lua_pushinteger(lua, static_cast<lua_Integer>(signal->atMs));
+    lua_setfield(lua, -2, "timestamp_ms");
     return 1;
 }
 
@@ -981,27 +991,55 @@ int botStopScript(lua_State* lua) {
 
 int getBot(lua_State* lua) {
     ScriptContext* context = fetchContext(lua);
-    if (context == nullptr || context->bot == nullptr) {
+    if (context == nullptr) {
         lua_pushnil(lua);
         return 1;
     }
-    // getBot(nameOrId) — Lucifer allows a name. Fall back to the bound bot.
-    if (lua_isstring(lua, 1) && context->bots != nullptr) {
-        bot::Bot* other = context->bots->find(lua_tostring(lua, 1));
-        if (other != nullptr && other != context->bot) {
-            return pushObject(lua, kMetatable, static_cast<int>(other->id()));
+    const bot::Bot* selected = context->bot;
+    if (!lua_isnoneornil(lua, 1)) {
+        selected = nullptr;
+        if (context->bots != nullptr && lua_type(lua, 1) == LUA_TSTRING) {
+            selected = context->bots->find(lua_tostring(lua, 1));
+        } else if (context->bots != nullptr && lua_isinteger(lua, 1)) {
+            const lua_Integer index = lua_tointeger(lua, 1);
+            const auto bots = context->bots->all();
+            if (index > 0 && static_cast<uint64_t>(index) <= bots.size()) {
+                selected = bots[static_cast<size_t>(index - 1)];
+            }
         }
+    }
+    if (selected == nullptr) {
+        lua_pushnil(lua);
+        return 1;
     }
     // Reuse the cached userdata when possible so identity comparisons hold.
     lua_getglobal(lua, "__zephyr_bot");
     if (lua_isuserdata(lua, -1)) {
         int id = 0;
-        if (readObject(lua, -1, kMetatable, id) && static_cast<uint32_t>(id) == context->bot->id()) {
+        if (readObject(lua, -1, kMetatable, id) && static_cast<uint32_t>(id) == selected->id()) {
             return 1;
         }
         lua_pop(lua, 1);
     }
-    return pushObject(lua, kMetatable, static_cast<int>(context->bot->id()));
+    return pushObject(lua, kMetatable, static_cast<int>(selected->id()));
+}
+
+int botHasToken(lua_State* lua) {
+    const auto* bot = resolveBot(lua, 1);
+    lua_pushboolean(lua, bot != nullptr && !bot->configSnapshot().ltokenKey.empty());
+    return 1;
+}
+
+int botIsInArea(lua_State* lua) {
+    const auto* bot = resolveBot(lua, 1);
+    const auto minX = luaL_checkinteger(lua, 2);
+    const auto minY = luaL_checkinteger(lua, 3);
+    const auto maxX = luaL_checkinteger(lua, 4);
+    const auto maxY = luaL_checkinteger(lua, 5);
+    const auto* player = bot != nullptr && bot->hasWorld() ? bot->localPlayer() : nullptr;
+    lua_pushboolean(lua, player != nullptr && player->x >= minX && player->x <= maxX &&
+                         player->y >= minY && player->y <= maxY);
+    return 1;
 }
 
 /// getBots() — every bot the manager owns, each a Bot userdata. Lucifer scripts
@@ -1448,9 +1486,7 @@ bool pushBotProperty(lua_State* lua, bot::Bot* bot, const std::string& key) {
 int botGlobalIndex(lua_State* lua) {
     // Stack: proxy, key.
     lua_getglobal(lua, "getBot");
-    lua_pushvalue(lua, 1); // the proxy, as `self`
-    lua_pushvalue(lua, 2); // the key
-    lua_call(lua, 2, 1);
+    lua_call(lua, 0, 1);
     if (!lua_istable(lua, -1) && !lua_isuserdata(lua, -1)) {
         lua_pop(lua, 1);
         lua_pushnil(lua);
@@ -1529,8 +1565,8 @@ int botNewIndex(lua_State* lua) {
             bot->setAutoReconnect(lua_toboolean(lua, 3) == 1);
         } else {
             const lua_Integer tiles = luaL_checkinteger(lua, 3);
-            if (tiles < 1 || tiles > 5) {
-                return luaL_error(lua, "bot.collect_range accepts 1..5");
+            if (tiles < 1 || tiles > BotConfig::kMaxCollectRangeTiles) {
+                return luaL_error(lua, "bot.collect_range accepts 1..25");
             }
             bot->setCollectRangeTiles(static_cast<int32_t>(tiles));
         }
@@ -1588,6 +1624,7 @@ const luaL_Reg kBotMethods[] = {
     {"setDirection", botSetDirection},
     {"face", botSetDirection},
     {"isInTile", botIsInTile},
+    {"isInArea", botIsInArea},
     {"getPath", botGetPath},
     {"findPath", botFindPath},
     {"findWorldPath", botFindWorldPath},
@@ -1620,6 +1657,7 @@ const luaL_Reg kBotMethods[] = {
     {"runScript", botRunScript},
     {"stopScript", botStopScript},
     {"getPing", botGetPing},
+    {"hasToken", botHasToken},
     {"isWearing", botIsWearing},
     {"collectObject", botCollectObject},
     {"collect", botCollectObject},

@@ -10,6 +10,7 @@
 // createRenderer() for why the software rasterizer is the target rather than a
 // fallback.
 
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
@@ -58,7 +59,6 @@ class WorldPage;
 class PlayerPanel;
 class ItemPanel;
 class ScriptPanel;
-class SwitchPanel;
 class ConsolePanel;
 class GrowScanPanel;
 class LicenseDialog;
@@ -77,13 +77,12 @@ public:
     /// Builds the command registry used by the palette and the console panel.
     Status createCommandRegistry();
 
-    /// Renders one frame. Returns false when the window should close.
+    /// Services window events and redraws when due. Returns false on close.
     bool renderFrame();
 
     void shutdown();
 
     bool shouldClose() const { return windowShouldClose_; }
-    double deltaSeconds() const { return deltaSeconds_; }
     const char* windowTitle() const;
     const PanelContext& context() const { return context_; }
     PanelContext& context() { return context_; }
@@ -96,6 +95,8 @@ public:
 private:
     friend struct UIManagerTestAccess;
     bool processInput();
+    [[nodiscard]] bool foreground() const;
+    [[nodiscard]] int frameLimit() const;
     void drawPage(Page page);
     void drawSettings();
 
@@ -257,7 +258,6 @@ private:
     std::unique_ptr<PlayerPanel> players_;
     std::unique_ptr<ItemPanel> items_;
     std::unique_ptr<ScriptPanel> scripts_;
-    std::unique_ptr<SwitchPanel> switcher_;
     std::unique_ptr<ConsolePanel> console_;
     /// GrowScan: what is in the selected bot's loaded world.
     std::unique_ptr<GrowScanPanel> growscan_;
@@ -295,8 +295,8 @@ private:
     bool windowShouldClose_ = false;
     bool showCommandPalette_ = false;
 
-    double lastFrameTime_ = 0.0;
-    double deltaSeconds_ = 0.0;
+    std::chrono::steady_clock::time_point lastFrameTime_{};
+    std::optional<int> frameLimitEdit_;
 };
 
 } // namespace zephyr::ui

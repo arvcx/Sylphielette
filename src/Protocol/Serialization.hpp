@@ -33,7 +33,7 @@ public:
     void writeBytes(std::span<const uint8_t> bytes);
     void writeBytes(const void* data, size_t size);
     void writeString(std::string_view text);
-    void writeZlibCompressed(std::span<const uint8_t> data);
+    [[nodiscard]] core::Status writeZlibCompressed(std::span<const uint8_t> data);
 
     void patchU32(size_t offset, uint32_t value);
 
@@ -54,7 +54,7 @@ public:
     ByteReader(const uint8_t* data, size_t size) : data_(data), size_(size) {}
     explicit ByteReader(std::span<const uint8_t> data) : data_(data.data()), size_(data.size()) {}
 
-    [[nodiscard]] bool has(size_t bytes) const noexcept { return offset_ + bytes <= size_; }
+    [[nodiscard]] bool has(size_t bytes) const noexcept { return bytes <= remaining(); }
     [[nodiscard]] size_t remaining() const noexcept { return size_ - offset_; }
     [[nodiscard]] size_t offset() const noexcept { return offset_; }
     [[nodiscard]] bool overflowed() const noexcept { return overflow_; }

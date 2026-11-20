@@ -720,9 +720,9 @@ void applyTheme(const Theme& theme) {
 
     setAlpha(ImGuiCol_TableHeaderBg, p.surfaceOverlay, 0.85f);
     setAlpha(ImGuiCol_TableBorderStrong, p.border, 0.0f);
-    setAlpha(ImGuiCol_TableBorderLight, p.border, 0.35f);
+    setAlpha(ImGuiCol_TableBorderLight, p.border, 0.43f);
     setAlpha(ImGuiCol_TableRowBg, p.surface, 0.0f);
-    setAlpha(ImGuiCol_TableRowBgAlt, p.surfaceRaised, 0.28f);
+    setAlpha(ImGuiCol_TableRowBgAlt, p.surfaceOverlay, 0.28f);
 
     setAlpha(ImGuiCol_TextSelectedBg, p.accent, 0.35f);
     set(ImGuiCol_DockingPreview, p.accentSoft);
@@ -764,7 +764,7 @@ void applyTheme(const Theme& theme) {
     // read as "another card" instead of something that floats above the page.
     style.PopupRounding = theme.rounding + 2.0f;
     // Compact controls use tighter corners than the panels around them.
-    style.FrameRounding = std::clamp(theme.rounding, 0.0f, 3.0f);
+    style.FrameRounding = std::clamp(theme.rounding, 0.0f, 5.0f);
     style.ScrollbarRounding = theme.rounding + 1.0f;
     style.GrabRounding = theme.rounding - 1.0f;
     style.TabRounding = style.FrameRounding;

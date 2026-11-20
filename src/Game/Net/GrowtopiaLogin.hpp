@@ -132,8 +132,8 @@ struct GrowtopiaConstants {
 /// apply config overrides once; nothing else may write to it, because every
 /// caller reads the same object and a change mid-session would make two packets
 /// disagree.
-const GrowtopiaConstants& growtopiaConstants();
-GrowtopiaConstants& mutableIdentity();
+[[nodiscard]] GrowtopiaConstants growtopiaConstants();
+void setGrowtopiaConstants(GrowtopiaConstants constants);
 
 /// Overrides the constants from a JSON object, so a protocol change is a config
 /// edit and not a rebuild. Only the keys present are touched; everything else
@@ -259,7 +259,8 @@ struct DashboardLinks {
                                              std::string_view meta,
                                              std::string_view country,
                                              std::string_view mac,
-                                             std::string_view wk);
+                                             std::string_view wk,
+                                             const GrowtopiaConstants& constants = growtopiaConstants());
 
 /// Why a login attempt failed, kept distinct because the caller's response
 /// differs: an exhausted account must stop, a typo should be retried.

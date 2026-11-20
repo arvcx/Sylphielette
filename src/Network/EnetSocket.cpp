@@ -212,6 +212,7 @@ void EnetSocket::close() {
     }
     association_.stop();
     receiveQueue_.clear();
+    receiveOffset_ = 0;
     state_ = SocketState::Closed;
 }
 
@@ -262,7 +263,7 @@ void EnetSocket::service() {
             if (event.channelID == 1) {
                 lastExtended_ = std::move(payload);
             } else {
-                receiveQueue_.insert(receiveQueue_.end(), payload.begin(), payload.end());
+                if (!payload.empty()) receiveQueue_.push_back(std::move(payload));
             }
             break;
         }
@@ -324,14 +325,32 @@ void EnetSocket::sendExtended(std::span<const uint8_t> data, uint32_t channel) {
 }
 
 Result<size_t> EnetSocket::receive(std::span<uint8_t> buffer) {
-    if (receiveQueue_.empty()) {
-        return static_cast<size_t>(0);
+    size_t copied = 0;
+    while (copied < buffer.size() && !receiveQueue_.empty()) {
+        const auto& packet = receiveQueue_.front();
+        const size_t count = std::min(buffer.size() - copied, packet.size() - receiveOffset_);
+        std::memcpy(buffer.data() + copied, packet.data() + receiveOffset_, count);
+        copied += count;
+        receiveOffset_ += count;
+        if (receiveOffset_ == packet.size()) {
+            receiveQueue_.pop_front();
+            receiveOffset_ = 0;
+        }
     }
-    const size_t count = std::min(buffer.size(), receiveQueue_.size());
-    std::memcpy(buffer.data(), receiveQueue_.data(), count);
-    receiveQueue_.erase(receiveQueue_.begin(), receiveQueue_.begin() + static_cast<ptrdiff_t>(count));
-    accountReceived(count);
-    return count;
+    accountReceived(copied);
+    return copied;
+}
+
+std::vector<uint8_t> EnetSocket::takePacket() {
+    if (receiveQueue_.empty()) return {};
+    auto packet = std::move(receiveQueue_.front());
+    receiveQueue_.pop_front();
+    if (receiveOffset_ != 0) {
+        packet.erase(packet.begin(), packet.begin() + static_cast<ptrdiff_t>(receiveOffset_));
+        receiveOffset_ = 0;
+    }
+    accountReceived(packet.size());
+    return packet;
 }
 
 Result<size_t> EnetSocket::sendBlocking(std::span<const uint8_t> data, int timeoutMs) {

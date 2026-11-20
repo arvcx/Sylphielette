@@ -46,7 +46,7 @@ end)
 | `getBotId()` | Id of the bound bot, or `0` |
 | `addBot{ name=, ltoken= }` | Create a bot from a token. `ltoken` may be spelled `token` or `secret`. Returns the bot object, or `nil, error` |
 | `addBot{ name=, password= }` | Create a bot that signs in with GrowID + password |
-| `addBot("name")`, `addBot("name", "token")` | String spellings |
+| `addBot("name", "password")` | Positional GrowID and password form. Returns the bot object, or `nil, error`. |
 | `removeBot([name])` | Remove a bot (the bound one when unnamed). Returns boolean |
 | `getUsername()` | Bound bot's name, or `""` |
 
@@ -187,8 +187,8 @@ Method names win over fields. You may store your own fields on the object.
 | `bot:place(x, y, itemId)` | Place a block |
 | `bot:wrench(x, y)` | Wrench a tile |
 | `bot:wrenchPlayer(netId)` | Wrench a player |
-| `bot:drop(itemId, count)` / `bot:fastDrop(itemId)` | Drop items (drop opens a confirm dialog and answers it) |
-| `bot:trash(itemId)` / `bot:fastTrash(itemId)` | Trash items |
+| `bot:drop(itemId[, count])` / `bot:fastDrop(itemId[, count])` | Drop the specified quantity in the current world. Omitting the count or passing 0 selects the current bag count. |
+| `bot:trash(itemId[, count])` / `bot:fastTrash(itemId[, count])` | Permanently delete the specified quantity. Omitting the count or passing 0 selects the current bag count. |
 | `bot:wear(itemId[, slot])` / `bot:use(itemId)` | Wear clothing |
 | `bot:unwear(itemId)` | Remove a worn item |
 | `bot:buy("item_pack")` | Buy from a store pack |
@@ -196,6 +196,10 @@ Method names win over fields. You may store your own fields on the object.
 | `bot:activate(...)` / `bot:active(...)` | Object activation spellings |
 | `bot:say("text")` | Chat (max 200 chars, paced) |
 | `bot:dialogReturn(name[, fields])` | Answer an `OnDialogRequest` |
+
+Drop and Trash send a request and wait for the matching server dialog before
+sending the confirmation. A successful call means the request was sent. Wait for
+the bag to update before requesting another item action.
 
 Dialog example:
 
@@ -207,8 +211,8 @@ function onDialog(e)
 end
 ```
 
-Nothing answers a dialog automatically — a reply the bot did not choose would
-be a guess. A dialog name containing `|` or control characters is refused.
+Use `dialogReturn` for custom dialogs. Dialog names may only contain printable
+characters other than `|`.
 
 ## Automation settings
 
@@ -260,7 +264,8 @@ settings persist with the bot.
 
 | Call | Behaviour |
 | --- | --- |
-| `bot:getSignal()` / `bot:getCaptcha()` | Return `nil` |
+| `bot:getSignal()` | Local Geiger reading `{ x, y, type, timestamp_ms }`, or `nil` before a reading in the current world. Coordinates are tiles, and the timestamp is monotonic. |
+| `bot:getCaptcha()` | Returns `nil` |
 | `bot:runScript(content)` | Returns `false` — one body per script; use a separate script file |
 | `bot:stopScript()` | Does nothing; a script stops by returning |
 | `bot:getLogin()` | Reports empty `mac`/`rid` |

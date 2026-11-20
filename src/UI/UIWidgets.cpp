@@ -403,8 +403,9 @@ bool searchInput(const std::string& id, std::string& query, const std::string& p
     // which reads as a broken control rather than as a small window. The Clear
     // width comes from its label, so the field budget matches the button drawn.
     const float clearWidth = ImGui::CalcTextSize("Clear").x + space(4);
-    ImGui::SetNextItemWidth(
-        std::clamp(ImGui::GetContentRegionAvail().x - clearWidth, 80.0f, 240.0f));
+    const float fieldWidth = ImGui::GetContentRegionAvail().x - clearWidth -
+                             ImGui::GetStyle().ItemSpacing.x;
+    ImGui::SetNextItemWidth(std::clamp(fieldWidth, 1.0f, space(60)));
     char buffer[256];
     const size_t length = std::min(query.size(), sizeof(buffer) - 1);
     std::memcpy(buffer, query.c_str(), length);
@@ -434,11 +435,12 @@ bool searchInput(const std::string& id, std::string& query, const std::string& p
     // content height (GetTextLineHeight + 2*FramePadding.y) is exactly
     // ImGui::GetFrameHeight(). motionButton itself lives in UIChrome.cpp and
     // UIChrome includes UIWidgets, so the frame-height metric is the shared
-    // contract rather than a second implementation. Always enabled, as
-    // before: clearing an empty query is a no-op, not a disabled state.
+    // contract rather than a second implementation.
+    ImGui::BeginDisabled(query.empty());
     if (ImGui::Button("Clear", ImVec2(clearWidth, ImGui::GetFrameHeight()))) {
         query.clear();
     }
+    ImGui::EndDisabled();
     ImGui::PopID();
     return before != query;
 }
@@ -497,7 +499,7 @@ bool textField(const std::string& id, std::string& value, const std::string& pla
         placeholder.empty()
             ? ImGui::InputText("##field", buffer, sizeof(buffer), flags)
             : ImGui::InputTextWithHint("##field", placeholder.c_str(), buffer, sizeof(buffer), flags);
-    if (edited) {
+    if (edited || (flags & ImGuiInputTextFlags_EnterReturnsTrue) != 0) {
         // Assigning is what makes the value visible to everything downstream. Not
         // writing into value's own buffer.
         value.assign(buffer);
@@ -926,7 +928,7 @@ bool beginCard(const std::string& id, const std::string& title, float width) {
     ImGui::PushStyleColor(ImGuiCol_ChildBg,
                           ImVec4(p.surfaceRaised.x, p.surfaceRaised.y, p.surfaceRaised.z, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_Border,
-                          ImVec4(p.border.x, p.border.y, p.border.z, 1.0f));
+                          ImVec4(p.border.x, p.border.y, p.border.z, 0.72f));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, activeTheme().rounding);
 
     // A content-sized child window, not a group with a rect hand-drawn behind it.
@@ -1105,7 +1107,7 @@ bool toggleSwitch(const std::string& id, const std::string& label, bool& value, 
 }
 
 bool delaySlider(const std::string& id, const std::string& label, int& value, int minMs, int maxMs,
-                 float labelWidth) {
+                 float labelWidth, bool* ended) {
     const ThemePalette& p = zephyr::ui::activeTheme().palette;
     const ImGuiStyle& style = ImGui::GetStyle();
     // The label column is the widest label of the group, so a stack of sliders
@@ -1123,9 +1125,15 @@ bool delaySlider(const std::string& id, const std::string& label, int& value, in
     ImGui::TextUnformatted(label.c_str());
     ImGui::PopStyleColor();
     ImGui::SameLine(column);
-    ImGui::SetNextItemWidth(-FLT_MIN);
+
+    // Slider with a capped track so a manual input box fits on the same row.
+    const float avail = ImGui::GetContentRegionAvail().x;
+    const float trackWidth = std::max(60.0f, avail - 64.0f);
+    ImGui::PushItemWidth(trackWidth);
     const std::string hidden = "##" + id;
-    const bool changed = ImGui::SliderInt(hidden.c_str(), &value, minMs, maxMs, "");
+    const bool sliderChanged = ImGui::SliderInt(hidden.c_str(), &value, minMs, maxMs, "");
+    const bool sliderEnded = ImGui::IsItemDeactivatedAfterEdit();
+    ImGui::PopItemWidth();
 
     // The readout is painted here rather than handed to SliderInt as its format
     // string: that string is printf-shaped and names one unit, and the point of
@@ -1145,7 +1153,23 @@ bool delaySlider(const std::string& id, const std::string& label, int& value, in
     ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(), pos,
                                         ImGui::GetColorU32(ImGuiCol_Text), text.c_str(), nullptr,
                                         0.0f, &clip);
-    return changed;
+
+    // Manual text input: type the delay directly instead of dragging the track.
+    ImGui::SameLine();
+    ImGui::PushItemWidth(52.0f);
+    int scratch = value;
+    const std::string inputId = "##ms_" + id;
+    const bool inputChanged = ImGui::InputInt(inputId.c_str(), &scratch, 1, 5);
+    ImGui::PopItemWidth();
+    if (inputChanged) {
+        value = std::clamp(scratch, minMs, maxMs);
+    }
+    const bool inputEnded = ImGui::IsItemDeactivatedAfterEdit();
+
+    if (ended) {
+        *ended = sliderEnded || inputEnded;
+    }
+    return sliderChanged || inputChanged;
 }
 
 bool reachGrid(const std::string& id, const std::vector<GridCell>& cells, int columns,
@@ -1462,24 +1486,34 @@ std::string narrow(const std::wstring& wide) {
 } // namespace
 #endif
 
-bool pickTextFile(const std::string& title, std::string& outPath) {
+namespace {
+
+bool pickFile(const std::string& title, std::string& outPath, bool lua,
+              const std::string& suggestedName) {
     outPath.clear();
 #if defined(_WIN32)
+    const bool saving = !suggestedName.empty();
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED |
                                                             COINIT_DISABLE_OLE1DDE);
     const bool uninitialize = SUCCEEDED(initialized);
     bool picked = false;
-    IFileOpenDialog* dialog = nullptr;
-    const HRESULT created = CoCreateInstance(CLSID_FileOpenDialog, nullptr,
+    IFileDialog* dialog = nullptr;
+    const HRESULT created = CoCreateInstance(saving ? CLSID_FileSaveDialog : CLSID_FileOpenDialog,
+                                             nullptr,
                                              CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
     if (SUCCEEDED(created) && dialog != nullptr) {
         DWORD options = 0;
         if (SUCCEEDED(dialog->GetOptions(&options))) {
-            dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST |
-                               FOS_PATHMUSTEXIST);
+            dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
+                               (saving ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST));
         }
-        const COMDLG_FILTERSPEC filter{L"Text files (*.txt)", L"*.txt"};
+        const COMDLG_FILTERSPEC filter = lua ? COMDLG_FILTERSPEC{L"Lua scripts (*.lua)", L"*.lua"}
+                                             : COMDLG_FILTERSPEC{L"Text files (*.txt)", L"*.txt"};
         dialog->SetFileTypes(1, &filter);
+        if (saving) {
+            dialog->SetDefaultExtension(L"lua");
+            dialog->SetFileName(widen(suggestedName).c_str());
+        }
         const std::wstring wideTitle = widen(title);
         if (!wideTitle.empty()) {
             dialog->SetTitle(wideTitle.c_str());
@@ -1504,8 +1538,21 @@ bool pickTextFile(const std::string& title, std::string& outPath) {
     return picked;
 #else
     static_cast<void>(title);
+    static_cast<void>(lua);
+    static_cast<void>(suggestedName);
     return false;
 #endif
+}
+
+} // namespace
+
+bool pickTextFile(const std::string& title, std::string& outPath) {
+    return pickFile(title, outPath, false, {});
+}
+
+bool pickLuaFile(const std::string& title, std::string& outPath,
+                 const std::string& suggestedName) {
+    return pickFile(title, outPath, true, suggestedName);
 }
 
 bool readTextFile(const std::string& utf8Path, std::string& text, std::string& error) {

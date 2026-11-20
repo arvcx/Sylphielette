@@ -1,4 +1,5 @@
 #include "UI/Panels/BotsPanel.hpp"
+#include "UI/Panels/AccountFile.hpp"
 #include "UI/Panels/BotStatusText.hpp"
 #include "UI/Panels/BotDetailPanel.hpp"
 #include "UI/Login/GrowIdGenerator.hpp"
@@ -12,11 +13,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <imgui.h>
@@ -141,15 +144,24 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
         return std::none_of(all.begin(), all.end(),
                             [id](const auto& row) { return row.id == id; });
     });
-    if (!all.empty() && app.bots->find(context.selectedBotId) == nullptr) {
+    if (all.empty()) {
+        context.selectedBotId = 0;
+        filter_.clear();
+    } else if (app.bots->find(context.selectedBotId) == nullptr) {
         context.selectedBotId = all.front().id;
     }
-    const float width = ImGui::GetContentRegionAvail().x;
-    const float height = std::max(320.0f, ImGui::GetContentRegionAvail().y - 2.0f);
+    const ImVec2 available = ImGui::GetContentRegionAvail();
+    const float width = available.x;
+    const float height = std::max(ImGui::GetFrameHeight(), available.y - 2.0f);
     const bool stacked = width < 650.0f;
     bool openAddBot = false;
     const auto sidebar = [&] {
-        const bool noBots = all.empty();
+        searchInput("bots_filter", filter_, "Search");
+        const auto matchesFilter = [&](const bot::BotSnapshot& row) {
+            return filter_.empty() ||
+                   (botDisplayName(row) + " " + row.worldName).find(filter_) != std::string::npos;
+        };
+        const bool hasMatches = std::ranges::any_of(all, matchesFilter);
         bool running = false;
         size_t completed = 0, total = 0, failed = 0;
         std::string current;
@@ -173,12 +185,16 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
             ImGui::EndDisabled();
             ImGui::SameLine();
             mutedText(std::to_string(batchSelection_.size()) + " selected");
-        } else if (!noBots) {
-            if (ImGui::SmallButton("Select all")) {
-                for (const auto& row : all) batchSelection_.insert(row.id);
+        } else {
+            ImGui::BeginDisabled(!hasMatches);
+            if (ImGui::SmallButton(filter_.empty() ? "Select all" : "Select matches")) {
+                for (const auto& row : all) {
+                    if (matchesFilter(row)) batchSelection_.insert(row.id);
+                }
             }
+            ImGui::EndDisabled();
             ImGui::SameLine();
-            mutedText(std::to_string(all.size()) + " bots");
+            mutedText(countLabel(all.size(), "bot"));
         }
         // The batch action only exists while there is a selection to act on.
         if (!batchSelection_.empty()) {
@@ -215,12 +231,31 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
                 }
             }
             ImGui::EndDisabled();
+
+            const auto selectedActive = [&](const bot::BotSnapshot& row) {
+                return batchSelection_.contains(row.id) && botIsBusy(row.state) &&
+                       row.state != bot::BotState::Disconnecting;
+            };
+            if (actionButton(icon::Stop, "Stop selected",
+                             !running && std::ranges::any_of(all, selectedActive),
+                             "Disconnect selected bots and cancel their pending connections",
+                             1, 0.0f, ButtonVariant::Secondary)) {
+                std::size_t failedStops = 0;
+                for (const auto& row : all) {
+                    if (selectedActive(row) && !app.bots->stop(row.id).isOk()) {
+                        ++failedStops;
+                    }
+                }
+                if (failedStops != 0) {
+                    notify("Could not stop " + std::to_string(failedStops) + " selected bot(s)",
+                           StatusKind::Error);
+                }
+            }
         }
-        const float footerHeight = 4.0f * ImGui::GetFrameHeightWithSpacing();
+        const float footerHeight = 3.0f * ImGui::GetFrameHeightWithSpacing();
         if (ImGui::BeginChild("##bot_rows", ImVec2(0, -footerHeight), ImGuiChildFlags_Borders)) {
             for (const auto& row : all) {
-                if (!filter_.empty() &&
-                    (botDisplayName(row) + " " + row.worldName).find(filter_) == std::string::npos) continue;
+                if (!matchesFilter(row)) continue;
                 ImGui::PushID(static_cast<int>(row.id));
                 bool checked = batchSelection_.contains(row.id);
                 // Smaller checkbox for this dense sidebar. ImGui has no
@@ -243,15 +278,23 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
                         online ? StatusKind::Success : StatusKind::Error));
                 }
                 const float selectableWidth = ImGui::GetContentRegionAvail().x;
-                if (ImGui::Selectable(name.c_str(), context.selectedBotId == row.id,
-                                      0, ImVec2(0, ImGui::GetFrameHeight()))) context.selectedBotId = row.id;
+                const std::string visibleName = ellipsize(name, selectableWidth);
+                if (ImGui::Selectable((visibleName + "###bot_name").c_str(),
+                                      context.selectedBotId == row.id || checked,
+                                      0, ImVec2(0, ImGui::GetFrameHeight()))) {
+                    context.selectedBotId = row.id;
+                    if (!running && ImGui::GetIO().KeyCtrl) {
+                        if (checked) batchSelection_.erase(row.id);
+                        else batchSelection_.insert(row.id);
+                    }
+                }
                 if (online || banned) ImGui::PopStyleColor();
                 // A name wider than the row is clipped by the Selectable itself,
                 // so the full name (with the BANNED suffix) is disclosed on
                 // hover. Measured, not always-on: short names get no tooltip.
                 // Skipped while the row's popup is open, so it cannot draw
                 // over the right-click menu.
-                if (ImGui::CalcTextSize(name.c_str()).x > selectableWidth &&
+                if (visibleName != name &&
                     !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
                     setTooltip(name);
                 }
@@ -282,35 +325,16 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
                 }
                 ImGui::PopID();
             }
-            if (noBots) {
-                // The list is empty, so the box says so and offers the one
-                // thing that fills it. It used to print "No bots" in the
-                // corner of an empty box, which said what was missing and
-                // nothing about what to do.
-                emptyState("No bots yet", "Add a bot to start a fleet.",
-                           icon::Bots, "Add bot", [&] { openAddBot = true; });
-            }
+            if (!hasMatches) mutedText("No matching bots", true);
         }
         ImGui::EndChild();
-        searchInput("bots_filter", filter_, "Search bots");
-        // Adding a bot is the page's primary action, so it is the one filled
-        // button in the sidebar. Everything else in this column is secondary
-        // or destructive.
-        //
-        // It is hidden while the list is empty: the empty state above carries
-        // its own "Add bot" button, and two buttons for the same action on
-        // one screen is one too many.
-        if (!noBots) {
-            if (actionButton(icon::User, "Add bot", true,
-                             "Add a bot by credentials or by a seller token", 1, 0.0f,
-                             ButtonVariant::Primary)) {
-                openAddBot = true;
-            }
-        }
+        openAddBot = actionButton(icon::User, "Add bot", true,
+                                  "Add a bot by credentials or by a seller token", 1, 0.0f,
+                                  ButtonVariant::Primary);
         const size_t deleteCount = batchSelection_.empty() ? (app.bots->find(context.selectedBotId) ? 1u : 0u)
                                                            : batchSelection_.size();
-        ImGui::BeginDisabled(deleteCount == 0 || running);
-        if (actionButton(icon::Delete, deleteCount > 1 ? "Remove selected" : "Remove bot", true,
+        if (actionButton(icon::Delete, deleteCount > 1 ? "Remove selected" : "Remove bot",
+                         deleteCount > 0 && !running,
                          "Remove the selected bot(s) and clear their stored credentials", 1, 0.0f,
                          ButtonVariant::Destructive)) {
             pendingDeleteIds_.clear();
@@ -318,16 +342,42 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
             else pendingDeleteIds_.assign(batchSelection_.begin(), batchSelection_.end());
             confirmDeleteOpen_ = true;
         }
-        ImGui::EndDisabled();
         const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-        ImGui::BeginDisabled(noBots);
         if (ImGui::Button("Start all", ImVec2(half, 0))) static_cast<void>(startAllBotsAsync(app));
         ImGui::SameLine();
         if (ImGui::Button("Stop all", ImVec2(half, 0))) static_cast<void>(app.bots->stopAll());
-        ImGui::EndDisabled();
     };
     const auto details = [&] { if (detail != nullptr) detail->draw(context, true); };
-    if (!stacked) {
+    if (all.empty()) {
+        const float cardWidth = std::min(space(74), width);
+        const auto& style = ImGui::GetStyle();
+        const float cardHeight = textSize(TextStyle::H1) + ImGui::GetTextLineHeight() +
+                                 ImGui::GetFrameHeight() + space(2) +
+                                 3.0f * style.ItemSpacing.y + 2.0f * style.WindowPadding.y;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (width - cardWidth) * 0.5f);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::max(0.0f, (available.y - cardHeight) * 0.5f));
+        if (beginCard("empty_fleet", "", cardWidth)) {
+            const auto center = [](float itemWidth) {
+                const float offset = (ImGui::GetContentRegionAvail().x - itemWidth) * 0.5f;
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, offset));
+            };
+            {
+                constexpr const char* heading = "No bots yet";
+                const TextStyleScope title(TextStyle::H1);
+                center(ImGui::CalcTextSize(heading).x);
+                ImGui::TextUnformatted(heading);
+            }
+            constexpr const char* description = "Add your first bot to get started.";
+            center(ImGui::CalcTextSize(description).x);
+            mutedText(description, true);
+            ImGui::Dummy(ImVec2(0.0f, space(2)));
+            const float buttonWidth = std::min(space(26), ImGui::GetContentRegionAvail().x);
+            center(buttonWidth);
+            openAddBot = actionButton(icon::User, "Add bot", true, nullptr, 0, buttonWidth,
+                                      ButtonVariant::Primary);
+        }
+        endCard();
+    } else if (!stacked) {
         if (ImGui::BeginTable("##bots_workspace_split", 2, ImGuiTableFlags_SizingStretchProp,
                               ImVec2(width, height))) {
             ImGui::TableSetupColumn("##list", ImGuiTableColumnFlags_WidthFixed,
@@ -346,7 +396,8 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
         // Stacked split shares the available height instead of fixed 260/360:
         // at 1100x700 the fixed pair exceeded the content region and the
         // details child clipped fleet rows. Both children scroll internally.
-        const float sidebarH = std::clamp(height * 0.42f, 180.0f, height * 0.6f);
+        const float sidebarMax = height * 0.6f;
+        const float sidebarH = std::clamp(height * 0.42f, std::min(180.0f, sidebarMax), sidebarMax);
         const float detailsH = std::max(120.0f, height - sidebarH - space(1));
         if (ImGui::BeginChild("##bots_sidebar", ImVec2(0, sidebarH), ImGuiChildFlags_Borders)) sidebar();
         ImGui::EndChild();
@@ -360,9 +411,23 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
     const float formH = std::clamp(height * 0.62f, 240.0f, 420.0f);
     ImGui::SetNextWindowSizeConstraints(ImVec2(400, 0), ImVec2(560, std::max(320.0f, height + 80.0f)));
     if (ImGui::BeginPopupModal("Add bot##add_bot_modal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        if (ImGui::BeginChild("##add_bot_form", ImVec2(0, formH))) drawCreateForm(context);
-        ImGui::EndChild();
-        if (ImGui::Button("Close", ImVec2(-1, 0))) ImGui::CloseCurrentPopup();
+        if (ImGui::BeginTabBar("##add_bot_modes")) {
+            if (ImGui::BeginTabItem("Single bot")) {
+                if (ImGui::BeginChild("##add_bot_form", ImVec2(0, formH))) drawCreateForm(context);
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Bulk ltoken")) {
+                if (ImGui::BeginChild("##bulk_token_form", ImVec2(0, formH))) drawBulkTokens(context);
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
+        if (ImGui::Button("Close", ImVec2(-1, 0))) {
+            std::ranges::fill(bulkTokens_, '\0');
+            ImGui::CloseCurrentPopup();
+        }
         ImGui::EndPopup();
     }
 
@@ -404,6 +469,88 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
 
 void BotsPanel::draw(PanelContext& context, BotDetailPanel* detail) {
     drawWorkspace(context, detail);
+}
+
+void BotsPanel::drawBulkTokens(PanelContext& context) {
+    ImGui::TextWrapped("Paste one ltoken per line. Use name|ltoken to name a bot.");
+    ImGui::InputTextMultiline(
+        "##bulk_ltokens", bulkTokens_.data(), bulkTokens_.size(),
+        ImVec2(-1, ImGui::GetTextLineHeightWithSpacing() * 8),
+        ImGuiInputTextFlags_NoUndoRedo | ImGuiInputTextFlags_CallbackResize,
+        [](ImGuiInputTextCallbackData* data) {
+            auto& buffer = *static_cast<std::vector<char>*>(data->UserData);
+            buffer.resize(static_cast<size_t>(data->BufSize));
+            data->Buf = buffer.data();
+            return 0;
+        },
+        &bulkTokens_);
+    ImGui::BeginDisabled(bulkTokens_.front() == '\0');
+    const bool import = ImGui::Button("Import tokens", ImVec2(-1, 0));
+    ImGui::EndDisabled();
+    if (!import) return;
+
+    auto& bots = *context.app->bots;
+    const AccountFile parsed = parseBulkTokens(bulkTokens_.data());
+    const auto foldName = [](std::string name) {
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        return name;
+    };
+    std::unordered_set<std::string> taken;
+    constexpr std::string_view tokenKeyPrefix = "ltoken.bot.";
+    for (const auto* bot : bots.all()) {
+        const auto config = bot->configSnapshot();
+        taken.insert(foldName(config.name));
+        taken.insert(foldName(config.username));
+        std::string_view key = config.ltokenKey;
+        if (key.starts_with(tokenKeyPrefix)) {
+            key.remove_prefix(tokenKeyPrefix.size());
+            taken.insert(foldName(std::string(key)));
+        }
+    }
+    std::unordered_set<std::string_view> importedTokens;
+    std::string firstError;
+    size_t added = 0;
+    size_t next = 1;
+    for (const auto& account : parsed.accounts) {
+        if (importedTokens.contains(account.ltoken)) continue;
+        std::string name = account.name;
+        if (name.empty()) {
+            do {
+                name = "token_bot" + std::to_string(next++);
+            } while (taken.contains(name));
+        }
+        const auto key = foldName(name);
+        if (taken.contains(key)) continue;
+
+        bot::BotConfig config;
+        config.name = name;
+        const auto result = bots.createFromToken(name, account.ltoken, config);
+        if (result.hasError()) {
+            const auto& error = result.error();
+            if (firstError.empty()) firstError = error.message();
+            if (error.code() == core::ErrorCode::LICENSE_BOT_LIMIT_EXCEEDED ||
+                error.code() == core::ErrorCode::PROXY_LIMIT_EXCEEDED) break;
+            continue;
+        }
+        taken.insert(key);
+        importedTokens.insert(account.ltoken);
+        if (added++ == 0) context.selectedBotId = result.value();
+    }
+
+    const size_t skipped = parsed.accounts.size() + parsed.rejectedLines.size() - added;
+    std::string summary = "Imported " + std::to_string(added) + " · " +
+                          std::to_string(skipped) + " skipped";
+    if (!firstError.empty()) summary += ". " + firstError;
+    if (added != 0) {
+        std::ranges::fill(bulkTokens_, '\0');
+        if (!bots.save().isOk()) {
+            notify(summary + ". Could not save the fleet.", StatusKind::Error);
+            return;
+        }
+    }
+    notify(summary, skipped == 0 && added != 0 ? StatusKind::Success : StatusKind::Warning);
 }
 
 void BotsPanel::drawCreateForm(PanelContext& context) {
@@ -452,12 +599,12 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
                 pendingLtokenUser_.clear();
                 googleTokenStored_ = false;
                 {
-                    // Every touch of googleStatus_ takes this lock: the fetch task
+                    // Every touch of signInStatus_ takes this lock: the fetch task
                     // writes it from the pool while this frame draws, and a
                     // concurrent clear()/assign on a std::string is a race, not
                     // just a stale read.
                     const std::lock_guard lock(googleUrlMutex_);
-                    googleStatus_.clear();
+                    signInStatus_.clear();
                 }
             }
             if (selected) {
@@ -552,10 +699,10 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
 
     // The Google pane and its state only matter in Google mode, but the object
     // is kept anyway so a finished sign-in is not lost when the user clicks away
-    // to another mode and back.
-    if (googleSignIn_ == nullptr) {
-        googleSignIn_ = std::make_unique<GoogleSignIn>();
-    }
+    // to another mode and back. The WebView2 pane runs when the Runtime is
+    // installed; otherwise a spawned Chromium drives the same flow through its
+    // debugger, so a VPS without WebView2 is not a dead end.
+    SignInBackend* backend = ensureSignIn();
     const bool browserMode = loginMode_ == static_cast<int>(LoginMode::Google);
     if (browserMode) {
         // The worker that fetched the dashboard URL has finished: start the pane,
@@ -575,7 +722,7 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
                 // the form for the rest of the session otherwise, saying nothing
                 // was happening while the browser was right there.
                 const std::lock_guard lock(googleUrlMutex_);
-                googleStatus_.clear();
+                signInStatus_.clear();
             }
             // The name handed to the creation form. A typed Grow ID is used as
             // it is: for an email with no Growtopia account yet, the Grow ID this
@@ -603,10 +750,10 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
                          "[google] no Grow ID typed; the creation form will be given %s",
                          googleAccountName_.c_str());
             }
-            googleSignIn_->start(url, googleEmail_, googleAccountName_);
+            backend->start(url, googleEmail_, googleAccountName_);
         }
     }
-    GoogleSignInResult signIn = googleSignIn_->result();
+    GoogleSignInResult signIn = backend->result();
     // A fresh success is consumed exactly once: the token goes to SecureStorage
     // under the bot's key, and the panel remembers the key rather than the token.
     if (signIn.state == GoogleSignInState::Success && !signIn.ltoken.empty() &&
@@ -627,12 +774,12 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
             // not the form carried a name, because the pane has already proved
             // which account this is and a second button press adds nothing.
             const std::lock_guard lock(googleUrlMutex_);
-            googleStatus_.clear();
+            signInStatus_.clear();
         } else {
             const std::string message = "could not store the token: " + stored.error().toString();
             {
                 const std::lock_guard lock(googleUrlMutex_);
-                googleStatus_ = message;
+                signInStatus_ = message;
             }
             notify(message, StatusKind::Error);
         }
@@ -657,7 +804,7 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
         std::string status;
         {
             const std::lock_guard lock(googleUrlMutex_);
-            status = googleStatus_;
+            status = signInStatus_;
         }
         if (!status.empty()) {
             coloredText(status, StatusKind::Warning);
@@ -695,7 +842,7 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
                 pendingLtokenUser_.clear();
                 {
                     const std::lock_guard lock(googleUrlMutex_);
-                    googleStatus_.clear();
+                    signInStatus_.clear();
                 }
                 googleReportedFailure_.clear();
                 startGoogleSignIn(app);
@@ -889,7 +1036,7 @@ core::Status BotsPanel::performCreate(core::AppContext& app, PanelContext& conte
     googleTokenStored_ = false;
     {
         const std::lock_guard lock(googleUrlMutex_);
-        googleStatus_.clear();
+        signInStatus_.clear();
     }
     return core::Status::ok();
 }
@@ -939,6 +1086,20 @@ std::pair<bool, std::string> BotsPanel::proxyProbeResult() const {
     return {proxyProbeOk_, proxyProbeDetail_};
 }
 
+SignInBackend* BotsPanel::ensureSignIn() {
+    if (signInBackend_ != nullptr) {
+        return signInBackend_.get();
+    }
+    if (webView2RuntimePresent()) {
+        signInBackend_ = std::make_unique<GoogleSignIn>();
+        LUM_INFO("ui.bots", "[google] WebView2 Runtime present; using the embedded pane");
+    } else {
+        signInBackend_ = std::make_unique<BrowserSignIn>();
+        LUM_INFO("ui.bots", "[google] no WebView2 Runtime; falling back to a spawned Chromium");
+    }
+    return signInBackend_.get();
+}
+
 /// Fetches the dashboard's Google entry URL on the task pool.
 ///
 /// The URL is live server data wrapped in the dashboard HTML, so it costs one
@@ -975,7 +1136,7 @@ void BotsPanel::startGoogleSignIn(core::AppContext& app) {
         const auto available = std::find_if(entries.begin(), entries.end(),
                                             [](const bot::ProxyEntry& entry) { return !entry.isDown(); });
         if (available == entries.end() && !entries.empty()) {
-            googleStatus_ = "No usable proxy in the pool";
+            signInStatus_ = "No usable proxy in the pool";
             return;
         }
         if (available != entries.end()) {
@@ -999,7 +1160,7 @@ void BotsPanel::startGoogleSignIn(core::AppContext& app) {
         const std::lock_guard lock(googleUrlMutex_);
         googleUrlPending_ = true;
         pendingGoogleUrl_.clear();
-        googleStatus_ = proxy.has_value()
+        signInStatus_ = proxy.has_value()
                             ? ("asking the server where sign-in starts (via " + proxy->host +
                                ":" + std::to_string(proxy->port) + ", " + proxySource + ")...")
                             : "asking the server where sign-in starts (direct)...";
@@ -1020,13 +1181,13 @@ void BotsPanel::startGoogleSignIn(core::AppContext& app) {
         if (links.hasError()) {
             LUM_WARN("ui.bots", "[google] dashboard fetch failed: %s",
                      links.error().toString().c_str());
-            googleStatus_ = "could not reach the dashboard: " + links.error().toString();
+            signInStatus_ = "could not reach the dashboard: " + links.error().toString();
             return;
         }
         const std::string& entry = links.value().google;
         if (entry.empty()) {
             LUM_WARN("ui.bots", "[google] dashboard answered but offered no Google entry");
-            googleStatus_ = "the server did not offer a Google sign-in";
+            signInStatus_ = "the server did not offer a Google sign-in";
             return;
         }
         LUM_INFO("ui.bots", "[google] entry URL obtained (%zu chars), opening the pane", entry.size());
@@ -1035,7 +1196,7 @@ void BotsPanel::startGoogleSignIn(core::AppContext& app) {
     if (!scheduled.isOk()) {
         const std::lock_guard lock(googleUrlMutex_);
         googleUrlPending_ = false;
-        googleStatus_ = "could not schedule the task: " + scheduled.error().toString();
+        signInStatus_ = "could not schedule the task: " + scheduled.error().toString();
     }
 }
 

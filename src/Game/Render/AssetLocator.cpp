@@ -126,6 +126,22 @@ AssetProbe probeAssetRoot(const std::string& root) {
     return probe;
 }
 
+std::string findAtlasFile(const std::string& root, const std::string& fileName) {
+    if (root.empty() || fileName.empty()) {
+        return {};
+    }
+    const fs::path base(root);
+    for (const auto& directory : {base / "cache" / "game", base / "game", base,
+                                  base / "cache"}) {
+        const fs::path path = directory / fileName;
+        std::error_code error;
+        if (fs::is_regular_file(path, error)) {
+            return path.string();
+        }
+    }
+    return {};
+}
+
 std::vector<std::string> candidateAssetRoots() {
     std::vector<std::string> candidates;
     const auto add = [&candidates](const std::string& path) {

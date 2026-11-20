@@ -178,6 +178,19 @@ bool treeSpriteRects(const ItemDefinition& seed, SpriteRect& trunk, SpriteRect& 
     return true;
 }
 
+SeedSprite seedSprite(const ItemDefinition& item) {
+    constexpr int size = 16;
+    const auto mix = [](uint8_t a, uint8_t b) {
+        return static_cast<uint8_t>((a + b) / 2);
+    };
+    const auto& base = item.baseColor;
+    const auto& overlay = item.overlayColor;
+    return {{item.seedBaseSprite * size, 0, size},
+            {item.seedOverlaySprite * size, size, size},
+            base,
+            {mix(base.b, overlay.b), mix(base.g, overlay.g), mix(base.r, overlay.r), 255}};
+}
+
 void tintSprite(AtlasImage& atlas, const SpriteRect& rect, const BgraColor& tint) {
     if (tint.isWhite() || atlas.empty() || !rect.valid(atlas.width, atlas.height)) {
         return;
@@ -237,29 +250,26 @@ void blendOver(AtlasImage& destination, const AtlasImage& source, int atX, int a
 
 bool compositeTree(const AtlasImage& atlas, const SpriteRect& trunk, const SpriteRect& leaves,
                    const BgraColor& trunkColor, const BgraColor& leafColor, AtlasImage& out) {
-    if (atlas.empty() || !trunk.valid(atlas.width, atlas.height) ||
-        !leaves.valid(atlas.width, atlas.height)) {
+    if (trunk.size != kTilePixels || leaves.size != kTilePixels) {
         return false;
     }
-    AtlasImage trunkImage;
-    if (!copySprite(atlas, trunk, trunkImage)) {
-        return false;
-    }
-    tintSprite(trunkImage, SpriteRect{0, 0, kTilePixels}, trunkColor);
+    return compositeSprites(atlas, trunk, leaves, trunkColor, leafColor, out);
+}
 
-    AtlasImage leafImage;
-    if (!copySprite(atlas, leaves, leafImage)) {
+bool compositeSprites(const AtlasImage& atlas, const SpriteRect& base, const SpriteRect& overlay,
+                      const BgraColor& baseTint, const BgraColor& overlayTint, AtlasImage& out) {
+    AtlasImage baseImage;
+    AtlasImage overlayImage;
+    if (base.size != overlay.size || !copySprite(atlas, base, baseImage) ||
+        !copySprite(atlas, overlay, overlayImage)) {
         return false;
     }
-    tintSprite(leafImage, SpriteRect{0, 0, kTilePixels}, leafColor);
-
-    out.width = kTilePixels;
-    out.height = kTilePixels;
-    out.rgba.assign(static_cast<size_t>(kTilePixels) * kTilePixels * 4u, 0);
-    // The trunk sits under the leaves, and the client draws the leaves over
-    // the whole tile rather than only the top half.
-    blendOver(out, trunkImage, 0, 0);
-    blendOver(out, leafImage, 0, 0);
+    const SpriteRect local{0, 0, base.size};
+    tintSprite(baseImage, local, baseTint);
+    tintSprite(overlayImage, local, overlayTint);
+    out = {base.size, base.size, std::vector<uint8_t>(baseImage.rgba.size(), 0)};
+    blendOver(out, baseImage, 0, 0);
+    blendOver(out, overlayImage, 0, 0);
     return true;
 }
 

@@ -860,7 +860,32 @@ void World::applyTileUpdate(int32_t x, int32_t y, const Tile& value) {
     revision_.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool World::applyTileDamage(int32_t x, int32_t y, int32_t damage) {
+bool World::applyTileBreak(int32_t x, int32_t y) {
+    std::unique_lock<std::shared_mutex> guard(mutex_);
+    Tile* found = tile(x, y);
+    if (found == nullptr || (found->foreground == 0 && found->background == 0)) {
+        return false;
+    }
+    const int32_t tileIndex = index(x, y);
+    if (found->foreground != 0) {
+        Tile cleared;
+        cleared.background = found->background;
+        cleared.parent = found->parent;
+        cleared.flags = found->flags & (tileFlags::kHasParent | tileFlags::kBgIsOn);
+        *found = std::move(cleared);
+        if (worldLockIndex_ == tileIndex) {
+            worldLockIndex_ = -1;
+        }
+    } else {
+        found->background = 0;
+        found->flags &= ~tileFlags::kBgIsOn;
+    }
+    damage_.erase(tileIndex);
+    revision_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool World::applyTileDamage(int32_t x, int32_t y, int32_t damage, bool clearOnDepletion) {
     std::unique_lock<std::shared_mutex> guard(mutex_);
     if (!inBounds(x, y) || damage <= 0) {
         return false;
@@ -882,8 +907,8 @@ bool World::applyTileDamage(int32_t x, int32_t y, int32_t damage) {
     int32_t health = known != damage_.end() ? known->second
                                             : static_cast<int32_t>(item->blockHealth);
     health -= damage;
-    if (health > 0) {
-        damage_[tileIndex] = health;
+    if (health > 0 || !clearOnDepletion) {
+        damage_[tileIndex] = std::max(1, health);
         revision_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -1003,17 +1028,15 @@ bool isTilePassable(const Tile& tile, const ItemDatabase* items, bool lockAccess
     }
     const ItemDefinition* item = items->find(tile.foreground);
     if (item == nullptr) {
-        return false;
+        // The reduced catalogue lacks these permission gateways.
+        return (tile.foreground == 60 || tile.foreground == 4240 || tile.foreground == 5036) &&
+               (tile.isOpenToPublic() || lockAccess);
     }
     switch (item->collisionType) {
     case 0: return true;                                   // passable
     case 2: return true;                                   // platform, blocked going down
     case 3: case 10: case 11:                              // needs permission or public
-        // Additive on purpose: `hasParent()` says a lock exists, not that this
-        // bot is in it, and dropping it would make every world the bot farms
-        // less walkable than it was. `lockAccess` is the one rule that can open
-        // a permission tile for its own owner.
-        return tile.isOpenToPublic() || tile.hasParent() || lockAccess;
+        return tile.isOpenToPublic() || lockAccess;
     case 4: return tile.isOn();                            // active tile
     case 5: return true;                                   // one way, gated by flippedX
     case 7: return true;                                   // blocked going up
@@ -1043,13 +1066,20 @@ bool World::isWalkable(int32_t x, int32_t y) const {
     // read; do it only for the three collision types that use it, so an ordinary
     // walk does not pay for a lookup it cannot use.
     bool lockAccess = false;
-    if (found->hasParent() && accessUid_ != 0) {
-        if (const ItemDefinition* item = items_ != nullptr ? items_->find(found->foreground)
-                                                          : nullptr) {
-            if (item->collisionType == 3 || item->collisionType == 10 ||
-                item->collisionType == 11) {
-                lockAccess = hasLockAccessLocked(*found, accessUid_);
+    const ItemDefinition* item = items_ != nullptr ? items_->find(found->foreground) : nullptr;
+    if ((item != nullptr && (item->collisionType == 3 || item->collisionType == 10 ||
+                             item->collisionType == 11)) ||
+        found->foreground == 60 || found->foreground == 4240 || found->foreground == 5036) {
+        if (found->hasParent()) {
+            if (found->parent < tiles_.size()) {
+                const Tile& lock = tiles_[found->parent];
+                lockAccess = lock.isLock() &&
+                             (lock.isOpenToPublic() || hasLockAccessLocked(lock, accessUid_));
             }
+        } else if (worldLockIndex_ >= 0 && static_cast<size_t>(worldLockIndex_) < tiles_.size()) {
+            const Tile& lock = tiles_[worldLockIndex_];
+            lockAccess = lock.isLock() &&
+                         (lock.isOpenToPublic() || hasLockAccessLocked(lock, accessUid_));
         }
     }
     return isTilePassable(*found, items_, lockAccess);

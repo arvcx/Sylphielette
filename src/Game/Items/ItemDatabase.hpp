@@ -100,6 +100,7 @@ inline constexpr uint8_t kForegroundBlock = 0x11;
 inline constexpr uint8_t kBackgroundBlock = 0x12;
 inline constexpr uint8_t kSeed = 0x13;
 inline constexpr uint8_t kClothing = 0x14;
+inline constexpr uint8_t kPortal = 0x1A;
 inline constexpr uint8_t kAura = 0x6B;
 
 [[nodiscard]] const char* name(uint8_t actionType) noexcept;
@@ -131,6 +132,7 @@ inline constexpr uint8_t kDiagonal = 10;
 /// Bits of the 16 bit per item `flags` word.
 namespace itemFlags {
 inline constexpr uint16_t kNone = 0x0000;
+inline constexpr uint16_t kWrenchable = 0x0002;
 inline constexpr uint16_t kReturnable = 0x0200;
 inline constexpr uint16_t kPublic = 0x1000;
 inline constexpr uint16_t kHoliday = 0x4000;

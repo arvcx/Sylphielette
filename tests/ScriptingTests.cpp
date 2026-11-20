@@ -1718,6 +1718,48 @@ LUM_TEST(LuciferCompat, addBotAcceptsTheTableFormAndRefusesTheEmptyOne) {    // 
     lua_pop(lua, 1);
 }
 
+LUM_TEST(LuciferCompat, addBotUsesDisplayAndRefusesCredentialsAsLabels) {
+    zephyr::bot::BotManager manager(nullptr, nullptr, nullptr);
+    ScriptRun run("compat-display", R"(
+        account, why = addBot({
+            name = "TestGrowID", display = "farm@example.invalid", password = "test-password"
+        })
+        refused, errorText = addBot({
+            name = string.rep("sample", 20), display = "other@example.invalid",
+            secret = "other@example.invalid"
+        })
+    )", nullptr, &manager);
+    LUM_CHECK(run.loaded);
+    const auto* account = manager.find("farm@example.invalid");
+    LUM_CHECK(account != nullptr);
+    LUM_CHECK_EQ(account->config().username, std::string("TestGrowID"));
+    LUM_CHECK(manager.find("other@example.invalid") == nullptr);
+    lua_getglobal(run.runtime()->state(), "errorText");
+    const char* error = lua_tostring(run.runtime()->state(), -1);
+    LUM_CHECK(error != nullptr && std::string(error).find("sample") == std::string::npos);
+    lua_pop(run.runtime()->state(), 1);
+}
+
+LUM_TEST(LuciferCompat, executorCanAddAndFindBotsWithoutABoundBot) {
+    zephyr::bot::BotManager manager(nullptr, nullptr, nullptr);
+    ScriptRun run("compat-executor", R"(
+        assert(getBot() == nil)
+        local account, err = addBot("TestGrowID", "test-password")
+        assert(account, err)
+        assert(getBot("TestGrowID").name == account.name)
+        assert(getBot(1).name == account.name)
+        assert(getBot("missing") == nil)
+        assert(getBot(2) == nil)
+        assert(account:hasToken() == false)
+        assert(account:isInArea(0, 0, 99, 59) == false)
+        verified = true
+    )", nullptr, &manager);
+    LUM_CHECK(run.loaded);
+    lua_getglobal(run.runtime()->state(), "verified");
+    LUM_CHECK(lua_toboolean(run.runtime()->state(), -1));
+    lua_pop(run.runtime()->state(), 1);
+}
+
 LUM_TEST(LuciferCompat, aRealBindingIsNeverShadowedByACompatAlias) {
     // The compatibility layer installs only what is missing. `removeColor` and
     // `getLocal` exist natively, so the aliases must leave them alone, and the
@@ -1977,7 +2019,7 @@ LUM_TEST(BotApi, autofarmTogglesFilterAndRange) {
         collectOk, collectMsg = g_bot:autocollect(true)
         collectNow = g_bot.auto_collect
         rangeBefore = g_bot.collect_range
-        badRangeOk, badRangeMsg = pcall(function() g_bot.collect_range = 9 end)
+        badRangeOk, badRangeMsg = pcall(function() g_bot.collect_range = 9999 end)
         g_bot.collect_range = 2
         rangeNew = g_bot.collect_range
         farmOff = g_bot:autofarm(false)
@@ -2001,7 +2043,7 @@ LUM_TEST(BotApi, autofarmTogglesFilterAndRange) {
 
     // The struct default, before any write.
     lua_getglobal(lua, "rangeBefore");
-    LUM_CHECK_EQ(lua_tointeger(lua, -1), lua_Integer{3});
+    LUM_CHECK_EQ(lua_tointeger(lua, -1), lua_Integer{5});
     lua_pop(lua, 1);
 
     // The out-of-range write is a hard refusal (its message rises as an error),
@@ -2011,7 +2053,7 @@ LUM_TEST(BotApi, autofarmTogglesFilterAndRange) {
     lua_pop(lua, 1);
     lua_getglobal(lua, "badRangeMsg");
     LUM_CHECK(lua_tostring(lua, -1) != nullptr &&
-              std::string(lua_tostring(lua, -1)).find("1..5") != std::string::npos);
+              std::string(lua_tostring(lua, -1)).find("1..25") != std::string::npos);
     lua_pop(lua, 1);
 
     lua_getglobal(lua, "rangeNew");
@@ -2191,6 +2233,8 @@ LUM_TEST(BotApi, botPropertiesAreValuesAndTheGlobalBotIsTheBoundOne) {
     LUM_CHECK(bot->loadWorldData(builder.finish()).isOk());
     const auto worldRun = run.runtime()->run(R"(
         local w = getWorld()
+        assert(w:isValidTile(23, 23))
+        assert(not w:isValidTile(24, 23))
         worldNameKind = type(w.name)
         worldWidthKind = type(w.width)
         worldHeightKind = type(w.height)

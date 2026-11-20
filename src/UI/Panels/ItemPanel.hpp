@@ -34,6 +34,7 @@ private:
     int category_ = 0;
     int flag_ = 0;
     int selectedItem_ = 0;
+    bool followSearch_ = false;
 
     /// Cached `items.categories()` and the catalogue identity it was built for.
     std::vector<zephyr::game::ItemCategory> categories_;

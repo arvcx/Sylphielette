@@ -8,6 +8,7 @@
 #include "TestHarness.hpp"
 
 #include <array>
+#include <limits>
 
 using namespace zephyr::protocol;
 
@@ -55,6 +56,18 @@ LUM_TEST(Variant, refusesNestingDeepEnoughToOverflowTheStack) {
     const Result<Variant> ok = Variant::parse(shallow);
     LUM_CHECK(!ok.hasError());
     LUM_CHECK_EQ(ok.value().asList().values().front().asUInt(), 7u);
+}
+
+LUM_TEST(Variant, rejectsTruncatedScalars) {
+    for (const auto type : {Variant::kInt32, Variant::kUInt32, Variant::kFloat32}) {
+        const std::array<uint8_t, 3> payload{type, 1, 2};
+        ByteReader reader(payload);
+        const auto parsed = Variant::parse(reader);
+        LUM_CHECK(parsed.hasError());
+        if (parsed.hasError()) {
+            LUM_CHECK_EQ(parsed.error().code(), zephyr::core::ErrorCode::PACKET_TRUNCATED);
+        }
+    }
 }
 
 LUM_TEST(Variant, typeTags) {
@@ -170,6 +183,30 @@ LUM_TEST(GamePacket, buildAndParse) {
     LUM_CHECK_EQ(decoded.value().size(), size_t{2});
     LUM_CHECK_EQ(decoded.value()[0], Variant("hello"));
     LUM_CHECK_EQ(decoded.value()[1], Variant(int32_t{42}));
+}
+
+LUM_TEST(GamePacket, rejectsUnencodableVariantsWithoutReplacingThePayload) {
+    GamePacket packet(netid::ServerHello, {});
+    VariantList values;
+    values.resize(255);
+    LUM_CHECK(packet.setVariantList(values).isOk());
+    const auto original = packet.payload();
+    const auto decoded = packet.asVariantList();
+    LUM_CHECK(!decoded.hasError());
+    if (!decoded.hasError()) LUM_CHECK_EQ(decoded.value().size(), 255u);
+
+    values.resize(256);
+    LUM_CHECK(!packet.setVariantList(values).isOk());
+    LUM_CHECK(!packet.setVariantList({Variant::makeList(std::move(values))}).isOk());
+    LUM_CHECK(!packet.setVariantList({Variant(std::string(kMaxStringLength + 1, 'x'))}).isOk());
+    Variant nested;
+    for (int depth = 0; depth <= kMaxVariantDepth; ++depth) {
+        VariantList next;
+        next.push_back(std::move(nested));
+        nested = Variant::makeList(std::move(next));
+    }
+    LUM_CHECK(!packet.setVariantList({std::move(nested)}).isOk());
+    LUM_CHECK(packet.payload() == original);
 }
 
 LUM_TEST(GamePacket, textIsNulTerminated) {
@@ -362,6 +399,24 @@ LUM_TEST(GameUpdate, rawExtraDataIsNotDecodedAsAVariantList) {
     LUM_CHECK(!parsed.hasError());
     LUM_CHECK_EQ(parsed.value().extraData().size(), size_t{8});
     LUM_CHECK(parsed.value().objectData().empty());
+}
+
+LUM_TEST(GameUpdate, inventoryDeltaIgnoresUnusedExtraLength) {
+    GameUpdatePacket delta;
+    delta.setPacketType(packetType::kModifyItemInventory);
+    delta.setFlags(updateFlags::kNone);
+    delta.setValue(2);
+    delta.setJumpCount(3);
+    ByteWriter writer;
+    delta.serialize(writer);
+    auto data = writer.take();
+    data[52] = 99;
+    const auto parsed = GameUpdatePacket::parse(data);
+    LUM_CHECK(!parsed.hasError());
+    if (!parsed.hasError()) {
+        LUM_CHECK_EQ(parsed.value().jumpCount(), uint8_t{3});
+        LUM_CHECK(parsed.value().extraData().empty());
+    }
 }
 
 LUM_TEST(GameUpdate, rejectsTruncatedPayloads) {
@@ -609,7 +664,7 @@ LUM_TEST(PipeMap, parsesKeysAndValues) {
 LUM_TEST(Serialization, zlibRoundTrip) {
     const std::vector<uint8_t> original(4096, 0x5A);
     ByteWriter writer;
-    writer.writeZlibCompressed(original);
+    LUM_CHECK(writer.writeZlibCompressed(original).isOk());
 
     ByteReader reader(writer.buffer());
     const std::vector<uint8_t> restored = reader.readZlibDecompressed();
@@ -617,11 +672,26 @@ LUM_TEST(Serialization, zlibRoundTrip) {
     LUM_CHECK(restored == original);
 }
 
-LUM_TEST(Serialization, zlibFallsBackForEmptyInput) {
+LUM_TEST(Serialization, zlibEncodesEmptyInputAsAValidBlock) {
     ByteWriter writer;
-    writer.writeZlibCompressed({});
+    LUM_CHECK(writer.writeZlibCompressed({}).isOk());
     ByteReader reader(writer.buffer());
-    LUM_CHECK(reader.readZlibDecompressed().empty());
+    LUM_CHECK(reader.readZlibDecompressed(0).empty());
+    LUM_CHECK(!reader.overflowed());
+    LUM_CHECK_EQ(reader.remaining(), 0u);
+}
+
+LUM_TEST(Serialization, invalidOrOversizedZlibBlocksSetTheReaderError) {
+    const std::array<uint8_t, 6> invalid{2, 0, 0, 0, 0x78, 0x9c};
+    ByteReader malformed(invalid);
+    LUM_CHECK(malformed.readZlibDecompressed().empty());
+    LUM_CHECK(malformed.overflowed());
+
+    ByteWriter writer;
+    LUM_CHECK(writer.writeZlibCompressed(std::array<uint8_t, 2>{1, 2}).isOk());
+    ByteReader limited(writer.buffer());
+    LUM_CHECK(limited.readZlibDecompressed(1).empty());
+    LUM_CHECK(limited.overflowed());
 }
 
 LUM_TEST(Serialization, zlibRoundTripHandlesLargePayload) {
@@ -632,7 +702,7 @@ LUM_TEST(Serialization, zlibRoundTripHandlesLargePayload) {
     }
 
     ByteWriter writer;
-    writer.writeZlibCompressed(original);
+    LUM_CHECK(writer.writeZlibCompressed(original).isOk());
     ByteReader reader(writer.buffer());
     const std::vector<uint8_t> restored = reader.readZlibDecompressed();
     LUM_CHECK_EQ(restored.size(), original.size());
@@ -644,6 +714,23 @@ LUM_TEST(Serialization, readerReportsOverflow) {
     ByteReader reader(truncated);
     static_cast<void>(reader.readU32());
     LUM_CHECK(reader.overflowed());
+}
+
+LUM_TEST(Serialization, rangeChecksDoNotWrapAtSizeMax) {
+    constexpr size_t invalidOffset = std::numeric_limits<size_t>::max();
+    ByteWriter writer;
+    writer.writeU32(0x01020304);
+    const auto original = writer.buffer();
+    writer.patchU32(invalidOffset, 0);
+    writer.writeBytes(nullptr, 0);
+    LUM_CHECK(writer.buffer() == original);
+
+    ByteReader reader(writer.buffer());
+    reader.skip(1);
+    LUM_CHECK(!reader.has(invalidOffset));
+    reader.skip(invalidOffset);
+    LUM_CHECK(reader.overflowed());
+    LUM_CHECK_EQ(reader.remaining(), 0u);
 }
 
 LUM_TEST(GameUpdate, recognisesPlayerChatInsideAConsoleMessage) {

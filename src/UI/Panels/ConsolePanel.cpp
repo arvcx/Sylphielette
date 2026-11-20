@@ -188,6 +188,21 @@ void ConsolePanel::draw(PanelContext& context) {
         return true;
     };
 
+    const bool wrapFilters = ImGui::GetContentRegionAvail().x < space(220);
+    const auto drawLineLimit = [&] {
+        ImGui::SetNextItemWidth(space(21));
+        int lineLimit = static_cast<int>(maxRecords_);
+        if (ImGui::InputInt("Max lines", &lineLimit, 0, 0)) {
+            const int clamped = std::clamp(lineLimit, 100, 200000);
+            maxRecords_ = static_cast<size_t>(clamped);
+            app.config.setInt("logging.ui_capacity", clamped);
+            const core::Status saved = app.config.save(app.configPath());
+            if (!saved.isOk()) {
+                notify(saved.error().toString(), StatusKind::Error);
+            }
+        }
+        setTooltip("Max lines kept in memory (minimum 100). Older lines are dropped once it is full.");
+    };
     if (beginToolbarRow("console_tabs")) {
         static const char* kTabs[] = {"All", "World", "Private", "System"};
         for (int i = 0; i < 4; ++i) {
@@ -211,25 +226,9 @@ void ConsolePanel::draw(PanelContext& context) {
                          toggleSwitchWidth("Timestamps"))) {
             persistBool(app, "logging.ui_timestamps", timestamps_);
         }
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(84.0f);
-        int lineLimit = static_cast<int>(maxRecords_);
-        if (ImGui::InputInt("Max lines", &lineLimit, 0, 0)) {
-            // Clamped rather than trusted: zero would mean "keep everything",
-            // which is how a chatty subsystem turns into a slow death.
-            const int clamped = std::clamp(lineLimit, 100, 200000);
-            if (clamped != lineLimit) {
-                lineLimit = clamped;
-            }
-            maxRecords_ = static_cast<size_t>(lineLimit);
-            app.config.setInt("logging.ui_capacity", clamped);
-            const core::Status saved = app.config.save(app.configPath());
-            if (!saved.isOk()) {
-                notify(saved.error().toString(), StatusKind::Error);
-            }
-        }
-        if (ImGui::IsItemHovered()) {
-            setTooltip("Max lines kept in memory (minimum 100). Older lines are dropped once it is full.");
+        if (!wrapFilters) {
+            ImGui::SameLine();
+            drawLineLimit();
         }
     }
     endToolbarRow();
@@ -346,10 +345,20 @@ void ConsolePanel::draw(PanelContext& context) {
         if (ImGui::IsItemHovered()) {
             setTooltip("Save the lines currently shown to logs/console-export.txt");
         }
-        ImGui::SameLine();
-        searchInput("console_filter", filter_, "Search messages");
+        if (!wrapFilters) {
+            ImGui::SameLine();
+            searchInput("console_filter", filter_, "Search messages");
+        }
     }
     endToolbarRow();
+    if (wrapFilters) {
+        if (beginToolbarRow("console_search")) {
+            searchInput("console_filter", filter_, "Search messages");
+            ImGui::SameLine();
+            drawLineLimit();
+        }
+        endToolbarRow();
+    }
 
     // Indices rather than copies: the ring holds up to 200000 records and copying
     // the whole thing every frame is the allocation C-10 forbids. The index
@@ -539,12 +548,16 @@ void ConsolePanel::draw(PanelContext& context) {
             ImGui::SetScrollHereY(1.0f);
         }
     }
-    if (consoleLogOpen) {
+    if (total > 0) {
         ImGui::EndChild();
     }
     ImGui::PopStyleColor();
     if (total == 0) {
-        emptyState("No lines to show");
+        if (ImGui::GetContentRegionAvail().y < space(24)) {
+            mutedText("No lines to show");
+        } else {
+            emptyState("No lines to show");
+        }
     }
 
     endPanelPage();

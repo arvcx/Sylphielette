@@ -11,6 +11,7 @@
 
 #include "Bot/BotManager.hpp"
 #include "Core/Application.hpp"
+#include "Game/Text/ColorCodes.hpp"
 #include "UI/Components/DataTable.hpp"
 
 namespace zephyr::ui {
@@ -59,7 +60,7 @@ void PlayerPanel::draw(PanelContext& context) {
         for (const zephyr::game::Player* player : bot->players().snapshot()) {
             anyPlayer = true;
             if (onlyLocal_ && !player->isLocal) continue;
-            if (!needle.empty() && folded(player->name).find(needle) == std::string::npos) continue;
+            if (!needle.empty() && folded(game::colorStripped(player->name)).find(needle) == std::string::npos) continue;
             rows.push_back(PlayerRow{bot, player});
         }
     }
@@ -98,7 +99,7 @@ void PlayerPanel::draw(PanelContext& context) {
                 case 4: return a.player->y < b.player->y;
                 case 5: return zephyr::game::toString(a.player->state) <
                                    zephyr::game::toString(b.player->state);
-                default: return a.player->name < b.player->name;
+                default: return game::colorStripped(a.player->name) < game::colorStripped(b.player->name);
             }
         };
         std::sort(rows.begin(), rows.end(), [by, ascending](const PlayerRow& a, const PlayerRow& b) {
@@ -110,7 +111,8 @@ void PlayerPanel::draw(PanelContext& context) {
             if (!table.nextRow()) continue;
             table.textCell(0, row.bot->name());
             table.numberCell(1, std::to_string(row.player->netId));
-            table.textCell(2, row.player->name);
+            const float width = table.nextColumn(2);
+            growtopiaText(row.player->name, ImGui::GetColorU32(ImGuiCol_Text), width);
             table.numberCell(3, std::to_string(row.player->x));
             table.numberCell(4, std::to_string(row.player->y));
             table.textCell(5, zephyr::game::toString(row.player->state));

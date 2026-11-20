@@ -113,6 +113,8 @@ public:
         serverTextHandler_ = std::move(handler);
     }
 
+    void setTrackHandler(ServerTextHandler handler) { trackHandler_ = std::move(handler); }
+
     /// Where this connection's own progress messages go. The owning Bot routes
     /// them into its per-bot log and the shared logger; with no sink set (a bare
     /// connection in a test) they fall back to the shared logger alone. It is a
@@ -165,6 +167,7 @@ public:
 
     [[nodiscard]] bool connected() const noexcept { return connected_.load(); }
     [[nodiscard]] bool connecting() const noexcept { return connecting_.load(); }
+    [[nodiscard]] std::string authenticatedLtoken() const;
     /// True once after the reactor saw the game socket leave Connected, i.e. the
     /// server ended the session. Consumed on the bot's own thread, which is what
     /// moves the bot's state; a bool that merely mirrored `connected()` would
@@ -210,6 +213,8 @@ public:
     /// trailing bar are pinned as a pure function.
     [[nodiscard]] static protocol::GamePacket makeJoinRequest(std::string_view worldName);
     [[nodiscard]] static protocol::GamePacket makeEnterGameRequest(bool worldEntry);
+    [[nodiscard]] static std::string formatLtoken(std::string_view token, std::string_view rid,
+                                                  std::string_view mac, std::string_view wk);
 
     /// Scheduled work, run on the network thread: ping, keep alive, reconnect.
     void start();
@@ -408,6 +413,7 @@ private:
     CallFunctionHandler callFunctionHandler_;
     GameUpdateHandler gameUpdateHandler_;
     ServerTextHandler serverTextHandler_;
+    ServerTextHandler trackHandler_;
 
     ConnectionSettings settings_;
     mutable std::mutex discoveryMutex_;
@@ -427,7 +433,6 @@ private:
     /// Only the game socket is used now. The ltoken handshake happens over HTTP
     /// before the socket is opened, so there is no separate login socket left.
     net::ENetEventWrapper gameSocket_;
-    protocol::GamePacket::Deframer gameDeframer_;
     /// Frames the login loop read but does not act on itself (a SendInventoryState
     /// arriving before the logon-accepted, a State packet, anything that is not a
     /// CallFunction). performLogin used to drop them with a bare `continue`, and
@@ -484,8 +489,10 @@ private:
     std::string sessionMac_;
     std::string sessionWk_;
     int32_t sessionHash2_ = 0;
+    game::GrowtopiaConstants sessionClient_ = game::growtopiaConstants();
 
     mutable std::mutex mutex_;
+    std::string authenticatedLtoken_;
     std::atomic<uint64_t> packetsSent_{0};
     std::atomic<uint64_t> packetsReceived_{0};
     std::atomic<uint64_t> bytesSent_{0};

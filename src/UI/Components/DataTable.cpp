@@ -37,8 +37,8 @@ int DataTable::forbiddenFlags() noexcept {
 }
 
 DataTable::DataTable(const char* id, std::vector<TableColumn> columns, ImGuiTableFlags flags,
-                     ColumnLayout layout)
-    : id_(id != nullptr ? id : "##table"), columns_(std::move(columns)) {
+                     ColumnLayout layout, bool center)
+    : id_(id != nullptr ? id : "##table"), columns_(std::move(columns)), center_(center) {
     assert(!columns_.empty() && "a table with no columns cannot be laid out");
 
     // Enforce the single-stretch rule before any of it reaches ImGui, because
@@ -188,8 +188,9 @@ void DataTable::applyHeaderClicks(ImDrawList* draw) {
             const ImVec2 max = ImGui::GetItemRectMax();
             std::string label;
             if (!column.hiddenLabel) {
-                const float textX = min.x + style.CellPadding.x;
-                label = ellipsize(column.label, max.x - textX - style.CellPadding.x);
+                float textX = min.x;
+                label = ellipsize(column.label, max.x - textX);
+                if (center_) textX += (max.x - textX - ImGui::CalcTextSize(label.c_str()).x) * 0.5f;
                 draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
                               ImVec2(textX, min.y + style.CellPadding.y),
                               ImGui::ColorConvertFloat4ToU32(
@@ -213,7 +214,10 @@ void DataTable::applyHeaderClicks(ImDrawList* draw) {
         // Arrow first so the label's x does not shift when the column becomes
         // sorted: a label that jumps sideways on click is unreadable on a table
         // with a lot of rows.
-        float textX = min.x + style.CellPadding.x;
+        const float arrowWidth = active ? sortWidth : 0.0f;
+        const std::string label = ellipsize(column.label, max.x - min.x - arrowWidth);
+        float textX = min.x;
+        if (center_) textX += (max.x - min.x - arrowWidth - ImGui::CalcTextSize(label.c_str()).x) * 0.5f;
         if (active) {
             const bool ascending = pending_.ascending;
             draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
@@ -222,7 +226,6 @@ void DataTable::applyHeaderClicks(ImDrawList* draw) {
                           ascending ? icon::CaretUp : icon::CaretDown);
             textX += sortWidth;
         }
-        const std::string label = ellipsize(column.label, max.x - textX - style.CellPadding.x);
         draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(textX, min.y + style.CellPadding.y),
                       ImGui::ColorConvertFloat4ToU32(
                           rgba(active ? p.textPrimary : (hovered ? p.textMuted : p.textDim))),
@@ -291,6 +294,7 @@ float DataTable::nextColumn(int index) {
         return 0.0f;
     }
     ImGui::TableSetColumnIndex(index);
+    if (center_) return std::max(0.0f, ImGui::GetContentRegionAvail().x);
     const TableColumn& column = columns_[static_cast<size_t>(index)];
     // Measure the table column itself, not GetContentRegionAvail(). Inside a
     // table that value can describe the remaining host region after ImGui has
@@ -307,12 +311,16 @@ float DataTable::nextColumn(int index) {
 
 void DataTable::textCell(int column, std::string_view text, StatusKind kind) {
     const float available = nextColumn(column);
+    if (center_) {
+        const std::string shown = ellipsize(text, available);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
+                           std::max(0.0f, (available - ImGui::CalcTextSize(shown.c_str()).x) * 0.5f));
+    }
     textEllipsized(text, available, kind);
 }
 
 void DataTable::emptyCell(int column, std::string_view placeholder) {
-    const float available = nextColumn(column);
-    textEllipsized(placeholder, available, StatusKind::Idle);
+    textCell(column, placeholder, StatusKind::Idle);
 }
 
 void DataTable::numberCell(int column, const std::string& value) {

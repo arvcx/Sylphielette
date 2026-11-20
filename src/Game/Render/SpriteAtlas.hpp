@@ -43,6 +43,17 @@ struct SpriteRect {
 inline constexpr const char* kTreeAtlas = "tiles_page1.rttex";
 inline constexpr int kTreeTrunkRow = 19;
 inline constexpr int kTreeLeafRow = 18;
+inline constexpr const char* kSeedAtlas = "seed.rttex";
+
+struct SeedSprite {
+    SpriteRect base;
+    SpriteRect overlay;
+    BgraColor baseTint;
+    BgraColor overlayTint;
+};
+
+/// The seed icon's two 16px layers and their item-specific tints.
+[[nodiscard]] SeedSprite seedSprite(const ItemDefinition& item);
 
 /// Sprite for a plain item, ignoring neighbours.
 [[nodiscard]] SpriteRect spriteRect(const ItemDefinition& item);
@@ -75,6 +86,11 @@ void blendOver(AtlasImage& destination, const AtlasImage& source, int atX, int a
 [[nodiscard]] bool compositeTree(const AtlasImage& atlas, const SpriteRect& trunk,
                                  const SpriteRect& leaves, const BgraColor& trunkColor,
                                  const BgraColor& leafColor, AtlasImage& out);
+
+/// Tints and composites two equal-sized sprites from the same atlas.
+[[nodiscard]] bool compositeSprites(const AtlasImage& atlas, const SpriteRect& base,
+                                    const SpriteRect& overlay, const BgraColor& baseTint,
+                                    const BgraColor& overlayTint, AtlasImage& out);
 
 /// Blends a single sprite of `atlas` into a tile sized image without tinting,
 /// which is what a dropped item or a clothing piece needs.

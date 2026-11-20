@@ -37,6 +37,8 @@ JsonValue makeAppearance() {
     // for every preset -- the schema's own default would have won over all
     // six, and the themes would have differed only in their background.
     appearance.set("theme_preset", 0);
+    // Colour-only world tiles, no seeds/drops. Read every frame, saved on toggle.
+    appearance.set("performance_mode", false);
     return appearance;
 }
 
@@ -83,6 +85,7 @@ JsonValue makeProxy() {
 /// here never changes what the app does.
 JsonValue makeUi() {
     JsonValue ui = JsonValue::object();
+    ui.set("frame_limit", 30);
     ui.set("fleet_online_only", false);
     ui.set("players_local_only", false);
     ui.set("growscan_auto", true);

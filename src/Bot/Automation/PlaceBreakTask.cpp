@@ -1,6 +1,7 @@
 ﻿#include "Bot/Automation/PlaceBreakTask.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <string>
 
 #include "Bot/Bot.hpp"
@@ -62,8 +63,8 @@ PlaceBreakTask::PlaceBreakTask(uint16_t blockItem, uint32_t mask, uint32_t punch
                                uint32_t placeDelayMs)
     : blockItem_(blockItem),
       mask_(mask & BotConfig::kPlaceBreakMaskBits),
-      punchDelayMs_(punchDelayMs == 0 ? 110 : punchDelayMs),
-      placeDelayMs_(placeDelayMs == 0 ? 110 : placeDelayMs) {}
+      punchDelayMs_(punchDelayMs),
+      placeDelayMs_(placeDelayMs) {}
 
 std::vector<PlaceBreakTask::CellOffset> PlaceBreakTask::cellsForMask(uint32_t mask) {
     std::vector<CellOffset> cells;
@@ -144,7 +145,7 @@ core::Status PlaceBreakTask::start(Bot& bot) {
     lastAction_ = CellAction::Skip;
     lastTileX_ = 0;
     lastTileY_ = 0;
-    nextActionAtMs_ = 0;
+    delayedAction_ = CellAction::Skip;
     anchorX_ = -1;
     anchorY_ = -1;
     abovePunchesLeft_ = -1;
@@ -218,8 +219,15 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
     if (cells_.empty()) {
         return TaskState::Completed;
     }
-    if (now < nextActionAtMs_) {
-        return TaskState::Waiting;
+    if (delayedAction_ != CellAction::Skip) {
+        const bool placing = delayedAction_ == CellAction::Place;
+        uint32_t delay = placing ? placeDelayMs_ : punchDelayMs_;
+        if (delay == 0) {
+            const auto [punchMs, placeMs] = bot.placeBreakDelays();
+            delay = placing ? placeMs : punchMs;
+        }
+        if (now < delayStartedAtMs_ + delay) return TaskState::Waiting;
+        delayedAction_ = CellAction::Skip;
     }
 
     const game::Player& player = *bot.localPlayer();
@@ -228,6 +236,14 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
     // of the geometry any more, only of the reach.
     const int32_t anchorX = anchorX_;
     const int32_t anchorY = anchorY_;
+    const auto farmableForeground = [&](int32_t x, int32_t y) -> std::optional<uint16_t> {
+        const auto guard = world.readGuard();
+        const auto* tile = world.tile(x, y);
+        if (tile == nullptr || tile->isLock() || tile->isDoor() || world.isBedrock(x, y)) {
+            return std::nullopt;
+        }
+        return tile->foreground;
+    };
     // Break-above-first: any foreign block on the tile directly above the bot
     // must go before the place/punch cycle starts on the selected cells.
     // (Owner rule: "jika block di atasnya itu batu atau block lain, break
@@ -235,9 +251,8 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
     {
         const int32_t ax = player.x;
         const int32_t ay = player.y - 1;
-        const game::Tile* above = world.tile(ax, ay);
-        if (above != nullptr && !above->isLock() && !above->isDoor() && !world.isBedrock(ax, ay)) {
-            const uint16_t fg = above->foreground;
+        if (const auto above = farmableForeground(ax, ay)) {
+            const uint16_t fg = *above;
             if (fg != 0 && fg != blockItem_) {
                 if (fg != aboveSeenForeground_) {
                     aboveSeenForeground_ = fg;
@@ -260,7 +275,6 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                 // there, so the first punches are dropped. Wait the gap the
                 // server actually took between two hits instead of guessing
                 // it, and give the tile up when the server stops answering.
-                const bool waiting = now < aboveHits_.waitUntilMs;
                 const bool inFlight = aboveHits_.punchSentAtMs != 0 &&
                                       now - aboveHits_.punchSentAtMs < kHitTimeoutMs;
                 if (aboveHits_.punchSentAtMs != 0 && !inFlight) {
@@ -276,7 +290,7 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                     }
                 }
                 if (abovePunchesLeft_ > 0) {
-                    if (!waiting && !inFlight) {
+                    if (now >= aboveHits_.waitUntilMs && !inFlight) {
                         ++attempts_;
                         lastAction_ = CellAction::Punch;
                         lastTileX_ = ax;
@@ -296,7 +310,8 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                             LUM_DEBUG(kSubsystem, "%s punch on %d,%d failed: %s", bot.name().c_str(),
                                       ax, ay, status.error().toString().c_str());
                         }
-                        nextActionAtMs_ = now + punchDelayMs_;
+                        delayStartedAtMs_ = now;
+                        delayedAction_ = CellAction::Punch;
                     }
                     // The block above is still in the way, so the place/punch
                     // cycle waits for it: the owner rule is "break the block
@@ -333,11 +348,11 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
         Cell& cell = cells_[cellIndex];
         const int32_t x = anchorX + cell.dx;
         const int32_t y = anchorY + cell.dy;
-        const game::Tile* tile = world.tile(x, y);
-        if (tile == nullptr || tile->isLock() || tile->isDoor() || world.isBedrock(x, y)) {
+        const auto selected = farmableForeground(x, y);
+        if (!selected) {
             continue;
         }
-        const uint16_t foreground = tile->foreground;
+        const uint16_t foreground = *selected;
         if (foreground != cell.seenForeground) {
             const bool farmBlockBroke = foreground == 0 && cell.seenForeground == blockItem_;
             // A different tile than the one the bookkeeping described: a fresh
@@ -357,7 +372,8 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
             if (foreground == blockItem_) {
                 cell.pendingUntilMs = 0; // confirmed: the punch comes next
             } else if (now < cell.pendingUntilMs) {
-                return TaskState::Waiting;
+                waitingOnAnswer = true;
+                continue;
             } else {
                 // Sent, never echoed: the server refused it or the packet was
                 // lost. Count it, and try again on a later pass.
@@ -459,7 +475,7 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
             lastAction_ = CellAction::Place;
             lastTileX_ = x;
             lastTileY_ = y;
-            const core::Status status = bot.place(x, y, blockItem_);
+            const core::Status status = bot.place(x, y, blockItem_, false);
             if (pacedOut(status)) {
                 // Nothing was sent; the same cell is first next tick.
                 return TaskState::Waiting;
@@ -484,7 +500,8 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
             }
             // Stay on this tile until the server confirms the placement.
             index_ = status.isOk() ? cellIndex : (cellIndex + 1) % cells_.size();
-            nextActionAtMs_ = now + placeDelayMs_;
+            delayStartedAtMs_ = now;
+            delayedAction_ = CellAction::Place;
             return TaskState::Waiting;
         }
         case CellAction::Punch: {
@@ -492,7 +509,7 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
             lastAction_ = CellAction::Punch;
             lastTileX_ = x;
             lastTileY_ = y;
-            const core::Status status = bot.punch(x, y);
+            const core::Status status = bot.punch(x, y, false);
             if (pacedOut(status)) {
                 return TaskState::Waiting;
             }
@@ -516,7 +533,8 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
             }
             // Follow the same block until it breaks, as the dig path does.
             index_ = status.isOk() ? cellIndex : (cellIndex + 1) % cells_.size();
-            nextActionAtMs_ = now + punchDelayMs_;
+            delayStartedAtMs_ = now;
+            delayedAction_ = CellAction::Punch;
             return TaskState::Waiting;
         }
         }
@@ -529,7 +547,6 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
     // inside its hit reset, which is the failure the live log showed: the
     // block was fine, the loop just gave up too early.
     if (waitingOnAnswer) {
-        nextActionAtMs_ = now + punchDelayMs_;
         return TaskState::Waiting;
     }
     {

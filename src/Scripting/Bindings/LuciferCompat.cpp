@@ -125,10 +125,7 @@ std::string normaliseToken(const std::string& raw, const std::string& mac,
 ///   addBot("name")                    -- guest
 ///   addBot("name", "password")
 ///
-/// The string forms already exist in the engine's own addBot, so those are
-/// forwarded; only the table form is new, and it maps onto createFromToken
-/// (a token) or create (a password). A table with neither is refused with the
-/// reason, not silently turned into a guest bot.
+/// The supported positional form takes a GrowID and password.
 int luaAddBotCompat(lua_State* lua) {
     ScriptContext* context = contextOf(lua);
     if (context == nullptr || context->bots == nullptr) {
@@ -137,17 +134,19 @@ int luaAddBotCompat(lua_State* lua) {
         return 2;
     }
     if (!lua_istable(lua, 1)) {
-        // Not a table: forward to the engine's own addBot(string[, token]).
-        lua_getglobal(lua, "__zephyr_addBot");
-        if (!lua_isfunction(lua, -1)) {
+        if (lua_gettop(lua) != 2 || lua_type(lua, 1) != LUA_TSTRING ||
+            lua_type(lua, 2) != LUA_TSTRING) {
             lua_pushnil(lua);
-            lua_pushstring(lua, "addBot needs a table, a name, or a name and a token");
+            lua_pushstring(lua, "Use addBot(name, password) or addBot with an options table.");
             return 2;
         }
-        const int arguments = lua_gettop(lua) - 1;
-        lua_insert(lua, 1);
-        lua_call(lua, arguments, 2);
-        return 2;
+        lua_createtable(lua, 0, 2);
+        lua_pushvalue(lua, 1);
+        lua_setfield(lua, -2, "name");
+        lua_pushvalue(lua, 2);
+        lua_setfield(lua, -2, "password");
+        lua_replace(lua, 1);
+        lua_settop(lua, 1);
     }
 
     const auto field = [lua](const char* key) -> std::string {
@@ -157,7 +156,8 @@ int luaAddBotCompat(lua_State* lua) {
         lua_pop(lua, 1);
         return value;
     };
-    const std::string name = field("name");
+    const std::string display = field("display");
+    std::string name = field("name");
     std::string token = field("ltoken");
     if (token.empty()) {
         token = field("token");
@@ -172,14 +172,29 @@ int luaAddBotCompat(lua_State* lua) {
     const std::string password = field("password");
 
     if (name.empty()) {
+        name = display;
+    }
+    if (name.empty()) {
         lua_pushnil(lua);
         lua_pushstring(lua, "addBot needs a 'name'");
+        return 2;
+    }
+    const auto safeLabel = [&](const std::string& label) {
+        const size_t limit = label.find('@') == std::string::npos ? 40 : 254;
+        return label.size() <= limit && label.find_first_of("|\r\n\t") == std::string::npos &&
+               label != token && label != password;
+    };
+    const std::string& label = display.empty() ? name : display;
+    if (!safeLabel(name) || !safeLabel(label)) {
+        lua_pushnil(lua);
+        lua_pushstring(lua, "Use 'name' for the account and 'display' for its label. "
+                           "Credentials belong in a separate field.");
         return 2;
     }
     if (!token.empty()) {
         token = normaliseToken(token, mac, rid, wk, platform);
         bot::BotConfig config;
-        config.name = name;
+        config.name = label;
         config.username = name;
         const core::Result<uint32_t> created =
             context->bots->createFromToken(name, token, config);
@@ -200,7 +215,7 @@ int luaAddBotCompat(lua_State* lua) {
         return 2;
     }
     bot::BotConfig config;
-    config.name = name;
+    config.name = label;
     config.username = name;
     config.password = password;
     const core::Result<uint32_t> created = context->bots->create(config);
@@ -480,8 +495,7 @@ int luaGetWorldManager(lua_State* lua) {
 
 } // namespace
 
-void installLuciferCompat(lua_State* lua) {    // Keep the engine's own addBot reachable before installing the adapter that
-    // wraps it, because the adapter forwards non-table arguments to it.
+void installLuciferCompat(lua_State* lua) {
     lua_getglobal(lua, "addBot");
     lua_setglobal(lua, "__zephyr_addBot");
 
@@ -510,8 +524,6 @@ void installLuciferCompat(lua_State* lua) {    // Keep the engine's own addBot r
         lua_setglobal(lua, "Webhook");
     }
 
-    // addBot always gets replaced: the engine's version cannot take Lucifer's
-    // table form, and this one forwards everything else to it unchanged.
     lua_pushcfunction(lua, luaAddBotCompat);
     lua_setglobal(lua, "addBot");
 }

@@ -342,14 +342,9 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags, bool& openA
     }
 
     if (entries.empty()) {
-        // The empty state carries the two facts a user needs: what a proxy is
-        // for, and the button that adds one. The wrench was the wrong mark --
-        // it is the maintenance icon, so the page's empty state was wearing
-        // the badge of a different feature.
         emptyState("No proxies configured",
-                   "A SOCKS5 proxy gives every bot its own address. Without one "
-                   "the bots connect directly.",
-                   icon::Proxy, "Add proxy", [&] { openAddPopup = true; });
+                   "Add a SOCKS5 proxy above to route bot connections through it.",
+                   icon::Proxy);
         return;
     }
 

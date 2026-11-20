@@ -605,6 +605,7 @@ const luaL_Reg kWorldMethods[] = {
     {"version", worldVersion},
     {"tileCount", worldTileCount},
     {"isValidPosition", worldIsValidPosition},
+    {"isValidTile", [](lua_State* lua) { return methodRemove1Then(lua, worldIsValidPosition); }},
     {"hasAccess", worldHasAccess},
     {"hasAdventure", worldHasAdventure},
     {"getAdventures", worldGetAdventures},

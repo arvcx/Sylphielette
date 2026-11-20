@@ -21,6 +21,7 @@
 #endif
 
 #include "Bot/BotConnection.hpp"
+#include "Bot/BotEvents.hpp"
 #include "Bot/BotManager.hpp"
 #include "Bot/BotState.hpp"
 #include "Core/CrashHandler.hpp"
@@ -276,7 +277,9 @@ Status Application::startup(const StartupOptions& options) {
     // instead of silently doing nothing.
     const core::JsonValue overrides = context_.config.getValue("client.identity");
     if (overrides.isObject()) {
-        auto applied = game::applyIdentityOverrides(game::mutableIdentity(), overrides);
+        game::GrowtopiaConstants identity;
+        auto applied = game::applyIdentityOverrides(identity, overrides);
+        game::setGrowtopiaConstants(std::move(identity));
         if (applied.hasValue() && !applied.value().empty()) {
             std::string keys;
             for (const std::string& key : applied.value()) {
@@ -287,7 +290,32 @@ Status Application::startup(const StartupOptions& options) {
             }
             LUM_INFO(kSubsystem, "client identity overridden from config: %s", keys.c_str());
         }
+    } else {
+        game::setGrowtopiaConstants({});
     }
+
+    clientIdentitySubscription_ = context_.events.subscribeDeferred(EventType::ClientIdentityConfirmed,
+        [this, configPath](const Event& event) {
+            const auto& accepted = static_cast<const bot::ClientIdentityConfirmedEvent&>(event);
+            const auto active = game::growtopiaConstants();
+            // An older parallel login may finish after another bot discovered a newer version.
+            if (accepted.gameVersion != active.gameVersion || accepted.protocol != active.protocol ||
+                accepted.redirectProtocol != active.redirectProtocol) return;
+            JsonValue identity = context_.config.getValue("client.identity");
+            if (!identity.isObject()) identity = JsonValue::object();
+            if (identity.getString("game_version", "") == accepted.gameVersion &&
+                identity.getInt("protocol", 0) == accepted.protocol &&
+                identity.getInt("redirect_protocol", 0) == accepted.redirectProtocol &&
+                !context_.config.dirty()) return;
+            identity.set("game_version", accepted.gameVersion);
+            identity.set("protocol", static_cast<int64_t>(accepted.protocol));
+            identity.set("redirect_protocol", static_cast<int64_t>(accepted.redirectProtocol));
+            context_.config.set("client.identity", identity);
+            const auto saved = context_.config.save(configPath);
+            if (!saved.isOk()) {
+                LUM_WARN(kSubsystem, "could not save confirmed client identity: %s", saved.error().toString().c_str());
+            }
+        });
 
     context_.features.setEdition(context_.config.getBool("general.development_mode", true)
                                      ? Edition::Development
@@ -485,6 +513,8 @@ ShutdownReport Application::shutdown() {
         presence_.reset();
     }
 
+    context_.events.drain();
+    context_.events.unsubscribe(clientIdentitySubscription_.id);
     const Status saved = context_.saveAll();
     if (!saved.isOk()) {
         report.errors.push_back(saved.error().toString());

@@ -485,7 +485,13 @@ struct GoogleSignIn::Impl {
     /// string, the value is itself a quoted, escaped JSON string. This returns the
     /// string with the outer quotes and escapes removed.
     static std::string decodeScriptResult(const std::wstring& raw) {
-        std::string narrow(raw.begin(), raw.end());
+        std::string narrow;
+    if (raw.empty()) {
+        return {};
+    }
+    const int size = WideCharToMultiByte(CP_UTF8, 0, raw.c_str(), static_cast<int>(raw.size()), nullptr, 0, nullptr, nullptr);
+    narrow.resize(static_cast<size_t>(size));
+    WideCharToMultiByte(CP_UTF8, 0, raw.c_str(), static_cast<int>(raw.size()), narrow.data(), size, nullptr, nullptr);
         if (narrow.size() >= 2 && narrow.front() == '"' && narrow.back() == '"') {
             narrow = narrow.substr(1, narrow.size() - 2);
         }

@@ -7,8 +7,10 @@
 #include <cstdarg>
 #include <cstddef>
 #include <optional>
+#include <regex>
 
 #include "Bot/Automation/AutomationManager.hpp"
+#include "Bot/Automation/AutoGeigerTask.hpp"
 #include "Bot/Automation/FleetModule.hpp"
 #include "Bot/Automation/Presets.hpp"
 #include "Bot/Automation/TutorialTask.hpp"
@@ -20,6 +22,7 @@
 #include "Core/Storage.hpp"
 #include "Game/Text/ColorCodes.hpp"
 #include "Game/Net/GrowtopiaLogin.hpp"
+#include "Game/World/WorldScan.hpp"
 #include "Protocol/GameUpdatePacket.hpp"
 #include "Protocol/Serialization.hpp"
 
@@ -112,44 +115,6 @@ bool isOwnBanText(const std::string& strippedText, const std::string& ownName) {
     return false;
 }
 
-void updateMaladyFromConsole(std::atomic<const char*>& active, std::string_view message) {
-    const std::string plain = lower(game::colorStripped(message));
-    // Server lines about this player. Player chat is parsed out before this is
-    // called, so a line beginning "you ..." here is the server talking about
-    // this bot, not somebody else in the world.
-    if (!plain.starts_with("you ") && !plain.starts_with("you've ")) {
-        return;
-    }
-    // The name is looked for whether or not the line says the word "malady":
-    // the exact live wording is unverified, and a line naming one of the eleven
-    // effects is the only thing this can act on anyway. Requiring "malady"
-    // would ignore a line like "You have Chicken Feet!" and leave the panel
-    // reporting no effect while the bot carries one.
-    const char* named = nullptr;
-    for (const char* name : kMaladyTargets) {
-        if (plain.find(lower(name)) != std::string::npos) {
-            named = name;
-            break;
-        }
-    }
-    const bool cured = plain.find("cured") != std::string::npos ||
-                       plain.find("no longer") != std::string::npos ||
-                       plain.find("no active malady") != std::string::npos;
-    if (cured) {
-        // A cure line names its own effect. Clearing on a cure for a different
-        // one would report the bot healthy while the effect it is farming is
-        // still on it.
-        const char* current = active.load();
-        if (named == nullptr || current == nullptr || current == named) {
-            active.store(nullptr);
-        }
-        return;
-    }
-    if (named != nullptr) {
-        active.store(named);
-    }
-}
-
 /// Action identifiers the server understands for tile interactions.
 constexpr int32_t kActionPunch = 0;
 constexpr int32_t kActionPlace = 1;
@@ -180,6 +145,82 @@ bool parsePosition(std::string_view text, float& x, float& y) noexcept {
 
 } // namespace
 
+void Bot::updateMaladyFromConsole(std::string_view message) {
+    const std::string plain = lower(game::colorStripped(message));
+    const bool ownNotice = plain.starts_with("you ") || plain.starts_with("you've ") ||
+                           plain.starts_with("malady:") || plain.starts_with("malady ");
+    for (const char* name : kMaladyTargets) {
+        if (plain.starts_with(lower(name) + ": recovered!")) {
+            const std::lock_guard lock(maladyMutex_);
+            if (activeMalady_ == name) {
+                activeMalady_ = nullptr;
+                maladyEndsAtMs_ = 0;
+            }
+            return;
+        }
+    }
+    if (!ownNotice) {
+        return;
+    }
+
+    const char* named = nullptr;
+    size_t nameEnd = 0;
+    for (const char* name : kMaladyTargets) {
+        const std::string key = lower(name);
+        const size_t position = plain.find(key);
+        if (position != std::string::npos) {
+            named = name;
+            nameEnd = position + key.size();
+            break;
+        }
+    }
+    const bool cured = plain.find("cured") != std::string::npos ||
+                       plain.find("no longer") != std::string::npos ||
+                       plain.find("no active malady") != std::string::npos ||
+                       plain.find("recovered") != std::string::npos;
+    if (cured) {
+        const std::lock_guard lock(maladyMutex_);
+        if (named == nullptr || activeMalady_ == named) {
+            activeMalady_ = nullptr;
+            maladyEndsAtMs_ = 0;
+        }
+        return;
+    }
+    if (named == nullptr) {
+        return;
+    }
+
+    static const std::regex duration(
+        R"(\b([0-9]{1,4}(?:\.[0-9]{1,3})?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b)");
+    const std::string suffix = plain.substr(nameEnd, 512);
+    std::optional<uint64_t> durationMs;
+    for (auto it = std::sregex_iterator(suffix.begin(), suffix.end(), duration);
+         it != std::sregex_iterator(); ++it) {
+        const std::string amount = (*it)[1].str();
+        double value = 0;
+        if (std::from_chars(amount.data(), amount.data() + amount.size(), value).ec != std::errc{}) {
+            continue;
+        }
+        const char unit = (*it)[2].str().front();
+        const uint64_t msPerUnit = unit == 'h' ? 3600000 : unit == 'm' ? 60000 : 1000;
+        durationMs = durationMs.value_or(0) + static_cast<uint64_t>(value * msPerUnit);
+    }
+
+    const std::lock_guard lock(maladyMutex_);
+    if (durationMs) {
+        maladyEndsAtMs_ = nowMs() + *durationMs;
+    } else if (activeMalady_ != named || maladyEndsAtMs_ <= nowMs()) {
+        maladyEndsAtMs_ = 0;
+    }
+    activeMalady_ = named;
+}
+
+void Bot::clearMalady() {
+    const std::lock_guard lock(maladyMutex_);
+    activeMalady_ = nullptr;
+    maladyEndsAtMs_ = 0;
+}
+
 Bot::Bot(uint32_t id, BotConfig config, core::EventBus* bus, const game::ItemDatabase* items)
     : id_(id), config_(std::move(config)), bus_(bus), items_(items), connection_(this, id) {
     name_ = config_.name.empty() ? (config_.username.empty() ? ("bot-" + std::to_string(id))
@@ -201,6 +242,7 @@ Bot::Bot(uint32_t id, BotConfig config, core::EventBus* bus, const game::ItemDat
     // not the diagnostic one, because that is the view that is meant to read like
     // the game's own console.
     connection_.setConsoleSink([this](core::LogLevel, const std::string& message) {
+        updateMaladyFromConsole(message);
         logGame(message);
     });
     // The wire view. Off until the detail page asks (see setPacketCapture): the
@@ -220,6 +262,7 @@ Bot::Bot(uint32_t id, BotConfig config, core::EventBus* bus, const game::ItemDat
     // the session with a silent socket close and the bot still looked healthy.
     connection_.setServerTextHandler(
         [this](const std::string& text) { handleServerText(text); });
+    connection_.setTrackHandler([this](const std::string& text) { dispatchTrack(text); });
 }
 
 Bot::~Bot() {
@@ -231,6 +274,7 @@ Bot::~Bot() {
     connection_.setConsoleSink({});
     connection_.setPacketSink({});
     connection_.setServerTextHandler({});
+    connection_.setTrackHandler({});
     stop(DisconnectReason::UserRequest);
 }
 
@@ -356,6 +400,11 @@ void Bot::setAutoFishSettings(const BotConfig::AutoFishSettings& settings) {
     config_.autoFish = settings;
 }
 
+void Bot::setAutoGeigerSettings(const BotConfig::AutoGeigerSettings& settings) {
+    const std::lock_guard lock(mutex_);
+    config_.autoGeiger = settings;
+}
+
 void Bot::setAutoReconnect(bool enabled) {
     {
         const std::lock_guard lock(mutex_);
@@ -386,6 +435,17 @@ void Bot::setDigThroughBlocks(bool enabled) {
 
 uint16_t Bot::placeBreakItem() const noexcept {
     return config_.placeBreakItem;
+}
+
+std::pair<uint32_t, uint32_t> Bot::placeBreakDelays() const {
+    const std::lock_guard lock(mutex_);
+    return {config_.pnbPunchMs, config_.pnbPlaceMs};
+}
+
+void Bot::setPlaceBreakDelays(uint32_t punchMs, uint32_t placeMs) {
+    const std::lock_guard lock(mutex_);
+    config_.pnbPunchMs = std::clamp(punchMs, 10u, 60000u);
+    config_.pnbPlaceMs = std::clamp(placeMs, 10u, 60000u);
 }
 
 void Bot::setPlaceBreakItem(uint16_t itemId) {
@@ -438,6 +498,14 @@ void Bot::setState(BotState state) {
     const BotState previous = state_.exchange(state);
     if (previous == state) {
         return;
+    }
+    if (previous == BotState::InWorld ||
+        (state != BotState::InWorld && state != BotState::Connected)) {
+        clearItemDialogs();
+    }
+    if (previous == BotState::InWorld) {
+        const std::lock_guard lock(particleMutex_);
+        lastGeigerSignal_.reset();
     }
     publishState(previous, state);
 }
@@ -752,8 +820,10 @@ core::Status Bot::start() {
     // A fresh session: whatever the previous logon did, this one starts from
     // "nothing has answered the logon yet".
     logonHandled_.store(false);
-    activeMalady_.store(nullptr);
+    clearMalady();
     worldRetryCount_ = 0;
+    waitingForRedirectedMap_.store(false);
+    worldHandshakeFailed_.store(false);
     modSpawnsThisSession_.store(0);
     pendingModDisconnect_.store(false);
     {
@@ -769,6 +839,7 @@ core::Status Bot::start() {
     characterState_.store(0);
     characterVelocity_.store(0.0f);
     characterGravity_.store(0.0f);
+    characterJumpSpeed_.store(0.0f);
     {
         const std::lock_guard lock(serverTextMutex_);
         pendingRefusal_.reset();
@@ -1016,12 +1087,20 @@ core::Status Bot::start() {
 }
 
 core::Status Bot::stop(DisconnectReason reason) {
+    worldHandshakeFailed_.store(false);
+    waitingForRedirectedMap_.store(false);
     factoryResumePending_.store(false);
     if (automation_) {
         automation_->cancelAll();
     }
     connection_.disconnect(reason);
-    activeMalady_.store(nullptr);
+    {
+        const std::lock_guard lock(dialogMutex_);
+        lastDialog_.name.clear();
+        pendingLockAccessFields_.clear();
+        pendingLockAccessUntil_ = 0;
+    }
+    clearMalady();
     world_.reset("");
     players_.clear();
     // The bag belongs to the session that carried it. Keeping it after a
@@ -1138,6 +1217,22 @@ core::Status Bot::moveTo(int32_t x, int32_t y) {
     return status;
 }
 
+core::Status Bot::moveManual(float x, float y, int32_t facing, game::PlayerState state) {
+    if (!hasWorld()) {
+        return Error(ErrorCode::BOT_NO_WORLD, "bot has no world loaded");
+    }
+    const int32_t netId = localPlayerNetId();
+    if (netId <= 0) {
+        return Error(ErrorCode::PLAYER_NOT_FOUND, "bot has no local player");
+    }
+    const auto packet = protocol::GameUpdatePacket::playerUpdate(netId, x, y, facing == 1 ? -1 : 1);
+    const auto status = connection_.sendUpdate(packet);
+    if (status.isOk()) {
+        static_cast<void>(players_.updatePosition(netId, x, y, facing, 0, state));
+    }
+    return status;
+}
+
 core::Status Bot::walkTo(int32_t x, int32_t y, uint16_t avoidItem) {
     if (!hasWorld()) {
         return Error(ErrorCode::BOT_NO_WORLD, "bot has no world loaded");
@@ -1229,12 +1324,6 @@ core::Status Bot::walkPath(int32_t x, int32_t y) {
         walkDigY_ = -1;
         walkDigTries_ = 0;
         walkDigBudget_ = 0;
-        walkLegX_ = -1;
-        walkLegY_ = -1;
-        walkLegStep_ = 0;
-        walkLegGated_ = false;
-        walkLegFromX_ = 0.0f;
-        walkLegFromY_ = 0.0f;
     }
     // Nothing that caches tile lists may keep running: the user just said where
     // the bot should be, and a farm would fight this walk for every step. The
@@ -1254,12 +1343,6 @@ void Bot::stopWalk() {
     walkDigY_ = -1;
     walkDigTries_ = 0;
     walkDigBudget_ = 0;
-    walkLegX_ = -1;
-    walkLegY_ = -1;
-    walkLegStep_ = 0;
-    walkLegGated_ = false;
-    walkLegFromX_ = 0.0f;
-    walkLegFromY_ = 0.0f;
     setActivity(ActivityState::Idle);
 }
 
@@ -1299,16 +1382,6 @@ core::Status Bot::pumpWalk() {
         return Status::ok();
     }
 
-    // Re-plan from where the bot actually is, every step (Mori does the same).
-    // The old loop also aborted when `positionEpoch_` moved, i.e. when the
-    // server sent OnSetPos -- and the server echoes the bot's own steps there,
-    // so the bot cancelled its own walk. The target is the tile the user
-    // clicked, so re-planning from the live position is the correct answer to
-    // both a stale path and an echoed step.
-    // `digThroughBlocks` is the user's own choice: a click through a dirt wall
-    // means "dig it" only when they asked for that, and a bot that breaks a
-    // tile the server refuses to break is what the anti-cheat reads as an
-    // attack. Off by default.
     Result<PathResult> path = Pathfinder::findDirectional(world_.world(), player->x, player->y,
                                                           targetX, targetY,
                                                           config_.pathfindingMaxNodes,
@@ -1329,74 +1402,13 @@ core::Status Bot::pumpWalk() {
     // through ten dirt tiles is ten punches and ten walks with no state here.
     // Riding `punch` reuses the Tile pacer, the reach check and the fist id.
     core::Status status;
-    if (world_.world().isWalkable(step.x, step.y)) {
-        // One tile leg, sent as substeps so the position stream reads as
-        // continuous movement instead of a 32 px teleport per tile. There is
-        // no animation packet to send: playerUpdate already sets kWalk|
-        // kStanding, and the walk animation is rendered from that flag plus
-        // the position stream, so granularity is the whole fix. moveTo (the
-        // single-tile API) is untouched; this is the click-to-walk path only.
-        constexpr int kWalkSubsteps = 8;
-        const float liveX =
-            player->worldX != 0.0f ? player->worldX : static_cast<float>(player->x) * 32.0f;
-        const float liveY =
-            player->worldY != 0.0f ? player->worldY : static_cast<float>(player->y) * 32.0f + 2.0f;
-        int32_t legStep = 0;
-        float fromX = liveX;
-        float fromY = liveY;
-        bool gated = false;
-        {
-            const std::lock_guard lock(walkMutex_);
-            if (walkLegX_ != step.x || walkLegY_ != step.y) {
-                // A re-plan that changed the step tile restarts the leg from
-                // the live pixel position.
-                walkLegX_ = step.x;
-                walkLegY_ = step.y;
-                walkLegStep_ = 0;
-                walkLegGated_ = false;
-                walkLegFromX_ = liveX;
-                walkLegFromY_ = liveY;
-            }
-            legStep = walkLegStep_;
-            fromX = walkLegFromX_;
-            fromY = walkLegFromY_;
-            gated = walkLegGated_;
-        }
-        // The Walk gate is consumed once per leg, on the first substep:
-        // remaining substeps are continuations of the same gated action and
-        // go out on later ticks ungated. A paced-out first substep leaves
-        // walkLegStep_ at 0 and walkLegGated_ false, so the next tick retries
-        // the gate exactly as a paced-out moveTo did.
-        if (!gated) {
-            status = gate(ActionKind::Walk);
-            if (!status.isOk()) {
-                return status;
-            }
-            const std::lock_guard lock(walkMutex_);
-            walkLegGated_ = true;
-        }
-        const float toX = static_cast<float>(step.x) * 32.0f;
-        const float toY = static_cast<float>(step.y) * 32.0f + 2.0f;
-        const auto [px, py] = walkSubstep(fromX, fromY, toX, toY, legStep, kWalkSubsteps);
-        const int32_t facing = directionToward(player->x, step.x);
-        const int32_t hint = (step.x - player->x) + (step.y - player->y);
-        const protocol::GameUpdatePacket update =
-            protocol::GameUpdatePacket::playerUpdate(localPlayerNetId(), px, py, hint);
-        status = connection_.sendUpdate(update);
-        if (status.isOk()) {
-            static_cast<void>(players_.updatePosition(localPlayerNetId(), px, py, facing, 0,
-                                                      game::PlayerState::Walking));
-            const std::lock_guard lock(walkMutex_);
-            if (legStep + 1 >= kWalkSubsteps) {
-                walkLegX_ = -1;
-                walkLegY_ = -1;
-                walkLegStep_ = 0;
-                walkLegGated_ = false;
-            } else {
-                walkLegStep_ = legStep + 1;
-            }
-        }
+    if (world_.world().canTraverse(player->x, player->y, step.x, step.y)) {
+        status = moveTo(step.x, step.y);
     } else {
+        if (!config_.digThroughBlocks || !world_.world().isDiggable(step.x, step.y)) {
+            stopWalk();
+            return Error(ErrorCode::BOT_PATH_INVALIDATED, "the next tile is no longer traversable");
+        }
         // A punch is fire and forget, so the tile still standing is the only
         // evidence it will not break. The block's own health bounds how many
         // punches it can need -- every hit deals at least one damage -- so the
@@ -1457,10 +1469,8 @@ core::Status Bot::pumpWalk() {
 }
 
 namespace {
-// The item id the client sends for a bare-handed punch: 18 is the **fist**
-// (live capture 2026-10-18, docs/packet-capture.md). The name is kept for the
-// call sites; the value is what matters.
-constexpr int32_t kWrenchItemId = protocol::actionId::kFistItemId;
+// Retail tile wrench action, captured with item 32.
+constexpr int32_t kWrenchItemId = 32;
 // How far from the player's own tile a target may be, used only until the
 // server says otherwise. SetCharacterState (0x14) reports the account's real
 // build and punch range, and the client's own default is *smaller* than this
@@ -1478,18 +1488,6 @@ constexpr int32_t kRangeBias = 126;
 // pixel position rather than on tile centres.
 constexpr float kStandingEdgePixels = 12.0f;
 } // namespace
-
-std::pair<float, float> Bot::walkSubstep(float fromX, float fromY, float toX, float toY, int step,
-                                          int steps) {
-    if (steps <= 0 || step >= steps - 1) {
-        return {toX, toY};
-    }
-    if (step < 0) {
-        step = 0;
-    }
-    const float t = static_cast<float>(step + 1) / static_cast<float>(steps);
-    return {fromX + (toX - fromX) * t, fromY + (toY - fromY) * t};
-}
 
 bool Bot::tileInReach(float worldX, float worldY, int32_t fromX, int32_t fromY, int32_t tileX,
                       int32_t tileY, int32_t reach) {
@@ -1545,7 +1543,7 @@ core::Status Bot::sendTileAction(int32_t fromX, int32_t fromY, int32_t tileX, in
     return core::Status::ok();
 }
 
-core::Status Bot::punch(int32_t x, int32_t y) {
+core::Status Bot::punch(int32_t x, int32_t y, bool approach) {
     if (!hasWorld()) {
         return Error(ErrorCode::BOT_NO_WORLD, "bot has no world loaded");
     }
@@ -1553,7 +1551,7 @@ core::Status Bot::punch(int32_t x, int32_t y) {
     if (player == nullptr) {
         return Error(ErrorCode::PLAYER_NOT_FOUND, "bot has no local player");
     }
-    if (!Pathfinder::isAdjacent(world_.world(), player->x, player->y, x, y)) {
+    if (approach && !Pathfinder::isAdjacent(world_.world(), player->x, player->y, x, y)) {
         // Walk next to the target first, then punch.
         core::Status status = walkTo(x + (x >= player->x ? -1 : 1), y);
         if (!status.isOk()) {
@@ -1570,13 +1568,13 @@ core::Status Bot::punch(int32_t x, int32_t y) {
     }
 
     setActivity(ActivityState::Punching);
-    const core::Status status = sendTileAction(player->x, player->y, x, y, kWrenchItemId, true);
+    const core::Status status = sendTileAction(player->x, player->y, x, y, protocol::actionId::kFistItemId, true);
     setActivity(ActivityState::Idle);
     return status;
 }
 
 [[clang::annotate("obf: mba(prob=40)")]]
-core::Status Bot::place(int32_t x, int32_t y, uint16_t itemId) {
+core::Status Bot::place(int32_t x, int32_t y, uint16_t itemId, bool approach) {
     if (!hasWorld()) {
         return Error(ErrorCode::BOT_NO_WORLD, "bot has no world loaded");
     }
@@ -1591,7 +1589,7 @@ core::Status Bot::place(int32_t x, int32_t y, uint16_t itemId) {
     if (player == nullptr) {
         return Error(ErrorCode::PLAYER_NOT_FOUND, "bot has no local player");
     }
-    if (!Pathfinder::isAdjacent(world_.world(), player->x, player->y, x, y)) {
+    if (approach && !Pathfinder::isAdjacent(world_.world(), player->x, player->y, x, y)) {
         core::Status status = walkTo(x + (x >= player->x ? -1 : 1), y);
         if (!status.isOk()) {
             return status;
@@ -1623,40 +1621,7 @@ core::Status Bot::refreshItemData() {
 }
 
 core::Status Bot::drop(uint16_t itemId, uint32_t count) {
-    if (itemId == 0) {
-        return Error(ErrorCode::INVALID_ARGUMENT, "drop requires an item id");
-    }
-    const size_t slot = inventory_.firstSlotOf(itemId);
-    if (slot == game::kEmptySlot) {
-        return Error(ErrorCode::ITEM_NOT_FOUND, "the bot does not carry that item")
-            .with("item", std::to_string(itemId));
-    }
-    const game::Player* player = players_.local();
-    if (player == nullptr) {
-        return Error(ErrorCode::PLAYER_NOT_FOUND, "bot has no local player");
-    }
-    const core::Status paced = gate(ActionKind::Inventory);
-    if (!paced.isOk()) {
-        return paced;
-    }
-    // A drop is a text action, not a tile change: there is no tile to point at,
-    // it just drops whatever is in the selected slot at the player's feet.
-    //
-    // It is two steps, and this is the first one. `action|drop` only asks the
-    // server to open its `drop_item` dialog ("how many?"); the item leaves the
-    // bag when that dialog is answered. Sending this frame alone is what made a
-    // drop look like it worked and leave the bag untouched (Mori
-    // core.rs::drop_item arms a dialog callback for exactly this reason).
-    armItemDialog("drop_item", itemId, count);
-    const core::Status sent = connection_.sendText(
-        protocol::netid::GameMessage,
-        "action|drop\n|itemID|" + std::to_string(itemId) + "\n");
-    if (!sent.isOk()) {
-        // Nothing asked the server for a dialog, so nothing must answer one.
-        const std::lock_guard lock(itemDialogMutex_);
-        pendingItemDialog_ = ItemDialogRequest{};
-    }
-    return sent;
+    return requestItemDialog(false, itemId, count);
 }
 
 core::Status Bot::collectObject(float objectX, float objectY, uint32_t uid) {
@@ -1718,33 +1683,11 @@ core::Status Bot::unwear(uint16_t itemId) {
     return connection_.sendUpdate(protocol::GameUpdatePacket::itemActivate(itemId));
 }
 
-core::Status Bot::trash(uint16_t itemId) {
-    if (itemId == 0) {
-        return Error(ErrorCode::INVALID_ARGUMENT, "trash requires an item id");
-    }
-    if (!inventory_.has(itemId)) {
-        return Error(ErrorCode::ITEM_NOT_FOUND, "the bot does not carry that item")
-            .with("item", std::to_string(itemId));
-    }
-    const core::Status paced = gate(ActionKind::Inventory);
-    if (!paced.isOk()) {
-        return paced;
-    }
-    // Same two-step as a drop: `action|trash` opens the server's `trash_item`
-    // dialog, and the answer is what actually destroys the stack (Mori
-    // core.rs::trash_item).
-    armItemDialog("trash_item", itemId);
-    const core::Status sent = connection_.sendText(
-        protocol::netid::GameMessage,
-        "action|trash\n|itemID|" + std::to_string(itemId) + "\n");
-    if (!sent.isOk()) {
-        const std::lock_guard lock(itemDialogMutex_);
-        pendingItemDialog_ = ItemDialogRequest{};
-    }
-    return sent;
+core::Status Bot::trash(uint16_t itemId, uint32_t count) {
+    return requestItemDialog(true, itemId, count);
 }
 
-core::Status Bot::wrench(int32_t x, int32_t y) {
+core::Status Bot::wrench(int32_t x, int32_t y, bool approach) {
     if (!hasWorld()) {
         return Error(ErrorCode::BOT_NO_WORLD, "bot has no world loaded");
     }
@@ -1752,12 +1695,14 @@ core::Status Bot::wrench(int32_t x, int32_t y) {
     if (player == nullptr) {
         return Error(ErrorCode::PLAYER_NOT_FOUND, "bot has no local player");
     }
-    if (!Pathfinder::isAdjacent(world_.world(), player->x, player->y, x, y)) {
+    if (approach && !Pathfinder::isAdjacent(world_.world(), player->x, player->y, x, y)) {
         const core::Status status = walkTo(x + (x >= player->x ? -1 : 1), y);
         if (!status.isOk()) {
             return status;
         }
     }
+    player = players_.local();
+    if (player == nullptr) return Error(ErrorCode::PLAYER_NOT_FOUND, "bot has no local player");
     // A wrench is the wrench item placed with the punch flag unset
     // (Mori core.rs::wrench / wrench_at). sendTileAction owns the pacer.
     return sendTileAction(player->x, player->y, x, y, kWrenchItemId, false);
@@ -1771,7 +1716,7 @@ core::Status Bot::wrenchPlayer(uint32_t netId) {
     if (!paced.isOk()) {
         return paced;
     }
-    return connection_.sendText(protocol::netid::GameMessage,
+    return connection_.sendText(protocol::netid::Text,
                                 "action|wrench\n|netid|" + std::to_string(netId) + "\n");
 }
 
@@ -1962,9 +1907,24 @@ core::Status Bot::dialogReturn(std::string_view name, std::string_view fields) {
     return connection_.sendText(protocol::netid::GameMessage, dialogReturnText(name, fields));
 }
 
+core::Status Bot::replyToWrenchDialog(uint64_t sequence, std::string_view fields) {
+    const std::lock_guard lock(dialogMutex_);
+    const auto& name = lastDialog_.name;
+    if (!hasWorld() || sequence != lastDialog_.sequence || name.empty() ||
+        name.find_first_of("|\r\n") != std::string::npos) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "The server dialog is no longer active");
+    }
+    const auto paced = gate(ActionKind::Tile);
+    if (!paced.isOk()) return paced;
+    return connection_.sendText(protocol::netid::Text, dialogReturnText(name, fields));
+}
+
 std::string Bot::activeMalady() const {
-    const char* name = activeMalady_.load();
-    return name == nullptr ? std::string{} : std::string{name};
+    const std::lock_guard lock(maladyMutex_);
+    if (activeMalady_ == nullptr || (maladyEndsAtMs_ != 0 && maladyEndsAtMs_ <= nowMs())) {
+        return {};
+    }
+    return activeMalady_;
 }
 
 DialogRequest Bot::lastDialog() const {
@@ -1972,9 +1932,37 @@ DialogRequest Bot::lastDialog() const {
     return lastDialog_;
 }
 
+Bot::WrenchDenial Bot::lastWrenchDenial() const {
+    const std::lock_guard lock(dialogMutex_);
+    return lastWrenchDenial_;
+}
+
+void Bot::recordWrenchDenial(const std::string& text) {
+    const std::string plain = lower(game::colorStripped(text));
+    const auto has = [&](std::string_view phrase) { return plain.find(phrase) != std::string::npos; };
+    const bool rejectsWrench = has("wrench") &&
+        (has("can't") || has("cannot") || has("can not") || has("not allowed") ||
+         has("don't have") || has("do not have") || has("no access") || has("denied") ||
+         has("locked") || has("only the owner"));
+    const bool rejectsAccess = has("you don't have access") || has("you do not have access") ||
+        has("you don't have permission") || has("you do not have permission") ||
+        has("this block is locked") || has("this tile is locked") || has("this area is locked") ||
+        has("you don't have any access") || has("you do not have any access");
+    if (!rejectsWrench && !rejectsAccess) return;
+
+    const std::lock_guard lock(dialogMutex_);
+    ++lastWrenchDenial_.sequence;
+    lastWrenchDenial_.text = text;
+}
+
 Bot::ParticleHit Bot::lastParticle() const {
     const std::lock_guard lock(particleMutex_);
     return lastParticle_;
+}
+
+std::optional<GeigerSignal> Bot::lastGeigerSignal() const {
+    const std::lock_guard lock(particleMutex_);
+    return state() == BotState::InWorld ? lastGeigerSignal_ : std::nullopt;
 }
 
 std::string Bot::growId() const {
@@ -1988,41 +1976,154 @@ std::string Bot::itemDialogFields(uint16_t itemId, uint32_t count) {
     return "itemID|" + std::to_string(itemId) + "|\ncount|" + std::to_string(count);
 }
 
-void Bot::armItemDialog(const char* name, uint16_t itemId, uint32_t count) {
-    ItemDialogRequest request;
-    request.name = name;
-    request.itemId = itemId;
-    // The stack the bag holds right now. The dialog's own default is the server
-    // capping this same number, so answering with what we know sends nothing the
-    // client invented.
+core::Status Bot::requestItemDialog(bool trash, uint16_t itemId, uint32_t count) {
+    if (itemId == 0 || itemId == game::kEmptySlot) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "item id is out of range");
+    }
     const uint32_t inBag = inventory_.countOf(itemId);
-    request.count = count == 0 ? std::max<uint32_t>(1, inBag) : std::min(count, inBag);
-    const std::lock_guard lock(itemDialogMutex_);
-    pendingItemDialog_ = std::move(request);
-}
-
-void Bot::applyItemDialogAnswer() {
-    std::string answer;
+    if (inBag == 0) {
+        return Error(ErrorCode::ITEM_NOT_FOUND, "the bot does not carry that item")
+            .with("item", std::to_string(itemId));
+    }
+    if (count > inBag) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "requested amount exceeds the current bag count")
+            .with("available", std::to_string(inBag));
+    }
+    if (!trash && (state() != BotState::InWorld || !hasWorld() || localPlayer() == nullptr)) {
+        return Error(ErrorCode::BOT_NO_WORLD, "join a world before dropping items");
+    }
+    uint64_t sequence = 0;
     {
         const std::lock_guard lock(itemDialogMutex_);
-        answer.swap(pendingItemDialogAnswer_);
-    }
-    if (answer.empty()) {
-        return;
-    }
-    const core::Status paced = gate(ActionKind::Inventory);
-    if (!paced.isOk()) {
-        // Paced out: nothing was sent, so the answer is still owed.
-        const std::lock_guard lock(itemDialogMutex_);
-        if (pendingItemDialogAnswer_.empty()) {
-            pendingItemDialogAnswer_ = std::move(answer);
+        const uint64_t now = nowMs();
+        const auto current = state();
+        if (current != BotState::InWorld && !(trash && current == BotState::Connected)) {
+            return Error(ErrorCode::BOT_INVALID_STATE, "the session is not ready for item actions");
         }
-        return;
+        if (pendingItemDialog_.expiresAt > now) {
+            return Error(ErrorCode::ALREADY_RUNNING, "another item action is awaiting confirmation");
+        }
+        const auto paced = gate(ActionKind::Inventory);
+        if (!paced.isOk()) return paced;
+        sequence = ++itemDialogSequence_;
+        pendingItemDialog_ = {trash ? "trash_item" : "drop_item", itemId,
+                              count == 0 ? inBag : count, now + 10000, sequence};
     }
-    const core::Status sent = connection_.sendText(protocol::netid::GameMessage, answer);
+    // Mori sends both stages as outer Text (2), including the request that
+    // opens the server's quantity dialog.
+    const auto sent = connection_.sendText(protocol::netid::Text,
+        std::string(trash ? "action|trash" : "action|drop") +
+        "\n|itemID|" + std::to_string(itemId) + "\n");
+    if (!sent.isOk()) {
+        const std::lock_guard lock(itemDialogMutex_);
+        if (pendingItemDialog_.sequence == sequence) pendingItemDialog_ = {};
+    }
+    return sent;
+}
+
+void Bot::clearItemDialogs() {
+    const std::lock_guard lock(itemDialogMutex_);
+    pendingItemDialog_ = {};
+    pendingDismissAnswer_.clear();
+}
+
+void Bot::applyItemDialogAnswer(bool allowDismiss) {
+    std::string answer;
+    ItemDialogRequest item;
+    {
+        const std::lock_guard lock(itemDialogMutex_);
+        if (pendingItemDialog_.itemId != 0 && pendingItemDialog_.expiresAt <= nowMs()) {
+            pendingItemDialog_ = {};
+        }
+        if (!pendingItemDialog_.ready && (!allowDismiss || pendingDismissAnswer_.empty())) return;
+        if (!gate(ActionKind::Inventory).isOk()) return;
+        if (pendingItemDialog_.ready) {
+            item = pendingItemDialog_;
+            pendingItemDialog_.ready = false;
+        } else {
+            answer.swap(pendingDismissAnswer_);
+        }
+    }
+    if (item.itemId != 0) {
+        const auto current = state();
+        if (inventory_.countOf(item.itemId) >= item.count &&
+            (current == BotState::InWorld ||
+             (current == BotState::Connected && item.name == "trash_item"))) {
+            answer = dialogReturnText(item.name, itemDialogFields(item.itemId, item.count));
+        } else {
+            log(core::LogLevel::Warn, "bot %u: item confirmation cancelled; bag or session changed", id_);
+        }
+    }
+    const bool isItem = item.itemId != 0;
+    const auto sent = answer.empty() ? core::Status::ok() : connection_.sendText(
+        isItem ? protocol::netid::Text : protocol::netid::GameMessage, answer);
+    if (isItem) {
+        const std::lock_guard lock(itemDialogMutex_);
+        if (pendingItemDialog_.sequence == item.sequence) pendingItemDialog_ = {};
+    }
     if (!sent.isOk()) {
         log(core::LogLevel::Warn, "bot %u: could not answer the dialog: %s", id_,
             sent.error().toString().c_str());
+    }
+}
+
+void Bot::noteLockAccessOffer(std::string_view text) {
+    const std::string plain = lower(game::colorStripped(text));
+    if (plain.find("access") != std::string::npos &&
+        (plain.find("wrench yourself") != std::string::npos ||
+         plain.find("give you access") != std::string::npos ||
+         plain.find("given you access") != std::string::npos ||
+         plain.find("granted you access") != std::string::npos ||
+         plain.find("offered you access") != std::string::npos ||
+         plain.find("accept access") != std::string::npos ||
+         plain.find("accept the access") != std::string::npos)) {
+        lockAccessNotice_.store(true);
+    }
+}
+
+void Bot::applyLockAccessAnswer() {
+    bool enabled;
+    {
+        const std::lock_guard lock(mutex_);
+        enabled = config_.autoAcceptLockAccess;
+    }
+    std::unique_lock lock(dialogMutex_);
+    const uint64_t now = nowMs();
+    if (!enabled || state() != BotState::InWorld) {
+        pendingLockAccessFields_.clear();
+        pendingLockAccessUntil_ = 0;
+        lockAccessProbed_ = false;
+        lockAccessNotice_.store(false);
+        return;
+    }
+    if (pendingLockAccessUntil_ <= now) {
+        pendingLockAccessFields_.clear();
+        pendingLockAccessUntil_ = 0;
+        const int32_t local = localPlayerNetId();
+        if (local > 0 && (!lockAccessProbed_ || lockAccessNotice_.exchange(false))) {
+            lockAccessProbed_ = true;
+            lockAccessNotice_.store(false);
+            lock.unlock();
+            const auto sent = wrenchPlayer(static_cast<uint32_t>(local));
+            if (pacedOut(sent)) lockAccessNotice_.store(true);
+        }
+        return;
+    }
+    lockAccessProbed_ = true;
+    lockAccessNotice_.store(false);
+    const bool confirm = lastDialog_.name == "acceptaccess" && pendingLockAccessFields_.empty();
+    if (!confirm && (lastDialog_.name != "popup" || pendingLockAccessFields_.empty())) return;
+    if (!gate(ActionKind::Tile).isOk()) return;
+
+    const auto sent = connection_.sendText(protocol::netid::Text,
+        dialogReturnText(lastDialog_.name, pendingLockAccessFields_));
+    pendingLockAccessFields_.clear();
+    pendingLockAccessUntil_ = 0;
+    if (!sent.isOk()) {
+        log(core::LogLevel::Warn, "bot %u: failed to send lock access reply: %s", id_,
+            sent.error().toString().c_str());
+    } else if (confirm) {
+        log(core::LogLevel::Info, "bot %u: sent lock access acceptance", id_);
     }
 }
 
@@ -2051,26 +2152,47 @@ void Bot::recordDialog(const protocol::PipeMap& payload) {
         }
         return out;
     };
+    using Row = DialogRequest::Row;
+    const auto appendText = [&](std::string_view line, uint16_t icon = 0, bool large = false) {
+        if (line.empty()) return;
+        if (!dialog.displayText.empty()) dialog.displayText.push_back('\n');
+        dialog.displayText.append(line);
+        dialog.rows.push_back({Row::Kind::Text, std::string(line), 0, icon, large});
+    };
+    bool hasHeading = false;
     for (const auto& [key, value] : payload) {
-        // `add_text`/`add_smalltext`/`add_textbox` are the dialog's own sentence,
-        // which is the part a person reads. The icon-label title above it is UI
-        // markup, so its text is left alone; only its item id is kept below.
-        if (key == "add_text" || key == "add_smalltext" || key == "add_textbox") {
-            std::string line = game::colorStripped(value);
-            while (!line.empty() && (line.back() == ' ' || line.back() == '|')) {
-                line.pop_back();
-            }
-            if (line.empty()) {
-                continue;
-            }
-            if (!dialog.text.empty()) {
-                dialog.text.push_back('\n');
-            }
-            dialog.text += line;
+        if (key == "set_default_color" || key == "\xEF\xBB\xBFset_default_color") {
+            if (value.size() >= 2 && value[0] == '`') dialog.defaultColor = value[1];
+            continue;
+        }
+        if (key == "add_spacer") {
+            dialog.rows.push_back({Row::Kind::Spacer, {}, 0, 0, value.starts_with("big")});
+            continue;
+        }
+        if (key == "add_quick_exit") {
+            dialog.quickExit = true;
+            continue;
+        }
+        if (key == "add_text" || key == "add_smalltext" || key == "add_textbox" ||
+            key == "add_smalltext_forced" || key == "add_smalltext_forced_alpha") {
+            appendText(std::string_view(value).substr(0, value.find('|')), 0,
+                       key == "add_text" || key == "add_textbox");
             continue;
         }
         // `add_text_input|<callback>|<placeholder>|<default>|<maxLength>|`, and
         // the password/multiline forms share the cell order (gtools 06_dialog).
+        if (key == "add_player_picker") {
+            const auto parts = cells(value);
+            if (parts.size() >= 2 && !parts[0].empty()) {
+                DialogRequest::Field field;
+                field.callback = parts[0];
+                field.placeholder = parts[1];
+                field.playerPicker = true;
+                dialog.rows.push_back({Row::Kind::Input, {}, dialog.inputs.size()});
+                dialog.inputs.push_back(std::move(field));
+            }
+            continue;
+        }
         if (key == "add_text_input" || key == "add_text_input_password" ||
             key == "add_text_box_input") {
             const std::vector<std::string> parts = cells(value);
@@ -2079,20 +2201,29 @@ void Bot::recordDialog(const protocol::PipeMap& payload) {
             }
             DialogRequest::Field field;
             field.callback = parts[0];
+            field.password = key == "add_text_input_password";
             if (parts.size() > 1) {
                 field.placeholder = parts[1];
             }
             if (parts.size() > 2) {
                 field.value = parts[2];
             }
+            int32_t length = 0;
+            if (parts.size() > 3 && parseNonNegative(parts[3], length)) {
+                field.maxLength = static_cast<uint16_t>(std::min(length, 65535));
+            }
+            dialog.rows.push_back({Row::Kind::Input, {}, dialog.inputs.size()});
             dialog.inputs.push_back(std::move(field));
             continue;
         }
         // `add_checkbox|<callback>|<text>|<checked>|<useLabel>|`.
         if (key == "add_checkbox") {
             const std::vector<std::string> parts = cells(value);
-            if (parts.size() >= 3 && !parts[0].empty() && parts[2] != "0") {
-                dialog.checked.push_back(parts[0]);
+            if (parts.size() >= 3 && !parts[0].empty()) {
+                const bool checked = parts[2] != "0";
+                dialog.rows.push_back({Row::Kind::Checkbox, {}, dialog.checkboxes.size()});
+                dialog.checkboxes.push_back({parts[0], parts[1], checked});
+                if (checked) dialog.checked.push_back(parts[0]);
             }
             continue;
         }
@@ -2107,35 +2238,65 @@ void Bot::recordDialog(const protocol::PipeMap& payload) {
         // `add_label_with_icon|<text>|<position>|<icon>|<flags>|` -- the item is
         // cell 2, and it is the only reliable "what is this dialog about" the
         // icon-label form carries (auto_empty reads it the same way).
-        if (key == "add_label_with_icon") {
-            const std::vector<std::string> parts = cells(value);
-            if (parts.size() >= 3) {
-                uint32_t icon = 0;
-                const char* begin = parts[2].data();
-                const auto parsed =
-                    std::from_chars(begin, begin + parts[2].size(), icon);
-                if (parsed.ec == std::errc{} && icon > 0 && icon <= 0xFFFF) {
-                    dialog.iconItemId = static_cast<uint16_t>(icon);
+        if (key == "add_label" || key == "add_popup_name") {
+            const auto parts = cells(value);
+            const size_t index = key == "add_label" ? 1 : 0;
+            if (parts.size() > index) {
+                if (key == "add_popup_name") {
+                    if (dialog.title.empty()) dialog.title = parts[index];
+                } else if (!hasHeading && parts[0] == "big") {
+                    dialog.title = parts[index];
+                    hasHeading = true;
+                } else {
+                    appendText(parts[index], 0, parts[0] == "big");
                 }
             }
             continue;
         }
-        // `end_dialog|<name>||<label>|` -- the Gazette-shaped dialogs carry
-        // their name and their one dismiss label here instead of a dialog_name
-        // line and a button list. Cell 0 is the name, cell 2 the label.
+        if (key == "add_label_with_icon" || key == "add_label_with_ele_icon") {
+            const std::vector<std::string> parts = cells(value);
+            const bool hasSize = !parts.empty() && (parts[0] == "big" || parts[0] == "small");
+            const size_t titleIndex = hasSize ? 1 : 0;
+            const size_t iconIndex = titleIndex + 2;
+            if (parts.size() <= titleIndex) continue;
+            uint16_t rowIcon = 0;
+            for (const size_t index : {iconIndex, iconIndex - 1}) {
+                if (parts.size() <= index) continue;
+                uint32_t icon = 0;
+                const char* begin = parts[index].data();
+                const char* end = begin + parts[index].size();
+                const auto parsed = std::from_chars(begin, end, icon);
+                if (parsed.ec == std::errc{} && parsed.ptr == end && icon > 0 && icon <= 0xFFFF) {
+                    rowIcon = static_cast<uint16_t>(icon);
+                    break;
+                }
+            }
+            if (!hasHeading && (!hasSize || parts.front() == "big")) {
+                dialog.title = parts[titleIndex];
+                dialog.iconItemId = rowIcon;
+                hasHeading = true;
+            } else {
+                appendText(parts[titleIndex], rowIcon, hasSize && parts.front() == "big");
+            }
+            continue;
+        }
+        // `end_dialog|<name>|<cancel>|<confirm>|`.
         if (key == "end_dialog") {
             const std::vector<std::string> parts = cells(value);
             if (!parts.empty() && dialog.name.empty()) {
                 dialog.name = parts[0];
             }
+            if (parts.size() > 1) dialog.cancelLabel = parts[1];
             if (parts.size() > 2 && !parts[2].empty()) {
                 DialogRequest::Button button;
                 button.label = parts[2];
+                button.footer = true;
                 dialog.buttons.push_back(std::move(button));
             }
             continue;
         }
-        if (key != "button") {
+        if (key != "button" && key != "add_button" && key != "add_small_font_button" &&
+            key != "add_button_with_icon") {
             continue;
         }
         // `button|<id>|<label>|<handler>|`
@@ -2145,11 +2306,24 @@ void Bot::recordDialog(const protocol::PipeMap& payload) {
         }
         DialogRequest::Button button;
         button.id = value.substr(0, bar);
+        button.legacy = key == "button";
         const size_t labelEnd = value.find('|', bar + 1);
         button.label = value.substr(
             bar + 1, labelEnd == std::string::npos ? std::string::npos : labelEnd - bar - 1);
+        uint16_t icon = 0;
+        if (key == "add_button_with_icon") {
+            const auto parts = cells(value);
+            int32_t item = 0;
+            if (parts.size() > 3 && parseNonNegative(parts[3], item) && item <= 65535) {
+                icon = static_cast<uint16_t>(item);
+            }
+        }
+        dialog.rows.push_back({Row::Kind::Button, {}, dialog.buttons.size(), icon,
+                               key != "add_small_font_button"});
         dialog.buttons.push_back(std::move(button));
     }
+
+    dialog.text = game::colorStripped(dialog.displayText);
 
     // The label is the point: a reply has to name the button (`acceptlock`), and
     // "1" alone is the same id on every dialog in the game. One line per dialog
@@ -2164,8 +2338,31 @@ void Bot::recordDialog(const protocol::PipeMap& payload) {
     log(core::LogLevel::Info, "bot %u: dialog '%s' buttons[%s]", id_, dialog.name.c_str(),
         labels.c_str());
 
+    const bool popup = dialog.name == "popup";
+    const bool confirm = dialog.name == "acceptaccess";
+    const bool autoAccept = (popup || confirm) && dialog.inputs.empty() && dialog.checkboxes.empty() &&
+        state() == BotState::InWorld && configSnapshot().autoAcceptLockAccess;
+    std::string lockFields;
+    if (autoAccept && popup &&
+        std::any_of(dialog.buttons.begin(), dialog.buttons.end(), [](const auto& button) {
+            return (button.legacy ? button.label : button.id) == "acceptlock";
+        })) {
+        int32_t netId = localPlayerNetId();
+        for (const auto& [key, value] : dialog.embedded) {
+            if ((key == "netID" || key == "netid") && !parseNonNegative(value, netId)) {
+                netId = 0;
+                break;
+            }
+        }
+        if (netId > 0) {
+            lockFields = "netID|" + std::to_string(netId) + "|\nbuttonClicked|acceptlock";
+        }
+    }
     {
         const std::lock_guard lock(dialogMutex_);
+        pendingLockAccessUntil_ = (autoAccept && confirm) || !lockFields.empty()
+                                      ? nowMs() + 10000 : 0;
+        pendingLockAccessFields_ = std::move(lockFields);
         dialog.sequence = lastDialog_.sequence + 1;
         lastDialog_ = dialog;
     }
@@ -2173,9 +2370,7 @@ void Bot::recordDialog(const protocol::PipeMap& payload) {
         bus_->publish(std::make_shared<BotDialogEvent>(id_, dialog.name, dialog.text, labels));
     }
 
-    // Answer our own drop/trash confirmation, and only that: a dialog the bot
-    // did not open is a question (a lock's access grant), not a formality, and
-    // answering it unasked would be a guess with consequences.
+    // Queue answers to drop/trash confirmations opened by this bot.
     // A dismiss-only dialog (one OK button, no input, no checkbox) is not a
     // question: it is the Gazette and its kin, which the retail client closes
     // with the OK button. Answering it is what a person does with one click,
@@ -2186,18 +2381,25 @@ void Bot::recordDialog(const protocol::PipeMap& payload) {
     // and sent from tick, never from this reactor thread.
     {
         const std::lock_guard lock(itemDialogMutex_);
-        if (pendingItemDialog_.itemId != 0 && pendingItemDialog_.name == dialog.name) {
-            pendingItemDialogAnswer_ = dialogReturnText(
-                dialog.name,
-                itemDialogFields(pendingItemDialog_.itemId, pendingItemDialog_.count));
-            pendingItemDialog_ = ItemDialogRequest{};
-        } else if (dialog.buttons.size() == 1 && dialog.inputs.empty() && dialog.checked.empty()) {
+        if (dialog.name == "drop_item" || dialog.name == "trash_item") {
+            if (pendingItemDialog_.name == dialog.name && pendingItemDialog_.expiresAt > nowMs()) {
+                const auto itemMatches = [&](const auto& field) {
+                    const auto& [key, value] = field;
+                    if (key != "itemID" && key != "itemid" && key != "item_id") return true;
+                    int32_t id = 0;
+                    return parseNonNegative(value, id) && id == pendingItemDialog_.itemId;
+                };
+                if (std::ranges::all_of(dialog.embedded, itemMatches)) {
+                    pendingItemDialog_.ready = true;
+                }
+            }
+        } else if (dialog.buttons.size() == 1 && dialog.inputs.empty() && dialog.checkboxes.empty()) {
             std::string label = dialog.buttons.front().label;
             for (char& c : label) {
                 c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
             }
             if (label == "OK" && !dialog.name.empty()) {
-                pendingItemDialogAnswer_ =
+                pendingDismissAnswer_ =
                     dialogReturnText(dialog.name, "buttonClicked|OK\n");
                 log(core::LogLevel::Info,
                     "bot %u: auto-dismissed dialog '%s' (OK)", id_, dialog.name.c_str());
@@ -2234,6 +2436,56 @@ core::Status Bot::activateTile(int32_t x, int32_t y) {
         protocol::GameUpdatePacket::tileActivate(player->worldX, player->worldY, x, y));
 }
 
+void Bot::applyAutoPortal() {
+    bool enabled;
+    {
+        const std::lock_guard lock(mutex_);
+        enabled = config_.autoEnterPortal;
+    }
+    const auto* player = enabled && state() == BotState::InWorld ? localPlayer() : nullptr;
+    if (player == nullptr) {
+        autoPortalItem_ = 0;
+        return;
+    }
+    const uint64_t generation = portalWorldGeneration_.load();
+    const int32_t x = player->x;
+    const int32_t y = player->y;
+    uint16_t portal = 0;
+    {
+        const auto& map = world_.world();
+        const auto guard = map.readGuard();
+        const auto* tile = map.tile(x, y);
+        // The main door exits the world and is frequently the spawn tile.
+        constexpr uint16_t kMainDoor = 6;
+        if (tile != nullptr && tile->foreground != 0 && tile->foreground != kMainDoor) {
+            const auto* item = items_ != nullptr ? items_->find(tile->foreground) : nullptr;
+            if (tile->isDoor() || (item != nullptr && (item->actionType == game::itemType::kPortal ||
+                                                       item->actionType == game::itemType::kDoor))) {
+                portal = tile->foreground;
+            }
+        }
+    }
+    if (portal == 0) {
+        autoPortalItem_ = 0;
+        return;
+    }
+    if (portal == autoPortalItem_ && generation == autoPortalGeneration_ &&
+        x == autoPortalX_ && y == autoPortalY_) {
+        return;
+    }
+    if (state() != BotState::InWorld || generation != portalWorldGeneration_.load()) return;
+
+    const auto status = activateTile(x, y);
+    if (pacedOut(status)) return;
+    autoPortalGeneration_ = generation;
+    autoPortalX_ = x;
+    autoPortalY_ = y;
+    autoPortalItem_ = portal;
+    if (status.isOk()) {
+        stopWalk();
+    }
+}
+
 core::Status Bot::setDirection(bool facingLeft) {
     const game::Player* player = players_.local();
     if (player == nullptr) {
@@ -2253,8 +2505,8 @@ core::Status Bot::setDirection(bool facingLeft) {
 }
 
 core::Status Bot::say(std::string_view message) {
-    if (message.empty() || message.size() > 200) {
-        return Error(ErrorCode::INVALID_ARGUMENT, "chat message must be 1..200 characters");
+    if (message.empty() || message.size() > 200 || message.find_first_of("\r\n") != std::string_view::npos) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "chat message must be a single line of 1..200 characters");
     }
     const core::Status paced = gate(ActionKind::Chat);
     if (!paced.isOk()) {
@@ -2268,7 +2520,7 @@ core::Status Bot::say(std::string_view message) {
     // *client's own* console line. The server has no handler for that, so a bot
     // could call `say` forever and nothing would appear in chat. The packet
     // builder still exists under its honest name, `consoleMessage`.
-    return connection_.sendText(protocol::netid::GameMessage,
+    return connection_.sendText(protocol::netid::Text,
                                "action|input\n|text|" + std::string(message) + "\n");
 }
 
@@ -2278,7 +2530,8 @@ core::Status Bot::joinWorld(std::string_view worldName) {
     }
     log(core::LogLevel::Info, "bot %u: sending join_request for world '%.*s'", id_,
         static_cast<int>(worldName.size()), worldName.data());
-    core::Status status = connection_.joinWorld(worldName, hasWorld());
+    const bool leavingWorld = state() != BotState::EnteringWorld && hasWorld();
+    core::Status status = connection_.joinWorld(worldName, leavingWorld);
     if (!status.isOk()) {
         log(core::LogLevel::Error, "bot %u: join_request failed: %s", id_,
             status.error().toString().c_str());
@@ -2290,19 +2543,25 @@ core::Status Bot::joinWorld(std::string_view worldName) {
 }
 
 core::Status Bot::leaveWorld() {
+    const core::Status status =
+        connection_.sendText(protocol::netid::GameMessage, "action|quit_to_exit\n");
+    if (!status.isOk()) {
+        return status;
+    }
+    stopWalk();
     if (bus_ != nullptr) {
         bus_->publish(std::make_shared<BotWorldEvent>(core::EventType::WorldLeft, id_, world_.name(),
                                                       world_.width(), world_.height()));
     }
-    // Leaving is a GameMessage action, not a packet with its own type.
-    core::Status status = connection_.sendText(protocol::netid::GameMessage, "action|quit_to_exit\n");
     world_.reset("");
+    players_.clear();
     {
         // A deliberate leave clears the destination too, or the world-select
         // menu would answer it and put the bot straight back.
         const std::lock_guard lock(warpMutex_);
         pendingWarpWorld_.clear();
     }
+    waitingForRedirectedMap_.store(false);
     setState(BotState::Connected);
     return status;
 }
@@ -2333,7 +2592,8 @@ core::Status Bot::canWarp(std::string_view worldName) const {
     // isOnline() is exactly the set of states a world transition can be asked
     // for from: a session exists, so a join_request has something to answer it.
     const BotState state = this->state();
-    if (!isOnline(state)) {
+    if (!isOnline(state) || state == BotState::ChangingSubserver ||
+        (state == BotState::EnteringWorld && waitingForRedirectedMap_.load())) {
         return Error(ErrorCode::BOT_INVALID_STATE,
                      std::string("cannot warp from state ") + toString(state))
             .with("state", toString(state))
@@ -2402,6 +2662,10 @@ core::Status Bot::warpImpl(std::string_view worldName, bool remember, bool cance
     {
         const std::lock_guard lock(warpMutex_);
         pendingWarpWorld_ = std::string(worldName);
+        worldRetryCount_ = 0;
+        redirectedJoinRetried_ = false;
+        // Replacing a pending warp can leave the state at EnteringWorld.
+        stateEnteredAtMs_.store(nowMs());
     }
     const core::Status joined = joinWorld(worldName);
     if (!joined.isOk()) {
@@ -2437,7 +2701,29 @@ std::vector<std::string> Bot::warpSuggestions() const {
     return worlds;
 }
 
+Bot::WorldMenu Bot::worldMenu() const {
+    const std::lock_guard lock(warpMutex_);
+    WorldMenu menu = worldMenu_;
+    for (const auto& name : recentWorlds_) {
+        std::erase(menu.recent, name);
+    }
+    menu.recent.insert(menu.recent.begin(), recentWorlds_.begin(), recentWorlds_.end());
+    return menu;
+}
+
 core::Status Bot::loadWorldData(std::span<const uint8_t> data) {
+    clearItemDialogs();
+    {
+        const std::lock_guard lock(particleMutex_);
+        lastGeigerSignal_.reset();
+    }
+    {
+        const std::lock_guard lock(dialogMutex_);
+        pendingLockAccessFields_.clear();
+        pendingLockAccessUntil_ = 0;
+        lockAccessProbed_ = false;
+        lockAccessNotice_.store(false);
+    }
     // A new world replaces the old one outright: joining another world must not
     // leave the previous tiles visible.
     world_.setItems(items_);
@@ -2448,6 +2734,11 @@ core::Status Bot::loadWorldData(std::span<const uint8_t> data) {
         world_.reset(config_.world);
         return status;
     }
+    // A new world has a different population: the players of the world that was
+    // left are not here, and a stale entry would keep drawing after the warp.
+    // The local player comes back with its own OnSpawn.
+    players_.clear();
+    portalWorldGeneration_.fetch_add(1);
     log(core::LogLevel::Info, "bot %u entered world '%s' (%dx%d)", id_, world_.name().c_str(),
         world_.world().width(), world_.world().height());
     {
@@ -2455,6 +2746,12 @@ core::Status Bot::loadWorldData(std::span<const uint8_t> data) {
         // world-select menu must not rejoin the world the user already left.
         const std::lock_guard lock(warpMutex_);
         pendingWarpWorld_.clear();
+        const std::string name = world_.name();
+        if (!name.empty()) {
+            std::erase(recentWorlds_, name);
+            recentWorlds_.insert(recentWorlds_.begin(), name);
+            if (recentWorlds_.size() > 12) recentWorlds_.pop_back();
+        }
     }
     // Walkability needs to know who we are before it can open a lock's tiles.
     // The spawn packet usually carries it already; if the world arrived first,
@@ -2469,6 +2766,7 @@ core::Status Bot::loadWorldData(std::span<const uint8_t> data) {
     // do. A count made up now would be wrong on every busy world.
     logGame("World " + world_.name() + " entered.");
     worldRetryCount_ = 0;
+    waitingForRedirectedMap_.store(false);
     setState(BotState::InWorld);
     return status;
 }
@@ -2488,6 +2786,14 @@ void Bot::handleTileUpdate(int32_t x, int32_t y, const game::Tile& tile) {
 // ---------------------------------------------------------------------------
 // Packet handling
 // ---------------------------------------------------------------------------
+
+void Bot::dispatchTrack(std::string_view text) {
+    const int32_t level = protocol::pipeInt(protocol::parsePipeMap(text), "Level", -1);
+    if (level > 0) {
+        level_.store(static_cast<uint32_t>(level));
+        levelKnown_.store(true);
+    }
+}
 
 void Bot::dispatchPacket(const protocol::GameUpdatePacket& update) {
     dispatchGameUpdate(update);
@@ -2574,12 +2880,7 @@ void Bot::applyModifyItemInventory(const protocol::GameUpdatePacket& update) {
 
     const uint8_t removed = update.jumpCount();
     if (removed != 0) {
-        const size_t found = inventory_.firstSlotOf(itemId);
-        if (found != game::kEmptySlot) {
-            const uint32_t have = inventory_.countAt(found);
-            const uint32_t left = have > removed ? have - static_cast<uint32_t>(removed) : 0;
-            inventory_.applyUpdate(found, itemId, left);
-        }
+        static_cast<void>(inventory_.remove(itemId, removed));
     } else {
         addInventoryItem(itemId, update.animationType());
     }
@@ -2627,15 +2928,27 @@ void Bot::dispatchGameUpdate(const protocol::GameUpdatePacket& update) {
             return;
         }
         const int32_t movingFrame = static_cast<int32_t>(update.value());
-        game::PlayerState state =
-            movingFrame == 0 ? game::PlayerState::Idle : game::PlayerState::Walking;
-        if (!players_.updatePosition(actor, tileX, tileY, 0, movingFrame, state)) {
+        const auto* previous = players_.find(actor);
+        const bool changedTiles = previous != nullptr &&
+                                  (previous->x != tileX || previous->y != tileY);
+        const bool movedHorizontally = previous != nullptr &&
+                                       std::abs(update.vectorX() - previous->worldX) > 0.5f;
+        const bool movedVertically = previous != nullptr &&
+                                     std::abs(update.vectorY() - previous->worldY) > 0.5f;
+        const auto state = movedVertically ? game::PlayerState::Jumping
+                           : movedHorizontally || movingFrame != 0 ? game::PlayerState::Walking
+                                                                  : game::PlayerState::Idle;
+        const int32_t direction = (update.flags() & protocol::updateFlags::kFacingLeft) != 0 ? 1 : 0;
+        if (!players_.updatePosition(actor, update.vectorX(), update.vectorY(), direction,
+                                     movingFrame, state)) {
             return;
         }
         if (actor == localPlayerNetId()) {
-            updateLocalPosition(update.vectorX(), update.vectorY());
             setActivity(state == game::PlayerState::Idle ? ActivityState::Idle
                                                         : ActivityState::Moving);
+            if (changedTiles) {
+                onLocalTileCorrected(tileX, tileY);
+            }
         }
         if (bus_ != nullptr) {
             bus_->publish(std::make_shared<BotPlayerEvent>(core::EventType::PlayerUpdated, id_,
@@ -2666,13 +2979,33 @@ void Bot::dispatchGameUpdate(const protocol::GameUpdatePacket& update) {
         break;
     case protocol::packetType::kSendParticleEffect:
     case protocol::packetType::kSendParticleEffectV2: {
+        const uint64_t receivedAt = nowMs();
+        if (auto signal = decodeGeigerSignal(update, receivedAt)) {
+            const auto* player = localPlayer();
+            if (player != nullptr && std::abs(player->x - signal->x) <= 1 &&
+                std::abs(player->y - signal->y) <= 1) {
+                const std::lock_guard lock(particleMutex_);
+                if (state() != BotState::InWorld) break;
+                const auto& previous = lastGeigerSignal_;
+                if (signal->area == GeigerArea::Green && previous &&
+                    (previous->area == GeigerArea::Green || previous->area == GeigerArea::RapidGreen) &&
+                    previous->x == signal->x && previous->y == signal->y &&
+                    receivedAt - previous->atMs <= 2500) {
+                    signal->area = GeigerArea::RapidGreen;
+                }
+                lastGeigerSignal_ = *signal;
+            }
+            break;
+        }
         // The particle's own pixel position, in the same two fields a State
         // packet uses. A fishing bite is this effect landing on the bobber's
         // tile; nothing else on the wire says a fish took the hook.
+        if (!(update.vectorX() >= 0 && update.vectorX() <= 65535 * 32.0f &&
+              update.vectorY() >= 0 && update.vectorY() <= 65535 * 32.0f)) break;
         ParticleHit hit;
         hit.x = static_cast<int32_t>(std::floor(update.vectorX() / 32.0f));
         hit.y = static_cast<int32_t>(std::floor(update.vectorY() / 32.0f));
-        hit.atMs = nowMs();
+        hit.atMs = receivedAt;
         const std::lock_guard lock(particleMutex_);
         lastParticle_ = hit;
         break;
@@ -2688,20 +3021,11 @@ void Bot::dispatchGameUpdate(const protocol::GameUpdatePacket& update) {
         applyTileChangeEcho(update);
         break;
     case protocol::packetType::kTileApplyDamage:
-        // A hit that landed: `value` is the damage dealt (6 for a fist in the
-        // 2026-10-18 capture), the tile is in int_x/int_y, and extra data is
-        // empty on the retail server. This is the *only* signal a block broke --
-        // the echo of the punch carries the fist, not the tile's death -- so
-        // without it a punched tile stood in the world forever, a click through
-        // dirt punched the same block four times and gave up on "the block in
-        // the way would not break", and the map kept drawing a block the server
-        // had already removed.
+        // Damage updates progress. The server confirms removal separately with
+        // a fist TileChangeRequest or a full tile update.
         if (hasWorld() && update.value() > 0 && update.value() <= 1000) {
-            if (world_.world().applyTileDamage(update.intX(), update.intY(),
-                                               static_cast<int32_t>(update.value()))) {
-                log(core::LogLevel::Debug, "bot %u: tile (%d,%d) broke", id_, update.intX(),
-                    update.intY());
-            }
+            world_.world().applyTileDamage(update.intX(), update.intY(),
+                                           static_cast<int32_t>(update.value()), false);
         }
         // A private server puts a whole tile record in the extra data instead;
         // on retail that field is empty and this is a no-op.
@@ -2727,6 +3051,7 @@ void Bot::dispatchGameUpdate(const protocol::GameUpdatePacket& update) {
         // captured character-state packet; the reply echoes them in reverse.
         characterVelocity_.store(update.vectorY2());
         characterGravity_.store(update.vectorX2());
+        characterJumpSpeed_.store(update.vectorY());
         if (buildRange > 0) {
             buildRange_.store(buildRange);
         }
@@ -2794,21 +3119,17 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         log(core::LogLevel::Info, "bot %u: server redirected the session, following", id_);
         world_.reset("");
         players_.clear();
+        waitingForRedirectedMap_.store(state() == BotState::EnteringWorld ||
+                                       waitingForRedirectedMap_.load());
+        stateEnteredAtMs_.store(nowMs());
         setState(BotState::ChangingSubserver);
         const core::Status followed = connection_.followRedirect(update.objectData());
         if (!followed.isOk()) {
             log(core::LogLevel::Error, "bot %u: redirect failed: %s", id_,
                 followed.error().toString().c_str());
-            connection_.disconnect(DisconnectReason::NetworkError,
-                                   "redirect failed: " + followed.error().toString());
-            setState(BotState::Error);
+            worldHandshakeFailed_.store(true);
             return;
         }
-        // The new host accepts the logon again; acknowledgeLogon answers it and
-        // then the session stops at Connected — no world join on login
-        // (owner decision, 2026-10-18). Stay in Authenticating while the second
-        // logon is in flight: EnteringWorld here would arm the tick's join
-        // retry and re-introduce the automatic join this way.
         return;
     }
 
@@ -2914,16 +3235,22 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
 
     if (function == protocol::callFunction::kOnSetPos) {
         const protocol::VariantList& data = update.objectData();
-        if (data.size() >= 2) {
-            const std::string text = data.at(1).asString();
-            float x = 0.0f;
-            float y = 0.0f;
-            if (parsePosition(text, x, y)) {
-                updateLocalPosition(x, y);
-                // Any walk in flight was planned for the old position: bump the
-                // epoch so its loop aborts and the caller replans (Mori's
-                // OnSetPos -> pathfind_recalc).
-                positionEpoch_.fetch_add(1);
+        const game::Player* player = players_.local();
+        if (data.size() < 2 || player == nullptr) {
+            return;
+        }
+        const int32_t previousX = player->x;
+        const int32_t previousY = player->y;
+        protocol::Vec2 position;
+        if (const auto* vector = data.at(1).vec2()) {
+            position = *vector;
+        } else if (!parsePosition(data.at(1).asString(), position.x, position.y)) {
+            return;
+        }
+        if (updateLocalPosition(position.x, position.y)) {
+            if (const auto* updated = players_.local(); updated != nullptr &&
+                (updated->x != previousX || updated->y != previousY)) {
+                onLocalTileCorrected(updated->x, updated->y);
             }
         }
         return;
@@ -2935,16 +3262,21 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
     }
 
     if (function == protocol::callFunction::kOnSetBux) {
-        // Coins and gems. They are real state the farming loops gate on, so they
-        // are recorded rather than logged and dropped. Level and malady ride
-        // the same pipe map.
         const int32_t coins = protocol::pipeInt(payload, "coins", -1);
         if (coins >= 0) {
             coins_ = static_cast<uint64_t>(coins);
         }
-        const int32_t gems = protocol::pipeInt(payload, "gems", -1);
+        int64_t gems = protocol::pipeInt(payload, "gems", -1);
+        const auto& arguments = update.objectData();
+        if (gems < 0 && arguments.size() > 1) {
+            const auto& value = arguments.at(1);
+            if (value.type() == protocol::Variant::kInt32 || value.type() == protocol::Variant::kUInt32) {
+                gems = value.asInt64(-1);
+            }
+        }
         if (gems >= 0) {
-            gems_ = static_cast<uint64_t>(gems);
+            gems_.store(static_cast<uint64_t>(gems));
+            balanceKnown_.store(true);
         }
         const int32_t lvl = protocol::pipeInt(payload, "level", -1);
         if (lvl >= 0) {
@@ -2955,7 +3287,6 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         if (mal >= 0) {
             malady_ = mal != 0;
         }
-        balanceKnown_.store(true);
         log(core::LogLevel::Debug, "bot %u balance: %lld coins, %lld gems",
                   static_cast<long long>(coins_), static_cast<long long>(gems_));
         if (bus_ != nullptr) {
@@ -2983,14 +3314,20 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
     }
 
     if (function == protocol::callFunction::kOnTalkBubble) {
-        const std::string text = protocol::pipeValue(payload, "text");
+        std::string text = protocol::pipeValue(payload, "text");
+        int32_t netId = protocol::pipeInt(payload, "netID");
+        const auto& data = update.objectData();
+        if (text.empty() && data.size() >= 3) {
+            netId = data.at(1).asInt();
+            text = data.at(2).asString();
+        }
         if (!text.empty()) {
             // A speech bubble, shown the way the client shows speech: who said
             // it, then what. The net id resolves against the player list, which
             // onPlayerJoined/Leave keeps current; an unknown id logs the text
             // alone rather than a blank name.
-            const int32_t netId = protocol::pipeInt(payload, "netID");
             const game::Player* speaker = netId != 0 ? players_.find(netId) : nullptr;
+            if (netId <= 0 || netId == players_.localNetId()) recordWrenchDenial(text);
             logGame(speaker != nullptr ? speaker->name + ": " + text : text);
             if (bus_ != nullptr) {
                 bus_->publish(std::make_shared<core::ConsoleEvent>("bubble", text));
@@ -3083,7 +3420,9 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
                 }
             } else {
                 logGame(text);
-                updateMaladyFromConsole(activeMalady_, text);
+                recordWrenchDenial(text);
+                noteLockAccessOffer(text);
+                updateMaladyFromConsole(text);
                 // Server lines also carry tutorial progress ("Congratulations,
                 // You have completed the task: X"), which is what the
                 // TutorialTask stage machine reads. Chat was parsed out above,
@@ -3149,6 +3488,7 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
                         id_);
                     const std::lock_guard lock(warpMutex_);
                     pendingWarpWorld_.clear();
+                    waitingForRedirectedMap_.store(false);
                     setState(BotState::Connected);
                 }
             }
@@ -3156,12 +3496,16 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         return;
     }
 
+    if (function == "OnTextOverlay") {
+        const auto& args = update.objectData();
+        if (args.size() > 1) noteLockAccessOffer(args.at(1).asString());
+        return;
+    }
+
     if (function == protocol::callFunction::kOnDialogRequest) {
         // A dialog is the server asking a question (a door's passcode, a lock's
-        // access grant, a vending machine's price). Before this the frame fell
-        // through to the "unhandled call function" log, so a bot could not see
-        // one and could never answer it. It is recorded and published, never
-        // answered here: the bot did not ask, so a reply would be a guess.
+        // access grant, a vending machine's price). Record it for UI and
+        // scripts, and queue any configured reply for the bot tick.
         recordDialog(payload);
         return;
     }
@@ -3201,6 +3545,7 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         // complete the tutorial first!"). With nothing pending the bot stays on
         // the menu, which is where a real client waits for its player.
         log(core::LogLevel::Info, "bot %u: server asked for a world", id_);
+        waitingForRedirectedMap_.store(false);
         // Arriving at the menu is also how a tutorial session ends: the retail
         // capture shows the menu offered right after the Set-Home task, and a
         // session under the tutorial flag then plays the last beats of it.
@@ -3211,9 +3556,33 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         std::string requested;
         {
             const std::lock_guard lock(warpMutex_);
+            WorldMenu menu;
+            std::vector<std::string>* section = nullptr;
+            for (const auto& [key, value] : payload) {
+                if (key == "add_heading") {
+                    std::string heading = game::colorStripped(value.substr(0, value.find('|')));
+                    if (const size_t row = heading.find('<'); row != std::string::npos) {
+                        heading.resize(row);
+                    }
+                    section = nullptr;
+                    if (heading == "Top Worlds") section = &menu.top;
+                    if (heading == "My Worlds") section = &menu.owned;
+                    if (heading == "Recently Visited Worlds") section = &menu.recent;
+                } else if (key == "add_floater" && section != nullptr && section->size() < 64) {
+                    const std::string name = value.substr(0, value.find('|'));
+                    if (!name.empty() && name.size() <= 32 &&
+                        name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") ==
+                            std::string::npos &&
+                        std::find(section->begin(), section->end(), name) == section->end()) {
+                        section->push_back(name);
+                    }
+                }
+            }
+            worldMenu_ = std::move(menu);
             requested = pendingWarpWorld_;
         }
         if (requested.empty()) {
+            setState(BotState::Connected);
             log(core::LogLevel::Info,
                 "bot %u: at the world-select menu; warp it to a world when you want one", id_);
             return;
@@ -3272,7 +3641,6 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         "OnBillboardChange",
         "OnTransmutateLinkDataModified",
         "OnAddNotification",
-        "OnTextOverlay",
         "OnSetSpikeCheck",
         "OnForceTradeEnd",
         "OnSetPearl",
@@ -3309,17 +3677,18 @@ void Bot::acceptLogon() {
         // connected and permanently stuck on the world select menu.
         log(core::LogLevel::Warn, "bot %u could not send enter_game: %s", id_,
             entered.error().toString().c_str());
-        connection_.disconnect(DisconnectReason::NetworkError,
-                               "enter_game could not be sent: " + entered.error().toString());
+        worldHandshakeFailed_.store(true);
         return;
     }
-    // Logins stop at Connected: no world join on login (owner decision,
-    // 2026-10-18) — that covers the redirected host too, whose logon used to
-    // be answered with a join for config_.world here. Entering a world is an
-    // explicit warp. logonHandled_ still marks enter_game as answered, so this
-    // handler and Bot::start stay one response per host.
+    // Fresh login stops at Connected. After a world-entry redirect the
+    // subserver can send the map as soon as it receives enter_game. Give it
+    // time to do so before tick retries the outstanding warp.
     logonHandled_.store(true);
-    setState(BotState::Connected);
+    if (state() == BotState::ChangingSubserver && waitingForRedirectedMap_.load()) {
+        setState(BotState::EnteringWorld);
+    } else if (state() != BotState::EnteringWorld && state() != BotState::InWorld) {
+        setState(BotState::Connected);
+    }
 }
 
 void Bot::parseAvatar(const std::string& avatar, game::Player& player) const {
@@ -3369,14 +3738,19 @@ void Bot::applyTileChangeEcho(const protocol::GameUpdatePacket& update) {
     if (!hasWorld()) {
         return;
     }
-    // A TileChangeRequest echo carries `value` = the item that acted. 18 is
-    // the fist (named explicitly, because game::itemType::kFist is 0x00): punches
-    // echo the same shape but only damage the tile -- the break itself arrives as
-    // kTileApplyDamage, handled above -- so there is nothing to apply here for
-    // them. Heal the world view only for a real placement.
+    // The server echoes item 18 when a punch actually removes a tile layer.
+    // Nonlethal punches only generate damage packets.
     const game::ItemDefinition* item = items_ != nullptr ? items_->find(update.value()) : nullptr;
-    if (item == nullptr || item->actionType == game::itemType::kFist ||
-        item->id == protocol::actionId::kFistItemId) {
+    if (update.value() == protocol::actionId::kFistItemId ||
+        (item != nullptr && item->actionType == game::itemType::kFist)) {
+        if (world_.world().applyTileBreak(update.intX(), update.intY())) {
+            log(core::LogLevel::Debug, "bot %u: tile (%d,%d) broke", id_, update.intX(),
+                update.intY());
+        }
+        return;
+    }
+    if (item == nullptr || update.value() == kWrenchItemId ||
+        item->actionType == game::itemType::kWrench) {
         return;
     }
     // Read the old tile under a shared guard. `World::tile()` only bounds-checks
@@ -3390,6 +3764,8 @@ void Bot::applyTileChangeEcho(const protocol::GameUpdatePacket& update) {
         if (const game::Tile* existing = raw.tile(update.intX(), update.intY());
             existing != nullptr) {
             tile = *existing;
+        } else {
+            return;
         }
     }
     const game::Tile previous = tile;
@@ -3403,6 +3779,16 @@ void Bot::applyTileChangeEcho(const protocol::GameUpdatePacket& update) {
     }
     if (tile.foreground == previous.foreground && tile.background == previous.background) {
         return;
+    }
+    // The server's placement echo also spends one item for the placing client.
+    // In this packet type particleRotation is zero when the bag should be debited.
+    const int32_t localNetId = localPlayerNetId();
+    if (localNetId > 0 && update.actorNetId() == localNetId && update.particleRotation() == 0.0f &&
+        inventory_.remove(static_cast<uint16_t>(item->id), 1) && bus_ != nullptr) {
+        auto event = std::make_shared<core::BotEvent>(core::EventType::InventoryChanged, id_, name_);
+        event->detail = std::to_string(inventory_.usedSlots()) + '/' +
+                        std::to_string(game::kTotalSlots);
+        bus_->publish(std::move(event));
     }
     handleTileUpdate(update.intX(), update.intY(), tile);
 }
@@ -3497,8 +3883,8 @@ void Bot::addInventoryItem(uint16_t itemId, uint32_t amount) {
     // cap is the game's own per-item stack limit (gtools Item.add clamps to it).
     size_t slot = inventory_.firstSlotOf(itemId);
     if (slot == game::kEmptySlot) {
-        slot = inventory_.usedSlots();
-        if (slot >= game::kTotalSlots) {
+        slot = inventory_.firstSlotOf(game::kEmptySlot);
+        if (slot == game::kEmptySlot) {
             return;
         }
     }
@@ -3571,22 +3957,27 @@ void Bot::applyNpcPacket(const protocol::GameUpdatePacket& update) {
     }
 }
 
-void Bot::updateLocalPosition(float x, float y) {
+bool Bot::updateLocalPosition(float x, float y) {
     // A position outside the world is a defect upstream, not a place the bot can
     // stand, and storing it disables the whole page: walkPath refuses every click
     // with "path start is outside the world" and the character is drawn off
     // canvas. One wrong field is enough (see the SetCharacterState note in
     // dispatchGameUpdate), so the bad value is dropped instead of kept.
-    const int32_t tileX = static_cast<int32_t>(std::floor(x / 32.0f));
-    const int32_t tileY = static_cast<int32_t>(std::floor(y / 32.0f));
-    if (hasWorld() && (tileX < 0 || tileY < 0 || tileX >= world_.width() || tileY >= world_.height())) {
-        log(core::LogLevel::Debug, "bot %u: ignoring position %u,%u, outside %ux%u", id_,
-            static_cast<unsigned>(tileX), static_cast<unsigned>(tileY),
-            static_cast<unsigned>(world_.width()), static_cast<unsigned>(world_.height()));
-        return;
+    if (!std::isfinite(x) || !std::isfinite(y) || x < 0.0f || y < 0.0f ||
+        x >= static_cast<float>(world_.width()) * 32.0f ||
+        y >= static_cast<float>(world_.height()) * 32.0f) {
+        return false;
     }
-    static_cast<void>(players_.updatePosition(localPlayerNetId(), x, y, 0, 0,
-                                              game::PlayerState::Idle));
+    return players_.updatePosition(localPlayerNetId(), x, y, 0, 0, game::PlayerState::Idle);
+}
+
+void Bot::onLocalTileCorrected(int32_t x, int32_t y) {
+    positionEpoch_.fetch_add(1);
+    if (walking()) {
+        stopWalk();
+        log(core::LogLevel::Warn, "bot %u: walk stopped after server moved the bot to %d,%d",
+            id_, x, y);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3746,35 +4137,54 @@ void Bot::tick(uint64_t now) {
         static_cast<void>(stop(DisconnectReason::UserRequest));
         return;
     }
+    if (worldHandshakeFailed_.exchange(false)) {
+        static_cast<void>(stop(DisconnectReason::NetworkError));
+        setState(BotState::Error);
+        return;
+    }
     // The world-entry timeout runs even for a paused bot: it is a connection
     // health check, not automation, and a paused session must not be able to
     // sit in EnteringWorld forever either.
     constexpr uint64_t kEnteringWorldTimeoutMs = 30000;
     if (state_.load() == BotState::EnteringWorld) {
         const uint64_t enteredAt = stateEnteredAtMs_.load();
-        // Re-ask for the world if the first join went unanswered. On a
-        // redirected session the join can race the second host's logon, and the
-        // server then keeps the join and sends nothing back — the same silence
-        // that reads as a hang. A couple of retries, spaced, recover it without
-        // turning into a join flood (the server rate-limits world loads).
-        if (enteredAt != 0) {
-            std::string requested;
-            {
-                const std::lock_guard lock(warpMutex_);
-                requested = pendingWarpWorld_;
-            }
-            const uint64_t elapsed = now > enteredAt ? now - enteredAt : 0;
-            const uint64_t attempt = elapsed / 6000;  // one retry window per 6 s
-            if (!requested.empty() && attempt > worldRetryCount_ && attempt <= 3) {
-                worldRetryCount_ = static_cast<uint32_t>(attempt);
-                log(core::LogLevel::Info, "bot %u: re-sending join_request for '%s' (attempt %llu)",
-                    id_, requested.c_str(), static_cast<unsigned long long>(attempt + 1));
-                static_cast<void>(joinWorld(requested));
+        const uint64_t elapsed = enteredAt != 0 && now > enteredAt ? now - enteredAt : 0;
+        constexpr uint64_t kJoinRetryIntervalMs = 6000;
+        const uint64_t retryWindow = elapsed / kJoinRetryIntervalMs;
+        const bool redirected = waitingForRedirectedMap_.load();
+        std::string requested;
+        {
+            const std::lock_guard lock(warpMutex_);
+            if (state() == BotState::EnteringWorld && stateEnteredAtMs_.load() == enteredAt &&
+                !pendingWarpWorld_.empty()) {
+                if (redirected && retryWindow > 0 && !redirectedJoinRetried_ &&
+                    elapsed < kEnteringWorldTimeoutMs) {
+                    // Reserve a retry for the new subserver even if the old host
+                    // used the regular budget. Another redirect cannot rearm it.
+                    redirectedJoinRetried_ = true;
+                    requested = pendingWarpWorld_;
+                } else if (!redirected && retryWindow > worldRetryCount_ && retryWindow <= 3) {
+                    worldRetryCount_ = static_cast<uint32_t>(retryWindow);
+                    requested = pendingWarpWorld_;
+                }
             }
         }
-        if (enteredAt != 0 && now > enteredAt && now - enteredAt > kEnteringWorldTimeoutMs) {
+        if (!requested.empty() && state() == BotState::EnteringWorld &&
+            stateEnteredAtMs_.load() == enteredAt) {
+            log(core::LogLevel::Info, "bot %u: re-sending join_request for '%s'",
+                id_, requested.c_str());
+            // The initial warp already asked to leave. The old map can still
+            // be loaded locally while the server is processing that request.
+            const core::Status joined = connection_.joinWorld(requested, false);
+            if (!joined.isOk()) {
+                log(core::LogLevel::Warn, "bot %u: join retry failed: %s", id_,
+                    joined.error().toString().c_str());
+            }
+        }
+        if (elapsed > kEnteringWorldTimeoutMs && state() == BotState::EnteringWorld &&
+            stateEnteredAtMs_.load() == enteredAt) {
             log(core::LogLevel::Warn, "bot %u timed out waiting for world data (%.1f s)", id_,
-                (now - enteredAt) / 1000.0);
+                elapsed / 1000.0);
             connection_.disconnect(DisconnectReason::NetworkError,
                                    "timeout waiting for world data");
             disconnectReason_.store(DisconnectReason::NetworkError);
@@ -3791,7 +4201,7 @@ void Bot::tick(uint64_t now) {
     // greets: Connecting early-return keeps it from being called session loss,
     // so without this timeout it would sit in ChangingSubserver forever
     // (observed 2026-11-09: redirect to 177:17135, socket closed 31 s later).
-    constexpr uint64_t kChangingSubserverTimeoutMs = 10000;
+    constexpr uint64_t kChangingSubserverTimeoutMs = 30000;
     if (state_.load() == BotState::ChangingSubserver) {
         const uint64_t startedAt = stateEnteredAtMs_.load();
         if (startedAt != 0 && now > startedAt && now - startedAt > kChangingSubserverTimeoutMs) {
@@ -3830,6 +4240,9 @@ void Bot::tick(uint64_t now) {
         return;
     }
 
+    applyLockAccessAnswer();
+    applyAutoPortal();
+    applyItemDialogAnswer(!config_.startPaused);
     if (config_.startPaused) {
         // A manual Farm start can run after the user connects a paused bot.
         // Keep the background modules and other automatic work paused.
@@ -3838,13 +4251,13 @@ void Bot::tick(uint64_t now) {
         }
         return;
     }
-    // The second half of a drop or a trash: the server opened the confirmation,
-    // recordDialog built the answer on the reactor thread, and it goes out here
-    // so it rides the inventory pacer like the request that earned it.
-    applyItemDialogAnswer();
     // A click-to-walk target advances one step per tick, which is what lets the
     // whole route ride the walk pacer instead of a click buying one tile.
-    static_cast<void>(pumpWalk());
+    const core::Status walkStatus = pumpWalk();
+    if (!walkStatus.isOk() && !pacedOut(walkStatus)) {
+        log(core::LogLevel::Warn, "bot %u: walk stopped: %s", id_,
+            walkStatus.error().toString().c_str());
+    }
     applyChatMoveCommand();
     // The auto tutorial. The flag is set at most once per session, right after
     // enter_game, and the task is enqueued exactly once: completed/cancelled
@@ -3898,6 +4311,29 @@ void Bot::tick(uint64_t now) {
             inventoryReceived() && automation_->idle() && factoryResumePending_.exchange(false)) {
             static_cast<void>(automation_->enqueue(
                 std::make_shared<FactoryTask>(configSnapshot().factory), 1));
+        }
+        // The AutoCollect switch is a standing order: on means a collector runs
+        // without a Collect press, off ends it. `armed` marks the tasks this
+        // hook started, so a one-shot queued by the Collect button while the
+        // switch is off is not cancelled by mistake. Farm presets bring their
+        // own collector, so the standalone task is not started over them.
+        if (!config_.autoFarm.autoCollect || automation_->hasTaskNamed(AutoGeigerTask::kName)) {
+            if (autoCollectArmed_.exchange(false) &&
+                automation_->hasTaskNamed("auto-collect")) {
+                static_cast<void>(automation_->cancelTaskNamed("auto-collect"));
+            }
+        } else if (hasWorld() && !automation_->hasTaskNamed("auto-collect") &&
+                   !automation_->hasTaskNamed("auto-farm") &&
+                   !automation_->hasTaskNamed("farm rotation") &&
+                   !automation_->hasTaskNamed(PlantHarvestTask::kName)) {
+            const auto built = PresetLibrary::build("auto-collect", *this);
+            if (built.hasError()) {
+                log(core::LogLevel::Warn,
+                    "bot %u: auto-collect not started: %s", id_,
+                    built.error().toString().c_str());
+            } else if (automation_->enqueue(built.value().front(), 1).isOk()) {
+                autoCollectArmed_.store(true);
+            }
         }
         automation_->tick(now);
     }
@@ -4030,9 +4466,22 @@ BotSnapshot Bot::snapshot() const {
     out.playersInWorld = players_.size();
     out.inventoryUsed = inventory_.usedSlots();
     out.scriptName = config_.scriptName;
-    out.level = level_.load();
+    out.hasGemBalance = hasBalance();
+    out.gems = out.hasGemBalance ? gems() : inventory_.countOf(game::kGemItemId);
+    out.hasGemBalance = out.hasGemBalance || out.gems > 0;
     out.hasLevel = levelKnown_.load();
-    out.hasMalady = malady_.load();
+    out.level = level_.load();
+    {
+        const std::lock_guard lock(maladyMutex_);
+        const uint64_t now = nowMs();
+        if (activeMalady_ != nullptr && (maladyEndsAtMs_ == 0 || maladyEndsAtMs_ > now)) {
+            out.maladyName = activeMalady_;
+            if (maladyEndsAtMs_ != 0) {
+                out.maladyRemainingMs = maladyEndsAtMs_ - now;
+            }
+        }
+    }
+    out.hasMalady = malady_.load() || !out.maladyName.empty();
     if (config_.hasProxy()) {
         out.proxy = config_.proxyHost + ':' + std::to_string(config_.proxyPort);
     }

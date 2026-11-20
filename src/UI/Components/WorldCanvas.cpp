@@ -3,13 +3,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <unordered_map>
 
 #include <imgui.h>
 
 #include "Core/Logger.hpp"
 #include "Game/Items/ItemDatabase.hpp"
 #include "Game/Render/SpriteAtlas.hpp"
+#include "Game/Text/ColorCodes.hpp"
 #include "Game/World/WeatherType.hpp"
+#include "UI/UIIcons.hpp"
 #include "UI/UITheme.hpp"
 #include "UI/UIWidgets.hpp"
 
@@ -17,8 +20,19 @@ namespace zephyr::ui {
 
 namespace {
 
-ImU32 toU32(const float* color, float alpha) {
-    return ImGui::ColorConvertFloat4ToU32(ImVec4(color[0], color[1], color[2], alpha));
+ImU32 toU32(const ImVec4& color, float alpha) {
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(color.x, color.y, color.z, alpha));
+}
+
+/// A weather tint is an sRGB triple, not a theme colour, so it has its own
+/// conversion rather than borrowing the theme's.
+ImU32 rgbToU32(const float rgb[3], float alpha) {
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(rgb[0], rgb[1], rgb[2], alpha));
+}
+
+ImU32 packedTint(uint32_t packed) {
+    const game::BgraColor colour = game::BgraColor::fromPacked(packed);
+    return IM_COL32(colour.r, colour.g, colour.b, 255);
 }
 
 /// FNV-1a over a byte span, for the stable player-marker hash.
@@ -98,7 +112,7 @@ uint32_t WorldCanvas::playerColor(const std::string& name, uint32_t netId, bool 
         // never a search.
         const Palette p = palette();
         return ImGui::ColorConvertFloat4ToU32(
-            ImVec4(p.accent[0], p.accent[1], p.accent[2], 0.95f));
+            ImVec4(p.accent.x, p.accent.y, p.accent.z, 0.95f));
     }
     // Hash the name so a given character keeps the same colour across a rename
     // of a *different* character and across frames; fall back to the net id when
@@ -154,8 +168,10 @@ std::pair<int32_t, int32_t> WorldCanvas::visibleTiles(float viewStart, float vie
 }
 
 void WorldCanvas::addCategoryBlock(ImDrawList* drawList, uint16_t itemId, uint8_t actionType,
-                                   const ImVec2& topLeft, float size, bool showId) {
-    const ImU32 fill = blockColor(itemId, actionType);
+                                   const ImVec2& topLeft, float size, bool showId,
+                                   std::optional<game::BgraColor> colour) {
+    const ImU32 fill = colour ? IM_COL32(colour->r, colour->g, colour->b, 255)
+                              : blockColor(itemId, actionType);
     drawList->AddRectFilled(topLeft, ImVec2(topLeft.x + size, topLeft.y + size), fill);
     // A faint outline so a run of same-colour blocks still reads as a grid of
     // tiles rather than one smear, even with the grid overlay off.
@@ -246,12 +262,11 @@ void WorldCanvas::addPlaceholder(ImDrawList* drawList, uint16_t itemId, const Im
     }
 }
 
-void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasTextures& atlas) {
-    draw(bot, state, atlas, 2);
-}
-
 void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasTextures& atlas,
-                       size_t budget) {
+                       size_t budget, bool performanceMode) {
+    state.clickedWrenchNetId = 0;
+    // Read this on every draw: a Settings click changes all live canvases now.
+    state.performanceMode = performanceMode;
     // Decode a couple of queued atlases before drawing, so a world fills in
     // over a handful of frames instead of all at once.
     atlas.pump(budget);
@@ -278,7 +293,6 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
     ImDrawList* drawList = ImGui::GetWindowDrawList();
 
     const game::World& world = bot.world().world();
-    const game::Player* local = bot.localPlayer();
 
     // Fit the whole world into the available area, every frame, so a resize or
     // a new world is always fully visible. The world is centred, then shifted by
@@ -310,11 +324,11 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
     // Normalise to the scale actually drawn, so a world resize or a tile clamp
     // cannot leave the factor claiming a zoom the draw refused.
     if (state.allowZoom) {
-        const float applied = std::clamp(baseTile * state.zoomFactor, kMinZoomTilePixels,
+        const float applied = std::clamp(baseTile * state.zoomFactor, state.minZoomTilePixels,
                                          kMaxTilePixels);
         state.zoomFactor = baseTile > 0.0f ? applied / baseTile : 1.0f;
     }
-    float tile = std::min(std::max(baseTile * state.zoomFactor, kMinZoomTilePixels), kMaxTilePixels);
+    float tile = std::clamp(baseTile * state.zoomFactor, state.minZoomTilePixels, kMaxTilePixels);
     float drawnW = worldW * tile;
     float drawnH = worldH * tile;
 
@@ -338,7 +352,7 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
                                         drawnH, size.y);
         } else {
             const float proposed = std::clamp(state.zoomFactor * zoomStep, kMinZoom, kMaxZoom);
-            const float zoomedTile = std::clamp(baseTile * proposed, kMinZoomTilePixels,
+            const float zoomedTile = std::clamp(baseTile * proposed, state.minZoomTilePixels,
                                                 kMaxTilePixels);
             if (zoomedTile != tile) {
                 const ImVec2 anchor(io.MousePos.x - (origin.x + size.x * 0.5f),
@@ -355,12 +369,19 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
             }
         }
     }
+    if (state.followPlayer) {
+        if (const auto* local = bot.localPlayer()) {
+            state.panX = scrolledOffset(0.0f, (worldW * 0.5f - local->worldX / 32.0f - 0.5f) * tile,
+                                       drawnW, size.x);
+            state.panY = scrolledOffset(0.0f, (worldH * 0.5f - local->worldY / 32.0f - 0.5f) * tile,
+                                       drawnH, size.y);
+        }
+    }
     const bool scrolls = drawnW > size.x + 0.5f || drawnH > size.y + 0.5f;
 
     const float originX = origin.x + (size.x - drawnW) * 0.5f + state.panX;
     const float originY = origin.y + (size.y - drawnH) * 0.5f + state.panY;
     const ImVec2 worldOrigin(originX, originY);
-    static_cast<void>(local);
 
     // Game look: the client paints its backdrop behind the world and fills the
     // whole canvas with it, not the world's own rectangle -- an empty tile is
@@ -374,9 +395,9 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
         drawList->AddRectFilled(origin, farCorner, IM_COL32(0, 0, 0, 255));
         const game::WeatherTint tint =
             game::weatherTint(world.baseWeather(), world.currentWeather());
-        if (tint.valid && !state.flatBlocks) {
-            const ImU32 top = toU32(tint.top, 1.0f);
-            const ImU32 horizon = toU32(tint.horizon, 1.0f);
+        if (tint.valid && !state.flatBlocks && !state.performanceMode) {
+            const ImU32 top = rgbToU32(tint.top, 1.0f);
+            const ImU32 horizon = rgbToU32(tint.horizon, 1.0f);
             drawList->AddRectFilledMultiColor(origin, farCorner, top, top, horizon, horizon);
         }
     }
@@ -440,6 +461,9 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
     state.stepHold = false;
     state.clickedX = -1;
     state.clickedY = -1;
+    state.rightClickedX = -1;
+    state.rightClickedY = -1;
+    state.holdingTile = false;
     ImGui::InvisibleButton("##canvas", size,
                            (state.allowClick || state.allowPan)
                                ? ImGuiButtonFlags_MouseButtonLeft
@@ -449,6 +473,14 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
     if (hovered) {
         state.hoverX = static_cast<int32_t>(std::floor((ImGui::GetMousePos().x - originX) / tile));
         state.hoverY = static_cast<int32_t>(std::floor((ImGui::GetMousePos().y - originY) / tile));
+        state.holdingTile = state.allowClick && !state.allowPan && ImGui::IsItemActive() &&
+                            ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+                            world.inBounds(state.hoverX, state.hoverY);
+        if (state.allowClick && ImGui::IsMouseClicked(ImGuiMouseButton_Right) &&
+            world.inBounds(state.hoverX, state.hoverY)) {
+            state.rightClickedX = state.hoverX;
+            state.rightClickedY = state.hoverY;
+        }
     }
 
     // Drag pans the map; a press that never moves is still the walk. Both begin
@@ -548,6 +580,48 @@ void WorldCanvas::drawTileGrid(zephyr::bot::Bot& bot, const WorldCanvasState& st
     // draw calls do.
     const auto guard = world.readGuard();
 
+    if (state.flatBlocks || state.performanceMode) {
+        std::unordered_map<uint16_t, ImU32> colours;
+        for (int32_t y = firstY; y <= lastY; ++y) {
+            const float top = origin.y + static_cast<float>(y) * tile;
+            uint16_t runId = 0;
+            int32_t start = firstX;
+            for (int32_t x = firstX; x <= lastX + 1; ++x) {
+                const auto* cell = x <= lastX ? world.tile(x, y) : nullptr;
+                uint16_t id = cell == nullptr ? 0 :
+                    (cell->foreground != 0 ? cell->foreground : cell->background);
+                if (id == runId) continue;
+                if (runId != 0) {
+                    const float left = origin.x + static_cast<float>(start) * tile;
+                    const float right = origin.x + static_cast<float>(x) * tile;
+                    drawList->AddRectFilled({left, top}, {right, top + tile}, colours.at(runId));
+                }
+                if (id != 0) {
+                    auto [entry, fresh] = colours.try_emplace(id, 0);
+                    if (fresh) {
+                        const auto* definition = items != nullptr ? items->find(id) : nullptr;
+                        if (!state.performanceMode || definition == nullptr ||
+                            definition->actionType != game::itemType::kSeed) {
+                            entry->second = blockColor(id, definition != nullptr ? definition->actionType : 0);
+                            if (state.performanceMode && definition != nullptr) {
+                                auto atlasState = AtlasTextures::EntryState::Missing;
+                                game::BgraColor colour;
+                                if (atlas.itemColour(*definition, game::tileSpriteRect(
+                                        world, x, y, cell->foreground == 0), atlasState, colour)) {
+                                    entry->second = IM_COL32(colour.r, colour.g, colour.b, 255);
+                                }
+                            }
+                        }
+                    }
+                    if (entry->second == 0) id = 0;
+                }
+                runId = id;
+                start = x;
+            }
+        }
+        return;
+    }
+
     for (int32_t y = firstY; y <= lastY; ++y) {
         for (int32_t x = firstX; x <= lastX; ++x) {
             const game::Tile* worldTile = world.tile(x, y);
@@ -556,31 +630,6 @@ void WorldCanvas::drawTileGrid(zephyr::bot::Bot& bot, const WorldCanvasState& st
             }
             const ImVec2 topLeft(origin.x + static_cast<float>(x) * tile,
                                  origin.y + static_cast<float>(y) * tile);
-
-            if (state.flatBlocks) {
-                // World-only block mode. No atlas, no items.dat lookup beyond
-                // the category, no trees, no cosmetics: the world is drawn as a
-                // grid of category-coloured blocks, which is the whole point for
-                // a machine with no game assets. The foreground wins when there
-                // is one, otherwise the background carries the tile.
-                const uint16_t id =
-                    worldTile->foreground != 0 ? worldTile->foreground : worldTile->background;
-                if (id == 0) {
-                    continue;
-                }
-                uint8_t actionType = 0;
-                if (items != nullptr) {
-                    if (const game::ItemDefinition* def = items->find(id)) {
-                        actionType = def->actionType;
-                    }
-                }
-                addCategoryBlock(drawList, id, actionType, topLeft, tile, state.showMissingIds && tile >= 18.0f);
-                if (worldTile->isSign() && !worldTile->signText.empty() && tile >= 20.0f) {
-                    const ImVec2 inset(topLeft.x + tile * 0.12f, topLeft.y + tile * 0.30f);
-                    drawList->AddText(inset, IM_COL32(20, 20, 20, 255), worldTile->signText.c_str());
-                }
-                continue;
-            }
 
             if (worldTile->background != 0) {
                 const game::SpriteRect rect = game::tileSpriteRect(world, x, y, true);
@@ -609,7 +658,22 @@ void WorldCanvas::drawTileGrid(zephyr::bot::Bot& bot, const WorldCanvasState& st
             const game::ItemDefinition* item =
                 items != nullptr ? items->find(worldTile->foreground) : nullptr;
 
-            // A seed is drawn as its tree: a trunk with the leaves over it.
+            // Only a grown crop is a tree. A newly planted seed is the seed
+            // itself, composited from seed.rttex rather than its future trunk.
+            if (worldTile->isSeedling() && item != nullptr && item->isSeedItem()) {
+                AtlasTextures::EntryState seedStatus = AtlasTextures::EntryState::Missing;
+                const AtlasRef ref = atlas.acquireSprite(*item, seedStatus);
+                if (ref.ready()) {
+                    addSprite(drawList, ref, topLeft, tile, IM_COL32_WHITE, worldTile->isFlippedX());
+                    continue;
+                }
+                if (state.showMissingIds && seedStatus == AtlasTextures::EntryState::Missing) {
+                    addPlaceholder(drawList, worldTile->foreground, topLeft, tile, tile >= 22.0f);
+                }
+                continue;
+            }
+
+            // A grown seed is drawn as its tree: trunk, then leaves over it.
             game::SpriteRect trunk;
             game::SpriteRect leaves;
             // Hoisted: the placeholder below needs to know whether the sprite is
@@ -663,7 +727,7 @@ void WorldCanvas::drawTileGrid(zephyr::bot::Bot& bot, const WorldCanvasState& st
     }
 }
 
-void WorldCanvas::drawEntities(zephyr::bot::Bot& bot, const WorldCanvasState& state,
+void WorldCanvas::drawEntities(zephyr::bot::Bot& bot, WorldCanvasState& state,
                                AtlasTextures& atlas, const ImVec2& origin, float tile, int32_t firstX,
                                int32_t firstY, int32_t lastX, int32_t lastY) const {
     ImDrawList* drawList = ImGui::GetWindowDrawList();
@@ -677,20 +741,24 @@ void WorldCanvas::drawEntities(zephyr::bot::Bot& bot, const WorldCanvasState& st
     auto inView = [&](float x, float y) { return x >= minX && x <= maxX && y >= minY && y <= maxY; };
 
     // Dropped items.
-    if (state.showDrops && bot.hasWorld()) {
+    if (state.showDrops && !state.performanceMode && bot.hasWorld()) {
         for (const game::DroppedItem& drop : bot.world().world().droppedItems()) {
-            if (drop.itemId == 0 || !inView(static_cast<float>(drop.tileX()),
-                                            static_cast<float>(drop.tileY()))) {
+            // World coordinates are pixels. Keep the fractional tile position;
+            // tileX()/tileY() deliberately truncate it for quizzes and culling.
+            const float dropX = drop.x / 32.0f;
+            const float dropY = drop.y / 32.0f;
+            if (drop.itemId == 0 || !inView(dropX, dropY)) {
                 continue;
             }
-            const ImVec2 topLeft(origin.x + static_cast<float>(drop.tileX()) * tile,
-                                 origin.y + static_cast<float>(drop.tileY()) * tile);
+            const float size = tile * state.dropScale;
+            const float inset = (tile - size) * 0.5f;
+            const ImVec2 topLeft(origin.x + dropX * tile + inset, origin.y + dropY * tile + inset);
             if (state.flatBlocks) {
                 // Drops are always shown as a bright id block; a white outline
                 // makes them stand out from the terrain blocks.
-                addCategoryBlock(drawList, drop.itemId, 0, topLeft, tile, tile >= 18.0f);
-                drawList->AddRect(topLeft, ImVec2(topLeft.x + tile, topLeft.y + tile),
-                                  IM_COL32(255, 255, 255, 200), 0.0f, 0, 1.5f);
+                addCategoryBlock(drawList, drop.itemId, 0, topLeft, size, false);
+                drawList->AddRect(topLeft, ImVec2(topLeft.x + size, topLeft.y + size),
+                                  IM_COL32(255, 255, 255, 200), 0.0f, 1.5f);
                 continue;
             }
             AtlasTextures::EntryState status = AtlasTextures::EntryState::Missing;
@@ -699,9 +767,9 @@ void WorldCanvas::drawEntities(zephyr::bot::Bot& bot, const WorldCanvasState& st
             }
             const AtlasRef ref = atlas.acquireSprite(*bot.items(), drop.itemId, status);
             if (ref.ready()) {
-                addSprite(drawList, ref, topLeft, tile, IM_COL32_WHITE);
+                addSprite(drawList, ref, topLeft, size, IM_COL32_WHITE);
             } else {
-                addPlaceholder(drawList, drop.itemId, topLeft, tile, tile >= 22.0f);
+                addPlaceholder(drawList, drop.itemId, topLeft, size, size >= 22.0f);
             }
         }
     }
@@ -735,90 +803,100 @@ void WorldCanvas::drawEntities(zephyr::bot::Bot& bot, const WorldCanvasState& st
             if (!inView(static_cast<float>(player->x), static_cast<float>(player->y))) {
                 continue;
             }
-            drawCharacter(*player, atlas, bot.items(), origin, tile, player->isLocal,
-                          state.flatBlocks);
+            const bool showWrench = player->netId > 0 && state.showPlayerWrenches && state.allowClick;
+            if (drawCharacter(*player, atlas, origin, tile, state.flatBlocks || state.performanceMode,
+                              showWrench, bot.items())) {
+                state.clickedWrenchNetId = player->netId;
+            }
         }
     }
 }
 
-void WorldCanvas::drawCharacter(const zephyr::game::Player& player, AtlasTextures& atlas,
-                                const zephyr::game::ItemDatabase* items, const ImVec2& origin,
-                                float tile, bool isLocal, bool flatBlocks) const {
-    ImDrawList* drawList = ImGui::GetWindowDrawList();
-    // A player is drawn at least `kMinCharacterPixels` across, centred on their
-    // own tile, so they stay findable while the rest of the world is fitted down
-    // to a few pixels per tile.
-    const float body = std::max(tile, kMinCharacterPixels);
-    const ImVec2 topLeft(origin.x + (static_cast<float>(player.x) + 0.5f) * tile - body * 0.5f,
-                         origin.y + (static_cast<float>(player.y) + 0.5f) * tile - body * 0.5f);
-
-    if (!flatBlocks && items != nullptr) {
-        // The character is the sum of the items in each clothing slot, drawn back
-        // to front. Every sprite is the item's own, so a hat is the hat the item
-        // database names, not a stand-in.
-        //
-        // UNVERIFIED: which slot is drawn in front of which. The slot *numbering*
-        // is verified from GTPS (AGENTS.md 5.7), but the back-to-front order
-        // below is a plausible guess, not a decoded fact: no reference in the
-        // tree recovers it. If a character renders with the wrong layers
-        // overlapping, this array is what to change, not the slot mapping. Do not
-        // "fix" it without a screenshot of a real player to compare against.
-        //
-        // A player wearing nothing lands on the marker below instead: the body,
-        // skin and face are the client's own default items, and no reference here
-        // recovers their ids. An invented body would be a lie told in pixels.
-        static constexpr size_t kDrawOrder[] = {
-            game::clothingSlot::kBack,  game::clothingSlot::kAnces, game::clothingSlot::kFeet,
-            game::clothingSlot::kPants, game::clothingSlot::kShirt, game::clothingSlot::kHand,
-            game::clothingSlot::kFace,  game::clothingSlot::kHair,  game::clothingSlot::kMask,
-            game::clothingSlot::kNecklace};
-        bool drawn = false;
-        for (const size_t slot : kDrawOrder) {
-            const uint32_t itemId = player.clothing[slot];
-            if (itemId == 0) {
-                continue;
+bool WorldCanvas::drawCharacter(const game::Player& player, AtlasTextures& atlas,
+                                const ImVec2& origin, float tile, bool flatBlocks, bool showWrench,
+                                const game::ItemDatabase* items) const {
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const float size = std::max(tile, kMinCharacterPixels);
+    const ImVec2 anchor(origin.x + (player.worldX / 32.0f + 0.5f) * tile,
+                        origin.y + (player.worldY + game::kPlayerFeetOffsetPixels) / 32.0f * tile);
+    const ImU32 nameColor = playerColor(player.name, player.netId, player.isLocal);
+    if (flatBlocks) {
+        draw->AddCircleFilled(ImVec2(anchor.x, anchor.y - tile * 0.5f),
+                              std::max(2.0f, size * 0.30f), nameColor, 12);
+    } else {
+        const bool left = player.direction == 1;
+        const ImVec2 topLeft(anchor.x - size * 0.5f, anchor.y - size * (28.0f / 32.0f));
+        auto status = AtlasTextures::EntryState::Missing;
+        const auto head = atlas.acquireSprite("player_head.rttex", {0, 0, 32}, status);
+        const auto face = atlas.acquireSprite("player_face.rttex", {0, 0, 32}, status);
+        const ImU32 skin = packedTint(player.skinColor);
+        const ImU32 hair = packedTint(player.hairColor);
+        const auto clothing = [&](size_t slot) {
+            if (items != nullptr && player.clothing[slot] != 0) {
+                return atlas.acquireSprite(*items, player.clothing[slot], status);
             }
-            const game::ItemDefinition* item = items->find(itemId);
-            if (item == nullptr) {
-                continue;
-            }
-            AtlasTextures::EntryState status = AtlasTextures::EntryState::Missing;
-            const AtlasRef ref = atlas.acquireSprite(*item, status);
-            if (ref.ready()) {
-                addSprite(drawList, ref, topLeft, body, IM_COL32_WHITE);
-                drawn = true;
-            }
-        }
-        if (drawn) {
-            if (!player.name.empty() && (isLocal || tile >= 10.0f)) {
-                const ImVec2 textPos(topLeft.x + body * 0.05f, topLeft.y - ImGui::GetFontSize());
-                drawList->AddText(textPos, toU32(isLocal ? palette().accent : palette().info, 1.0f),
-                                  player.name.c_str());
-            }
-            return;
+            return AtlasRef{};
+        };
+        auto wear = [&](size_t slot) {
+            const ImU32 tint = slot == game::clothingSlot::kHand || slot == game::clothingSlot::kShirt
+            ? skin : slot == game::clothingSlot::kHair ? hair : IM_COL32_WHITE;
+            addSprite(draw, clothing(slot), topLeft, size, tint, left);
+        };
+        // Existing full-cell layers; the retail animation rig is unknown.
+        wear(game::clothingSlot::kBack);
+        wear(game::clothingSlot::kAnces);
+        addSprite(draw, head, topLeft, size, skin, left);
+        wear(game::clothingSlot::kFeet);
+        wear(game::clothingSlot::kPants);
+        wear(game::clothingSlot::kShirt);
+        wear(game::clothingSlot::kHand);
+        addSprite(draw, face, topLeft, size, IM_COL32_WHITE, left);
+        wear(game::clothingSlot::kFace);
+        // The wire mapping is documented century-slot order; the catalogue
+        // stores the hair sprite in kMask (7). Until a capture resolves that
+        // naming mismatch, tint the known hair texture rather than all slot 7.
+        const auto* hairItem = items != nullptr ? items->find(player.clothing[game::clothingSlot::kMask])
+                                                 : nullptr;
+        addSprite(draw, clothing(game::clothingSlot::kMask), topLeft, size,
+                  hairItem != nullptr && hairItem->textureFile.starts_with("player_hair")
+                      ? hair : IM_COL32_WHITE, left);
+        wear(game::clothingSlot::kHair);
+        wear(game::clothingSlot::kNecklace);
+        if (!head.ready()) {
+            draw->AddCircleFilled(ImVec2(anchor.x, anchor.y - tile * 0.5f),
+                                  std::max(2.0f, size * 0.30f), player.skinColor != 0 ? skin : nameColor, 12);
         }
     }
-
-    // A marker, not an avatar: block mode, nothing wearable, or no sprite
-    // resident yet. The colour is stable per player, so a fleet of bots on one
-    // world is tellable apart at a glance and the local bot is still the accent.
-    {
-        const uint32_t marker = playerColor(player.name, player.netId, isLocal);
-        const ImVec2 centre(topLeft.x + body * 0.5f, topLeft.y + body * 0.5f);
-        drawList->AddRectFilled(topLeft, ImVec2(topLeft.x + body, topLeft.y + body),
-                                static_cast<ImU32>(marker & 0x00FFFFFFu) | 0x60000000u, 2.0f);
-        drawList->AddCircleFilled(centre, std::max(2.0f, body * 0.30f), marker, 12);
-        if (isLocal) {
-            drawList->AddCircle(centre, std::max(3.0f, body * 0.40f), IM_COL32(255, 255, 255, 220), 12,
-                                1.5f);
-        }
-        if (!player.name.empty() && (isLocal || tile >= 10.0f)) {
-            const ImVec2 textPos(topLeft.x + body * 0.05f, topLeft.y - ImGui::GetFontSize());
-            drawList->AddText(textPos, marker, player.name.c_str());
+    if (!player.name.empty() && (showWrench || player.isLocal || tile >= 10.0f)) {
+        const std::string name = game::colorStripped(player.name);
+        const float nameWidth = ImGui::CalcTextSize(name.c_str()).x;
+        const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
+        const float wrenchWidth = showWrench ? gap + ImGui::CalcTextSize(icon::Wrench).x +
+                                                       2.0f * ImGui::GetStyle().FramePadding.x : 0.0f;
+        const ImVec2 pos(anchor.x - (nameWidth + wrenchWidth) * 0.5f,
+                         anchor.y - size - ImGui::GetFontSize() - 2.0f);
+        draw->AddText(ImVec2(pos.x + 1.0f, pos.y + 1.0f), IM_COL32(0, 0, 0, 220), name.c_str());
+        draw->AddText(pos, nameColor, name.c_str());
+        if (showWrench) {
+            // Register the button before the canvas so it owns the click
+            // wherever its hit area overlaps a tile.
+            const ImVec2 cursor = ImGui::GetCursorScreenPos();
+            ImGui::SetCursorScreenPos(ImVec2(pos.x + nameWidth + gap, pos.y));
+            ImGui::PushID(player.netId);
+            ImGui::PushStyleColor(ImGuiCol_Text, palette().warning);
+            const bool clicked = ImGui::SmallButton(icon::Wrench);
+            ImGui::PopStyleColor();
+            ImGui::PopID();
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ImGui::SetTooltip("Open player wrench menu");
+            }
+            ImGui::SetCursorScreenPos(cursor);
+            return clicked;
         }
     }
+    return false;
 }
-
 std::string WorldCanvas::tooltipFor(const zephyr::bot::Bot& bot, int32_t x, int32_t y) const {
     const game::World& world = bot.world().world();
     const game::Tile* tile = world.tile(x, y);

@@ -192,11 +192,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    auto lastTick = std::chrono::steady_clock::now();
     while (application.running() && !ui.shouldClose()) {
         if (!ui.renderFrame()) {
             break;
         }
-        application.tick(ui.deltaSeconds());
+        const auto now = std::chrono::steady_clock::now();
+        application.tick(std::chrono::duration<double>(now - lastTick).count());
+        lastTick = now;
     }
 
     ui.shutdown();

@@ -22,7 +22,6 @@ namespace zephyr::bot {
 
 namespace {
 
-using game::growtopiaConstants;
 
 constexpr const char* kSubsystem = "bot.auth";
 constexpr uint32_t kHttpTimeoutMs = 20000;
@@ -90,7 +89,7 @@ std::string GrowtopiaAuthenticator::buildClientData(const std::string& rid, cons
     // from the retail 5.61 client on 2026-10-30. fz and zf are per-session
     // telemetry (they vary between captures) but the server does not validate
     // them, so the verified pair is sent verbatim rather than invented.
-    const auto& c = growtopiaConstants();
+    const auto& c = constants_;
     const std::string klv =
         game::computeKlv(c.gameVersion, std::to_string(c.protocol), rid);
 
@@ -140,7 +139,7 @@ bool GrowtopiaAuthenticator::discoveryTransportFailure(core::ErrorCode code) noe
 }
 
 core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerData(bool alternate) {
-    const auto& c = growtopiaConstants();
+    const auto& c = constants_;
     const std::string host = alternate ? "www.growtopia2.com" : "www.growtopia1.com";
 
     net::HttpClient client = makeClient();
@@ -328,7 +327,7 @@ core::Result<std::string> GrowtopiaAuthenticator::fetchLatestGameVersion() {
     request.url =
         "https://itunes.apple.com/lookup?bundleId=com.rtsoft.growtopia&country=us";
     request.timeoutMs = kHttpTimeoutMs;
-    request.userAgent = growtopiaConstants().browserUserAgent;
+    request.userAgent = constants_.browserUserAgent;
 
     core::Result<net::HttpResponse> response = client.perform(request);
     if (response.hasError()) {
@@ -386,14 +385,14 @@ core::Result<game::DashboardLinks> GrowtopiaAuthenticator::fetchDashboardLinks()
 /// password path would have paused and succeeded.
 core::Result<game::DashboardLinks> GrowtopiaAuthenticator::requestDashboard(
     const std::string& loginUrl, const std::string& meta, game::LoginFailure& failure) {
-    const auto& c = growtopiaConstants();
+    const auto& c = constants_;
     net::HttpClient client = makeClient();
     net::HttpRequest dashboard;
     dashboard.method = net::HttpRequest::Method::Post;
     dashboard.url = "https://" + loginUrl + "/player/login/dashboard?valKey=" + c.valKey;
     dashboard.timeoutMs = kHttpTimeoutMs;
     dashboard.userAgent = c.browserUserAgent;
-    dashboard.body = game::buildDashboardBody(rid_, hash_, meta, country_, mac_, wk_);
+    dashboard.body = game::buildDashboardBody(rid_, hash_, meta, country_, mac_, wk_, c);
     dashboard.headers["Origin"] = "https://" + loginUrl;
     dashboard.headers["Referer"] = "https://" + loginUrl;
 
@@ -442,7 +441,7 @@ core::Result<game::DashboardLinks> GrowtopiaAuthenticator::requestDashboard(
 core::Result<game::GameCredentials> GrowtopiaAuthenticator::authenticate(
     const std::string& username, const std::string& password, game::LoginFailure& error) {
     error = game::LoginFailure::None;
-    const auto& c = growtopiaConstants();
+    const auto& c = constants_;
 
     if (username.empty() || password.empty()) {
         error = game::LoginFailure::WrongCredentials;
@@ -615,7 +614,7 @@ void GrowtopiaAuthenticator::setIdentity(std::string rid, std::string mac, std::
 
 core::Result<std::string> GrowtopiaAuthenticator::refreshToken(const std::string& ltoken,
                                                                 const std::string& meta) {
-    const auto& c = growtopiaConstants();
+    const auto& c = constants_;
     if (ltoken.empty()) {
         return core::Error(core::ErrorCode::INVALID_ARGUMENT, "no token to refresh");
     }
@@ -682,7 +681,7 @@ core::Result<std::string> GrowtopiaAuthenticator::refreshToken(const std::string
 
 core::Result<std::string> GrowtopiaAuthenticator::validateProviderToken(
     BotCredentials::ProviderToken& token, const std::string& meta, std::string& outAid) {
-    const auto& c = growtopiaConstants();
+    const auto& c = constants_;
     if (token.token.empty()) {
         return core::Error(core::ErrorCode::INVALID_ARGUMENT, "no provider token to validate");
     }

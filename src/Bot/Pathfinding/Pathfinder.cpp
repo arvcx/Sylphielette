@@ -303,6 +303,10 @@ core::Result<PathResult> Pathfinder::findDirectional(const game::World& world, i
                     continue;
                 }
                 stepCost = kDigCost;
+            } else if (direction[1] < 0 ||
+                       (direction[0] != 0 && world.canTraverse(nextX, nextY, nextX, nextY + 1))) {
+                // Prefer supported walks over climbing through empty space.
+                stepCost = 3;
             }
             const int64_t nextKey = packKey(nextX, nextY);
             const int64_t g = known->second + stepCost;

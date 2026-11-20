@@ -18,9 +18,11 @@
 #include <memory>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace zephyr::bot {
@@ -45,6 +47,11 @@ struct FleetWorldShare {
     int32_t height = 0;
     uint64_t lastSeenMs = 0;
     uint32_t lastSeenBy = 0;
+};
+
+struct GeigerTotals {
+    uint64_t finds = 0;
+    std::unordered_map<uint16_t, uint64_t> items;
 };
 
 /// Live automation toggles, fleet-wide or scoped to a set of bot ids. A module
@@ -99,6 +106,8 @@ public:
     // -- automation config ----------------------------------------------------
     [[nodiscard]] AutomationConfig config() const;
     void setConfig(AutomationConfig config);
+    void recordGeigerFind(std::span<const std::pair<uint16_t, uint32_t>> items);
+    [[nodiscard]] GeigerTotals geigerTotals() const;
 
 private:
     mutable std::shared_mutex mutex_;
@@ -106,6 +115,7 @@ private:
     std::unordered_map<std::string, uint32_t> claims_;
     std::unordered_map<std::string, FleetWorldShare> worlds_;
     AutomationConfig config_;
+    GeigerTotals geigerTotals_;
 };
 
 using FleetHandle = std::shared_ptr<FleetState>;

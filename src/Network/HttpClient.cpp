@@ -222,6 +222,16 @@ Result<ParsedUrl> parseUrl(std::string_view url, uint16_t defaultPort) {
         parsed.secure = false;
         parsed.port = 80;
         rest.remove_prefix(7);
+    } else if (rest.rfind("wss://", 0) == 0) {
+        parsed.scheme = "wss";
+        parsed.secure = true;
+        parsed.port = 443;
+        rest.remove_prefix(6);
+    } else if (rest.rfind("ws://", 0) == 0) {
+        parsed.scheme = "ws";
+        parsed.secure = false;
+        parsed.port = 80;
+        rest.remove_prefix(5);
     } else {
         return Error(ErrorCode::INVALID_ARGUMENT, "unsupported URL scheme: " + std::string(url));
     }

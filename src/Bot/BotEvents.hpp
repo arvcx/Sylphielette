@@ -41,6 +41,16 @@ struct BotConnectedEvent : core::Event {
     int32_t localNetId = 0;
 };
 
+struct ClientIdentityConfirmedEvent : core::Event {
+    ClientIdentityConfirmedEvent(std::string version, uint32_t wireProtocol, uint32_t doorProtocol)
+        : core::Event(core::EventType::ClientIdentityConfirmed), gameVersion(std::move(version)),
+          protocol(wireProtocol), redirectProtocol(doorProtocol) {}
+
+    std::string gameVersion;
+    uint32_t protocol;
+    uint32_t redirectProtocol;
+};
+
 struct BotDisconnectedEvent : core::Event {
     BotDisconnectedEvent(uint32_t id, std::string name, DisconnectReason why, std::string text)
         : core::Event(core::EventType::BotDisconnected), botId(id), botName(std::move(name)),

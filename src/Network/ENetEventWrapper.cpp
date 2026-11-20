@@ -100,6 +100,18 @@ Result<size_t> ENetEventWrapper::receive(std::span<uint8_t> buffer) {
     return result;
 }
 
+std::optional<protocol::GamePacket> ENetEventWrapper::receivePacket() {
+    for (;;) {
+        const auto frame = socket_.takePacket();
+        if (frame.empty()) return std::nullopt;
+        auto parsed = protocol::GamePacket::parse(frame);
+        if (parsed.hasError()) continue;
+        auto packet = std::move(parsed.value());
+        emitPacketEvent(ENetEventType::PacketReceived, packet);
+        return packet;
+    }
+}
+
 void ENetEventWrapper::service() {
     socket_.service();
 

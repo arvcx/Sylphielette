@@ -111,11 +111,10 @@ void AutomationManager::tick(uint64_t now) {
             if (!started.isOk()) {
                 LUM_WARN(kSubsystem, "task '%s' refused to start: %s", entry.task->name(),
                          started.error().toString().c_str());
-                entry.state = TaskState::Failed;
-                entry.error = started.error();
-                entry.detail = started.error().toString();
-                entry.completedAtMs = now;
+                record(std::string("could not start ") + entry.task->name() + ": " +
+                       started.error().toString());
                 ++failed_;
+                queue_.pop_front();
                 return;
             }
             entry.state = TaskState::Running;

@@ -31,6 +31,9 @@ enum class PlayerState : uint8_t {
 
 const char* toString(PlayerState state) noexcept;
 
+/// Standing positions use row * 32 + 2 on the wire; the floor is 30 pixels lower.
+inline constexpr float kPlayerFeetOffsetPixels = 30.0f;
+
 struct Player {
     int32_t netId = 0;
     int32_t userId = 0;

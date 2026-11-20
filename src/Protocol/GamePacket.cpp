@@ -73,8 +73,13 @@ Result<VariantList> GamePacket::asVariantList() const {
 }
 
 Status GamePacket::setVariantList(const VariantList& list) {
+    const auto valid = list.validateForWire();
+    if (!valid.isOk()) return valid;
     ByteWriter writer;
     list.serialize(writer);
+    if (writer.size() > kMaxPacketSize) {
+        return Error(core::ErrorCode::PACKET_TOO_LARGE, "variant payload exceeds the packet size limit");
+    }
     payload_ = writer.take();
     return Status::ok();
 }

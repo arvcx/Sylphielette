@@ -19,6 +19,11 @@ automation on top of it — with a native Dear ImGui interface.
   worlds, players, inventory and packets.
 - **Automation.** Farming, planting, auto-collect, fishing, chat rotation and
   world rotation, paced per bot so a fleet does not act in lockstep.
+- **AutoGeiger.** In the bot's Automation → Geiger tab, set a clear hunt world
+  and start the task. A pickup world is optional when the bot already holds a
+  counter. To deposit rewards, set a loot world and the item IDs the bot may
+  drop there. Otherwise it keeps rewards in its inventory. The task waits for
+  the counter to recharge before starting its next hunt.
 - **Runs without a GPU.** The UI is D3D11 and falls back to WARP, so a Windows
   VPS with no display adapter still draws.
 

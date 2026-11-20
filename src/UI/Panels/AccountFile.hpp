@@ -47,5 +47,6 @@ struct AccountFile {
 constexpr std::size_t kLtokenMinLength = 32;
 
 AccountFile parseAccountFile(std::string_view text);
+AccountFile parseBulkTokens(std::string_view text);
 
 } // namespace zephyr::ui

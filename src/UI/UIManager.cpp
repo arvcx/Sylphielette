@@ -53,11 +53,11 @@
 #include "UI/Panels/PlayerPanel.hpp"
 #include "UI/Panels/ProxyPanel.hpp"
 #include "UI/Panels/ScriptPanel.hpp"
-#include "UI/Panels/SwitchPanel.hpp"
 #include "UI/Panels/BotStatusText.hpp"
 #include "UI/Panels/GrowScanPanel.hpp"
 #include "UI/Panels/WorldPage.hpp"
 #include "UI/Components/ThemeSelector.hpp"
+#include "UI/FramePacing.hpp"
 #include "UI/LicenseDialog.hpp"
 #include "UI/Login/WebView2Runtime.hpp"
 #include "UI/UIAnim.hpp"
@@ -106,14 +106,6 @@ constexpr int kMinWindowHeight = 480;
 /// server line under the form.
 constexpr int kGateWindowWidth = 460;
 constexpr int kGateWindowHeight = 360;
-/// How long an unfocused window waits for input between frames. Ten frames a
-/// second is enough to keep the UI truthful while nobody is looking at it, and it
-/// is the difference between a VPS running one core flat and running a fraction
-/// of one. Input wakes the wait immediately, so this is a ceiling on idle work,
-/// not a floor on responsiveness.
-constexpr double kIdleFrameSeconds = 0.1;
-constexpr double kRemoteFrameSeconds = 1.0 / 30.0;
-
 /// Where the license server lives when nothing is configured. It is not a
 /// setting: the compiled-in endpoint is obfuscated in Core/LicenseEndpoint.cpp
 /// so it does not appear in `strings`, and an override lives in the secret
@@ -269,7 +261,6 @@ Status UIManager::initialize(core::Application& application) {
     players_ = std::make_unique<PlayerPanel>();
     items_ = std::make_unique<ItemPanel>();
     scripts_ = std::make_unique<ScriptPanel>();
-    switcher_ = std::make_unique<SwitchPanel>();
     console_ = std::make_unique<ConsolePanel>();
     growscan_ = std::make_unique<GrowScanPanel>();
     licenseDialog_ = std::make_unique<LicenseDialog>();
@@ -466,7 +457,8 @@ void UIManager::drawTitleBar() {
 
     ImGui::PushID("titlebar");
     ImGui::BeginChild("##titlebar", ImVec2(0.0f, height), ImGuiChildFlags_None,
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar |
+                          ImGuiWindowFlags_NoScrollWithMouse);
 
     const ImVec2 barPos = ImGui::GetWindowPos();
     const ImVec2 barSize = ImGui::GetWindowSize();
@@ -911,10 +903,8 @@ void UIManager::presentFrame(float red, float green, float blue) {
     // Sets its own viewport and saves and restores the device state around the
     // draw (imgui_impl_dx11.cpp:120, :344), so nothing here has to.
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-    // Sync interval 1 is vsync where there is a display, which is what paces the
-    // loop on a desktop exactly as glfwSwapInterval(1) did. On a VPS there is
-    // nothing to sync to and the unfocused wait in processInput() is what bounds
-    // the rate.
+    // Keep presentation synced to the display. The software frame cap also
+    // applies when Present returns immediately, for example on some RDP hosts.
     static_cast<void>(swapChain_->Present(1, 0));
 }
 
@@ -1090,54 +1080,41 @@ void UIManager::requestUpdateCheck() {
     }
 }
 
+bool UIManager::foreground() const {
+    return glfwGetWindowAttrib(window_, GLFW_FOCUSED) == GLFW_TRUE &&
+           glfwGetWindowAttrib(window_, GLFW_ICONIFIED) != GLFW_TRUE;
+}
+
+int UIManager::frameLimit() const {
+    if (frameLimitEdit_) return *frameLimitEdit_;
+    return context_.app == nullptr ? kDefaultFrameLimit
+        : clampFrameLimit(context_.app->config.getInt(kFrameLimitKey, kDefaultFrameLimit));
+}
+
 bool UIManager::processInput() {
     if (window_ == nullptr) {
         return false;
     }
-    // The frame throttle, and deliberately not a skipped frame: every frame still
-    // draws, so no panel loses a poll or a piece of state -- the loop simply runs
-    // slower when nobody is looking at it. D3D11 has no vsync to pace a VPS
-    // (there is no display to sync to), so without this the loop would spin at
-    // full speed on the same CPU that runs the bots. Waiting on events also means
-    // the process sleeps instead of burning a core, and input still wakes it
-    // immediately, so a click to focus the window costs nothing.
-    if (glfwGetWindowAttrib(window_, GLFW_ICONIFIED) == GLFW_TRUE) {
-        glfwWaitEventsTimeout(kIdleFrameSeconds);
-    } else if (glfwGetWindowAttrib(window_, GLFW_FOCUSED) == GLFW_TRUE) {
-        if (GetSystemMetrics(SM_REMOTESESSION) != 0) {
-            // On RDP, Present may not wait for a display refresh. Bound focused
-            // rendering too; GLFW still processes clicks while waiting.
-            double elapsed = std::chrono::duration<double>(
-                std::chrono::steady_clock::now().time_since_epoch()).count() - lastFrameTime_;
-            while (elapsed < kRemoteFrameSeconds && !glfwWindowShouldClose(window_)) {
-                glfwWaitEventsTimeout(kRemoteFrameSeconds - elapsed);
-                elapsed = std::chrono::duration<double>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count() - lastFrameTime_;
-            }
-            glfwPollEvents();
-        } else {
-            glfwPollEvents();
-        }
-    } else {
-        glfwWaitEventsTimeout(kIdleFrameSeconds);
+    glfwPollEvents();
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
+    const int limit = frameLimit();
+    // Wake for the next main-thread service tick or draw deadline, whichever
+    // comes first. An input event can change focus while we're waiting.
+    while (lastFrameTime_ != Clock::time_point{} && !glfwWindowShouldClose(window_)) {
+        const bool active = foreground();
+        const auto now = Clock::now();
+        const auto pump = active ? kForegroundPumpInterval : kBackgroundPumpInterval;
+        const auto timeToPump = std::chrono::duration<double>(started + pump - now);
+        const auto timeToDraw =
+            frameInterval(limit, active) - std::chrono::duration<double>(now - lastFrameTime_);
+        const auto remaining = std::min(timeToPump, timeToDraw);
+        if (remaining.count() <= 0.0) break;
+        glfwWaitEventsTimeout(remaining.count());
     }
     if (glfwWindowShouldClose(window_)) {
         windowShouldClose_ = true;
         return false;
-    }
-    if (glfwGetWindowAttrib(window_, GLFW_ICONIFIED) == GLFW_TRUE) return true;
-    updateDpi();
-
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-        closeCommandPalette();
-    }
-    if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Slash, false)) {
-        if (showCommandPalette_) {
-            closeCommandPalette();
-        } else {
-            showCommandPalette_ = true;
-            commandPaletteQuery_.clear();
-        }
     }
     return true;
 }
@@ -1151,14 +1128,19 @@ bool UIManager::renderFrame() {
     }
 
     const auto now = std::chrono::steady_clock::now();
-    const double nowSeconds = std::chrono::duration<double>(now.time_since_epoch()).count();
-    deltaSeconds_ = nowSeconds - lastFrameTime_;
-    lastFrameTime_ = nowSeconds;
+    const bool firstFrame = lastFrameTime_ == std::chrono::steady_clock::time_point{};
+    const auto interval = frameInterval(frameLimit(), foreground());
+    const auto elapsed = firstFrame ? interval : std::chrono::duration<double>(now - lastFrameTime_);
+    if (elapsed < interval) return true;
+    lastFrameTime_ = now;
+    if (glfwGetWindowAttrib(window_, GLFW_ICONIFIED) != GLFW_TRUE) updateDpi();
 
     // One clock for every tween in the interface, advanced before anything
     // draws so a widget cannot see a different delta from its neighbour.
-    anim::beginFrame(static_cast<float>(deltaSeconds_));
+    anim::beginFrame(static_cast<float>(elapsed.count()));
     anim::setEnabled(animationEnabled());
+    context_.performanceMode = context_.app != nullptr &&
+        context_.app->config.getBool("appearance.performance_mode", false);
     if (context_.app != nullptr &&
         activeTheme().compactRows != context_.app->config.getBool("appearance.compact_rows", false)) {
         refreshTheme();
@@ -1168,6 +1150,16 @@ bool UIManager::renderFrame() {
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
+
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) closeCommandPalette();
+    if (ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Slash, false)) {
+        if (showCommandPalette_) {
+            closeCommandPalette();
+        } else {
+            showCommandPalette_ = true;
+            commandPaletteQuery_.clear();
+        }
+    }
 
     // A finished sign in has to be taken before anything draws, so the gate and
     // the host agree on which one is showing for this frame.
@@ -1250,11 +1242,11 @@ bool UIManager::renderFrame() {
     // it. Anywhere else it is a mistake worth naming rather than a file that
     // silently goes nowhere.
     if (!droppedFiles_.empty()) {
-        if (page_ == Page::Proxy || page_ == Page::Switch) {
+        if (page_ == Page::Proxy) {
             context_.droppedFiles = std::move(droppedFiles_);
             droppedFiles_.clear();
         } else {
-            notify("Drop .txt files on the Proxy or Switch page", StatusKind::Warning);
+            notify("Drop .txt files on the Proxy page", StatusKind::Warning);
             droppedFiles_.clear();
         }
     }
@@ -1386,7 +1378,8 @@ void UIManager::drawPage(Page page) {
         const char* labels[] = {pageDescriptor(tools[0]).label, pageDescriptor(tools[1]).label,
                                 pageDescriptor(tools[2]).label};
         const int current = page == Page::World ? 0 : page == Page::Console ? 1 : 2;
-        const int pressed = sectionTabs("tools_sections", current, labels, IM_ARRAYSIZE(tools));
+        const TextStyleScope tabStyle(TextStyle::H2);
+        const int pressed = sectionTabs("tools_sections", current, labels, IM_ARRAYSIZE(tools), true);
         if (pressed >= 0) page = tools[pressed];
         page_ = lastTool_ = page;
     }
@@ -1442,11 +1435,6 @@ void UIManager::drawPage(Page page) {
             proxy_->draw(context_, proxyFlags_.texture());
         }
         break;
-    case Page::Switch:
-        if (switcher_ != nullptr) {
-            switcher_->draw(context_);
-        }
-        break;
     case Page::Database:
         if (items_ != nullptr) {
             items_->draw(context_);
@@ -1492,26 +1480,45 @@ void UIManager::drawSettings() {
         }
     };
 
+    const auto performance = [&] {
+        if (beginCard("settings_performance", "Performance")) {
+            int limit = frameLimit();
+            ImGui::TextUnformatted("FPS limit");
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::SliderInt("##frame_limit", &limit, kMinFrameLimit, kMaxFrameLimit,
+                                "%d FPS", ImGuiSliderFlags_AlwaysClamp)) {
+                frameLimitEdit_ = limit;
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit() && frameLimitEdit_) {
+                const auto previous = app.config.getInt(kFrameLimitKey, kDefaultFrameLimit);
+                app.config.setInt(kFrameLimitKey, *frameLimitEdit_);
+                frameLimitEdit_.reset();
+                const Status saved = app.config.save(app.configPath());
+                if (!saved) {
+                    app.config.setInt(kFrameLimitKey, previous);
+                    notify(saved.error().toString(), StatusKind::Error);
+                }
+            }
+            formValue("Current frame rate",
+                      std::to_string(std::lround(ImGui::GetIO().Framerate)) + " FPS");
+            toggle("appearance.performance_mode", "Simplified world rendering", false);
+        }
+        endCard();
+    };
+
     const auto preferences = [&] {
         if (beginCard("settings_appearance", "Appearance")) {
             themeSelector();
             ImGui::Separator();
-            const float rowWidth = (ImGui::GetContentRegionAvail().x - space(2)) * 0.5f;
-            toggle("appearance.compact_rows", "Compact rows", false, rowWidth);
-            ImGui::SameLine(0.0f, space(2));
-            toggle("appearance.animate", "Animations", true, rowWidth);
+            toggle("appearance.compact_rows", "Compact rows", true);
+            toggle("appearance.animate", "Animations", true);
         }
         endCard();
-
         if (beginCard("settings_startup", "Startup")) {
             toggle("bots.auto_start", "Start bots on launch", false);
         }
         endCard();
 
-        // The links card lives in the left column: the right column holds the
-        // licence and the update state, which are the two things on this page
-        // a user came for, and a third card under them left that column
-        // reaching further down the page than the left one.
         if (beginCard("settings_links", "Links")) {
             if (ImGui::Button("Community")) openExternalUrl(core::discord::kInviteUrl);
             ImGui::SameLine();
@@ -1557,10 +1564,12 @@ void UIManager::drawSettings() {
                 ImGui::TableNextColumn();
                 preferences();
                 ImGui::TableNextColumn();
+                performance();
                 account();
                 ImGui::EndTable();
             }
         } else {
+            performance();
             preferences();
             account();
         }

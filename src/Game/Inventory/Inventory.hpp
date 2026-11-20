@@ -78,6 +78,8 @@ public:
     /// The count is the new stack size for the slot; a count of zero clears the
     /// slot, which is how the server sends a removal.
     void applyUpdate(size_t slot, uint16_t itemId, uint32_t count);
+    /// Removes up to count copies across all stacks and reports whether the bag changed.
+    [[nodiscard]] bool remove(uint16_t itemId, uint32_t count);
 
     [[nodiscard]] std::string describe() const;
 

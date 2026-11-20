@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -105,17 +106,22 @@ std::string attributeValue(std::string_view tag, std::string_view name) {
 } // namespace
 
 namespace {
-/// One instance, shared by every caller. Written once at startup by
-/// applyIdentityOverrides and read-only afterwards.
+std::mutex identityMutex;
 GrowtopiaConstants& identityStorage() {
     static GrowtopiaConstants constants;
     return constants;
 }
 } // namespace
 
-const GrowtopiaConstants& growtopiaConstants() { return identityStorage(); }
+GrowtopiaConstants growtopiaConstants() {
+    const std::lock_guard lock(identityMutex);
+    return identityStorage();
+}
 
-GrowtopiaConstants& mutableIdentity() { return identityStorage(); }
+void setGrowtopiaConstants(GrowtopiaConstants constants) {
+    const std::lock_guard lock(identityMutex);
+    identityStorage() = std::move(constants);
+}
 
 namespace {
 
@@ -521,8 +527,7 @@ std::string buildPipeBody(const std::vector<std::pair<std::string, std::string>>
 
 std::string buildDashboardBody(std::string_view rid, int32_t hash, std::string_view meta,
                                std::string_view country, std::string_view mac,
-                               std::string_view wk) {
-    const auto& c = growtopiaConstants();
+                               std::string_view wk, const GrowtopiaConstants& c) {
     const std::string klv =
         computeKlv(c.gameVersion, std::to_string(c.protocol), std::string(rid));
 

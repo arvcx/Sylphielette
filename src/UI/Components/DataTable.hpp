@@ -64,7 +64,7 @@ public:
     /// Fixed locks the declared widths and order while keeping sortable headers.
     /// Horizontal scrolling and hidden columns stay disabled.
     DataTable(const char* id, std::vector<TableColumn> columns, ImGuiTableFlags flags = 0,
-              ColumnLayout layout = ColumnLayout::Adjustable);
+              ColumnLayout layout = ColumnLayout::Adjustable, bool center = false);
 
     /// Begins the table and draws the header row, applying the sort state from
     /// the previous frame. Returns false when the table is clipped away, in
@@ -112,6 +112,7 @@ private:
     std::string id_;
     std::vector<TableColumn> columns_;
     ImGuiTableFlags flags_ = 0;
+    bool center_ = false;
     /// Carried across frames, so the order is known before begin() runs.
     TableSort sort_;
     TableSort pending_;

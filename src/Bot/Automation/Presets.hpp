@@ -31,7 +31,8 @@ struct CollectProfile {
     std::string name = "auto-collect";
     std::string world;                  ///< empty = wherever the bot already is
 
-    /// Tiles from the player, measured by Chebyshev distance (`max(|dx|,|dy|)`),
+    /// Pickup reach in tiles. Drops beyond it are walked to first, not ignored.
+    /// Measured by Chebyshev distance (`max(|dx|,|dy|)`),
     /// which is exactly what Mori's collect loop checks
     /// (Mori/src/bot/core.rs:2210). Chebyshev rather than Euclidean because a
     /// diagonal tile at (r, r) is r tiles away by the game's own reckoning and
@@ -71,10 +72,13 @@ struct CollectStats {
     uint64_t passes = 0;       ///< ticks that found nothing
 };
 
-/// Picks up dropped items within `range` tiles of the player.
+/// Picks up eligible dropped items, walking to those beyond `range` tiles.
 class AutoCollectTask final : public AutomationTask {
 public:
-    explicit AutoCollectTask(CollectProfile profile) : profile_(std::move(profile)) {}
+    explicit AutoCollectTask(CollectProfile profile, std::vector<uint16_t> allowedItems = {},
+                             bool followBotSettings = false)
+        : profile_(std::move(profile)), allowedItems_(std::move(allowedItems)),
+          followBotSettings_(followBotSettings) {}
 
     const char* name() const override { return "auto-collect"; }
     core::Status start(Bot& bot) override;
@@ -82,7 +86,6 @@ public:
     core::JsonValue toJson() const override;
 
     [[nodiscard]] const CollectProfile& profile() const noexcept { return profile_; }
-    void setProfile(CollectProfile profile) { profile_ = std::move(profile); }
     [[nodiscard]] const CollectStats& stats() const noexcept { return stats_; }
 
 private:
@@ -92,10 +95,14 @@ private:
     [[nodiscard]] bool collect(Bot& bot, const game::DroppedItem& item, uint64_t now);
 
     CollectProfile profile_;
+    std::vector<uint16_t> allowedItems_;
+    bool followBotSettings_;
     CollectStats stats_{};
     /// Object uids already sent this pass, so a re-scan does not collect the
     /// same drop twice before the server removes it from our world.
     std::vector<uint32_t> sent_;
+    /// A paced walk keeps its target rather than switching drops every tick.
+    uint32_t walkingUid_ = 0;
     uint64_t nextActionAtMs_ = 0;
 };
 

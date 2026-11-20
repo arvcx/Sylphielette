@@ -1,7 +1,10 @@
-﻿#include "UI/Panels/BotDetailPanel.hpp"
+#include "UI/Panels/BotDetailPanel.hpp"
+
+#include "Game/World/WorldScan.hpp"
 #include "UI/Components/DataTable.hpp"
 #include "UI/Components/WorldCanvas.hpp"
 #include "UI/Panels/BotStatusText.hpp"
+#include "UI/PanelSettings.hpp"
 #include "UI/UIAsync.hpp"
 #include "UI/UIIcons.hpp"
 #include "UI/UIChrome.hpp"
@@ -13,14 +16,20 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <random>
+#include <sstream>
 #include <vector>
 
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include "Bot/Automation/AutomationManager.hpp"
+#include "Bot/Automation/AutoGeigerTask.hpp"
+#include "Bot/Automation/DirtFarmTask.hpp"
 #include "Bot/Automation/Presets.hpp"
 #include "Bot/BotActions.hpp"
 #include "Bot/BotProxyStatus.hpp"
@@ -30,15 +39,21 @@
 #include "Bot/Farming/FarmingEngine.hpp"
 #include "Bot/Pathfinding/Pathfinder.hpp"
 #include "Core/Application.hpp"
+#include "Core/Json.hpp"
 #include "Core/Logger.hpp"
 #include "Game/Text/ColorCodes.hpp"
 #include "Game/World/WeatherType.hpp"
+#include "Protocol/GameUpdatePacket.hpp"
 
 namespace zephyr::ui {
 
 namespace {
 
 constexpr const char* kSubsystem = "ui.botdetail";
+constexpr int kRotationTabIndex = 6;
+constexpr int kLogsTabIndex = 7;
+constexpr int kConsoleTabIndex = 8;
+constexpr int kTrafficTabIndex = 9;
 
 /// HH:MM:SS for a log line. Local time, because a user reading a log is
 /// comparing it against their own clock, not the server's.
@@ -151,7 +166,7 @@ int drawTabRow(const char* id, const char* const* glyphs, const char* const* lab
 } // namespace
 
 void BotDetailPanel::focusLogs(int logTab) {
-    tab_ = 6;
+    tab_ = kLogsTabIndex;
     logTab_ = std::clamp(logTab, 0, 3);
 }
 
@@ -180,7 +195,8 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
             ImDrawList* dl = ImGui::GetWindowDrawList();
             dl->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + toolbarRowHeight()),
                               ImGui::ColorConvertFloat4ToU32(
-                                  ImVec4(p.surfaceRaised[0], p.surfaceRaised[1], p.surfaceRaised[2], 0.55f)),
+                                  ImVec4(p.surfaceRaised.x, p.surfaceRaised.y, p.surfaceRaised.z,
+                                         0.55f)),
                               std::min(activeTheme().rounding, space(1)));
             const bool online = bot::isOnline(headerSnap.state);
             const float leaveWidth = ImGui::CalcTextSize(icon::SignOut).x + space(2) +
@@ -197,9 +213,9 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
             icon::text(icon::Bots, displayName.c_str());
             if (!pingLabel.empty()) {
                 ImGui::SameLine(0.0f, space(2));
-                const float* pingColour = ping <= 120 ? p.textMuted
-                                          : ping <= 250 ? p.warning : p.error;
-                ImGui::TextColored(ImVec4(pingColour[0], pingColour[1], pingColour[2], 1.0f),
+                const ImVec4 pingColour = ping <= 120 ? p.textMuted
+                                            : ping <= 250 ? p.warning : p.error;
+                ImGui::TextColored(ImVec4(pingColour.x, pingColour.y, pingColour.z, 1.0f),
                                    "%s", pingLabel.c_str());
             }
             ImGui::SameLine();
@@ -245,9 +261,8 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
     }
 
     const char* tabLabels[] = {"Main", "Session", "World", "Inventory",
-                               "Players", "Automation", "Logs"};
-    constexpr int kLogsTabIndex = 6;
-    const int clickedTab = drawTabRow("##botdetailtabs", nullptr, tabLabels, 7, tab_,
+                               "Players", "Automation", "Rotation", "Logs", "Console", "Traffic"};
+    const int clickedTab = drawTabRow("##botdetailtabs", nullptr, tabLabels, IM_ARRAYSIZE(tabLabels), tab_,
                                       ImGui::GetFrameHeight());
     if (clickedTab >= 0) tab_ = clickedTab;
 
@@ -255,7 +270,7 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
     // formatted line per frame, so the lease is re-armed here every frame and
     // lapses by itself the moment this page, this tab or this bot stops drawing.
     // Nothing has to remember to turn it off.
-    if (tab_ == kLogsTabIndex) {
+    if (tab_ == kTrafficTabIndex && packetCaptureBotId_ == bot->id()) {
         bot->armPacketCapture(std::chrono::milliseconds(1500));
     }
 
@@ -276,7 +291,10 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
             case 3: drawInventory(*bot); break;
             case 4: drawPlayers(*bot); break;
             case 5: drawAutomation(*bot, context); break;
-            case 6: drawLogs(*bot, context); break;
+            case kRotationTabIndex: drawRotation(*bot, context); break;
+            case kLogsTabIndex: drawLogs(*bot, context); break;
+            case kConsoleTabIndex: drawLogs(*bot, context); break;
+            case kTrafficTabIndex: drawLogs(*bot, context); break;
         }
     }
     ImGui::EndChild();
@@ -285,12 +303,29 @@ void BotDetailPanel::draw(PanelContext& context, bool embedded) {
 }
 
 void BotDetailPanel::drawWorld(zephyr::bot::Bot& bot, PanelContext& context) {
+    static const char* const tabs[] = {"Worldview", "Controls"};
+    const int picked = drawTabRow("##world_tabs", nullptr, tabs, IM_ARRAYSIZE(tabs), worldTab_,
+                                  ImGui::GetFrameHeight());
+    if (picked >= 0) {
+        worldTab_ = picked;
+        ImGui::SetWindowFocus();
+    }
+
     if (!bot.hasWorld()) {
-        emptyState("Not in a world");
+        if (bot.state() == bot::BotState::Connected || bot.state() == bot::BotState::EnteringWorld) {
+            worldSelectMenu(bot, worldMenuName_, worldMenuStatus_);
+        } else {
+            emptyState("Not in a world");
+        }
+        controlsWrench_.drawWrenchDialog(context, &bot);
         return;
     }
     if (context.atlas == nullptr) {
         emptyState("Sprite cache unavailable");
+        return;
+    }
+    if (worldTab_ == 1) {
+        drawWorldControls(bot, context);
         return;
     }
     const game::World& world = bot.world().world();
@@ -309,11 +344,11 @@ void BotDetailPanel::drawWorld(zephyr::bot::Bot& bot, PanelContext& context) {
             const bool active = worldChip_ == i;
             if (active) {
                 ImGui::PushStyleColor(ImGuiCol_Button,
-                                      ImVec4(palette().accent[0], palette().accent[1],
-                                             palette().accent[2], 0.9f));
+                                      ImVec4(palette().accent.x, palette().accent.y,
+                                             palette().accent.z, 0.9f));
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
-                                      ImVec4(palette().accent[0], palette().accent[1],
-                                             palette().accent[2], 0.9f));
+                                      ImVec4(palette().accent.x, palette().accent.y,
+                                             palette().accent.z, 0.9f));
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.05f, 0.05f, 0.06f, 1.0f));
             }
             if (ImGui::SmallButton(kChips[i])) worldChip_ = i;
@@ -329,6 +364,24 @@ void BotDetailPanel::drawWorld(zephyr::bot::Bot& bot, PanelContext& context) {
         ImGui::TextDisabled("%dx%d", world.width(), world.height());
     }
     ImGui::EndChild();
+
+    // Leave the current world and stay connected: same verb as the header band,
+    // placed here so the Worldview subtab can do it without switching tabs.
+    if (actionButton(icon::SignOut, "Leave world", true,
+                     "Leave the current world and stay connected")) {
+        const auto left = bot.leaveWorld();
+        if (!left.isOk()) {
+            coloredText(left.error().toString(), StatusKind::Warning, true);
+        }
+    }
+
+    if (context.app != nullptr) {
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Simplified world rendering", &context.performanceMode)) {
+            persistBool(*context.app, "appearance.performance_mode", context.performanceMode);
+        }
+    }
+
     WorldCanvas canvas;
     // View only, fitted to the whole world: this page answers "what does the bot
     // see", and a world view that can move the bot would let a stray click play
@@ -359,9 +412,324 @@ void BotDetailPanel::drawWorld(zephyr::bot::Bot& bot, PanelContext& context) {
     // here. Pinned, not toggled, for the same reason as allowClick.
     context.worldCanvas.gameLook = true;
     context.worldCanvas.showGrid = false;
-    canvas.draw(bot, context.worldCanvas, *context.atlas);
+    context.worldCanvas.dropScale = 0.52f;
+    canvas.draw(bot, context.worldCanvas, *context.atlas, 2, context.performanceMode);
 }
 
+void BotDetailPanel::drawWorldControls(zephyr::bot::Bot& bot, PanelContext& context) {
+    auto& hotbar = worldHotbars_[bot.id()];
+    const bool botChanged = worldControlBotId_ != bot.id();
+    if (botChanged) {
+        breakHeldSince_ = -1.0;
+        worldControlBotId_ = bot.id();
+        worldControlStatus_.clear();
+    }
+
+    auto& view = controlsCanvas_;
+    view.allowZoom = true;
+    view.followPlayer = true;
+    view.minTilePixels = 32.0f;
+    view.minZoomTilePixels = 20.0f;
+    view.gameLook = true;
+    view.showMissingIds = false;
+    view.dropScale = 0.52f;
+    const auto& world = bot.world().world();
+    ImGui::TextUnformatted(world.name().c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton("-##world_zoom")) view.zoomFactor /= kZoomStep;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Zoom out");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("+##world_zoom")) view.zoomFactor *= kZoomStep;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Zoom in");
+    ImGui::SameLine();
+    if (breakHeldSince_ >= 0.0 && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+        ImGui::GetTime() - breakHeldSince_ > 4.0) {
+        coloredText("Holding break may lead to a ban.", StatusKind::Warning, true);
+    } else if (worldControlStatus_.empty()) {
+        ImGui::TextDisabled("A / D to move, W to jump");
+    } else {
+        textEllipsizedCurrent(worldControlStatus_);
+    }
+
+    constexpr ImGuiPopupFlags anyPopup = ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel;
+    const bool keyboard = ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) &&
+                          !ImGui::GetIO().WantTextInput && !ImGui::IsPopupOpen(nullptr, anyPopup);
+    constexpr ImGuiKey slotKeys[] = {ImGuiKey_1, ImGuiKey_2, ImGuiKey_3, ImGuiKey_4};
+    if (keyboard) {
+        for (int i = 0; i < IM_ARRAYSIZE(slotKeys); ++i) {
+            if (ImGui::IsKeyPressed(slotKeys[i], false)) hotbar.activeSlot = i;
+        }
+    }
+    view.showPlayerWrenches = hotbar.activeSlot == 1;
+
+    const float gap = ImGui::GetStyle().ItemSpacing.x;
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float buttonSize = std::clamp((width - 6.0f * gap) / 7.0f, 22.0f, 54.0f);
+    const float canvasHeight = std::max(1.0f, ImGui::GetContentRegionAvail().y - buttonSize -
+                                               ImGui::GetStyle().ItemSpacing.y);
+    view.clickedX = -1;
+    view.clickedWrenchNetId = 0;
+    view.holdingTile = false;
+    if (ImGui::BeginChild("##controls_map", ImVec2(0.0f, canvasHeight), ImGuiChildFlags_None,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+        WorldCanvas canvas;
+        canvas.draw(bot, view, *context.atlas, 2, context.performanceMode);
+    }
+    ImGui::EndChild();
+
+    const ImVec2 square(buttonSize, buttonSize);
+    const ImVec2 rowStart = ImGui::GetCursorPos();
+    const auto direction = [&](const char* id, ImGuiDir arrow, const char* hint, ImGuiKey key) {
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, buttonSize * 0.5f);
+        ImGui::ArrowButtonEx(id, arrow, square);
+        ImGui::PopStyleVar();
+        const bool held = ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", hint);
+        return held || (keyboard && ImGui::IsKeyDown(key));
+    };
+    const bool left = direction("##world_left", ImGuiDir_Left, "Left (A)", ImGuiKey_A);
+    ImGui::SameLine();
+    const bool right = direction("##world_right", ImGuiDir_Right, "Right (D)", ImGuiKey_D);
+    ImGui::SameLine();
+
+    const float hotbarWidth = 4.0f * buttonSize + 3.0f * gap;
+    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), rowStart.x + (width - hotbarWidth) * 0.5f));
+    const auto* catalogue = bot.items();
+    for (int slot = 0; slot < 4; ++slot) {
+        ImGui::PushID(slot);
+        const bool blockSlot = slot >= 2;
+        constexpr uint16_t kWrenchSprite = 32;
+        constexpr uint16_t kFistSprite = protocol::actionId::kFistItemId;
+        const uint16_t itemId = blockSlot ? hotbar.blocks[slot - 2]
+                                         : (slot == 0 ? kFistSprite : kWrenchSprite);
+        const uint32_t count = blockSlot && itemId != 0 ? bot.inventory().countOf(itemId) : 0;
+        const auto* item = catalogue != nullptr && itemId != 0 ? catalogue->find(itemId) : nullptr;
+        const char* tool = slot == 0 ? "Fist" : "Wrench";
+        const std::string label = !blockSlot ? tool : (item != nullptr ? item->name : "Choose block");
+        const bool active = hotbar.activeSlot == slot;
+        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(24, 47, 59, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(39, 72, 88, 255));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(52, 88, 103, 255));
+        if (ImGui::Button("##slot", square)) {
+            hotbar.activeSlot = slot;
+            if (blockSlot && count == 0) ImGui::OpenPopup("##slot_blocks");
+        }
+        ImGui::PopStyleColor(3);
+        const bool hovered = ImGui::IsItemHovered();
+        if (blockSlot) ImGui::OpenPopupOnItemClick("##slot_blocks");
+        auto* draw = ImGui::GetWindowDrawList();
+        const ImVec2 min = ImGui::GetItemRectMin();
+        const ImVec2 max = ImGui::GetItemRectMax();
+        draw->AddRect(min, max, active ? IM_COL32(255, 209, 77, 255) : IM_COL32(105, 153, 177, 255),
+                      5.0f, active ? 2.0f : 1.0f);
+        const bool matchesTool = blockSlot || (item != nullptr && item->actionType ==
+                                 (slot == 0 ? game::itemType::kFist : game::itemType::kWrench));
+        auto state = AtlasTextures::EntryState::Missing;
+        const bool emptyBlockSlot = blockSlot && count == 0;
+        const AtlasRef sprite = item != nullptr && matchesTool && !emptyBlockSlot
+                                    ? context.atlas->acquireSprite(*item, state) : AtlasRef{};
+        if (sprite.ready()) {
+            const float inset = buttonSize * 0.20f;
+            const auto& platform = ImGui::GetPlatformIO();
+            if (platform.DrawCallback_SetSamplerNearest) {
+                draw->AddCallback(platform.DrawCallback_SetSamplerNearest);
+            }
+            draw->AddImage(sprite.texture, ImVec2(min.x + inset, min.y + inset),
+                           ImVec2(max.x - inset, max.y - inset));
+            if (platform.DrawCallback_SetSamplerLinear) {
+                draw->AddCallback(platform.DrawCallback_SetSamplerLinear);
+            }
+        } else {
+            const std::string fallback = blockSlot ? (emptyBlockSlot ? "+" : std::to_string(itemId))
+                                                   : (slot == 0 ? "Fist" : icon::Wrench);
+            const ImVec2 size = ImGui::CalcTextSize(fallback.c_str());
+            draw->PushClipRect(min, max, true);
+            draw->AddText(ImVec2(min.x + (buttonSize - size.x) * 0.5f,
+                                 min.y + (buttonSize - size.y) * 0.5f),
+                          IM_COL32_WHITE, fallback.c_str());
+            draw->PopClipRect();
+        }
+        const char number[] = {static_cast<char>('1' + slot), '\0'};
+        draw->AddText(ImVec2(min.x + 4.0f, min.y + 2.0f), IM_COL32(205, 226, 237, 255), number);
+        if (blockSlot && count > 0) {
+            const std::string amount = std::to_string(count);
+            const ImVec2 size = ImGui::CalcTextSize(amount.c_str());
+            draw->AddText(ImVec2(max.x - size.x - 4.0f, max.y - size.y - 2.0f),
+                          IM_COL32_WHITE, amount.c_str());
+        }
+        if (hovered) {
+            if (emptyBlockSlot) {
+                ImGui::SetTooltip("Choose a block from the backpack");
+            } else {
+                ImGui::SetTooltip(blockSlot ? "%s\nRight-click to change block" : "%s", label.c_str());
+            }
+        }
+        if (blockSlot && ImGui::BeginPopup("##slot_blocks")) {
+            if (itemId != 0 && ImGui::Selectable("Clear slot")) hotbar.blocks[slot - 2] = 0;
+            bool hasBlocks = false;
+            if (catalogue != nullptr) {
+                for (const auto& entry : bot.inventory().entries()) {
+                    const auto* definition = catalogue->find(entry.id);
+                    if (definition == nullptr || entry.count == 0) continue;
+                    const auto type = definition->actionType;
+                    if (type != game::itemType::kForegroundBlock &&
+                        type != game::itemType::kBackgroundBlock &&
+                        type != game::itemType::kDoor && type != game::itemType::kLock) continue;
+                    hasBlocks = true;
+                    const std::string choice = definition->name + "  x" + std::to_string(entry.count);
+                    ImGui::PushID(entry.id);
+                    if (ImGui::Selectable(choice.c_str(), entry.id == itemId)) {
+                        hotbar.blocks[slot - 2] = entry.id;
+                        hotbar.activeSlot = slot;
+                    }
+                    ImGui::PopID();
+                }
+            }
+            if (!hasBlocks) ImGui::TextDisabled("No blocks in backpack");
+            ImGui::EndPopup();
+        }
+        ImGui::PopID();
+        ImGui::SameLine();
+    }
+    direction("##world_up", ImGuiDir_Up, "Jump (W)", ImGuiKey_W);
+    const bool jump = ImGui::IsItemActivated() || (keyboard && ImGui::IsKeyPressed(ImGuiKey_W, false));
+
+    const auto report = [&](const core::Status& status) {
+        if (!zephyr::bot::pacedOut(status)) {
+            worldControlStatus_ = status.isOk() ? "" : std::string(status.error().message());
+        }
+    };
+    if (hotbar.activeSlot != 0 || !view.holdingTile) {
+        breakHeldSince_ = -1.0;
+    }
+    if (view.clickedWrenchNetId > 0) {
+        report(controlsWrench_.requestPlayerWrench(bot, view.clickedWrenchNetId));
+    } else if (hotbar.activeSlot == 0 && (view.clickedX >= 0 || view.holdingTile)) {
+        const int x = view.clickedX >= 0 ? view.clickedX : view.hoverX;
+        const int y = view.clickedX >= 0 ? view.clickedY : view.hoverY;
+        bool occupied = false;
+        {
+            const auto guard = world.readGuard();
+            if (const auto* tile = world.tile(x, y)) {
+                occupied = tile->foreground != 0 || tile->background != 0;
+            }
+        }
+        if (occupied) {
+            const auto status = bot.punch(x, y, false);
+            report(status);
+            if (status.isOk() && breakHeldSince_ < 0.0) {
+                breakHeldSince_ = ImGui::GetTime();
+            }
+        }
+    } else if (view.clickedX >= 0) {
+        if (hotbar.activeSlot == 1) {
+            report(controlsWrench_.requestWrench(bot, view.clickedX, view.clickedY, false));
+        } else {
+            const uint16_t itemId = hotbar.blocks[hotbar.activeSlot - 2];
+            if (itemId == 0 || !bot.inventory().has(itemId)) {
+                worldControlStatus_ = "Choose a block from the backpack";
+            } else {
+                report(bot.place(view.clickedX, view.clickedY, itemId, false));
+            }
+        }
+    }
+    const bool popup = ImGui::IsPopupOpen(nullptr, anyPopup);
+    const int dx = popup ? 0 : static_cast<int>(right) - static_cast<int>(left);
+    const double now = ImGui::GetTime();
+    if (bot.walking()) {
+        manualVerticalSpeed_ = 0.0f;
+        manualJumpPending_ = false;
+        manualMoveAt_ = now;
+        if (dx != 0 || (!popup && jump)) {
+            bot.stopWalk();
+        } else {
+            controlsWrench_.drawWrenchDialog(context, &bot);
+            return;
+        }
+    }
+    const int32_t netId = bot.localPlayerNetId();
+    if (manualWorld_ != world.name() || manualNetId_ != netId ||
+        now - manualMoveAt_ > 0.25 || botChanged) {
+        manualWorld_ = world.name();
+        manualNetId_ = netId;
+        manualVerticalSpeed_ = 0.0f;
+        manualJumpPending_ = false;
+        manualMoveAt_ = now;
+    }
+    manualJumpPending_ |= !popup && jump;
+    constexpr double kStepSeconds = 1.0 / 30.0;
+    if (now - manualMoveAt_ >= kStepSeconds) {
+        const float dt = static_cast<float>(std::min(now - manualMoveAt_, 0.05));
+        manualMoveAt_ = now;
+        if (const auto* player = bot.localPlayer()) {
+            constexpr float kTile = 32.0f;
+            constexpr float kEdge = 0.25f;
+            // Standing packets use tile Y + 2. Test collisions at the feet.
+            constexpr float kFeetOffset = game::kPlayerFeetOffsetPixels - kEdge;
+            constexpr float kWalkSpeed = 150.0f;
+            const float reportedGravity = bot.characterGravity();
+            const float reportedJump = bot.characterJumpSpeed();
+            const float gravity = std::isfinite(reportedGravity) && reportedGravity > 0.0f
+                                      ? reportedGravity : 250.0f;
+            const float jumpSpeed = std::isfinite(reportedJump) && reportedJump > 0.0f
+                                      ? std::min(reportedJump, 600.0f) : 200.0f;
+            const float oldX = player->worldX;
+            const float oldY = player->worldY + kFeetOffset;
+            int x = player->x;
+            const int y = static_cast<int>(std::floor(oldY / kTile));
+            const int facing = dx != 0 ? (dx < 0 ? 1 : 0) : player->direction;
+            float nextX = oldX + static_cast<float>(dx) * kWalkSpeed * dt;
+            float nextY = oldY;
+            bool grounded = false;
+            {
+                const auto guard = world.readGuard();
+                const int targetX = static_cast<int>(std::floor(nextX / kTile));
+                if (targetX != x && !world.canTraverse(x, y, targetX, y)) {
+                    nextX = dx > 0 ? (x + 1) * kTile - kEdge : x * kTile;
+                } else {
+                    x = targetX;
+                }
+                const float floorY = (y + 1) * kTile - kEdge;
+                const bool support = !world.canTraverse(x, y, x, y + 1);
+                grounded = support && oldY >= floorY - 0.05f && manualVerticalSpeed_ >= 0.0f;
+                if (grounded && manualJumpPending_) {
+                    manualVerticalSpeed_ = -jumpSpeed;
+                    grounded = false;
+                }
+                if (!grounded) {
+                    const float previousSpeed = manualVerticalSpeed_;
+                    manualVerticalSpeed_ = std::min(previousSpeed + gravity * dt, 450.0f);
+                    nextY += (previousSpeed + manualVerticalSpeed_) * 0.5f * dt;
+                    if (nextY < kFeetOffset) {
+                        nextY = kFeetOffset;
+                        manualVerticalSpeed_ = 0.0f;
+                    }
+                    const int targetY = static_cast<int>(std::floor(nextY / kTile));
+                    const int vertical = (targetY > y) - (targetY < y);
+                    for (int row = y; row != targetY; row += vertical) {
+                        if (!world.canTraverse(x, row, x, row + vertical)) {
+                            grounded = vertical > 0;
+                            nextY = grounded ? (row + 1) * kTile - kEdge : row * kTile;
+                            manualVerticalSpeed_ = 0.0f;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (nextX != oldX || nextY != oldY) {
+                const auto state = !grounded ? game::PlayerState::Jumping
+                                            : dx != 0 ? game::PlayerState::Walking : game::PlayerState::Idle;
+                const auto status = bot.moveManual(nextX, nextY - kFeetOffset, facing, state);
+                if (!status.isOk()) {
+                    manualVerticalSpeed_ = 0.0f;
+                    report(status);
+                }
+            }
+        }
+        manualJumpPending_ = false;
+    }
+    controlsWrench_.drawWrenchDialog(context, &bot);
+}
 
 void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) {
     const zephyr::bot::BotSnapshot snapshot = bot.snapshot();
@@ -424,19 +792,14 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
         ImGui::EndPopup();
     }
 
-    // Two cards per row from here down, one card per cell. A card width of 0
-    // means "fill", so on a window too narrow for two usable cards the grid
-    // stacks instead of squeezing them.
     const float spacing = ImGui::GetStyle().ItemSpacing.x;
     const float available = ImGui::GetContentRegionAvail().x;
     constexpr float kMinCardWidth = 280.0f;
     const bool twoColumns = available >= kMinCardWidth * 2.0f + spacing;
     const float cardWidth = twoColumns ? (available - spacing) * 0.5f : 0.0f;
-    const auto nextColumn = [&] {
-        if (twoColumns) {
-            ImGui::SameLine();
-        }
-    };
+    if (twoColumns) {
+        ImGui::BeginGroup();
+    }
 
     // -- Bot Information -----------------------------------------------------
     //
@@ -481,149 +844,128 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
 
         ImGui::Separator();
 
-        textField("overview_world_name", warpWorld_, "World name", 0, -1.0f);
-        setTooltip("The world Join world enters");
-        ImGui::BeginDisabled(!online || warpWorld_.empty() || bots == nullptr);
-        if (ImGui::Button("Join world", ImVec2(-1.0f, 0.0f)) && bots != nullptr) {
-            reportAction(bots->warp(bot.id(), warpWorld_, true), "Warp requested");
+        if (!bot.hasWorld() && (snapshot.state == bot::BotState::Connected ||
+                                snapshot.state == bot::BotState::EnteringWorld)) {
+            worldSelectMenu(bot, worldMenuName_, worldMenuStatus_);
+        } else {
+            textField("overview_world_name", warpWorld_, "World name", 0, -1.0f);
+            ImGui::BeginDisabled(!online || warpWorld_.empty() || bots == nullptr);
+            if (ImGui::Button("Join world", ImVec2(-1.0f, 0.0f)) && bots != nullptr) {
+                reportAction(bots->warp(bot.id(), warpWorld_, true), "Warp requested");
+            }
+            ImGui::EndDisabled();
         }
-        setTooltip("Enter another world. Uses the warp pacer and cancels running "
-                   "automation, which would otherwise farm coordinates from the world it "
-                   "just left.");
-        ImGui::EndDisabled();
 
     }
     endCard();
-    nextColumn();
-
-    // -- Movement ------------------------------------------------------------
-    //
-    // One tile per press through Bot::moveTo, which rides the walk pacer.
-    if (beginCard("overview_movement", icon::label(icon::Switch, "Movement"), cardWidth)) {
-        // Respawn rides the title line, right aligned: it is not one of the nine
-        // directions, it is the thing you press when the bot is stuck, and that
-        // is where the reference puts it. The offset is in window coordinates,
-        // because SameLine()'s offset form is relative to the window rather than
-        // to the previous item.
-        const char* kRespawn = "Respawn";
-        const float respawnWidth =
-            ImGui::CalcTextSize(kRespawn).x + ImGui::GetStyle().FramePadding.x * 2.0f;
-        ImGui::SameLine(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - respawnWidth);
-        ImGui::BeginDisabled(!online);
-        if (ImGui::Button(kRespawn)) {
-            reportAction(bot.respawn(), "Respawn requested");
-        }
-        ImGui::EndDisabled();
-
-        const ImVec2 kKey(40.0f, 28.0f);
-        // Centred: a pad pinned to the left edge of a half-width card reads as a
-        // control that failed to lay out rather than as a d-pad.
-        const float padWidth = 3.0f * kKey.x + 2.0f * spacing;
-        const float padIndent =
-            std::max(0.0f, (ImGui::GetContentRegionAvail().x - padWidth) * 0.5f);
-        ImGui::Indent(padIndent);
-        if (ImGui::BeginTable("##dpad", 3, ImGuiTableFlags_SizingFixedFit)) {
-            for (int col = 0; col < 3; ++col) {
-                const std::string columnName = "##dpadcol" + std::to_string(col);
-                ImGui::TableSetupColumn(columnName.c_str(), ImGuiTableColumnFlags_WidthFixed,
-                                        kKey.x + 2.0f);
+    const auto drawMovement = [&] {
+        // -- Movement ------------------------------------------------------------
+        //
+        // One tile per press through Bot::moveTo, which rides the walk pacer.
+        if (beginCard("overview_movement", icon::label(icon::Switch, "Movement"), cardWidth)) {
+            // Respawn rides the title line, right aligned: it is not one of the nine
+            // directions, it is the thing you press when the bot is stuck, and that
+            // is where the reference puts it. The offset is in window coordinates,
+            // because SameLine()'s offset form is relative to the window rather than
+            // to the previous item.
+            const char* kRespawn = "Respawn";
+            const float respawnWidth =
+                ImGui::CalcTextSize(kRespawn).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+            ImGui::SameLine(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - respawnWidth);
+            ImGui::BeginDisabled(!online);
+            if (ImGui::Button(kRespawn)) {
+                reportAction(bot.respawn(), "Respawn requested");
             }
-            for (int row = 0; row < 3; ++row) {
-                ImGui::TableNextRow();
+            ImGui::EndDisabled();
+
+            const ImVec2 kKey(40.0f, 28.0f);
+            // Centred: a pad pinned to the left edge of a half-width card reads as a
+            // control that failed to lay out rather than as a d-pad.
+            const float padWidth = 3.0f * kKey.x + 2.0f * spacing;
+            const float padIndent =
+                std::max(0.0f, (ImGui::GetContentRegionAvail().x - padWidth) * 0.5f);
+            ImGui::Indent(padIndent);
+            if (ImGui::BeginTable("##dpad", 3, ImGuiTableFlags_SizingFixedFit)) {
                 for (int col = 0; col < 3; ++col) {
-                    ImGui::TableSetColumnIndex(col);
-                    if ((row == 0 || row == 2) && col != 1) {
-                        ImGui::Dummy(kKey);
-                        continue;
-                    }
-                    const std::string id = "##pad" + std::to_string(row * 3 + col);
-                    const bool leave = row == 1 && col == 1;
-                    if (leave) ImGui::BeginDisabled(!bot.hasWorld());
-                    const bool pressed = ImGui::Button(leave ? (std::string(icon::SignOut) + id).c_str()
-                                                             : id.c_str(), kKey);
-                    if (leave) setTooltip("Leave world");
-                    if (leave) ImGui::EndDisabled();
-                    if (!leave) {
-                        const ImVec2 min = ImGui::GetItemRectMin();
-                        const ImVec2 max = ImGui::GetItemRectMax();
-                        const ImVec2 center((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f);
-                        const ImU32 color = ImGui::GetColorU32(ImGuiCol_Text);
-                        const float dx = static_cast<float>(col - 1);
-                        const float dy = static_cast<float>(row - 1);
-                        const ImVec2 tip(center.x + dx * 8, center.y + dy * 8);
-                        const ImVec2 baseA(center.x - dy * 7, center.y + dx * 7);
-                        const ImVec2 baseB(center.x + dy * 7, center.y - dx * 7);
-                        const ImVec2 tail(center.x - dx * 7, center.y - dy * 7);
-                        ImGui::GetWindowDrawList()->AddLine(center, tail, color, 3.0f);
-                        ImGui::GetWindowDrawList()->AddTriangleFilled(tip, baseA, baseB, color);
-                    }
-                    if (pressed && leave) {
-                        reportAction(bot.leaveWorld(), "Left world");
-                    } else if (pressed) {
-                        reportAction(bot.moveTo(snapshot.x + (col - 1), snapshot.y + (row - 1)),
-                                     nullptr);
+                    const std::string columnName = "##dpadcol" + std::to_string(col);
+                    ImGui::TableSetupColumn(columnName.c_str(), ImGuiTableColumnFlags_WidthFixed,
+                                            kKey.x + 2.0f);
+                }
+                for (int row = 0; row < 3; ++row) {
+                    ImGui::TableNextRow();
+                    for (int col = 0; col < 3; ++col) {
+                        ImGui::TableSetColumnIndex(col);
+                        if ((row == 0 || row == 2) && col != 1) {
+                            ImGui::Dummy(kKey);
+                            continue;
+                        }
+                        const std::string id = "##pad" + std::to_string(row * 3 + col);
+                        const bool leave = row == 1 && col == 1;
+                        if (leave) ImGui::BeginDisabled(!bot.hasWorld());
+                        const bool pressed = ImGui::Button(leave ? (std::string(icon::SignOut) + id).c_str()
+                                                                 : id.c_str(), kKey);
+                        if (leave) setTooltip("Leave world");
+                        if (leave) ImGui::EndDisabled();
+                        if (!leave) {
+                            const ImVec2 min = ImGui::GetItemRectMin();
+                            const ImVec2 max = ImGui::GetItemRectMax();
+                            const ImVec2 center((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f);
+                            const ImU32 color = ImGui::GetColorU32(ImGuiCol_Text);
+                            const float dx = static_cast<float>(col - 1);
+                            const float dy = static_cast<float>(row - 1);
+                            const ImVec2 tip(center.x + dx * 8, center.y + dy * 8);
+                            const ImVec2 baseA(center.x - dy * 7, center.y + dx * 7);
+                            const ImVec2 baseB(center.x + dy * 7, center.y - dx * 7);
+                            const ImVec2 tail(center.x - dx * 7, center.y - dy * 7);
+                            ImGui::GetWindowDrawList()->AddLine(center, tail, color, 3.0f);
+                            ImGui::GetWindowDrawList()->AddTriangleFilled(tip, baseA, baseB, color);
+                        }
+                        if (pressed && leave) {
+                            reportAction(bot.leaveWorld(), "Left world");
+                        } else if (pressed) {
+                            reportAction(bot.moveTo(snapshot.x + (col - 1), snapshot.y + (row - 1)),
+                                         nullptr);
+                        }
                     }
                 }
+                ImGui::EndTable();
             }
-            ImGui::EndTable();
-        }
-        ImGui::Unindent(padIndent);
-        if (actionButton(icon::Switch, "Walk to", true, nullptr)) {
-            ImGui::OpenPopup("walk_to");
-        }
-        ImGui::SameLine();
-        const float sayW = std::max(80.0f, ImGui::GetContentRegionAvail().x);
-        if (textField("quick_say", sayText_, "Say...",
-                      ImGuiInputTextFlags_EnterReturnsTrue, sayW)) {
-            if (sayText_.empty()) {
-                sayStatus_.clear();
-            } else {
-                const core::Status status = bot.say(sayText_);
-                if (status.isOk()) {
-                    sayText_.clear();
-                    sayStatus_.clear();
-                } else if (zephyr::bot::pacedOut(status)) {
-                    sayStatus_ = "Queued";
-                    sayStatusKind_ = StatusKind::Neutral;
-                } else {
-                    sayStatus_ = status.error().message();
-                    sayStatusKind_ = StatusKind::Warning;
-                }
+            ImGui::Unindent(padIndent);
+            if (actionButton(icon::Switch, "Walk to", true, nullptr)) {
+                ImGui::OpenPopup("walk_to");
             }
-        }
-        if (!sayStatus_.empty()) {
-            coloredText(sayStatus_, sayStatusKind_);
-        }
-        ImGui::Separator();
-        if (chatOwnerBotId_ != bot.id()) {
-            chatOwnerBotId_ = bot.id();
-            chatOwnerText_ = bot.config().chatOwner;
-            chatOwnerStatus_.clear();
-            chatOwnerStatusKind_ = StatusKind::Neutral;
-        }
-        if (textField("overview_chat_owner", chatOwnerText_, "Owner GrowID",
-                      ImGuiInputTextFlags_EnterReturnsTrue, -1.0f)) {
-            if (bots == nullptr) {
-                chatOwnerStatus_ = "Cannot save: the bot manager is unavailable";
-                chatOwnerStatusKind_ = StatusKind::Warning;
-            } else {
-                zephyr::bot::BotConfig config = bot.config();
-                config.chatOwner = chatOwnerText_;
-                bot.updateConfig(config);
-                static_cast<void>(bots->save());
+            ImGui::SameLine();
+            drawSay("quick_say", bot);
+            ImGui::Separator();
+            if (chatOwnerBotId_ != bot.id()) {
+                chatOwnerBotId_ = bot.id();
+                chatOwnerText_ = bot.config().chatOwner;
                 chatOwnerStatus_.clear();
                 chatOwnerStatusKind_ = StatusKind::Neutral;
             }
+            if (textField("overview_chat_owner", chatOwnerText_, "Owner GrowID",
+                          ImGuiInputTextFlags_EnterReturnsTrue, -1.0f)) {
+                if (bots == nullptr) {
+                    chatOwnerStatus_ = "Cannot save: the bot manager is unavailable";
+                    chatOwnerStatusKind_ = StatusKind::Warning;
+                } else {
+                    zephyr::bot::BotConfig config = bot.config();
+                    config.chatOwner = chatOwnerText_;
+                    bot.updateConfig(config);
+                    static_cast<void>(bots->save());
+                    chatOwnerStatus_.clear();
+                    chatOwnerStatusKind_ = StatusKind::Neutral;
+                }
+            }
+            if (!chatOwnerStatus_.empty()) {
+                coloredText(chatOwnerStatus_, chatOwnerStatusKind_);
+            }
         }
-        if (!chatOwnerStatus_.empty()) {
-            coloredText(chatOwnerStatus_, chatOwnerStatusKind_);
-        }
+        endCard();
+    };
+    if (!twoColumns) {
+        drawMovement();
     }
-    endCard();
-    // No nextColumn() here: this card closes the first grid row, so the next one
-    // has to start a new line. nextColumn() belongs after the *first* card of a
-    // row, which is why there is one above the Movement card and one above the
-    // AutoCollect card.
 
     // -- Preferences ---------------------------------------------------------
     //
@@ -713,6 +1055,12 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
                    "plant, splice, the Seed Diary, and set your first world lock as home. It "
                    "only runs while the server flags the session as a tutorial, so an account "
                    "that already finished one is never touched.");
+        changed |= toggleSwitch("pref_auto_accept_lock", "Auto-accept lock access",
+                                config.autoAcceptLockAccess);
+        setTooltip("Automatically accept incoming lock access invitations in the current world.");
+        changed |= toggleSwitch("pref_auto_enter_portal", "Auto-enter portals",
+                                config.autoEnterPortal);
+        setTooltip("Enter a portal or door when the bot stands on it. Skips the main exit.");
         if (changed && bots != nullptr) {
             // One door for a config change, then persist: updateConfig writes the
             // durable copy the next save() serializes, and clears a permanent
@@ -725,7 +1073,12 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
                       : "logon: saved token, so the password step is skipped", true);
     }
     endCard();
-    nextColumn();
+    if (twoColumns) {
+        ImGui::EndGroup();
+        ImGui::SameLine();
+        ImGui::BeginGroup();
+        drawMovement();
+    }
 
     // -- AutoCollect Settings ------------------------------------------------
     //
@@ -735,6 +1088,11 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
     if (beginCard("overview_collect", icon::label(icon::Layers, "AutoCollect Settings"), cardWidth)) {
         if (collectBotId_ != bot.id()) {
             collectBotId_ = bot.id();
+            collectBlacklistText_.clear();
+            for (const uint16_t id : bot.config().autoFarm.itemBlacklist) {
+                if (!collectBlacklistText_.empty()) collectBlacklistText_ += ", ";
+                collectBlacklistText_ += std::to_string(id);
+            }
             collectStatus_.clear();
             collectStatusKind_ = StatusKind::Neutral;
         }
@@ -758,6 +1116,32 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
             }
         }
         setTooltip("Same range as Automation > Farm.");
+        if (textField("overview_collect_blacklist", collectBlacklistText_, "Ignored item IDs, e.g. 2, 3")) {
+            std::vector<uint16_t> blacklist;
+            std::stringstream input(collectBlacklistText_);
+            std::string token;
+            bool valid = true;
+            while (std::getline(input, token, ',')) {
+                const size_t first = token.find_first_not_of(" \t\r\n");
+                const size_t last = token.find_last_not_of(" \t\r\n");
+                const std::string trimmed = first == std::string::npos
+                                                ? std::string()
+                                                : token.substr(first, last - first + 1);
+                int id = 0;
+                const auto parsed = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), id);
+                if (trimmed.empty() || parsed.ec != std::errc{} ||
+                    parsed.ptr != trimmed.data() + trimmed.size() || id <= 0 || id > 65535) {
+                    valid = false;
+                    break;
+                }
+                blacklist.push_back(static_cast<uint16_t>(id));
+            }
+            if (valid) {
+                settings.itemBlacklist = std::move(blacklist);
+                settingsChanged = true;
+            }
+        }
+        setTooltip("Comma-separated item IDs to leave on the ground.");
         if (settingsChanged) {
             bot.setAutoFarmSettings(settings);
             if (context.app != nullptr && context.app->bots != nullptr) {
@@ -785,11 +1169,110 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, PanelContext& context) 
             }
         }
         ImGui::EndDisabled();
-        setTooltip("Picks up every drop in range, one request per tile tick, until the bag is "
-                   "full or nothing is left.");
+        setTooltip("Walks to and picks up every eligible drop, one request per tile tick, until "
+                   "the bag is full or nothing is left.");
         if (!collectStatus_.empty()) {
             coloredText(collectStatus_, collectStatusKind_);
         }
+    }
+    endCard();
+
+    if (twoColumns) {
+        ImGui::EndGroup();
+    }
+    if (beginCard("pacing", icon::label(icon::Clock, "Action pacing"))) {
+        // int copies, not int& onto the uint32_t fields: an int& bound to a
+        // uint32_t through a cast is a strict-aliasing violation, and ImGui
+        // writes a signed int into it.
+        const zephyr::bot::ActionPacer::Settings current = bot.pacer().settings();
+        int walkMs = static_cast<int>(current.walkMs);
+        int tileMs = static_cast<int>(current.tileMs);
+        int chatMs = static_cast<int>(current.chatMs);
+        int inventoryMs = static_cast<int>(current.inventoryMs);
+        int warpMs = static_cast<int>(current.warpMs);
+        int jitterMs = static_cast<int>(current.jitterMs);
+        bool changed = false;
+        bool committed = false;
+        // One label column for the whole card, so every track starts at the same
+        // x regardless of which label is longest.
+        const float labelWidth = ImGui::CalcTextSize("Drop / wear").x;
+
+        bool ended = false;
+        changed |= delaySlider("walk_ms", "Walk", walkMs, 0, 3000, labelWidth, &ended);
+        committed |= ended;
+        setTooltip("Wait between walk steps.");
+        changed |= delaySlider("tile_ms", "Tile", tileMs, 0, 2000, labelWidth, &ended);
+        committed |= ended;
+        setTooltip("Wait between tile verbs: punch, place, collect, a fishing cast or reel.");
+        changed |= delaySlider("chat_ms", "Chat", chatMs, 0, 5000, labelWidth, &ended);
+        committed |= ended;
+        setTooltip("Wait between chat lines.");
+        changed |= delaySlider("inventory_ms", "Drop / wear", inventoryMs, 0, 2000, labelWidth, &ended);
+        committed |= ended;
+        setTooltip("Wait between bag verbs: drop, trash and wear.");
+        // A wider range than the others because the default is three seconds
+        // and the useful upper end is a deliberate "rarely" rather than a
+        // cosmetic number. Dropping to walk's 3s ceiling would make the default
+        // unreachable.
+        changed |= delaySlider("warp_ms", "Warp", warpMs, 0, 30000, labelWidth, &ended);
+        committed |= ended;
+        setTooltip("Wait between world loads. The slowest clock on purpose: a burst of "
+                   "join_request is a burst of world loads on the server.");
+
+        ImGui::Separator();
+
+        // Dynamic delay is exactly the jitter: "off" is a flat delay, "on" is a
+        // random extra in [0, jitter]. A switch rather than a second concept, and
+        // not a new feature -- the pacer has done this since F-34. The slider is
+        // disabled while the switch is off, because a jitter value nothing reads
+        // is the dummy control this card's neighbour exists to avoid.
+        bool dynamicDelay = current.jitterMs > 0;
+        if (toggleSwitch("pacing_jitter", "Dynamic delay (jitter)", dynamicDelay)) {
+            if (dynamicDelay && jitterMs == 0) {
+                jitterMs = 250;
+            }
+            if (!dynamicDelay) {
+                jitterMs = 0;
+            }
+            changed = true;
+            // A switch is a complete edit, unlike a slider drag: persist at once.
+            committed = true;
+        }
+        setTooltip("Add a random extra delay to every action. This is what stops twenty "
+                   "bots from acting in lockstep, which is a traffic pattern the server can "
+                   "attribute.");
+        ImGui::BeginDisabled(!dynamicDelay);
+        changed |= delaySlider("jitter_ms", "Jitter", jitterMs, 0, 2000, labelWidth, &ended);
+        committed |= ended;
+        setTooltip("Every delay gets a random extra between 0 and this value.");
+        ImGui::EndDisabled();
+
+        if (changed) {
+            zephyr::bot::ActionPacer::Settings pacing = current;
+            pacing.walkMs = static_cast<uint32_t>(walkMs);
+            pacing.tileMs = static_cast<uint32_t>(tileMs);
+            pacing.chatMs = static_cast<uint32_t>(chatMs);
+            pacing.inventoryMs = static_cast<uint32_t>(inventoryMs);
+            pacing.warpMs = static_cast<uint32_t>(warpMs);
+            pacing.jitterMs = static_cast<uint32_t>(jitterMs);
+            // One door: this also updates config_.pacing, which is what a save()
+            // serializes. Editing the pacer alone left the durable copy at the
+            // startup numbers, so walk ms reverted on the next launch.
+            bot.setPacing(pacing);
+        }
+        if (committed && context.app != nullptr && context.app->bots != nullptr) {
+            // A drag changes the value on every frame; save only when an edit
+            // actually ended, or dragging one slider rewrites bots.json
+            // dozens of times.
+            static_cast<void>(context.app->bots->save());
+        }
+
+        ImGui::Separator();
+        // One line, not three property rows: these three are the pacer's health
+        // and are read together, and a row each turns a summary into a table.
+        mutedText("Allowed " + std::to_string(bot.pacer().allowed()) + " · refused " +
+                  std::to_string(bot.pacer().refused()) + " · last delay " +
+                  formatDelay(static_cast<uint64_t>(bot.pacer().lastDelayMs())));
     }
     endCard();
 
@@ -872,6 +1355,18 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
         propertyRow("sign-in",
                     bot.config().ltokenKey.empty() ? "GrowID and password" : "saved token");
         propertyRow("script", snapshot.scriptName.empty() ? "none" : snapshot.scriptName);
+        ImGui::BeginDisabled(!bot.connection().connected());
+        if (ImGui::Button("Copy LToken")) {
+            const auto record = bot.connection().authenticatedLtoken();
+            if (record.empty()) {
+                notify("This session has no complete LToken and device identity.", StatusKind::Warning);
+            } else {
+                ImGui::SetClipboardText(record.c_str());
+                notify("LToken copied", StatusKind::Success);
+            }
+        }
+        ImGui::EndDisabled();
+        setTooltip("Copy the authenticated session as token|rid|mac|wk");
     }
     endCard();
     nextColumn();
@@ -1135,6 +1630,7 @@ void BotDetailPanel::drawSession(zephyr::bot::Bot& bot, PanelContext& context) {
     }
     endCard();
     ImGui::PopStyleVar();
+    drawAutomationStats(bot);
 }
 
 void BotDetailPanel::applyProxyEdit(zephyr::bot::Bot& bot, PanelContext& context) {
@@ -1167,6 +1663,7 @@ void BotDetailPanel::applyProxyEdit(zephyr::bot::Bot& bot, PanelContext& context
 }
 
 void BotDetailPanel::drawInventory(zephyr::bot::Bot& bot) {
+    drawInventoryItemAction(bot);
     const zephyr::game::Inventory& inventory = bot.inventory();
     // One row per distinct item id, which is the only shape the wire supports:
     // the server sends a run of (id, amount) pairs with no slot numbers at all
@@ -1174,6 +1671,7 @@ void BotDetailPanel::drawInventory(zephyr::bot::Bot& bot) {
     // 200 slots and drew the slot index for every empty one, which is where the
     // wall of stray digits came from -- there is no "slot 137" in the protocol.
     std::vector<zephyr::game::Inventory::Entry> items = inventory.entries();
+    std::erase_if(items, [](const auto& item) { return item.id == game::kGemItemId; });
 
     ImGui::Text("%zu item stack%s, %zu of %zu slots used", items.size(),
                 items.size() == 1 ? "" : "s", inventory.usedSlots(),
@@ -1327,6 +1825,11 @@ void BotDetailPanel::drawInventory(zephyr::bot::Bot& bot) {
     const float spacing = ImGui::GetStyle().ItemSpacing.x;
     const float actionWidth = std::max(
         70.0f, (ImGui::GetContentRegionAvail().x - spacing * 2.0f) / 3.0f);
+    bool openItemAction = false;
+    const bool canDrop = bot.state() == zephyr::bot::BotState::InWorld &&
+                         bot.hasWorld() && bot.localPlayer() != nullptr;
+    const bool canTrash = bot.state() == zephyr::bot::BotState::InWorld ||
+                          bot.state() == zephyr::bot::BotState::Connected;
     if (beginToolbarRow("inventory_actions")) {
         ImGui::BeginDisabled(!wearable);
         if (actionButton(icon::User, "Wear", wearable,
@@ -1343,67 +1846,80 @@ void BotDetailPanel::drawInventory(zephyr::bot::Bot& bot) {
         }
         ImGui::EndDisabled();
         ImGui::SameLine();
-        if (actionButton(icon::SignOut, "Drop", true,
-                         "Drop the whole stack on the ground; asks first",
+        if (actionButton(icon::SignOut, "Drop", canDrop,
+                         canDrop ? "Choose how many to drop" : "Join a world to drop items",
                          0, actionWidth, ButtonVariant::Quiet)) {
-            confirmDrop_ = true;
+            inventoryItemAction_ = InventoryItemAction{
+                bot.id(), selected->id, static_cast<int>(selected->count), false};
+            openItemAction = true;
         }
         ImGui::SameLine();
-        if (actionButton(icon::Delete, "Trash", true,
-                         "Destroy the whole stack; asks first",
+        if (actionButton(icon::Delete, "Trash", canTrash,
+                         canTrash ? "Choose how many to delete permanently" : "Connect the bot first",
                          0, actionWidth, ButtonVariant::Destructive)) {
-            confirmTrash_ = true;
+            inventoryItemAction_ = InventoryItemAction{bot.id(), selected->id, 1, true};
+            openItemAction = true;
         }
     }
     endToolbarRow();
-    const std::string stack = name + " x" + std::to_string(selected->count);
-    // Drop amount: >1 asks how many via a popup; ==1 stays the whole-stack
-    // confirm. Bot::drop(id, count) already carries the amount through to the
-    // drop_item dialog answer.
-    if (confirmDrop_ && selected->count > 1) {
-        confirmDrop_ = false;
-        dropCount_ = static_cast<int>(selected->count);
-        ImGui::OpenPopup("inventory_drop_amount");
-    }
-    if (ImGui::BeginPopupModal("inventory_drop_amount", nullptr,
-                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
-        sectionLabel("Drop how many?", {}, SectionLevel::Card);
-        ImGui::TextUnformatted(stack.c_str());
-        ImGui::SetNextItemWidth(160.0f);
-        ImGui::InputInt("Amount", &dropCount_, 1, 10,
-                        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsDecimal);
-        dropCount_ = std::clamp(dropCount_, 1, static_cast<int>(selected->count));
-        if (ImGui::Button("Cancel")) {
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Drop")) {
-            const core::Status status = bot.drop(selected->id, static_cast<uint32_t>(dropCount_));
-            inventoryStatus_ = status.isOk()
-                                   ? ("dropping " + std::to_string(dropCount_) + " " + name)
-                                   : status.error().toString();
-            inventoryStatusKind_ = status.isOk() ? StatusKind::Success : StatusKind::Warning;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
-    }
-    if (confirmAction("inventory_drop", confirmDrop_, "Drop the whole stack?",
-                      stack + " will leave the bag and fall on the ground.",
-                      "Drop")) {
-        const core::Status status = bot.drop(selected->id);
-        inventoryStatus_ = status.isOk() ? "dropping " + name : status.error().toString();
-        inventoryStatusKind_ = status.isOk() ? StatusKind::Success : StatusKind::Warning;
-    }
-    if (confirmAction("inventory_trash", confirmTrash_, "Destroy the whole stack?",
-                      stack + " will be deleted permanently. This cannot be undone.",
-                      "Trash")) {
-        const core::Status status = bot.trash(selected->id);
-        inventoryStatus_ = status.isOk() ? "trashing " + name : status.error().toString();
-        inventoryStatusKind_ = status.isOk() ? StatusKind::Success : StatusKind::Warning;
+    if (openItemAction) {
+        inventoryStatus_.clear();
+        ImGui::OpenPopup("Item quantity##inventory_item_action");
     }
     if (!inventoryStatus_.empty()) {
         coloredText(inventoryStatus_, inventoryStatusKind_);
     }
+}
+
+void BotDetailPanel::drawInventoryItemAction(zephyr::bot::Bot& bot) {
+    if (!ImGui::BeginPopupModal("Item quantity##inventory_item_action", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+        return;
+    }
+    if (!inventoryItemAction_ || inventoryItemAction_->botId != bot.id()) {
+        inventoryItemAction_.reset();
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+    auto& action = *inventoryItemAction_;
+    const uint32_t available = bot.inventory().countOf(action.itemId);
+    const std::string name = bot.items() != nullptr ? bot.items()->nameOf(action.itemId) : "";
+    const std::string label = name.empty() ? "Item #" + std::to_string(action.itemId) : name;
+    sectionLabel(action.trash ? "Trash items" : "Drop items", {}, SectionLevel::Card);
+    propertyRow(label, std::to_string(available) + " in bag");
+    if (action.trash) mutedText("Trashed items are permanently deleted.");
+    ImGui::SetNextItemWidth(space(40));
+    ImGui::InputInt("Amount", &action.amount, 1, 10, ImGuiInputTextFlags_CharsDecimal);
+    const bool valid = action.amount > 0 && static_cast<uint32_t>(action.amount) <= available;
+    if (ImGui::Button("Cancel")) {
+        inventoryItemAction_.reset();
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+    ImGui::SameLine();
+    if (actionButton(action.trash ? icon::Delete : icon::SignOut,
+                     action.trash ? "Trash" : "Drop", valid, "Enter an amount from the bag",
+                     0, 0.0f, action.trash ? ButtonVariant::Destructive : ButtonVariant::Primary)) {
+        const auto count = static_cast<uint32_t>(action.amount);
+        const core::Status status = action.trash ? bot.trash(action.itemId, count)
+                                                 : bot.drop(action.itemId, count);
+        if (status.isOk()) {
+            inventoryStatus_ = (action.trash ? "Trash requested for " : "Drop requested for ") +
+                               std::to_string(count) + " × " + label;
+            inventoryStatusKind_ = StatusKind::Neutral;
+            inventoryItemAction_.reset();
+            ImGui::CloseCurrentPopup();
+        } else {
+            inventoryStatus_ = status.error().toString();
+            inventoryStatusKind_ = StatusKind::Warning;
+        }
+    }
+    if (!inventoryStatus_.empty() && inventoryStatusKind_ == StatusKind::Warning) {
+        coloredText(inventoryStatus_, inventoryStatusKind_, true);
+    }
+    ImGui::EndPopup();
 }
 
 void BotDetailPanel::drawPlayers(zephyr::bot::Bot& bot) {
@@ -1412,7 +1928,7 @@ void BotDetailPanel::drawPlayers(zephyr::bot::Bot& bot) {
 
     std::vector<const zephyr::game::Player*> players;
     for (const zephyr::game::Player* player : bot.players().snapshot()) {
-        if (!playerFilter_.empty() && player->name.find(playerFilter_) == std::string::npos) {
+        if (!playerFilter_.empty() && game::colorStripped(player->name).find(playerFilter_) == std::string::npos) {
             continue;
         }
         players.push_back(player);
@@ -1443,7 +1959,8 @@ void BotDetailPanel::drawPlayers(zephyr::bot::Bot& bot) {
                              switch (sortColumn) {
                              case 0: return ascending ? a->netId < b->netId : a->netId > b->netId;
                              case 1: {
-                                 const int compared = _stricmp(a->name.c_str(), b->name.c_str());
+                                 const int compared = _stricmp(game::colorStripped(a->name).c_str(),
+                                                               game::colorStripped(b->name).c_str());
                                  return ascending ? compared < 0 : compared > 0;
                              }
                              case 2: return ascending ? a->x < b->x : a->x > b->x;
@@ -1465,7 +1982,8 @@ void BotDetailPanel::drawPlayers(zephyr::bot::Bot& bot) {
             ImGui::PushID(player->netId);
             if (table.nextRow()) {
                 table.textCell(0, std::to_string(player->netId), StatusKind::Idle);
-                table.textCell(1, player->name, StatusKind::Neutral);
+                const float width = table.nextColumn(1);
+                growtopiaText(player->name, ImGui::GetColorU32(ImGuiCol_Text), width);
                 table.numberCell(2, std::to_string(player->x));
                 table.numberCell(3, std::to_string(player->y));
                 table.textCell(4, zephyr::game::toString(player->state),
@@ -1489,17 +2007,10 @@ void BotDetailPanel::drawAutomation(zephyr::bot::Bot& bot, PanelContext& context
         return;
     }
 
-    // Sub-tabs in the same toggle style as the row above, without glyphs:
-    // the row above is the page's navigation and this one is a section of it, and
-    // dropping the icons is what makes the difference read at a glance. The row
-    // wraps, so a narrow panel puts them on two lines rather than cutting the
-    // last one off.
-    //
-    // Auto Farm tab removed (owner request): farm + AutoCollect live on the
-    // Farm tab below the grid card. One Farm tab, one place for the settings.
-    static const char* kAutoLabels[] = {"Farm", "Spam", "Fish", "Plant", "Rotation", "Malady", "Factory"};
+    static const char* kAutoLabels[] = {"Farm", "Dirt Farm", "Spam", "Fish", "Plant",
+                                       "Malady", "Factory", "Geiger", "Plant & Harvest"};
     const auto drawMalady = [&bot, &context] {
-        if (beginCard("active_malady", "Malady")) {
+        if (beginCard("active_malady", "")) {
             const std::string active = bot.activeMalady();
             propertyRow("Active", active.empty() ? "No malady reported" : active);
             auto config = bot.configSnapshot();
@@ -1519,8 +2030,6 @@ void BotDetailPanel::drawAutomation(zephyr::bot::Bot& bot, PanelContext& context
                 changed |= ImGui::InputInt("Return Y", &settings.otherY);
             } else if (settings.target == 3) {
                 changed |= textField("malady_chat", settings.chat, "Chat message");
-            } else if (settings.target == 4) {
-                mutedText("Uses the bait and water tile from Fish.");
             }
             ImGui::EndDisabled();
             if (changed) {
@@ -1546,6 +2055,34 @@ void BotDetailPanel::drawAutomation(zephyr::bot::Bot& bot, PanelContext& context
         }
         endCard();
     };
+    const auto drawSelected = [&] {
+        switch (automationTab_) {
+        case 1: drawDirtFarm(bot, context); break;
+        case 2: drawChatSpam(bot, context); break;
+        case 3: drawAutoFishing(bot, context); break;
+        case 4: drawAutoPlant(bot); break;
+        case 5: drawMalady(); break;
+        case 6: drawFactory(bot, context); break;
+        case 7: drawAutoGeiger(bot, context); break;
+        case 8: drawPlantHarvest(bot, context); break;
+        default: drawFarm(bot, context); break;
+        }
+    };
+    const auto drawCentered = [&] {
+        const float available = ImGui::GetContentRegionAvail().x;
+        const float width = std::min(available, 30.0f * ImGui::GetFontSize());
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (available - width) * 0.5f);
+        if (ImGui::BeginChild("##auto_controls", ImVec2(width, 0.0f))) {
+            drawSelected();
+            const auto history = bot.automation()->history();
+            if (!history.empty() && ImGui::CollapsingHeader("History")) {
+                for (const auto& line : history) {
+                    mutedText(line, true);
+                }
+            }
+        }
+        ImGui::EndChild();
+    };
     const float availW = ImGui::GetContentRegionAvail().x;
     const bool side = availW >= 560.0f;
     const float listW = side ? 128.0f : 0.0f;
@@ -1557,23 +2094,11 @@ void BotDetailPanel::drawAutomation(zephyr::bot::Bot& bot, PanelContext& context
                     automationTab_ = i;
                 }
             }
-            sectionHeader("History");
-            for (const std::string& line : bot.automation()->history()) {
-                mutedText(line);
-            }
         }
         ImGui::EndChild();
         ImGui::SameLine();
         if (ImGui::BeginChild("##auto_detail", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
-            switch (automationTab_) {
-            case 6: drawFactory(bot, context); break;
-            case 5: drawMalady(); break;
-            case 4: drawRotation(bot, context); break;
-            case 1: drawChatSpam(bot, context); break;
-            case 2: drawAutoFishing(bot, context); break;
-            case 3: drawAutoPlant(bot); break;
-            default: drawFarm(bot, context); break;
-            }
+            drawCentered();
         }
         ImGui::EndChild();
         return;
@@ -1581,22 +2106,93 @@ void BotDetailPanel::drawAutomation(zephyr::bot::Bot& bot, PanelContext& context
     const int picked =
         drawTabRow("##botdetail_autotabs", nullptr, kAutoLabels, IM_ARRAYSIZE(kAutoLabels), automationTab_, 30.0f);
     if (picked >= 0) automationTab_ = picked;
-    ImGui::Dummy(ImVec2(0.0f, 4.0f));
-    switch (automationTab_) {
-    case 6: drawFactory(bot, context); break;
-    case 5: drawMalady(); break;
-    case 4: drawRotation(bot, context); break;
-    case 1: drawChatSpam(bot, context); break;
-    case 2: drawAutoFishing(bot, context); break;
-    case 3: drawAutoPlant(bot); break;
-    default: drawFarm(bot, context); break;
+    drawCentered();
+}
+
+void BotDetailPanel::drawAutoGeiger(zephyr::bot::Bot& bot, PanelContext& context) {
+    const bool visible = beginCard("auto_geiger", "AutoGeiger");
+    if (visible) {
+        auto settings = bot.configSnapshot().autoGeiger;
+        auto& tasks = *bot.automation();
+        const bool active = tasks.hasTaskNamed(zephyr::bot::AutoGeigerTask::kName);
+
+        if (const auto signal = bot.lastGeigerSignal()) {
+            propertyRow("Last signal", std::string(zephyr::bot::toString(signal->area)) + " (" +
+                        std::to_string(signal->x) + ", " + std::to_string(signal->y) + ")");
+        } else {
+            propertyRow("Last signal", "No reading in this world");
+        }
+        ImGui::BeginDisabled(active);
+        const auto fieldLabel = [](const char* label) {
+            const float fieldX = ImGui::GetCursorPosX() + space(30);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(label);
+            ImGui::SameLine(fieldX);
+        };
+        const auto field = [&](const char* label, std::string& value, const char* placeholder) {
+            fieldLabel(label);
+            return textField(label, value, placeholder, 0, ImGui::GetContentRegionAvail().x);
+        };
+        bool edited = field("Hunt world", settings.huntWorld, "Clear world");
+        edited |= field("Pickup world", settings.pickupWorld, "Optional");
+        edited |= field("Loot world", settings.lootWorld, "Optional");
+        edited |= field("Loot item IDs", settings.lootItemIds, "Comma-separated");
+        fieldLabel("Recharge");
+        ImGui::SetNextItemWidth(-1.0f);
+        edited |= ImGui::SliderInt("##geiger_recharge", &settings.rechargeMinutes, 1, 60, "%d min");
+        ImGui::EndDisabled();
+        if (edited) bot.setAutoGeigerSettings(settings);
+
+        const auto valid = zephyr::bot::AutoGeigerTask::validate(settings);
+        const bool ready = zephyr::bot::isOnline(bot.state()) && !bot.configSnapshot().startPaused;
+        const bool available = tasks.idle() ||
+                               (tasks.stats().queued == 1 && tasks.hasTaskNamed("auto-collect"));
+        const std::string hint = active ? "Stop the search or recharge cycle"
+            : !valid.isOk() ? valid.error().toString()
+            : !ready ? "Connect and resume the bot first"
+            : !available ? "Stop other automation first"
+            : "Save settings and start searching in a clear world";
+        if (actionButton(active ? icon::Stop : icon::Run,
+                         active ? "Stop AutoGeiger" : "Start AutoGeiger",
+                         active || (ready && available && valid.isOk()), hint.c_str(), 1, 0.0f,
+                         ButtonVariant::Primary)) {
+            core::Status result = core::Status::ok();
+            if (active) {
+                result = tasks.cancelTaskNamed(zephyr::bot::AutoGeigerTask::kName);
+            } else {
+                if (context.app != nullptr && context.app->bots != nullptr) {
+                    result = context.app->bots->save();
+                }
+                if (result.isOk()) {
+                    result = tasks.enqueue(std::make_shared<zephyr::bot::AutoGeigerTask>(settings), 1);
+                }
+            }
+            if (!result.isOk()) notify(result.error().toString(), StatusKind::Error);
+        }
+        mutedText("Use a clear hunt world. Without a loot world, rewards stay in the bag.", true);
+        if (active) {
+            propertyRow("Status", tasks.currentTaskName() == zephyr::bot::AutoGeigerTask::kName
+                                      ? "Active" : "Queued");
+        }
+        if (const auto& fleet = bot.fleet()) {
+            const auto totals = fleet->geigerTotals();
+            propertyRow("Fleet finds this run", std::to_string(totals.finds));
+            if (!totals.items.empty() && ImGui::TreeNode("Fleet loot")) {
+                std::vector<std::pair<uint16_t, uint64_t>> sorted(totals.items.begin(), totals.items.end());
+                std::ranges::sort(sorted);
+                for (const auto& [id, count] : sorted) {
+                    const std::string name = bot.items() != nullptr ? bot.items()->nameOf(id) : "";
+                    propertyRow(name.empty() ? "Item #" + std::to_string(id) : name, std::to_string(count));
+                }
+                ImGui::TreePop();
+            }
+        }
     }
-    sectionHeader("History");
-    for (const std::string& line : bot.automation()->history()) mutedText(line);
+    endCard();
 }
 
 void BotDetailPanel::drawFactory(zephyr::bot::Bot& bot, PanelContext& context) {
-    if (beginCard("factory_setup", "Factory")) {
+    if (beginCard("factory_setup", "")) {
         auto config = bot.configSnapshot();
         auto& plan = config.factory;
         auto* automation = bot.automation();
@@ -1656,7 +2252,7 @@ void BotDetailPanel::drawFactory(zephyr::bot::Bot& bot, PanelContext& context) {
 
 void BotDetailPanel::drawRotation(zephyr::bot::Bot& bot, PanelContext& context) {
     if (rotationBotId_ != bot.id()) {
-        const auto& saved = bot.config();
+        const auto saved = bot.configSnapshot();
         rotationBotId_ = bot.id();
         rotationFarms_.clear();
         for (const std::string& world : saved.rotationWorlds) {
@@ -1670,111 +2266,292 @@ void BotDetailPanel::drawRotation(zephyr::bot::Bot& bot, PanelContext& context) 
         rotationFarmSeconds_ = static_cast<int>(saved.rotationFarmSeconds);
         rotationHomeSeconds_ = static_cast<int>(saved.rotationHomeSeconds);
         rotationSeedDropAmount_ = static_cast<int>(saved.rotationSeedDropAmount);
+        rotationSeedThreshold_ = static_cast<int>(saved.rotationSeedStorageThreshold);
+        rotationRestSeconds_ = static_cast<int>(saved.rotationRestSeconds);
+        rotationGemLimit_ = static_cast<int>(saved.rotationGemLimit);
         rotationStatus_.clear();
     }
-    if (beginCard("farm_rotation", "Rotation")) {
-        // No Save button: every field commits on blur (IsItemDeactivatedAfterEdit
-        // fires per widget right after it was drawn) and the save below runs
-        // once per card frame that ended an edit, never per keystroke.
-        bool rotationEdited = false;
-        textArea("##rotation_farms", rotationFarms_,
-                 ImVec2(ImGui::GetContentRegionAvail().x, 72.0f));
-        rotationEdited |= ImGui::IsItemDeactivatedAfterEdit();
-        textField("rotation_home", rotationHome_, "Home world (optional)");
-        rotationEdited |= ImGui::IsItemDeactivatedAfterEdit();
-        textField("rotation_storage", rotationStorage_, "Seed storage world (optional)");
-        rotationEdited |= ImGui::IsItemDeactivatedAfterEdit();
-        ImGui::SetNextItemWidth(130.0f);
-        ImGui::InputInt("Seed ID", &rotationSeedId_);
-        rotationEdited |= ImGui::IsItemDeactivatedAfterEdit();
-        ImGui::SetNextItemWidth(130.0f);
-        ImGui::InputInt("Block ID for home PnB", &rotationBlockId_);
-        rotationEdited |= ImGui::IsItemDeactivatedAfterEdit();
-        ImGui::SetNextItemWidth(130.0f);
-        ImGui::InputInt("Farm seconds per world", &rotationFarmSeconds_);
-        rotationEdited |= ImGui::IsItemDeactivatedAfterEdit();
-        ImGui::SetNextItemWidth(130.0f);
-        ImGui::InputInt("Home PnB seconds", &rotationHomeSeconds_);
-        rotationEdited |= ImGui::IsItemDeactivatedAfterEdit();
-        ImGui::SetNextItemWidth(130.0f);
-        ImGui::InputInt("Store seeds at count", &rotationSeedDropAmount_);
-        rotationEdited |= ImGui::IsItemDeactivatedAfterEdit();
+    static const char* const labels[] = {"Bot", "Farm", "Storage"};
+    const int picked = drawTabRow("##rotation_tabs", nullptr, labels, IM_ARRAYSIZE(labels),
+                                  rotationTab_, ImGui::GetFrameHeight());
+    if (picked >= 0) rotationTab_ = picked;
 
-        const auto save = [&] {
-            zephyr::bot::BotConfig config = bot.config();
-            config.rotationWorlds.clear();
-            size_t start = 0;
-            while (start < rotationFarms_.size()) {
-                const size_t end = rotationFarms_.find('\n', start);
-                const std::string line = rotationFarms_.substr(start,
-                    end == std::string::npos ? std::string::npos : end - start);
-                const size_t first = line.find_first_not_of(" \t\r");
-                if (first != std::string::npos) {
-                    const size_t last = line.find_last_not_of(" \t\r");
-                    const std::string name = line.substr(first, last - first + 1);
-                    if (std::find(config.rotationWorlds.begin(), config.rotationWorlds.end(), name) ==
-                        config.rotationWorlds.end()) config.rotationWorlds.push_back(name);
-                }
-                if (end == std::string::npos) break;
-                start = end + 1;
+    auto config = bot.configSnapshot();
+    auto* automation = bot.automation();
+    const bool enabled = automation->hasTaskNamed("farm rotation");
+    bool edited = false;
+    const auto save = [&] {
+        config.rotationWorlds.clear();
+        std::istringstream worlds(rotationFarms_);
+        std::string line;
+        while (std::getline(worlds, line)) {
+            const size_t first = line.find_first_not_of(" \t\r");
+            if (first == std::string::npos) continue;
+            std::string name = line.substr(first, line.find_last_not_of(" \t\r") - first + 1);
+            if (std::find(config.rotationWorlds.begin(), config.rotationWorlds.end(), name) ==
+                config.rotationWorlds.end()) {
+                config.rotationWorlds.push_back(std::move(name));
             }
-            config.rotationHomeWorld = rotationHome_;
-            config.rotationSeedStorageWorld = rotationStorage_;
-            config.rotationBlockId = static_cast<uint16_t>(std::clamp(rotationBlockId_, 0, 65535));
-            config.rotationSeedId = static_cast<uint16_t>(std::clamp(rotationSeedId_, 0, 65535));
-            config.rotationFarmSeconds = static_cast<uint32_t>(std::clamp(rotationFarmSeconds_, 30, 3600));
-            config.rotationHomeSeconds = static_cast<uint32_t>(std::clamp(rotationHomeSeconds_, 10, 3600));
-            config.rotationSeedDropAmount = static_cast<uint32_t>(std::clamp(rotationSeedDropAmount_, 1, 200));
-            bot.updateConfig(config);
-            if (context.app != nullptr && context.app->bots != nullptr) {
-                static_cast<void>(context.app->bots->save());
-            }
-            return config;
-        };
-        if (rotationEdited) {
-            save();
-            rotationStatus_ = "Rotation saved (automatic)";
-            rotationStatusKind_ = StatusKind::Success;
         }
-        const bool running = bot.automation()->hasTaskNamed("farm rotation");
-        if (running) {
-            if (ImGui::Button("Stop rotation")) {
-                static_cast<void>(bot.automation()->cancelTaskNamed("farm rotation"));
-                rotationStatus_ = "Rotation stopped";
-                rotationStatusKind_ = StatusKind::Neutral;
-            }
-        } else {
-            ImGui::BeginDisabled(!zephyr::bot::isOnline(bot.state()));
-            if (ImGui::Button("Start rotation")) {
-                const auto config = save();
-                zephyr::bot::RotationPlan plan = zephyr::bot::rotationPlanFromConfig(config);
-                const auto* seed = bot.items() != nullptr ? bot.items()->find(plan.seedId) : nullptr;
-                if (plan.farms.empty() || seed == nullptr || !seed->isSeedItem()) {
-                    rotationStatus_ = "Add a farm world and a valid seed ID";
-                    rotationStatusKind_ = StatusKind::Error;
+        config.rotationHomeWorld = rotationHome_;
+        config.rotationSeedStorageWorld = rotationStorage_;
+        config.rotationBlockId = static_cast<uint16_t>(std::clamp(rotationBlockId_, 0, 65535));
+        config.rotationSeedId = static_cast<uint16_t>(std::clamp(rotationSeedId_, 0, 65535));
+        config.rotationFarmSeconds = static_cast<uint32_t>(std::clamp(rotationFarmSeconds_, 30, 3600));
+        config.rotationHomeSeconds = static_cast<uint32_t>(std::clamp(rotationHomeSeconds_, 10, 3600));
+        config.rotationSeedDropAmount = static_cast<uint32_t>(std::clamp(rotationSeedDropAmount_, 1, 200));
+        config.rotationSeedStorageThreshold = static_cast<uint32_t>(rotationSeedThreshold_);
+        config.rotationRestSeconds = static_cast<uint32_t>(rotationRestSeconds_);
+        config.rotationGemLimit = static_cast<uint32_t>(rotationGemLimit_);
+        bot.updateConfig(config);
+        if (context.app != nullptr && context.app->bots != nullptr) {
+            return context.app->bots->save();
+        }
+        return core::Status::ok();
+    };
+
+    const auto editNumber = [&](const char* label, int& value, int min, int max) {
+        ImGui::TextUnformatted(label);
+        ImGui::PushID(label);
+        ImGui::SetNextItemWidth(-1.0f);
+        const bool changed = ImGui::InputInt("##value", &value);
+        if (ImGui::IsItemDeactivatedAfterEdit() || (changed && !ImGui::IsItemActive())) {
+            value = std::clamp(value, min, max);
+            edited = true;
+        }
+        ImGui::PopID();
+    };
+
+    if (rotationTab_ == 0) {
+        const float width = ImGui::GetContentRegionAvail().x;
+        const bool side = width >= 520.0f;
+        const float column = side ? (width - ImGui::GetStyle().ItemSpacing.x) * 0.5f : 0.0f;
+        if (beginCard("rotation_options", "Options", column)) {
+            bool toggle = enabled;
+            const bool online = zephyr::bot::isOnline(bot.state());
+            const bool busy = !automation->idle();
+            ImGui::BeginDisabled(!enabled && (!online || busy));
+            if (toggleSwitch("enable_rotation", "Enable rotation", toggle)) {
+                if (!toggle) {
+                    static_cast<void>(automation->cancelTaskNamed("farm rotation"));
+                    rotationStatus_.clear();
                 } else {
-                    // Other automation holds tile positions in its current world.
-                    bot.automation()->cancelAll();
-                    const core::Status queued = bot.automation()->enqueue(
-                        std::make_shared<zephyr::bot::FarmRotationTask>(std::move(plan)), 1);
-                    rotationStatus_ = queued.isOk() ? "Rotation started" : queued.error().toString();
-                    rotationStatusKind_ = queued.isOk() ? StatusKind::Success : StatusKind::Error;
+                    core::Status result = save();
+                    auto plan = zephyr::bot::rotationPlanFromConfig(config);
+                    const auto* seed = bot.items() != nullptr ? bot.items()->find(plan.seedId) : nullptr;
+                    if (result.isOk() && (plan.farms.empty() || seed == nullptr || !seed->isSeedItem())) {
+                        result = core::Error(core::ErrorCode::INVALID_ARGUMENT,
+                                             "Add a farm world and a valid seed ID in Farm");
+                    }
+                    if (result.isOk()) {
+                        result = automation->enqueue(
+                            std::make_shared<zephyr::bot::FarmRotationTask>(std::move(plan)), 1);
+                    }
+                    rotationStatus_ = result.isOk() ? "" : std::string(result.error().message());
+                    rotationStatusKind_ = StatusKind::Error;
                 }
             }
             ImGui::EndDisabled();
+            if (!enabled && !online) mutedText("Connect the bot to start rotation.");
+            if (!enabled && online && busy) mutedText("Stop the active task to start rotation.");
+            edited |= toggleSwitch("rotation_collect", "Collect farm drops", config.autoFarm.autoCollect);
+            edited |= toggleSwitch("rotation_ignore_plant", "Ignore plant", config.rotationIgnorePlant);
+            edited |= toggleSwitch("rotation_enable_pnb", "PnB in Home", config.rotationPnbInHome);
         }
-        if (!rotationStatus_.empty()) coloredText(rotationStatus_, rotationStatusKind_, true);
+        endCard();
+
+        if (side) ImGui::SameLine();
+        if (beginCard("rotation_information", "Information", column)) {
+            propertyRow("Level", std::to_string(bot.level()));
+            propertyRow("Gems", std::to_string(bot.gems()) + (config.rotationGemLimit > 0
+                ? " / " + std::to_string(config.rotationGemLimit) : ""));
+            const std::string status = !enabled ? "Stopped"
+                : automation->currentTaskName() == "farm rotation"
+                    ? zephyr::bot::toString(automation->currentTaskState()) : "Queued";
+            propertyRow("Rotation status", status);
+            propertyRow("Current world", bot.hasWorld() ? bot.world().name() : "EXIT");
+        }
+        endCard();
+        if (beginCard("rotation_settings", "Settings")) {
+            const auto* items = bot.items();
+            const auto* seed = items != nullptr ? items->find(config.rotationSeedId) : nullptr;
+            propertyRow("Seed", seed != nullptr && seed->isSeedItem() ? seed->name : "Choose in Farm");
+            propertyRow("Farm worlds", std::to_string(config.rotationWorlds.size()));
+            propertyRow("Home PnB", !config.rotationPnbInHome || config.rotationHomeWorld.empty() || config.rotationBlockId == 0
+                                        ? "Off" : config.rotationHomeWorld);
+            propertyRow("Seed storage", config.rotationSeedStorageWorld.empty()
+                                            ? "Off" : config.rotationSeedStorageWorld);
+            editNumber("Stop at gem balance (0 = off)", rotationGemLimit_, 0, 1000000000);
+            editNumber("Rest between farms, seconds (0 = off)", rotationRestSeconds_, 0, 3600);
+            if (enabled) mutedText("Plan changes apply the next time rotation starts.");
+        }
+        endCard();
+    } else if (rotationTab_ == 1) {
+        if (beginCard("rotation_farm_worlds", "Farm worlds")) {
+            mutedText("Enter one world per line, in rotation order.");
+            ImGui::PushID("rotation_farms");
+            textArea("##worlds", rotationFarms_, ImVec2(-1.0f, space(26)));
+            edited |= ImGui::IsItemDeactivatedAfterEdit();
+            ImGui::PopID();
+            editNumber("Seed ID", rotationSeedId_, 0, 65535);
+            editNumber("Seconds per farm world", rotationFarmSeconds_, 30, 3600);
+        }
+        endCard();
+        if (beginCard("rotation_home_pnb", "PnB in Home")) {
+            ImGui::TextUnformatted("Home world");
+            textField("rotation_home", rotationHome_, "Optional", 0, -1.0f);
+            edited |= ImGui::IsItemDeactivatedAfterEdit();
+            editNumber("Block ID", rotationBlockId_, 0, 65535);
+            editNumber("PnB duration (seconds)", rotationHomeSeconds_, 10, 3600);
+        }
+        endCard();
+    } else {
+        if (beginCard("rotation_seed_storage", "Seed storage")) {
+            ImGui::TextUnformatted("Storage world");
+            textField("rotation_storage", rotationStorage_, "Optional", 0, -1.0f);
+            edited |= ImGui::IsItemDeactivatedAfterEdit();
+            editNumber("Seeds to keep", rotationSeedDropAmount_, 1, 200);
+            editNumber("Visit storage at seed count (0 = whenever there is excess)",
+                       rotationSeedThreshold_, 0, 200);
+        }
+        endCard();
+    }
+
+    if (edited) {
+        const core::Status result = save();
+        rotationStatus_ = result.isOk() ? "" : result.error().toString();
+        rotationStatusKind_ = StatusKind::Error;
+    }
+    if (!rotationStatus_.empty()) coloredText(rotationStatus_, rotationStatusKind_, true);
+}
+
+void BotDetailPanel::drawDirtFarm(zephyr::bot::Bot& bot, PanelContext& context) {
+    if (beginCard("dirt_farm", "")) {
+        auto& worldOptions = dirtFarmWorldOptions_[bot.id()];
+        auto* automation = bot.automation();
+        const bool running = automation != nullptr && automation->hasTaskNamed("dirt-farm");
+        sectionHeader("World setup");
+        ImGui::BeginDisabled(running);
+        bool autoPutSl = false;
+        bool autoPutJammer = false;
+        ImGui::BeginDisabled();
+        ImGui::Checkbox("Auto Put SL", &autoPutSl);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::Checkbox("No Numbers", &worldOptions.noNumbers);
+        ImGui::BeginDisabled();
+        ImGui::Checkbox("Auto Put Jammer", &autoPutJammer);
+        ImGui::EndDisabled();
+        constexpr int minLength = 5;
+        constexpr int maxLength = 20;
+        ImGui::SetNextItemWidth(ImGui::GetFrameHeight() * 3.5f);
+        ImGui::InputInt("World name length", &worldOptions.length, 1, 1,
+                        ImGuiInputTextFlags_CharsDecimal);
+        if (!ImGui::IsItemActive()) {
+            worldOptions.length = std::clamp(worldOptions.length, minLength, maxLength);
+        }
+        ImGui::EndDisabled();
+        const bool validLength = worldOptions.length >= minLength && worldOptions.length <= maxLength;
+        if (actionButton(icon::World, "Join Random World",
+                         validLength && automation != nullptr && automation->idle() &&
+                             zephyr::bot::isOnline(bot.state()),
+                         "Generate a world name with 5–20 characters and request one join.",
+                         0, ImGui::GetContentRegionAvail().x)) {
+            constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+            const size_t poolSize = worldOptions.noNumbers ? 26 : alphabet.size();
+            thread_local std::mt19937 generator(std::random_device{}());
+            std::uniform_int_distribution<size_t> pick(0, poolSize - 1);
+            std::string name(static_cast<size_t>(worldOptions.length), ' ');
+            for (char& character : name) {
+                character = alphabet[pick(generator)];
+            }
+            const auto status = bot.warp(name, false);
+            dirtFarmStatus_ = status.isOk() ? "Joining " + name : status.error().toString();
+        }
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        sectionHeader("Storage and notifications");
+        auto& webhook = dirtFarmWebhookUrls_[bot.id()];
+        ImGui::BeginDisabled(running);
+        textField("dirt_farm_storage", worldOptions.storageWorld, "Storage World (optional)",
+                  0, -1.0f);
+        setTooltip("Saved for this session. Automatic storage is not available yet.");
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::InputTextWithHint("##dirt_farm_webhook", "Webhook URL (optional)",
+                                 webhook.data(), webhook.size(), ImGuiInputTextFlags_Password);
+        ImGui::EndDisabled();
+        ImGui::Spacing();
+        const bool ready = bot.hasWorld() && bot.localPlayer() != nullptr &&
+                           automation != nullptr && automation->idle() && !bot.config().startPaused;
+        if (actionButton(running ? icon::Stop : icon::Run,
+                         running ? "Stop Dirt Farm" : "Start Dirt Farm", running || ready,
+                         running ? "Stop after the current action."
+                                 : "Start on the White Door row.",
+                         0, ImGui::GetContentRegionAvail().x,
+                         running ? ButtonVariant::Destructive : ButtonVariant::Primary)) {
+            if (running) {
+                const auto status = automation->cancelTaskNamed("dirt-farm");
+                dirtFarmStatus_ = status.isOk() ? "Stopped" : status.error().toString();
+            } else {
+                zephyr::bot::DirtFarmTask::Completion completion;
+                if (webhook.front() != '\0') {
+                    const std::string url = webhook.data();
+                    const auto parsed = net::parseUrl(url);
+                    if (context.app == nullptr || !parsed.hasValue() || !parsed.value().secure) {
+                        dirtFarmStatus_ = "Enter an HTTPS webhook URL or leave the field empty.";
+                        endCard();
+                        return;
+                    }
+                    completion = [tasks = &context.app->tasks, url](zephyr::bot::Bot& finishedBot) {
+                        const std::string message = "Dirt Farm complete in " + finishedBot.world().name();
+                        const std::string body = core::JsonValue::object({
+                            {"content", message},
+                            {"allowed_mentions", core::JsonValue::object({{"parse", core::JsonValue::array()}})}
+                        }).dump(-1);
+                        const auto queued = tasks->submit([url, body] {
+                            net::HttpClient http;
+                            net::HttpRequest request;
+                            request.method = net::HttpRequest::Method::Post;
+                            request.url = url;
+                            request.body = body;
+                            request.contentType = "application/json";
+                            request.timeoutMs = 5000;
+                            request.followRedirects = false;
+                            const auto response = http.perform(request);
+                            if (!response.hasValue() || !response.value().ok()) {
+                                LUM_WARN(kSubsystem, "Dirt Farm webhook delivery failed");
+                            }
+                        }, core::TaskPriority::Low);
+                        if (!queued.isOk()) finishedBot.logGame("Dirt Farm webhook could not be queued");
+                    };
+                }
+                const auto task = std::make_shared<zephyr::bot::DirtFarmTask>(std::move(completion), true);
+                const auto status = automation->enqueue(task, 1);
+                dirtFarmStatus_ = status.isOk() ? std::string{} : status.error().toString();
+            }
+        }
+        if (!dirtFarmStatus_.empty()) mutedText(dirtFarmStatus_, true);
+        if (bot.config().startPaused) mutedText("Resume the bot to start Dirt Farm.");
+        if (automation != nullptr) {
+            const auto history = automation->history();
+            if (!history.empty() && history.back().find("dirt-farm") != std::string::npos) {
+                mutedText(history.back(), true);
+            }
+        }
     }
     endCard();
+
 }
 
 void BotDetailPanel::drawFarm(zephyr::bot::Bot& bot, PanelContext& context) {
-    // One tab, one task, one button (owner request): the grid card (place-and-
-    // break) and the farm + AutoCollect card both live on the Farm tab. The
-    // farm card's Enabled starts "auto-farm", the grid card's Start starts
-    // "place-break"; last press wins (each cancels the other).
     drawReachGrids(bot, context, 0.0f);
+}
 
+void BotDetailPanel::drawAutomationStats(zephyr::bot::Bot& bot) {
+    if (!ImGui::CollapsingHeader("Automation stats and fleet")) {
+        return;
+    }
     const float spacing = ImGui::GetStyle().ItemSpacing.x;
     const float available = ImGui::GetContentRegionAvail().x;
     constexpr float kMinCardWidth = 280.0f;
@@ -1786,362 +2563,6 @@ void BotDetailPanel::drawFarm(zephyr::bot::Bot& bot, PanelContext& context) {
             ImGui::SameLine();
         }
     };
-    static_cast<void>(nextColumn);
-
-    // -- Auto Farm + AutoCollect ---------------------------------------------
-    {
-    const bool running = bot.automation() != nullptr &&
-                         bot.automation()->hasTaskNamed("auto-farm");
-    const bool collectRunning = bot.automation() != nullptr &&
-                                bot.automation()->hasTaskNamed("auto-collect");
-    const zephyr::bot::BotConfig farmConfig = bot.config();
-    if (beginCard("autofarm_settings", icon::label(icon::Wrench, "Auto Farm + AutoCollect"), 0.0f)) {
-        bool settingsChanged = false;
-        zephyr::bot::BotConfig::AutoFarmSettings settings = farmConfig.autoFarm;
-
-        // `running` is derived from the task queue, not panel state, so the
-        // switch writes its own copy and the difference between that and the
-        // queue decides what to do: on->Start, off->Stop. Reading the queue
-        // rather than a local flag is what makes a farm started from a preset or
-        // a script show as Enabled here.
-        bool enabled = running;
-        if (toggleSwitch("autofarm_enabled", "Enabled", enabled) && bot.automation() != nullptr) {
-            if (enabled) {
-                if (!bot.hasWorld()) {
-                    autoFarmStatus_ = "The bot needs to be in a world";
-                    autoFarmStatusKind_ = StatusKind::Warning;
-                } else {
-                    // One task at a time: the last press wins. Starting the farm
-                    // stops a running place-and-break instead of queueing this
-                    // task behind it forever.
-                    static_cast<void>(bot.automation()->cancelTaskNamed("place-break"));
-                    const auto built = zephyr::bot::PresetLibrary::build("auto-farm", bot);
-                    if (built.hasError()) {
-                        autoFarmStatus_ = built.error().toString();
-                        autoFarmStatusKind_ = StatusKind::Error;
-                    } else {
-                        const core::Status queued =
-                            bot.automation()->enqueue(built.value().front());
-                        autoFarmStatus_ = queued.isOk() ? "running" : queued.error().toString();
-                        autoFarmStatusKind_ =
-                            queued.isOk() ? StatusKind::Success : StatusKind::Error;
-                    }
-                }
-            } else {
-                const core::Status cancelled = bot.automation()->cancelTaskNamed("auto-farm");
-                // "No automation task named auto-farm" is exactly the state the
-                // switch asked for, so only a real refusal is worth printing.
-                if (cancelled.isOk()) {
-                    autoFarmStatus_ = "Stopped";
-                    autoFarmStatusKind_ = StatusKind::Idle;
-                } else {
-                    autoFarmStatus_ = cancelled.error().toString();
-                    autoFarmStatusKind_ = StatusKind::Error;
-                }
-            }
-        }
-        setTooltip("Run the farm on this bot. Turning this off cancels the running farm; "
-                   "turning it on queues it.");
-        // The four switches are one list: equal row height and one spacing token
-        // between every pair, including Enabled, so the labels and the switches
-        // form a grid. The radius ring (a detail of AutoCollect) used to sit
-        // between two of them, which broke that rhythm; it now follows the list.
-        const auto rowGap = [] { ImGui::Dummy(ImVec2(0.0f, space(1))); };
-        rowGap();
-        {
-            bool collectOn = collectRunning;
-            if (toggleSwitch("autofarm_autocollect", "AutoCollect", collectOn) &&
-                bot.automation() != nullptr) {
-                settings.autoCollect = collectOn;
-                if (collectOn) {
-                    if (!bot.hasWorld()) {
-                        collectStatus_ = "The bot needs to be in a world";
-                        collectStatusKind_ = StatusKind::Warning;
-                    } else {
-                        // Last press wins: starting collection stops a running
-                        // place-and-break instead of queueing behind it.
-                        static_cast<void>(bot.automation()->cancelTaskNamed("place-break"));
-                        const auto built = zephyr::bot::PresetLibrary::build("auto-collect", bot);
-                        if (built.hasError()) {
-                            collectStatus_ = built.error().toString();
-                            collectStatusKind_ = StatusKind::Error;
-                        } else {
-                            const core::Status queued =
-                                bot.automation()->enqueue(built.value().front());
-                            collectStatus_ = queued.isOk() ? "Collect running"
-                                                           : queued.error().toString();
-                            collectStatusKind_ =
-                                queued.isOk() ? StatusKind::Success : StatusKind::Error;
-                        }
-                    }
-                } else {
-                    const core::Status cancelled =
-                        bot.automation()->cancelTaskNamed("auto-collect");
-                    if (cancelled.isOk()) {
-                        collectStatus_ = "Collect stopped";
-                        collectStatusKind_ = StatusKind::Idle;
-                    } else {
-                        collectStatus_ = cancelled.error().toString();
-                        collectStatusKind_ = StatusKind::Error;
-                    }
-                }
-                bot.setAutoFarmSettings(settings);
-                if (context.app != nullptr && context.app->bots != nullptr) {
-                    static_cast<void>(context.app->bots->save());
-                }
-            }
-        }
-        setTooltip("Pick up drops in range. Runs as its own task when the farm is off; "
-                   "with the farm on, the farm's collector uses the same settings.");
-        rowGap();
-        settingsChanged |=
-            toggleSwitch("autofarm_ignore_gems", "Ignore Gems", settings.ignoreGems);
-        rowGap();
-        settingsChanged |= toggleSwitch("autofarm_ignore_essences", "Ignore Essences",
-                                        settings.ignoreEssences);
-        rowGap();
-
-        if (settings.autoCollect || collectRunning) {
-            int range = bot.collectRangeTiles();
-            ImGui::SetNextItemWidth(space(30));
-            if (ImGui::SliderInt("Collect Range", &range, 1,
-                                 bot::BotConfig::kMaxCollectRangeTiles)) {
-                bot.setCollectRangeTiles(range);
-            }
-            if (ImGui::IsItemDeactivatedAfterEdit() &&
-                context.app != nullptr && context.app->bots != nullptr) {
-                static_cast<void>(context.app->bots->save());
-            }
-        }
-
-        if (settingsChanged) {
-            bot.setAutoFarmSettings(settings);
-            if (context.app != nullptr && context.app->bots != nullptr) {
-                static_cast<void>(context.app->bots->save());
-            }
-        }
-
-        if (!autoFarmStatus_.empty()) {
-            coloredText(autoFarmStatus_, autoFarmStatusKind_);
-        }
-        if (!collectStatus_.empty()) {
-            coloredText(collectStatus_, collectStatusKind_);
-        }
-    }
-    endCard();
-    } // Auto Farm + AutoCollect card
-
-    // -- Auto Buy World Lock ---------------------------------------------------
-    // ponytail: the "auto-buy-wl" preset is owned by the engine lane; until it
-    // registers, PresetLibrary::build refuses and the card shows that refusal
-    // instead of a fake running state. The config write below is the durable
-    // half either way (auto_buy_wl* in bots.json).
-    {
-        if (autoBuyWlBotId_ != bot.id()) {
-            autoBuyWlBotId_ = bot.id();
-            const zephyr::bot::BotConfig savedConfig = bot.config();
-            autoBuyWlGems_ = static_cast<int>(
-                std::clamp<uint64_t>(savedConfig.autoBuyWlGems, 0, 100000));
-            autoBuyWlVendingWorld_ = savedConfig.autoBuyWlVendingWorld;
-            autoBuyWlDrop_ = savedConfig.autoBuyWlDrop;
-            autoBuyWlStatus_.clear();
-        }
-        const bool wlRunning = bot.automation() != nullptr &&
-                               bot.automation()->hasTaskNamed("auto-buy-wl");
-        const bool wlConfigured = !autoBuyWlVendingWorld_.empty();
-        const auto saveWl = [&](bool enabled) {
-            zephyr::bot::BotConfig config = bot.config();
-            config.autoBuyWl = enabled;
-            config.autoBuyWlGems =
-                static_cast<uint64_t>(std::clamp(autoBuyWlGems_, 0, 100000));
-            config.autoBuyWlVendingWorld = autoBuyWlVendingWorld_;
-            config.autoBuyWlDrop = autoBuyWlDrop_;
-            bot.updateConfig(config);
-            if (context.app != nullptr && context.app->bots != nullptr) {
-                static_cast<void>(context.app->bots->save());
-            }
-        };
-
-        if (beginCard("auto_buy_wl", icon::label(icon::Wrench, "Auto Buy World Lock"), 0.0f)) {
-            // Running is derived from the task queue like the AutoCollect
-            // switch: a task started from a preset or a script shows on.
-            bool enabled = wlRunning;
-            if (toggleSwitch("auto_buy_wl_enabled", "Auto Buy WL", enabled) &&
-                bot.automation() != nullptr) {
-                if (enabled) {
-                    if (!wlConfigured) {
-                        autoBuyWlStatus_ = "Set the vending world first";
-                        autoBuyWlStatusKind_ = StatusKind::Warning;
-                    } else {
-                        saveWl(true);
-                        // This card never cancels other tasks; it only
-                        // enqueues or cancels "auto-buy-wl" itself.
-                        const auto built =
-                            zephyr::bot::PresetLibrary::build("auto-buy-wl", bot);
-                        if (built.hasError()) {
-                            autoBuyWlStatus_ = built.error().toString();
-                            autoBuyWlStatusKind_ = StatusKind::Error;
-                        } else {
-                            const core::Status queued =
-                                bot.automation()->enqueue(built.value().front());
-                            autoBuyWlStatus_ =
-                                queued.isOk() ? "Running" : queued.error().toString();
-                            autoBuyWlStatusKind_ =
-                                queued.isOk() ? StatusKind::Success : StatusKind::Error;
-                        }
-                    }
-                } else {
-                    const core::Status cancelled =
-                        bot.automation()->cancelTaskNamed("auto-buy-wl");
-                    if (cancelled.isOk()) {
-                        autoBuyWlStatus_ = "Stopped";
-                        autoBuyWlStatusKind_ = StatusKind::Idle;
-                    } else {
-                        // "No automation task named auto-buy-wl" is exactly the
-                        // state the switch asked for, so only a real refusal
-                        // is worth printing.
-                        autoBuyWlStatus_ = cancelled.error().toString();
-                        autoBuyWlStatusKind_ = StatusKind::Error;
-                    }
-                    saveWl(false);
-                }
-            }
-
-            int gems = autoBuyWlGems_;
-            ImGui::SetNextItemWidth(180.0f);
-            if (ImGui::SliderInt("Gems threshold", &gems, 0, 100000, "%d")) {
-                autoBuyWlGems_ = std::clamp(gems, 0, 100000);
-            }
-            if (ImGui::IsItemDeactivatedAfterEdit()) {
-                saveWl(enabled);
-            }
-
-            static_cast<void>(textField("auto_buy_wl_vending", autoBuyWlVendingWorld_,
-                                        "World to buy in"));
-            if (ImGui::IsItemDeactivatedAfterEdit()) {
-                saveWl(enabled);
-            }
-            static_cast<void>(textField("auto_buy_wl_drop", autoBuyWlDrop_,
-                                        "Drop target (optional)"));
-            if (ImGui::IsItemDeactivatedAfterEdit()) saveWl(enabled);
-
-            if (enabled && !wlConfigured) {
-                coloredText("Set the vending world first", StatusKind::Warning, true);
-            }
-            if (!autoBuyWlStatus_.empty()) {
-                coloredText(autoBuyWlStatus_, autoBuyWlStatusKind_);
-            }
-        }
-        endCard();
-    } // Auto Buy World Lock card
-
-    // Pacing (PRD2 F-34). A user whose bot moves too fast needs to be able to
-    // slow it down, and the effective numbers include the jitter they cannot see
-    // otherwise. Full width: a labelled slider needs a real track, and half a
-    // card leaves it a stub.
-    // The secondary cards sit behind one disclosure: on the documented 720px
-    // window the Farm tab is otherwise four screens of settings, and pacing/stat
-    // controls are not what a user opens this tab to touch. Open by default when
-    // there is room.
-    const ImGuiTreeNodeFlags advancedFlags =
-        ImGui::GetContentRegionAvail().x >= 760.0f ? ImGuiTreeNodeFlags_DefaultOpen
-                                                   : ImGuiTreeNodeFlags_None;
-    if (ImGui::CollapsingHeader("Pacing, automation stats and fleet", advancedFlags)) {
-    if (beginCard("pacing", icon::label(icon::Clock, "Action pacing"))) {
-        // int copies, not int& onto the uint32_t fields: an int& bound to a
-        // uint32_t through a cast is a strict-aliasing violation, and ImGui
-        // writes a signed int into it.
-        const zephyr::bot::ActionPacer::Settings current = bot.pacer().settings();
-        int walkMs = static_cast<int>(current.walkMs);
-        int tileMs = static_cast<int>(current.tileMs);
-        int chatMs = static_cast<int>(current.chatMs);
-        int inventoryMs = static_cast<int>(current.inventoryMs);
-        int warpMs = static_cast<int>(current.warpMs);
-        int jitterMs = static_cast<int>(current.jitterMs);
-        bool changed = false;
-        bool committed = false;
-        // One label column for the whole card, so every track starts at the same
-        // x regardless of which label is longest.
-        const float labelWidth = ImGui::CalcTextSize("Drop / wear").x;
-
-        changed |= delaySlider("walk_ms", "Walk", walkMs, 0, 3000, labelWidth);
-        committed |= ImGui::IsItemDeactivatedAfterEdit();
-        setTooltip("Wait between walk steps.");
-        changed |= delaySlider("tile_ms", "Tile", tileMs, 0, 2000, labelWidth);
-        committed |= ImGui::IsItemDeactivatedAfterEdit();
-        setTooltip("Wait between tile verbs: punch, place, collect, a fishing cast or reel.");
-        changed |= delaySlider("chat_ms", "Chat", chatMs, 0, 5000, labelWidth);
-        committed |= ImGui::IsItemDeactivatedAfterEdit();
-        setTooltip("Wait between chat lines.");
-        changed |= delaySlider("inventory_ms", "Drop / wear", inventoryMs, 0, 2000, labelWidth);
-        committed |= ImGui::IsItemDeactivatedAfterEdit();
-        setTooltip("Wait between bag verbs: drop, trash and wear.");
-        // A wider range than the others because the default is three seconds
-        // and the useful upper end is a deliberate "rarely" rather than a
-        // cosmetic number. Dropping to walk's 3s ceiling would make the default
-        // unreachable.
-        changed |= delaySlider("warp_ms", "Warp", warpMs, 0, 30000, labelWidth);
-        committed |= ImGui::IsItemDeactivatedAfterEdit();
-        setTooltip("Wait between world loads. The slowest clock on purpose: a burst of "
-                   "join_request is a burst of world loads on the server.");
-
-        ImGui::Separator();
-
-        // Dynamic delay is exactly the jitter: "off" is a flat delay, "on" is a
-        // random extra in [0, jitter]. A switch rather than a second concept, and
-        // not a new feature -- the pacer has done this since F-34. The slider is
-        // disabled while the switch is off, because a jitter value nothing reads
-        // is the dummy control this card's neighbour exists to avoid.
-        bool dynamicDelay = current.jitterMs > 0;
-        if (toggleSwitch("pacing_jitter", "Dynamic delay (jitter)", dynamicDelay)) {
-            if (dynamicDelay && jitterMs == 0) {
-                jitterMs = 250;
-            }
-            if (!dynamicDelay) {
-                jitterMs = 0;
-            }
-            changed = true;
-            // A switch is a complete edit, unlike a slider drag: persist at once.
-            committed = true;
-        }
-        setTooltip("Add a random extra delay to every action. This is what stops twenty "
-                   "bots from acting in lockstep, which is a traffic pattern the server can "
-                   "attribute.");
-        ImGui::BeginDisabled(!dynamicDelay);
-        changed |= delaySlider("jitter_ms", "Jitter", jitterMs, 0, 2000, labelWidth);
-        committed |= ImGui::IsItemDeactivatedAfterEdit();
-        setTooltip("Every delay gets a random extra between 0 and this value.");
-        ImGui::EndDisabled();
-
-        if (changed) {
-            zephyr::bot::ActionPacer::Settings pacing = current;
-            pacing.walkMs = static_cast<uint32_t>(walkMs);
-            pacing.tileMs = static_cast<uint32_t>(tileMs);
-            pacing.chatMs = static_cast<uint32_t>(chatMs);
-            pacing.inventoryMs = static_cast<uint32_t>(inventoryMs);
-            pacing.warpMs = static_cast<uint32_t>(warpMs);
-            pacing.jitterMs = static_cast<uint32_t>(jitterMs);
-            // One door: this also updates config_.pacing, which is what a save()
-            // serializes. Editing the pacer alone left the durable copy at the
-            // startup numbers, so walk ms reverted on the next launch.
-            bot.setPacing(pacing);
-        }
-        if (committed && context.app != nullptr && context.app->bots != nullptr) {
-            // A drag changes the value on every frame; save only when an edit
-            // actually ended, or dragging one slider rewrites bots.json
-            // dozens of times.
-            static_cast<void>(context.app->bots->save());
-        }
-
-        ImGui::Separator();
-        // One line, not three property rows: these three are the pacer's health
-        // and are read together, and a row each turns a summary into a table.
-        mutedText("Allowed " + std::to_string(bot.pacer().allowed()) + " · refused " +
-                  std::to_string(bot.pacer().refused()) + " · last delay " +
-                  formatDelay(static_cast<uint64_t>(bot.pacer().lastDelayMs())));
-    }
-    endCard();
-
     // -- Automation status, and the fleet modules ---------------------------
     const zephyr::bot::AutomationStats stats = bot.automation()->stats();
     const bool haveFleet = bot.fleet() != nullptr;
@@ -2204,8 +2625,6 @@ void BotDetailPanel::drawFarm(zephyr::bot::Bot& bot, PanelContext& context) {
         }
         endCard();
     }
-    }
-
 }
 
 void BotDetailPanel::drawChatSpam(zephyr::bot::Bot& bot, PanelContext& context) {
@@ -2214,7 +2633,7 @@ void BotDetailPanel::drawChatSpam(zephyr::bot::Bot& bot, PanelContext& context) 
     // as `bots.auto_start`. Its own sub-tab since 2026-10-30: it used to be the
     // last card of the Farm tab, under the farm switches and the pacing sliders,
     // with nothing to do with either.
-    if (beginCard("chat_spam", icon::label(icon::Console, "Chat spammer"))) {
+    if (beginCard("chat_spam", "")) {
         // Seeded once per bot: rewriting the field every frame would fight the
         // user's cursor, the same reason the proxy fields are seeded once.
         if (chatSpamBotId_ != bot.id()) {
@@ -2235,8 +2654,9 @@ void BotDetailPanel::drawChatSpam(zephyr::bot::Bot& bot, PanelContext& context) 
 
         bool changed = false;
         bool committed = false;
-        changed |= delaySlider("spam_interval", "Repeat every", chatSpamIntervalMs_, 500, 60000);
-        committed |= ImGui::IsItemDeactivatedAfterEdit();
+        bool ended = false;
+        changed |= delaySlider("spam_interval", "Repeat every", chatSpamIntervalMs_, 500, 60000, 0.0f, &ended);
+        committed |= ended;
         setTooltip("The floor between two lines. The bot's own chat pacing still applies on "
                    "top, so the real interval is the longer of the two.");
         if (toggleSwitch("spam_random_interval", "Random interval (+0–50%)",
@@ -2254,29 +2674,24 @@ void BotDetailPanel::drawChatSpam(zephyr::bot::Bot& bot, PanelContext& context) 
         // the markup; this box paints it through the same renderer the Logs view
         // uses, so a colour is visible before a bot says it in-world.
         const std::vector<std::string> previewLines = splitChatLines(chatSpamMessages_);
-        const Palette previewPalette = palette();
-        ImGui::PushStyleColor(ImGuiCol_ChildBg,
-                              ImVec4(previewPalette.surfaceOverlay[0],
-                                     previewPalette.surfaceOverlay[1],
-                                     previewPalette.surfaceOverlay[2], 1.0f));
-        const float previewRows = std::clamp(static_cast<float>(previewLines.size()), 1.0f, 6.0f);
-        const bool previewOpen = ImGui::BeginChild(
-            "##spam_preview",
-            ImVec2(0.0f, previewRows * ImGui::GetTextLineHeightWithSpacing() +
-                             ImGui::GetStyle().WindowPadding.y * 2.0f),
-            ImGuiChildFlags_Borders);
-        if (previewOpen) {
-            if (previewLines.empty()) {
-                mutedText("Nothing to preview yet");
-            } else {
+        if (!previewLines.empty()) {
+            const Palette previewPalette = palette();
+            ImGui::PushStyleColor(ImGuiCol_ChildBg,
+                                  ImVec4(previewPalette.surfaceOverlay.x, previewPalette.surfaceOverlay.y,
+                                         previewPalette.surfaceOverlay.z, 1.0f));
+            const float previewRows = std::min(static_cast<float>(previewLines.size()), 6.0f);
+            if (ImGui::BeginChild(
+                    "##spam_preview",
+                    ImVec2(0.0f, previewRows * ImGui::GetTextLineHeightWithSpacing() +
+                                     ImGui::GetStyle().WindowPadding.y * 2.0f),
+                    ImGuiChildFlags_Borders)) {
                 for (const std::string& line : previewLines) {
                     growtopiaText(line, ImGui::GetColorU32(ImGuiCol_Text));
                 }
             }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
         }
-        // Always call EndChild: BeginChild pushes a window whatever it returns.
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
         if (changed) {
             zephyr::bot::BotConfig::ChatSpamSettings settings = bot.config().chatSpam;
             settings.intervalMs = static_cast<uint32_t>(std::max(chatSpamIntervalMs_, 500));
@@ -2356,6 +2771,62 @@ void BotDetailPanel::drawChatSpam(zephyr::bot::Bot& bot, PanelContext& context) 
     endCard();
 }
 
+void BotDetailPanel::drawPlantHarvest(zephyr::bot::Bot& bot, PanelContext& context) {
+    if (beginCard("plant_harvest", "")) {
+        auto config = bot.configSnapshot();
+        auto& plan = config.plantHarvest;
+        auto& automation = *bot.automation();
+        const bool running = automation.hasTaskNamed(zephyr::bot::PlantHarvestTask::kName);
+        ImGui::BeginDisabled(running);
+        mutedText("Use WORLD or WORLD|DOORID. Storage supplies seeds. Deposit receives harvested items.", true);
+        const auto worldField = [](const char* label, std::string& value) {
+            ImGui::TextUnformatted(label);
+            return textField(label, value, "WORLD|DOORID", 0, ImGui::GetContentRegionAvail().x);
+        };
+        bool edited = worldField("Farm world", plan.farm);
+        edited |= worldField("Storage world", plan.storage);
+        edited |= worldField("Deposit world", plan.deposit);
+        int seed = plan.seed;
+        if (ImGui::InputInt("Seed ID", &seed)) {
+            plan.seed = static_cast<uint16_t>(std::clamp(seed, 0, 65535));
+            edited = true;
+        }
+        ImGui::EndDisabled();
+        const auto* items = bot.items();
+        const auto* seedItem = items != nullptr ? items->find(plan.seed) : nullptr;
+        if (seedItem != nullptr && seedItem->isSeedItem() && plan.seed > 1) {
+            propertyRow("Deposit item", items->nameOf(static_cast<uint16_t>(plan.seed - 1)));
+        }
+        if (edited) {
+            bot.updateConfig(config);
+            if (context.app != nullptr && context.app->bots != nullptr) {
+                const auto saved = context.app->bots->save();
+                if (!saved.isOk()) bot.log(core::LogLevel::Warn, "Plant & Harvest: %s", saved.error().toString().c_str());
+            }
+        }
+
+        if (running) {
+            if (ImGui::Button("Stop##plant_harvest")) {
+                static_cast<void>(automation.cancelTaskNamed(zephyr::bot::PlantHarvestTask::kName));
+            }
+        } else {
+            zephyr::bot::PlantHarvestTask task(plan);
+            const auto valid = task.validate(bot);
+            const bool online = zephyr::bot::isOnline(bot.state());
+            ImGui::BeginDisabled(!online || !automation.idle() || !valid.isOk());
+            if (ImGui::Button("Start##plant_harvest")) {
+                const auto queued = automation.enqueue(std::make_shared<zephyr::bot::PlantHarvestTask>(plan), 1);
+                if (!queued.isOk()) bot.log(core::LogLevel::Warn, "Plant & Harvest: %s", queued.error().toString().c_str());
+            }
+            ImGui::EndDisabled();
+            if (!valid.isOk()) mutedText(std::string(valid.error().message()), true);
+            else if (!online) mutedText("Connect the bot to start.");
+            else if (!automation.idle()) mutedText("Stop the active task before starting.");
+        }
+    }
+    endCard();
+}
+
 void BotDetailPanel::drawAutoPlant(zephyr::bot::Bot& bot) {
     // Seeds only, and only seeds the bot is actually carrying. Auto-plant puts a
     // seed in the ground and the engine refuses anything else, so a picker that
@@ -2365,7 +2836,7 @@ void BotDetailPanel::drawAutoPlant(zephyr::bot::Bot& bot) {
     // The whole thing is one card, not a section header followed by a loose
     // table: the other three sub-tabs are cards, and a control that floats on
     // the page background reads as belonging to the one above it.
-    if (beginCard("autoplant", icon::label(icon::Layers, "Auto plant"))) {
+    if (beginCard("autoplant", "")) {
         const zephyr::game::ItemDatabase* catalogue = bot.items();
         std::vector<zephyr::game::Inventory::Entry> seeds;
         if (catalogue != nullptr) {
@@ -2417,7 +2888,7 @@ void BotDetailPanel::drawAutoPlant(zephyr::bot::Bot& bot) {
                 seeds.begin(), seeds.end(),
                 [&](const zephyr::game::Inventory::Entry& e) { return e.id == plantSeedId_; });
             if (chosen == seeds.end()) {
-                mutedText("Select a seed above; nothing is planted until you do");
+                mutedText("Select a seed");
             } else {
                 if (beginToolbarRow("plant_actions")) {
                     if (actionButton(
@@ -2456,7 +2927,7 @@ void BotDetailPanel::drawAutoFishing(zephyr::bot::Bot& bot, PanelContext& contex
     zephyr::bot::BotConfig::AutoFishSettings settings = bot.config().autoFish;
     bool changed = false;
 
-    if (beginCard("autofish", icon::label(icon::CircleDot, "Auto fishing"))) {
+    if (beginCard("autofish", "")) {
 
         const std::vector<zephyr::game::Inventory::Entry> bait = bot.inventory().entries();
         if (bait.empty()) {
@@ -2498,7 +2969,7 @@ void BotDetailPanel::drawAutoFishing(zephyr::bot::Bot& bot, PanelContext& contex
         // Same label-column shape as the pacing sliders, so the two cards read
         // as one panel rather than two people's work.
         const Palette paletteNow = palette();
-        const ImVec4 dim(paletteNow.textDim[0], paletteNow.textDim[1], paletteNow.textDim[2],
+        const ImVec4 dim(paletteNow.textDim.x, paletteNow.textDim.y, paletteNow.textDim.z,
                          1.0f);
         ImGui::AlignTextToFramePadding();
         ImGui::PushStyleColor(ImGuiCol_Text, dim);
@@ -2562,7 +3033,7 @@ void BotDetailPanel::drawAutoFishing(zephyr::bot::Bot& bot, PanelContext& contex
             }
             if (!settings.configured()) {
                 ImGui::SameLine();
-                mutedText("Pick a bait and a water tile first");
+                mutedText("Select bait and water tile");
             }
         }
         endToolbarRow();
@@ -2605,7 +3076,7 @@ void BotDetailPanel::drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context
         }
     }
 
-    if (beginCard("reach", icon::label(icon::World, "Farm"), cardWidth)) {
+    if (beginCard("reach", "", cardWidth)) {
         // Two numbered steps, because the whole feature is "where" and "what";
         // everything else on this card is feedback for those two answers.
         mutedText("Tiles", true);
@@ -2758,35 +3229,24 @@ void BotDetailPanel::drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context
             ImGui::TreePop();
         }
 
-        // Pacing for the loop, one slider per kind. Each is a floor over the
-        // Tile pacer; both save with the card (write on edit-release, like the
-        // item id). Live edits apply to the next task build.
+        // Keep the runtime value in sync during the drag and save on release.
+        // The shared Tile pacer still applies to every action.
         {
-            zephyr::bot::BotConfig config = bot.config();
-            int punchMs = static_cast<int>(config.pnbPunchMs);
-            int placeMs = static_cast<int>(config.pnbPlaceMs);
-            if (delaySlider("pnb_punch_delay", "Break delay", punchMs, 10, 60000)) {
-                config.pnbPunchMs = static_cast<uint32_t>(std::clamp(punchMs, 10, 60000));
+            bool ended = false;
+            const auto [savedPunch, savedPlace] = bot.placeBreakDelays();
+            int punchMs = static_cast<int>(savedPunch);
+            int placeMs = static_cast<int>(savedPlace);
+            bool changed = delaySlider("pnb_punch_delay", "Break delay", punchMs, 10, 60000, 0.0f, &ended);
+            bool committed = ended;
+            setTooltip("Minimum wait after a punch. Main → Action pacing → Tile also applies.");
+            changed |= delaySlider("pnb_place_delay", "Place delay", placeMs, 10, 60000, 0.0f, &ended);
+            committed |= ended;
+            setTooltip("Minimum wait after placing a block. Main → Action pacing → Tile also applies.");
+            if (changed) {
+                bot.setPlaceBreakDelays(static_cast<uint32_t>(punchMs), static_cast<uint32_t>(placeMs));
             }
-            setTooltip("Milliseconds between two punches while breaking a block.");
-            if (ImGui::IsItemDeactivatedAfterEdit()) {
-                bot.updateConfig(config);
-                if (context.app != nullptr && context.app->bots != nullptr) {
-                    static_cast<void>(context.app->bots->save());
-                }
-            }
-            // config was already overwritten by the setter above; re-copy so a
-            // second edit in the same frame builds on the first value.
-            config = bot.config();
-            if (delaySlider("pnb_place_delay", "Place delay", placeMs, 10, 60000)) {
-                config.pnbPlaceMs = static_cast<uint32_t>(std::clamp(placeMs, 10, 60000));
-            }
-            setTooltip("Milliseconds between two placements.");
-            if (ImGui::IsItemDeactivatedAfterEdit()) {
-                bot.updateConfig(config);
-                if (context.app != nullptr && context.app->bots != nullptr) {
-                    static_cast<void>(context.app->bots->save());
-                }
+            if (committed && context.app != nullptr && context.app->bots != nullptr) {
+                static_cast<void>(context.app->bots->save());
             }
         }
 
@@ -2819,8 +3279,6 @@ void BotDetailPanel::drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context
                     // task, and a farm never finishes on its own).
                     if (bot.automation()->hasTaskNamed("auto-farm")) {
                         static_cast<void>(bot.automation()->cancelTaskNamed("auto-farm"));
-                        autoFarmStatus_ = "Stopped: place & break took over";
-                        autoFarmStatusKind_ = StatusKind::Idle;
                     }
                     if (bot.automation()->hasTaskNamed("auto-collect")) {
                         static_cast<void>(bot.automation()->cancelTaskNamed("auto-collect"));
@@ -2880,12 +3338,17 @@ void BotDetailPanel::drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context
         // refusal in start()) disappears without ever showing as running; say
         // so instead of leaving "starting" on the card.
         if (pnbStartPending_) {
-            if (running || bot.automation()->stats().started > pnbStartsAtPress_) {
+            if (bot.automation()->stats().started > pnbStartsAtPress_) {
                 pnbStartPending_ = false;
             } else if (ImGui::GetTime() - pnbStartAt_ >= 1.0) {
                 pnbStartPending_ = false;
-                pnbStatus_ = "The loop did not start; the bot's System log has the reason";
-                pnbStatusKind_ = StatusKind::Warning;
+                if (!running) {
+                    const auto history = bot.automation()->history();
+                    pnbStatus_ = !history.empty() && history.back().starts_with("could not start place-break:")
+                                     ? history.back()
+                                     : "The loop did not start; check the bot's System log";
+                    pnbStatusKind_ = StatusKind::Warning;
+                }
             }
         }
         // The loop ended on its own (bag spent, or no tile would take a
@@ -2913,46 +3376,41 @@ void BotDetailPanel::drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context
 }
 
 void BotDetailPanel::drawLogs(zephyr::bot::Bot& bot, PanelContext& context) {
-    // Four views of the three streams a bot produces:
-    //   All     -- game and app merged in time order, which is how the game's own
-    //              console reads: the client's lines and the server's interleaved.
-    //   World   -- what the GAME said, plus the client's own console lines for the
-    //              login and the world entry ("Getting Server Address...",
-    //              "Logging on x...", "World X entered."): broadcasts, chat.
-    //   System  -- what the APP did: login steps, proxy, scripts, connection.
-    //   Packets -- the wire itself: every frame read or sent, with the arguments
-    //              of a CallFunction decoded. Its own ring, never the shared log.
-    // Same sub-tab toggle style as automation, for the same reason: it is a
-    // section of the tab row above, not a page of its own.
-    static const char* kLogLabels[] = {"All", "World", "Private", "System"};
-    const int pickedLogTab = drawTabRow("##botdetail_logtabs", nullptr, kLogLabels, 4, logTab_, 34.0f);
-    if (pickedLogTab >= 0) {
-        logTab_ = pickedLogTab;
+    const bool packetView = tab_ == kTrafficTabIndex;
+    if (tab_ == kLogsTabIndex) {
+        static const char* kLogLabels[] = {"All", "World", "Private", "System"};
+        const int pickedLogTab = drawTabRow("##botdetail_logtabs", nullptr, kLogLabels, 4, logTab_, 34.0f);
+        if (pickedLogTab >= 0) logTab_ = pickedLogTab;
+    } else if (packetView) {
+        bool capture = packetCaptureBotId_ == bot.id();
+        if (ImGui::Checkbox("Capture packets", &capture)) {
+            packetCaptureBotId_ = capture ? bot.id() : 0;
+        }
     }
     ImGui::Dummy(ImVec2(0.0f, 4.0f));
 
-    const bool worldView = logTab_ == 1 || logTab_ == 2;
-    const bool packetView = logTab_ == 3;
+    const int view = packetView ? kTrafficTabIndex : tab_ == kConsoleTabIndex ? 1 : logTab_;
+    const bool worldView = view == 1 || view == 2;
     // Read the revision before copying. A write during the copy can cause one
     // extra refresh next frame, but it can never hide a newly appended record.
     const uint64_t revision = bot.logRevision(packetView);
-    if (cachedLogBotId_ != bot.id() || cachedLogTab_ != logTab_ ||
+    if (cachedLogBotId_ != bot.id() || cachedLogTab_ != view ||
         cachedLogRevision_ != revision) {
         cachedLogBotId_ = bot.id();
-        cachedLogTab_ = logTab_;
+        cachedLogTab_ = view;
         cachedLogRevision_ = revision;
         auto& records = cachedLogRecords_;
         records.clear();
         if (packetView) {
             records = bot.packetRecords();
         } else {
-            if (logTab_ == 0 || worldView) {
+            if (view == 0 || worldView) {
                 records = bot.gameLogRecords();
             }
-            if (logTab_ == 0 || !worldView) {
+            if (view == 0 || !worldView) {
                 std::vector<zephyr::bot::BotLogRecord> system = bot.logRecords();
                 records.insert(records.end(), system.begin(), system.end());
-                if (logTab_ == 0) {
+                if (view == 0) {
                     // Each ring is already in time order, so a stable sort keeps lines
                     // that share a timestamp in the order they actually happened.
                     std::stable_sort(records.begin(), records.end(),
@@ -2971,9 +3429,9 @@ void BotDetailPanel::drawLogs(zephyr::bot::Bot& bot, PanelContext& context) {
     if (packetView) {
         zephyr::bot::BotConfig config = bot.config();
         bool gatesChanged = false;
-        gatesChanged |= ImGui::Checkbox("Show Incoming", &config.packetLog.variantList);
+        gatesChanged |= ImGui::Checkbox("Variant List", &config.packetLog.variantList);
         ImGui::SameLine();
-        gatesChanged |= ImGui::Checkbox("Show Outgoing", &config.packetLog.genericText);
+        gatesChanged |= ImGui::Checkbox("Generic Text", &config.packetLog.genericText);
         ImGui::SameLine();
         gatesChanged |= ImGui::Checkbox("Show Game Message", &config.packetLog.gameMessage);
         ImGui::SameLine();
@@ -3004,7 +3462,7 @@ void BotDetailPanel::drawLogs(zephyr::bot::Bot& bot, PanelContext& context) {
             // its own Copy and Export.
             std::string text;
             for (const zephyr::bot::BotLogRecord& record : records) {
-                if (logSeverity_ > 0 && static_cast<int>(record.level) != logSeverity_ - 1) {
+                if (!packetView && logSeverity_ > 0 && static_cast<int>(record.level) != logSeverity_ - 1) {
                     continue;
                 }
                 // Matched against the text as drawn: the colour codes are not on
@@ -3052,7 +3510,7 @@ void BotDetailPanel::drawLogs(zephyr::bot::Bot& bot, PanelContext& context) {
     // console, which is the kind of number that makes a user distrust the view.
     size_t shown = 0;
     for (const zephyr::bot::BotLogRecord& record : records) {
-        if (logSeverity_ > 0 && static_cast<int>(record.level) != logSeverity_ - 1) {
+        if (!packetView && logSeverity_ > 0 && static_cast<int>(record.level) != logSeverity_ - 1) {
             continue;
         }
         if (!logFilter_.empty() &&
@@ -3063,11 +3521,11 @@ void BotDetailPanel::drawLogs(zephyr::bot::Bot& bot, PanelContext& context) {
     }
     const char* singular = packetView ? "frame captured"
                             : worldView ? "game message for this bot"
-                            : logTab_ == 0 ? "line for this bot"
+                            : view == 0 ? "line for this bot"
                                            : "record for this bot";
     const char* plural = packetView ? "frames captured"
                           : worldView ? "game messages for this bot"
-                          : logTab_ == 0 ? "lines for this bot"
+                          : view == 0 ? "lines for this bot"
                                          : "records for this bot";
     mutedText(shown == records.size()
                   ? countLabel(shown, singular, plural)
@@ -3076,12 +3534,12 @@ void BotDetailPanel::drawLogs(zephyr::bot::Bot& bot, PanelContext& context) {
 
     const Palette p = palette();
     ImGui::PushStyleColor(ImGuiCol_ChildBg,
-                          ImVec4(p.editorBg[0], p.editorBg[1], p.editorBg[2], 1.0f));
+                          ImVec4(p.editorBg.x, p.editorBg.y, p.editorBg.z, 1.0f));
     if (ImGui::BeginChild("##botlog", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders)) {
         pushMono();
-        const ImVec4 timeColor(p.editorGutter[0], p.editorGutter[1], p.editorGutter[2], 1.0f);
+        const ImVec4 timeColor(p.editorGutter.x, p.editorGutter.y, p.editorGutter.z, 1.0f);
         for (const zephyr::bot::BotLogRecord& record : records) {
-            if (logSeverity_ > 0 && static_cast<int>(record.level) != logSeverity_ - 1) {
+            if (!packetView && logSeverity_ > 0 && static_cast<int>(record.level) != logSeverity_ - 1) {
                 continue;
             }
             // Matched against the text as drawn, for the same reason as the
@@ -3139,13 +3597,24 @@ void BotDetailPanel::drawLogs(zephyr::bot::Bot& bot, PanelContext& context) {
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();
-    if (textField("logs_say", sayText_, "Say...",
-                  ImGuiInputTextFlags_EnterReturnsTrue, -1.0f)) {
-        if (!sayText_.empty()) {
-            (void)bot.say(sayText_);
-            sayText_.clear();
-        }
+    if (!packetView) drawSay("logs_say", bot);
+}
+
+void BotDetailPanel::drawSay(const char* id, zephyr::bot::Bot& bot) {
+    ImGui::PushID(id);
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float sendWidth = ImGui::CalcTextSize("Send").x + style.FramePadding.x * 2.0f;
+    const float width = std::max(1.0f, ImGui::GetContentRegionAvail().x - sendWidth - style.ItemSpacing.x);
+    const bool enter = textField("message", sayText_, "Say...", ImGuiInputTextFlags_EnterReturnsTrue, width);
+    ImGui::SameLine();
+    const bool click = ImGui::Button("Send");
+    if ((enter || click) && !sayText_.empty()) {
+        const auto sent = bot.say(sayText_);
+        sayStatus_ = sent.isOk() ? std::string{} : sent.error().message();
+        if (sent.isOk()) sayText_.clear();
     }
+    if (!sayStatus_.empty()) coloredText(sayStatus_, StatusKind::Warning);
+    ImGui::PopID();
 }
 
 } // namespace zephyr::ui

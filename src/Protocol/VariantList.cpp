@@ -1,5 +1,6 @@
 #include "Protocol/VariantList.hpp"
 
+#include <limits>
 #include <sstream>
 
 #include "Protocol/Serialization.hpp"
@@ -119,6 +120,17 @@ std::string VariantList::toString() const {
     return out.str();
 }
 
+core::Status VariantList::validateForWire(int depth) const {
+    if (values_.size() > std::numeric_limits<uint8_t>::max()) {
+        return Error(core::ErrorCode::PACKET_TOO_LARGE, "variant list cannot exceed 255 entries");
+    }
+    for (const auto& value : values_) {
+        const auto status = value.validateForWire(depth);
+        if (!status.isOk()) return status;
+    }
+    return core::Status::ok();
+}
+
 void VariantList::serialize(ByteWriter& writer) const {
     // The count is a single byte, and every entry is preceded by its own index
     // byte. Both are from the game's format: GrowNest reads
@@ -139,7 +151,7 @@ Result<VariantList> VariantList::parse(ByteReader& reader, int depth) {
     }
     // Each entry is at least an index byte plus a type byte, so a count larger
     // than the remaining buffer is proof of a malformed packet.
-    if (count > reader.remaining() / 2 + 1) {
+    if (count > reader.remaining() / 2) {
         return Error(core::ErrorCode::PACKET_TRUNCATED, "variant list count is impossible")
             .with("count", std::to_string(count));
     }

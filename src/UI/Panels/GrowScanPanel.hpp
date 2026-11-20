@@ -32,11 +32,9 @@ private:
     /// auto-refresh interval elapsed.
     void refreshIfDue(zephyr::bot::Bot& bot);
     void drawToolbar(zephyr::bot::Bot& bot, core::AppContext& app);
-    void drawSummary(zephyr::bot::Bot& bot);
-    void drawBlocks(zephyr::bot::Bot& bot);
+    void drawBlocks();
     void drawFloating(zephyr::bot::Bot& bot);
 
-    [[nodiscard]] const zephyr::game::ScanBlock* selectedBlock() const;
     void rebuildView(int sortColumn, bool ascending);
 
     zephyr::game::WorldScanResult scan_;
@@ -60,8 +58,6 @@ private:
     bool onlyGems_ = false;
     /// Set once the panel has read its settings from the configuration file.
     bool settingsSeeded_ = false;
-    uint16_t selectedId_ = 0;
-    bool selectedBackground_ = false;
 
     /// Filtered block rows and the inputs the list was built from: a scan or a
     /// filter/sort change rebuilds it, a plain frame reuses it.

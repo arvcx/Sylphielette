@@ -34,6 +34,9 @@ struct PanelContext {
     std::string selectedScript;
 
     WorldCanvasState worldCanvas{};
+    /// Synced from appearance.performance_mode before every frame. The canvas
+    /// reads this rather than a panel-local copy so every world view agrees.
+    bool performanceMode = false;
 
     /// Set when a panel wants the tab bar to move, e.g. the World button on the
     /// Bots page. UIManager clears it after switching. Going through the context

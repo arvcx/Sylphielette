@@ -231,8 +231,7 @@ TaskState FarmingTask::update(Bot& bot, uint64_t now) {
                 const bool isTarget =
                     profile_.targetItem != 0 && tile->foreground == profile_.targetItem &&
                     growth_.cropReady(*tile, bot.items(), x, y, now);
-                const bool needsPlant = profile_.replant && tile->foreground == 0 &&
-                                        canPlant && tile->background != 0;
+                const bool needsPlant = profile_.replant && canPlant && canPlantAt(bot, x, y, *tile);
                 if (isTarget || needsPlant) {
                     currentPass_.push_back(Target{x, y});
                 }
@@ -271,6 +270,11 @@ TaskState FarmingTask::update(Bot& bot, uint64_t now) {
         ++passIndex_;
         return TaskState::Waiting;
     }
+    if (plantAboveSupport_ && (planting_ ? !canPlantAt(bot, target.x, target.y, *tile)
+        : !growth_.cropReady(*tile, bot.items(), target.x, target.y, now))) {
+        ++passIndex_;
+        return TaskState::Waiting;
+    }
 
     const TaskState state = planting_ ? plant(bot, target, now) : collectOrHarvest(bot, target, now);
     if (isTerminal(state)) {
@@ -285,6 +289,14 @@ TaskState FarmingTask::update(Bot& bot, uint64_t now) {
         return TaskState::Waiting;
     }
     return state;
+}
+
+bool FarmingTask::canPlantAt(const Bot& bot, int32_t x, int32_t y, const game::Tile& tile) const {
+    if (tile.foreground != 0) return false;
+    if (!plantAboveSupport_) return tile.background != 0;
+    const auto& world = bot.world().world();
+    const auto* support = world.tile(x, y + 1);
+    return support != nullptr && support->foreground != 0 && !world.canTraverse(x, y, x, y + 1);
 }
 
 [[clang::annotate("obf: mba(prob=40)")]]
@@ -439,19 +451,23 @@ TaskState WorldRotationTask::update(Bot& bot, uint64_t now) {
 RotationPlan rotationPlanFromConfig(const BotConfig& config) {
     RotationPlan plan;
     plan.farms = config.rotationWorlds;
-    plan.homeWorld = config.rotationHomeWorld;
+    if (config.rotationPnbInHome) plan.homeWorld = config.rotationHomeWorld;
     plan.seedStorageWorld = config.rotationSeedStorageWorld;
     plan.blockId = config.rotationBlockId;
     plan.seedId = config.rotationSeedId;
     plan.farmSeconds = config.rotationFarmSeconds;
     plan.homeSeconds = config.rotationHomeSeconds;
     plan.seedDropAmount = config.rotationSeedDropAmount;
+    plan.seedStorageThreshold = config.rotationSeedStorageThreshold;
+    plan.restSeconds = config.rotationRestSeconds;
+    plan.gemLimit = config.rotationGemLimit;
+    plan.replant = !config.rotationIgnorePlant;
     return plan;
 }
 
 namespace {
 std::string worldPart(std::string_view name) {
-    const size_t door = name.find(':');
+    const size_t door = name.find_first_of("|:");
     std::string world(name.substr(0, door));
     std::transform(world.begin(), world.end(), world.begin(), [](unsigned char ch) {
         return static_cast<char>(std::toupper(ch));
@@ -459,6 +475,180 @@ std::string worldPart(std::string_view name) {
     return world;
 }
 } // namespace
+
+core::Status PlantHarvestTask::validate(const Bot& bot) const {
+    const auto validTarget = [](std::string_view target) {
+        const auto door = target.find_first_of("|:");
+        return !target.empty() && target.size() <= 32 && door != 0 &&
+            (door == std::string_view::npos || (door + 1 < target.size() &&
+                target.find_first_of("|:", door + 1) == std::string_view::npos)) &&
+            std::all_of(target.begin(), target.end(), [](unsigned char c) {
+                return c > 0x20 && c < 0x7F;
+            });
+    };
+    if (!validTarget(plan_.farm) || !validTarget(plan_.storage) || !validTarget(plan_.deposit)) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "Enter Farm, Storage and Deposit as WORLD or WORLD|DOORID.");
+    }
+    const auto farm = worldPart(plan_.farm);
+    const auto storage = worldPart(plan_.storage);
+    const auto deposit = worldPart(plan_.deposit);
+    if (farm == storage || farm == deposit || storage == deposit) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "Farm, Storage and Deposit must be separate worlds.");
+    }
+    const auto* items = bot.items();
+    if (plan_.seed <= 1 || !isSeed(items, plan_.seed) || items->find(plan_.seed - 1) == nullptr) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "Enter a valid Seed ID with a matching harvest item.");
+    }
+    return Status::ok();
+}
+
+core::Status PlantHarvestTask::start(Bot& bot) {
+    const auto status = validate(bot);
+    if (!status.isOk()) return status;
+    crop_ = plan_.seed - 1;
+    farmer_.reset();
+    Phase first = Phase::Farm;
+    if (bot.inventoryReceived() && !bot.inventory().has(plan_.seed)) {
+        first = bot.inventory().has(crop_) ? Phase::Deposit : Phase::Storage;
+    }
+    enter(bot, first);
+    return Status::ok();
+}
+
+void PlantHarvestTask::enter(Bot& bot, Phase phase) {
+    bot.stopWalk();
+    phase_ = phase;
+    arrived_ = false;
+    warpAt_ = 0;
+    phaseAt_ = 0;
+    dropAt_ = 0;
+    collector_.reset();
+}
+
+TaskState PlantHarvestTask::fail(Bot& bot, std::string_view reason) {
+    bot.log(core::LogLevel::Warn, "Plant & Harvest: %.*s", static_cast<int>(reason.size()), reason.data());
+    return TaskState::Failed;
+}
+
+TaskState PlantHarvestTask::update(Bot& bot, uint64_t now) {
+    if (dropAt_ != 0 && (bot.state() != BotState::InWorld || bot.worldGeneration() != worldGeneration_)) {
+        return fail(bot, "left Deposit before the drop was confirmed");
+    }
+    if (!isOnline(bot.state())) return TaskState::Waiting;
+
+    const auto& target = phase_ == Phase::Farm ? plan_.farm
+        : phase_ == Phase::Storage ? plan_.storage : plan_.deposit;
+    if (arrived_ && bot.worldGeneration() != worldGeneration_) {
+        return fail(bot, "world changed during a run");
+    }
+    const bool sameWorld = bot.state() == BotState::InWorld && bot.hasWorld() &&
+        worldPart(bot.world().name()) == worldPart(target);
+    if (!arrived_) {
+        const bool entered = warpAt_ != 0 ? bot.worldGeneration() != worldGeneration_
+                                         : target.find_first_of("|:") == std::string::npos;
+        if (sameWorld && entered && bot.localPlayer() != nullptr) {
+            arrived_ = true;
+            worldGeneration_ = bot.worldGeneration();
+            phaseAt_ = now;
+        } else if (warpAt_ != 0) {
+            return now - warpAt_ >= 45000 ? fail(bot, "world entry timed out: " + target)
+                                         : TaskState::Waiting;
+        } else if (sameWorld && entered) {
+            return TaskState::Waiting;
+        } else if (bot.state() != BotState::EnteringWorld && bot.state() != BotState::ChangingSubserver) {
+            const auto generation = bot.worldGeneration();
+            std::string request = target;
+            std::replace(request.begin(), request.end(), ':', '|');
+            const auto status = bot.warpForAutomation(request);
+            if (pacedOut(status)) return TaskState::Waiting;
+            if (!status.isOk()) return fail(bot, status.error().message());
+            worldGeneration_ = generation;
+            warpAt_ = now;
+            return TaskState::Waiting;
+        } else {
+            return TaskState::Waiting;
+        }
+    }
+    if (!sameWorld) return fail(bot, "left the selected world");
+    if (!bot.inventoryReceived() || bot.localPlayer() == nullptr) return TaskState::Waiting;
+    if (phase_ == Phase::Deposit) return deposit(bot, now);
+
+    if (phase_ == Phase::Storage && bot.inventory().has(plan_.seed)) {
+        enter(bot, Phase::Farm);
+        return TaskState::Waiting;
+    }
+    if (phase_ == Phase::Storage && (bot.inventory().isFull() || now - phaseAt_ >= 30000)) {
+        return fail(bot, "could not collect the selected seed in Storage");
+    }
+    if (collector_ == nullptr) {
+        CollectProfile profile;
+        profile.range = bot.configSnapshot().collectRangeTiles;
+        profile.collectGems = false;
+        profile.collectEssences = false;
+        std::vector<uint16_t> allowed{plan_.seed};
+        if (phase_ == Phase::Farm) allowed.push_back(crop_);
+        collector_ = std::make_unique<AutoCollectTask>(std::move(profile), std::move(allowed));
+        const auto status = collector_->start(bot);
+        if (!status.isOk()) return fail(bot, status.error().message());
+    }
+    static_cast<void>(collector_->update(bot, now));
+    return phase_ == Phase::Farm ? farm(bot, now) : TaskState::Waiting;
+}
+
+TaskState PlantHarvestTask::farm(Bot& bot, uint64_t now) {
+    constexpr uint64_t kDepositIntervalMs = 120000;
+    constexpr uint32_t kCropStackLimit = 200;
+    const uint32_t crops = bot.inventory().countOf(crop_);
+    const bool outOfSeeds = !bot.inventory().has(plan_.seed);
+    const bool full = bot.inventory().isFull();
+    if (crops > 0 && (outOfSeeds || full || crops >= kCropStackLimit || now - phaseAt_ >= kDepositIntervalMs)) {
+        enter(bot, Phase::Deposit);
+        return TaskState::Waiting;
+    }
+    if (full) return fail(bot, "bag is full and has no harvest to deposit");
+    if (outOfSeeds) {
+        // Let a pickup reach the bag before leaving for Storage.
+        if (now - phaseAt_ >= 3000) enter(bot, Phase::Storage);
+        return TaskState::Waiting;
+    }
+    if (bot.walking()) return TaskState::Waiting;
+    if (farmer_ == nullptr) {
+        FarmProfile profile;
+        profile.world = worldPart(plan_.farm);
+        profile.targetItem = plan_.seed;
+        profile.plantItem = plan_.seed;
+        farmer_ = std::make_unique<FarmingTask>(std::move(profile), true);
+        const auto status = farmer_->start(bot);
+        if (!status.isOk()) return fail(bot, status.error().message());
+    }
+    if (farmer_->update(bot, now) == TaskState::Failed) return fail(bot, "a farm action failed");
+    return TaskState::Waiting;
+}
+
+TaskState PlantHarvestTask::deposit(Bot& bot, uint64_t now) {
+    const uint32_t crops = bot.inventory().countOf(crop_);
+    if (dropAt_ != 0 && crops >= cropBeforeDrop_) {
+        return now - dropAt_ >= 12000 ? fail(bot, "deposit drop was not confirmed")
+                                    : TaskState::Waiting;
+    }
+    if (crops == 0) {
+        enter(bot, bot.inventory().has(plan_.seed) ? Phase::Farm : Phase::Storage);
+        return TaskState::Waiting;
+    }
+    if (dropAt_ != 0) return fail(bot, "deposit only dropped part of the requested stack");
+    const auto status = bot.drop(crop_, crops);
+    if (pacedOut(status)) return TaskState::Waiting;
+    if (!status.isOk()) return fail(bot, status.error().message());
+    cropBeforeDrop_ = crops;
+    dropAt_ = now;
+    return TaskState::Waiting;
+}
+
+void PlantHarvestTask::stop(Bot& bot) {
+    bot.stopWalk();
+    farmer_.reset();
+    collector_.reset();
+}
 
 core::Status FactoryTask::start(Bot& bot) {
     if (worldPart(plan_.world).empty() || worldPart(plan_.storage).empty() ||
@@ -784,7 +974,10 @@ core::Status FarmRotationTask::start(Bot& bot) {
     plan_.farmSeconds = std::clamp(plan_.farmSeconds, 30u, 3600u);
     plan_.homeSeconds = std::clamp(plan_.homeSeconds, 10u, 3600u);
     plan_.seedDropAmount = std::clamp(plan_.seedDropAmount, 1u, 200u);
+    plan_.seedStorageThreshold = std::min(plan_.seedStorageThreshold, 200u);
+    plan_.restSeconds = std::min(plan_.restSeconds, 3600u);
     farmIndex_ = 0;
+    restUntilMs_ = 0;
     enter(Phase::Farm, 0);
     LUM_INFO(kSubsystem, "%s started farm rotation across %llu world(s)", bot.name().c_str(),
              static_cast<unsigned long long>(plan_.farms.size()));
@@ -803,7 +996,12 @@ void FarmRotationTask::enter(Phase phase, uint64_t) {
 
 void FarmRotationTask::nextFarm(uint64_t now) {
     farmIndex_ = (farmIndex_ + 1) % plan_.farms.size();
-    enter(Phase::Farm, now);
+    if (plan_.restSeconds > 0) {
+        restUntilMs_ = now + static_cast<uint64_t>(plan_.restSeconds) * 1000;
+        enter(Phase::Rest, now);
+    } else {
+        enter(Phase::Farm, now);
+    }
 }
 
 uint32_t FarmRotationTask::seedCount(const Bot& bot) const {
@@ -837,6 +1035,14 @@ bool FarmRotationTask::worldReady(Bot& bot, std::string_view target, uint64_t no
 
 TaskState FarmRotationTask::update(Bot& bot, uint64_t now) {
     if (!isOnline(bot.state())) return TaskState::Waiting;
+    if (plan_.gemLimit > 0 && bot.gems() >= plan_.gemLimit) {
+        LUM_INFO(kSubsystem, "%s reached the rotation gem limit", bot.name().c_str());
+        return TaskState::Completed;
+    }
+    if (phase_ == Phase::Rest) {
+        if (now < restUntilMs_) return TaskState::Waiting;
+        enter(Phase::Farm, now);
+    }
     const std::string& target = phase_ == Phase::Farm ? plan_.farms[farmIndex_]
         : phase_ == Phase::Home ? plan_.homeWorld : plan_.seedStorageWorld;
     if (!worldReady(bot, target, now)) {
@@ -871,6 +1077,7 @@ TaskState FarmRotationTask::update(Bot& bot, uint64_t now) {
             profile.world = worldPart(target);
             profile.targetItem = plan_.seedId;
             profile.plantItem = plan_.seedId;
+            profile.replant = plan_.replant;
             profile.stopWhenFull = true;
             worker_ = std::make_unique<FarmingTask>(std::move(profile));
             if (bot.config().autoFarm.autoCollect) {
@@ -907,7 +1114,8 @@ TaskState FarmRotationTask::update(Bot& bot, uint64_t now) {
     if (collector_ != nullptr) collector_->stop(bot);
     if (phase_ == Phase::Home) {
         nextFarm(now);
-    } else if (!plan_.seedStorageWorld.empty() && seedCount(bot) >= plan_.seedDropAmount) {
+    } else if (!plan_.seedStorageWorld.empty() &&
+               seedCount(bot) >= std::max(plan_.seedDropAmount + 1, plan_.seedStorageThreshold)) {
         enter(Phase::SeedStorage, now);
     } else if (!plan_.homeWorld.empty() && plan_.blockId != 0 &&
                bot.inventory().has(plan_.blockId)) {
@@ -927,7 +1135,12 @@ void FarmRotationTask::stop(Bot& bot) {
 
 core::JsonValue FarmRotationTask::toJson() const {
     core::JsonValue state = core::JsonValue::object();
-    state.set("phase", phase_ == Phase::Farm ? "farm" : phase_ == Phase::Home ? "home" : "storage");
+    switch (phase_) {
+    case Phase::Farm: state.set("phase", "farm"); break;
+    case Phase::Home: state.set("phase", "home"); break;
+    case Phase::SeedStorage: state.set("phase", "storage"); break;
+    case Phase::Rest: state.set("phase", "rest"); break;
+    }
     state.set("farm_index", static_cast<int64_t>(farmIndex_));
     state.set("farm_count", static_cast<int64_t>(plan_.farms.size()));
     return state;

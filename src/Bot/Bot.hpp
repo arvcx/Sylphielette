@@ -23,6 +23,8 @@
 #include "Bot/BotActions.hpp"
 #include "Bot/BotConnection.hpp"
 #include "Bot/Farming/FactoryPlan.hpp"
+#include "Bot/Farming/PlantHarvestPlan.hpp"
+#include "Bot/GeigerSignal.hpp"
 #include "Bot/BotState.hpp"
 #include "Bot/Pathfinding/Pathfinder.hpp"
 #include "Bot/World/BotWorld.hpp"
@@ -162,9 +164,9 @@ struct BotConfig {
     };
     PacketLogSettings packetLog;
 
-    static constexpr int32_t kMaxCollectRangeTiles = 10;
+    static constexpr int32_t kMaxCollectRangeTiles = 25;
     /// Auto-collect radius in tiles.
-    int32_t collectRangeTiles = 3;
+    int32_t collectRangeTiles = 5;
 
     /// The Automation > AutoFarm switches. Whether the farm is *running* is
     /// session state and is never stored here (the task lives in the queue);
@@ -175,6 +177,7 @@ struct BotConfig {
         bool autoCollect = false;      ///< pick up drops while farming
         bool ignoreGems = false;       ///< item 112
         bool ignoreEssences = false;   ///< items 5024/5026/5028/5030
+        std::vector<uint16_t> itemBlacklist; ///< item ids deliberately left on the ground
     };
     AutoFarmSettings autoFarm;
 
@@ -192,6 +195,14 @@ struct BotConfig {
         }
     };
     AutoFishSettings autoFish;
+    struct AutoGeigerSettings {
+        std::string huntWorld;
+        std::string pickupWorld;
+        std::string lootWorld;
+        std::string lootItemIds;
+        int32_t rechargeMinutes = 30;
+    };
+    AutoGeigerSettings autoGeiger;
 
     struct MaladySettings {
         int target = 0;
@@ -214,6 +225,8 @@ struct BotConfig {
     /// so. The flag is a setting, not a task: the task exists only while the
     /// server has flagged the session.
     bool autoTutorial = false;
+    bool autoAcceptLockAccess = false;
+    bool autoEnterPortal = false;
     /// Whether a click that crosses a wall may break the block in the way.
     ///
     /// Off by default, and that is the safe answer: the click-to-walk path
@@ -279,6 +292,7 @@ struct BotConfig {
     /// worlds nobody configured. At least two are required: a rotation of one
     /// world asks to join the world the bot is already in.
     FactoryPlan factory;
+    PlantHarvestPlan plantHarvest;
     std::vector<std::string> rotationWorlds;
     std::string rotationHomeWorld;
     std::string rotationSeedStorageWorld;
@@ -287,6 +301,11 @@ struct BotConfig {
     uint32_t rotationFarmSeconds = 120;
     uint32_t rotationHomeSeconds = 30;
     uint32_t rotationSeedDropAmount = 100;
+    uint32_t rotationSeedStorageThreshold = 0;
+    uint32_t rotationRestSeconds = 0;
+    uint32_t rotationGemLimit = 0;
+    bool rotationIgnorePlant = false;
+    bool rotationPnbInHome = true;
 
     /// GrowID allowed to drive this bot by chat ("Move by Chat"). Empty = off.
     std::string chatOwner;
@@ -312,6 +331,8 @@ struct DialogRequest {
     struct Button {
         std::string id;    ///< `button|<id>|...`, usually "1"
         std::string label; ///< the button's own text, e.g. `acceptlock`
+        bool legacy = false;
+        bool footer = false;
     };
     /// An input the dialog is asking to be filled: `add_text_input|<callback>|
     /// <placeholder>|<default>|<maxLength>|` and its password/multiline
@@ -320,12 +341,35 @@ struct DialogRequest {
         std::string callback;    ///< the key a `dialog_return` answers with
         std::string placeholder; ///< the label the client shows
         std::string value;       ///< the default the dialog offers
+        bool password = false;
+        bool playerPicker = false;
+        uint16_t maxLength = 0;
     };
 
     std::string name;  ///< `dialog_name|...`
     std::string text;  ///< the `add_text`/`add_smalltext`/`add_textbox` lines, colour codes stripped
+    std::string displayText;  ///< The same lines with Growtopia colour codes.
+    std::string cancelLabel;
     std::vector<Button> buttons;
     std::vector<Field> inputs;
+    struct Checkbox {
+        std::string callback;
+        std::string label;
+        bool checked = false;
+    };
+    std::vector<Checkbox> checkboxes;
+    struct Row {
+        enum class Kind { Text, Spacer, Input, Checkbox, Button };
+        Kind kind;
+        std::string text;
+        size_t index = 0;
+        uint16_t icon = 0;
+        bool large = false;
+    };
+    std::vector<Row> rows;
+    char defaultColor = 'o';
+    bool quickExit = false;
+    std::string title;
     /// Checkbox callbacks whose box arrives already ticked. A dialog's checkbox
     /// is `add_checkbox|<callback>|<text>|<checked>|<useLabel>|`.
     std::vector<std::string> checked;
@@ -360,10 +404,13 @@ struct BotSnapshot {
     std::string lastError;
     size_t playersInWorld = 0;
     size_t inventoryUsed = 0;
-    /// Account level / malady flag from OnSetBux. Zero = not reported yet.
+    uint64_t gems = 0;
+    bool hasGemBalance = false;
     uint32_t level = 0;
     bool hasLevel = false;
     bool hasMalady = false;
+    std::string maladyName;
+    std::optional<uint64_t> maladyRemainingMs;
     /// The upstream proxy this bot uses, host:port or empty. Shown so a user can
     /// confirm at a glance that two bots really do have different addresses,
     /// which is the whole reason the setting exists.
@@ -473,16 +520,21 @@ public:
     /// slider used to feed the pacer only, so the next save() serialized the
     /// startup pacing and the edit disappeared on the next launch.
     void setPacing(const ActionPacer::Settings& settings);
-    /// Auto-collect radius in tiles, clamped to 1..5 on read and on write.
+    /// Auto-collect radius in tiles, clamped to 1..25 on read and on write.
     [[nodiscard]] int32_t collectRangeTiles() const noexcept;
     void setCollectRangeTiles(int32_t tiles);
     /// The AutoFarm switches. A plain setter rather than `updateConfig()`,
     /// because flipping a filter must not clear a login stop or re-run
     /// `applyConfiguration()` mid-session.
+    [[nodiscard]] BotConfig::AutoFarmSettings autoFarmSettings() const {
+        const std::lock_guard lock(mutex_);
+        return config_.autoFarm;
+    }
     void setAutoFarmSettings(const BotConfig::AutoFarmSettings& settings);
     /// Auto-fishing's bait and water tile. The same narrow setter, for the same
     /// reason: a bait change must not re-run `applyConfiguration()`.
     void setAutoFishSettings(const BotConfig::AutoFishSettings& settings);
+    void setAutoGeigerSettings(const BotConfig::AutoGeigerSettings& settings);
     /// Whether this bot's connection retries after a socket loss. Narrow on
     /// purpose: the connection holds its own copy of the flag, so writing the
     /// config alone would not reach a live session and calling
@@ -500,6 +552,8 @@ public:
     /// The block the place-and-break task places. Persisted beside the mask so
     /// the next Start places the same block; 0 means not chosen.
     [[nodiscard]] uint16_t placeBreakItem() const noexcept;
+    [[nodiscard]] std::pair<uint32_t, uint32_t> placeBreakDelays() const;
+    void setPlaceBreakDelays(uint32_t punchMs, uint32_t placeMs);
     void setPlaceBreakItem(uint16_t itemId);
     /// The chat spammer's durable values. Running it is not stored here: the task
     /// is queued by the Automation tab and cancelled with it. The interval is
@@ -575,6 +629,10 @@ public:
     /// the only path: there is no queue.
     core::Status executeAction(const ActionRequest& request, ActionResult& result);
     core::Status moveTo(int32_t x, int32_t y);
+    /// Sends a collision-resolved step from the interactive World controls.
+    core::Status moveManual(float x, float y, int32_t facing, game::PlayerState state);
+    [[nodiscard]] float characterGravity() const { return characterGravity_.load(); }
+    [[nodiscard]] float characterJumpSpeed() const { return characterJumpSpeed_.load(); }
     core::Status walkTo(int32_t x, int32_t y, uint16_t avoidItem = 0);
     /// Mori-style walk, used by the click-to-walk map: a 4-direction A* where
     /// every step is allowed only in the direction it is taken, re-planned from
@@ -591,7 +649,7 @@ public:
     /// True while a walkPath destination is still pending. A paced-out step does
     /// not clear it; the next tick retries.
     [[nodiscard]] bool walking() const;
-    core::Status punch(int32_t x, int32_t y);
+    core::Status punch(int32_t x, int32_t y, bool approach = true);
     /// Sends the two packets a tile action needs: the TileChangeRequest and the
     /// State packet that carries PUNCH/PLACE. `fromX/Y` is the player's tile.
     core::Status sendTileAction(int32_t fromX, int32_t fromY, int32_t tileX, int32_t tileY,
@@ -608,13 +666,7 @@ public:
     /// arithmetic is the only part that can be pinned.
     static bool tileInReach(float worldX, float worldY, int32_t fromX, int32_t fromY, int32_t tileX,
                             int32_t tileY, int32_t reach);
-    /// One substep position along a walk leg, in world pixels. Public and static
-    /// for the same reason `tileInReach` is: no suite can open a socket, so the
-    /// interpolation arithmetic is the only part that can be pinned. `step` is
-    /// 0-based; the final step lands exactly on the target.
-    static std::pair<float, float> walkSubstep(float fromX, float fromY, float toX, float toY, int step,
-                                               int steps);
-    core::Status place(int32_t x, int32_t y, uint16_t itemId);
+    core::Status place(int32_t x, int32_t y, uint16_t itemId, bool approach = true);
     core::Status drop(uint16_t itemId, uint32_t count = 0);
     /// Asks the server to resend the item data, which is what makes it send the
     /// bag on the sessions where it did not send one at login. An explicit user
@@ -634,10 +686,10 @@ public:
     core::Status unwear(uint16_t itemId);
     /// Deletes items from the bag. `action|trash\n|itemID|<id>\n` (Mori
     /// core.rs::trash_item).
-    core::Status trash(uint16_t itemId);
+    core::Status trash(uint16_t itemId, uint32_t count = 0);
     /// Wrenches the tile at absolute (x, y). A wrench is a place of item 32 with
     /// the punch flag unset (Mori core.rs::wrench, wrench_at).
-    core::Status wrench(int32_t x, int32_t y);
+    core::Status wrench(int32_t x, int32_t y, bool approach = true);
     /// Wrenches a player by net id: `action|wrench\n|netid|<id>\n`.
     core::Status wrenchPlayer(uint32_t netId);
     /// Respawns the local player: `action|respawn\n` (Mori core.rs::respawn).
@@ -658,6 +710,7 @@ public:
     /// carrying a newline would arrive as a second action line and hand a script
     /// arbitrary verbs, so it is refused rather than trimmed.
     core::Status dialogReturn(std::string_view name, std::string_view fields = {});
+    core::Status replyToWrenchDialog(uint64_t sequence, std::string_view fields);
     /// The `itemID|...|` + `count|...|` lines a drop/trash confirmation answers
     /// with, exposed so the wire form is pinned by a test with no socket.
     ///
@@ -670,6 +723,11 @@ public:
     /// The last OnDialogRequest the server sent, copied under its own lock: the
     /// network thread writes it and the UI or a script reads it.
     [[nodiscard]] DialogRequest lastDialog() const;
+    struct WrenchDenial {
+        uint64_t sequence = 0;
+        std::string text;
+    };
+    [[nodiscard]] WrenchDenial lastWrenchDenial() const;
     [[nodiscard]] std::string activeMalady() const;
 
     /// The last `SendParticleEffect` the server sent, expressed in tiles.
@@ -686,6 +744,8 @@ public:
         uint64_t atMs = 0; ///< monotonic arrival time, so a stale hit is tellable
     };
     [[nodiscard]] ParticleHit lastParticle() const;
+    [[nodiscard]] std::optional<GeigerSignal> lastGeigerSignal() const;
+    [[nodiscard]] uint64_t worldGeneration() const noexcept { return portalWorldGeneration_.load(); }
 
     /// The GrowID the server reported for this session (`SetHasGrowID`). Empty
     /// until it does; an ltoken login knows the account name from nowhere else.
@@ -765,6 +825,12 @@ public:
     /// World names offered in the UI: the ones this bot has visited, its
     /// configured world, and a few common ones. Never invented from server data.
     [[nodiscard]] std::vector<std::string> warpSuggestions() const;
+    struct WorldMenu {
+        std::vector<std::string> top;
+        std::vector<std::string> owned;
+        std::vector<std::string> recent;
+    };
+    [[nodiscard]] WorldMenu worldMenu() const;
 
     // -- world helpers ------------------------------------------------------
     /// Parses a world blob and moves the bot into the in world state.
@@ -777,6 +843,7 @@ public:
     /// variant list, because that combined shape is something the game does not
     /// send: a CallFunction is one packet with its own header.
     void dispatchPacket(const protocol::GameUpdatePacket& update);
+    void dispatchTrack(std::string_view text);
     /// Answers the server's logon acceptance with `action|enter_game` and moves
     /// to EnteringWorld. Public because it is the whole content of one
     /// CallFunction and a test needs to reach it without a socket.
@@ -833,12 +900,17 @@ private:
     core::Status pumpWalk();
     /// Parses an OnDialogRequest pipe map into `lastDialog_` and publishes it.
     void recordDialog(const protocol::PipeMap& payload);
+    void recordWrenchDenial(const std::string& text);
+    void applyLockAccessAnswer();
+    void noteLockAccessOffer(std::string_view text);
+    void applyAutoPortal();
     /// Remembers which drop/trash dialog to answer, before the request goes out.
-    void armItemDialog(const char* name, uint16_t itemId, uint32_t count = 0);
+    core::Status requestItemDialog(bool trash, uint16_t itemId, uint32_t count);
+    void clearItemDialogs();
     /// Sends the answer `recordDialog` built for that request. Runs on the tick
     /// thread, because answering from the reactor would put a paced send on a
     /// thread that owns no pacer state.
-    void applyItemDialogAnswer();
+    void applyItemDialogAnswer(bool allowDismiss);
     struct PendingChatMove {
         ChatMoveCommand command;
         std::string speaker;
@@ -849,7 +921,8 @@ private:
     /// session, and the reactor thread must not join itself.
     void applyServerRefusals(uint64_t now);
     void answerPingRequest(const protocol::GameUpdatePacket& update);
-    void updateLocalPosition(float x, float y);
+    bool updateLocalPosition(float x, float y);
+    void onLocalTileCorrected(int32_t x, int32_t y);
     /// Decodes the `avatar` pipe map of an OnSpawn into clothing slots.
     void parseAvatar(const std::string& avatar, game::Player& player) const;
     /// Applies NotifyInventory / ItemUpdate / InventoryItemUpdate.
@@ -922,25 +995,40 @@ private:
     /// has its own mutex rather than riding mutex_ behind a world parse.
     mutable std::mutex dialogMutex_;
     DialogRequest lastDialog_;
-    std::atomic<const char*> activeMalady_{nullptr};
+    WrenchDenial lastWrenchDenial_;
+    std::string pendingLockAccessFields_;
+    uint64_t pendingLockAccessUntil_ = 0;
+    bool lockAccessProbed_ = false;
+    std::atomic<bool> lockAccessNotice_{false};
+    std::atomic<uint64_t> portalWorldGeneration_{0};
+    uint64_t autoPortalGeneration_ = 0;
+    int32_t autoPortalX_ = -1;
+    int32_t autoPortalY_ = -1;
+    uint16_t autoPortalItem_ = 0;
+    void updateMaladyFromConsole(std::string_view message);
+    void clearMalady();
+
+    mutable std::mutex maladyMutex_;
+    const char* activeMalady_ = nullptr;
+    uint64_t maladyEndsAtMs_ = 0;
     /// The GrowID the server reported. Written from the network thread by the
     /// SetHasGrowID handler, read by the UI through snapshot(), so it has its own
     /// mutex for the same reason the dialog does.
     mutable std::mutex identityMutex_;
     std::string growId_;
-    /// The drop/trash dialog this bot opened and has not answered yet, and the
-    /// answer recordDialog built for it. `armItemDialog` writes the first on the
-    /// caller thread; recordDialog (reactor) turns it into the second;
-    /// applyItemDialogAnswer (tick) sends it. Nothing here ever answers a dialog
-    /// the bot did not ask for.
+    /// One in-flight Drop or Trash request, shared by the caller, reactor and tick.
     struct ItemDialogRequest {
-        std::string name;  ///< `drop_item` or `trash_item`
+        std::string_view name;
         uint16_t itemId = 0;
         uint32_t count = 0;
+        uint64_t expiresAt = 0;
+        uint64_t sequence = 0;
+        bool ready = false;
     };
     std::mutex itemDialogMutex_;
     ItemDialogRequest pendingItemDialog_;
-    std::string pendingItemDialogAnswer_;
+    uint64_t itemDialogSequence_ = 0;
+    std::string pendingDismissAnswer_;
     mutable std::mutex chatMoveMutex_;
     std::optional<PendingChatMove> pendingChatMove_;
     /// The last particle effect, written by the reactor thread on
@@ -948,6 +1036,7 @@ private:
     /// running, so it needs the same lock treatment the dialog has.
     mutable std::mutex particleMutex_;
     ParticleHit lastParticle_;
+    std::optional<GeigerSignal> lastGeigerSignal_;
     /// Build and punch reach in tiles, written by the SetCharacterState handler
     /// on the network thread, read by the reach check on the tick thread. Zero
     /// until the server reports one.
@@ -957,6 +1046,7 @@ private:
     std::atomic<int32_t> characterState_{0};
     std::atomic<float> characterVelocity_{0.0f};
     std::atomic<float> characterGravity_{0.0f};
+    std::atomic<float> characterJumpSpeed_{0.0f};
     /// Tutorial state, driven by CallFunction handlers on the reactor thread and
     /// consumed by TutorialTask on the tick thread.
     std::atomic<bool> ftueActive_{false};
@@ -996,7 +1086,9 @@ private:
     std::atomic<bool> loginInFlight_{false};
     /// How many times the world join has been re-sent while waiting for the map
     /// data. Reset whenever the bot enters a world or starts a fresh session.
-    uint32_t worldRetryCount_ = 0;
+    std::atomic<uint32_t> worldRetryCount_{0};
+    std::atomic<bool> waitingForRedirectedMap_{false};
+    std::atomic<bool> worldHandshakeFailed_{false};
     /// OnSpawn runs on the connection reactor; tick owns disconnect because
     /// stopping the connection from its own callback would join that thread.
     std::atomic<uint32_t> modSpawnsThisSession_{0};
@@ -1009,6 +1101,9 @@ private:
     /// loads, when the join fails, and on a fresh start.
     mutable std::mutex warpMutex_;
     std::string pendingWarpWorld_;
+    WorldMenu worldMenu_;  ///< Guarded by warpMutex_.
+    std::vector<std::string> recentWorlds_;  ///< Successfully loaded worlds, newest first.
+    bool redirectedJoinRetried_ = false;  ///< Guarded by warpMutex_, once per warp.
     /// Login-attempt backoff. A failed login sets `startCooldownUntilMs_`; start()
     /// refuses inside the window. The window grows with `startFailures_` and is
     /// cleared by a successful login, so a soft-limit cannot be hammered away.
@@ -1069,17 +1164,6 @@ private:
     /// The number of punches this block is allowed, captured from its health the
     /// first time it is targeted. Recomputed health would shrink with every hit.
     int32_t walkDigBudget_ = 0;
-    /// The walkable leg pumpWalk is interpolating: the step tile being walked
-    /// to, the next substep index to send, whether the Walk gate has been
-    /// consumed for this leg, and the pixel origin captured when the leg
-    /// started. A leg is one tile split into substeps so the position stream
-    /// reads as continuous movement instead of a 32 px teleport per tile.
-    int32_t walkLegX_ = -1;
-    int32_t walkLegY_ = -1;
-    int32_t walkLegStep_ = 0;
-    bool walkLegGated_ = false;
-    float walkLegFromX_ = 0.0f;
-    float walkLegFromY_ = 0.0f;
 
     BotConnection connection_;
     BotWorld world_;
@@ -1092,6 +1176,9 @@ private:
     /// packet is sent once per login, so this is "did the server tell us".
     std::atomic<bool> inventoryReceived_{false};
     std::atomic<bool> factoryResumePending_{false};
+    /// True while the AutoCollect switch (not the Collect button) started the
+    /// "auto-collect" task, so the tick hook cancels exactly the task it owns.
+    std::atomic<bool> autoCollectArmed_{false};
     ActionPacer pacer_;
     std::unique_ptr<AutomationManager> automation_;
 

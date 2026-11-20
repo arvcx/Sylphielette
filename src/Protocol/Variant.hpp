@@ -109,6 +109,7 @@ public:
     [[nodiscard]] double asDouble(double fallback = 0.0) const;
     [[nodiscard]] bool asBool(bool fallback = false) const;
     [[nodiscard]] std::string asString(std::string fallback = {}) const;
+    [[nodiscard]] const Vec2* vec2() const noexcept { return std::get_if<Vec2>(&value_); }
     [[nodiscard]] const VariantList& asList() const;
     [[nodiscard]] VariantList& asList();
     [[nodiscard]] VariantList* listPtr();
@@ -127,6 +128,8 @@ public:
     bool operator!=(const Variant& other) const { return !(*this == other); }
 
 private:
+    friend class VariantList;
+    [[nodiscard]] core::Status validateForWire(int depth) const;
     Value value_;
 };
 

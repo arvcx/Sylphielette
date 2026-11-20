@@ -1,5 +1,161 @@
 # AGENTS.md
 
+## 2026-11-15: the AutoCollect switch is a standing order
+
+The switch only saved `auto_farm.autoCollect`; nothing acted on it, so
+collection ran inside the AutoFarm composite or when the user pressed
+Collect. `Bot::tick` now keeps a standalone "auto-collect" task alive exactly
+while the switch is on: on + in world + no farm task running ("auto-farm" /
+"farm rotation" bring their own collector) => enqueue; off => cancel the task
+the hook started. `Bot::autoCollectArmed_` marks hook-started tasks so the
+Collect button's manual one-shot is not cancelled when the switch is off. No
+UI change: the switch already saved config, and the hook covers toggle-while-
+offline, restart, and Lua / bots.json writers of the same key. Pinned by
+`AutoCollect.theSwitchStartsAndStopsTheCollectorWithoutTheButton`; the
+`CollectingBot` fixture gained a `startPaused` ctor arg because a paused bot's
+tick returns before the automation block.
+
+Debug x64, 2026-11-15: GameTests 278, UITests 46, SmokeTests 60, CoreTests 48,
+ProtocolTests 33, LicenseTests 25 -- 0 failed in each. The solution builds.
+No live game session was run.
+
+## 2026-11-15: world load replaces the population; player feet are the anchor
+
+Two renderer/entry fixes from the owner's live report:
+
+- `Bot::loadWorldData` now clears `players_` after a successful parse. A warp
+  replaced the tiles but kept the old world's players, so whoever stood in the
+  previous world kept being drawn ("player rusteu masih ada di world"). The
+  local player comes back with its own OnSpawn, which arrives after the map
+  data. The DirtFarm survey test set its local player before the second
+  `loadWorldData` and therefore relied on the stale entry; it now re-registers
+  the local player the way a real session does. Pinned by
+  `Bot.enteringANewWorldDropsTheOldOnePlayers`.
+- `WorldCanvas::drawCharacter` anchored the sprite one tile too low
+  (`worldY/32 + 1`). `moveTo` sends `tile*32 + 2` for y (capture 2026-10-18),
+  so `worldY` is the feet pixel; the anchor is now the feet pixel itself. The
+  legs were drawn inside the block below.
+
+Debug x64, 2026-11-15: GameTests 279, UITests 46, SmokeTests 60, CoreTests 48,
+ProtocolTests 33, LicenseTests 25 -- 0 failed in each. No live game session
+was run.
+
+## 2026-11-15: collection walks beyond its pickup reach
+
+AutoCollect now walks to eligible drops beyond `CollectProfile::range`, then
+collects after arrival; `range` is pickup reach, not a selection boundary. A
+paced walk retains `AutoCollectTask::walkingUid_`, so another drop cannot take
+over between steps. The live item blacklist is persisted as
+`auto_farm.collect_blacklist` in `bots.json` and rebuilt into the active
+profile by `collectProfileFrom`. Performance mode's CPU colours sample decoded
+RTTEX pixels (alpha-weighted RGB, alpha >= 128), not flat item ids; layered
+avatar clothing keeps its verified rectangles, while slot-7 hair composition
+and the complete layer order remain unverified.
+
+Debug x64, 2026-11-15: GameTests 277 passed, UITests 46 passed, 0 failed in
+both; the solution builds. No live game session was run.
+
+## 2026-11-15: Google sign-in falls back to a spawned Chromium when WebView2 is absent
+
+WebView2 is optional on Windows Server VPSen, so the Google pane dead-ended
+there. Added a Chromium/CDP fallback that mirrors the WebView2 pane:
+
+- New `SignInBackend` interface; `GoogleSignIn` (WebView2 pane) and
+  `BrowserSignIn` (spawned Chromium + CDP) both implement it.
+- `ensureSignIn()` picks WebView2 when the Runtime is present, the Chromium
+  fallback otherwise; `ZEPHYR_CHROMIUM_PATH` overrides the search exclusively.
+- Shared scripts/helpers in `SignInScripts.hpp` so both transports can't drift.
+- Minimal RFC 6455 WebSocket client (`CdpWebSocket`) for CDP over loopback:
+  masked client frames, ping→pong, continuation assembly.
+- ltoken lifted via `Network.getCookies` on CDP — same token as the CookieManager
+  path.
+- Wired into `BotsPanel` via `ensureSignIn()` / `signInBackend_` /
+  `signInStatus_`; old `googleSignIn_`/`googleStatus_` renamed.
+
+Pinned by `CdpWebSocket.*` and `BrowserSignIn.unknownBrowserFailsFast` in
+`tests/UITests.cpp`.
+
+Debug x64, 2026-11-15: GameTests 279, UITests 50, SmokeTests 60, CoreTests 48,
+ProtocolTests 33, LicenseTests 25 -- 0 failed in each. The solution builds.
+No live game session was run.
+
+## 2026-11-14: six theme presets, and the file that had to be rewritten
+
+The REWORKUI.md theme system landed. Six presets (Dark, Light, Blue, Red,
+Purple, Green), a theme selector in Settings, runtime switching and
+persistence. What is worth knowing before touching any of it is that
+**`src/UI/UITheme.cpp` was replaced rather than extended**, and the
+replacement took the token functions and the palette API with it:
+
+- `UITheme.hpp` had `TextStyleScope`, `space()`, `textSize()`,
+  `rowHeightToken()`, `toolbarRowHeight()`, `headerHeight()`,
+  `statusBarHeight()`, `baseFontSize()`, `colorFromHex()` and the `Palette`
+  struct with `palette()` -- **38 call sites across the UI used them**. The
+  new file declared `ThemePalette` (an `ImVec4` struct) and a `ThemePreset`
+  enum and nothing else, so the whole UI layer failed to compile. The file
+  now has both: the six presets *and* the tokens.
+- `ImVec4` in this vendored ImGui has **no `operator[]`**. `p.error[0]` is
+  not a compile error in some compilers and is one in MSVC; the member form
+  is `p.error.x`. Every `rgba()`/`mix()`/`toU32()` helper took a
+  `const float*` and now takes an `ImVec4`. A weather tint is an sRGB triple
+  and is not a theme colour, so it has its own `rgbToU32()`.
+- **`appearance.accent` is gone from the schema.** REWORKUI.md 4 forbids
+  user-editable theme colours, and the key's own default (`#D4D4DA`) would
+  have overridden the accent of all six presets -- the themes would have
+  differed only in their background. The preset is the only source of the
+  colours now; `applyTheme()` resolves the palette from the preset rather
+  than trusting a copy held elsewhere.
+- The label on a primary (accent-filled) button is a token, `accentInk`,
+  because the Light theme's background is near-white: white-on-blue is
+  3.7:1 and the near-black the other themes use is 5.1:1 on the same blue.
+  The button used to take its ink from `p.background`, which is the wrong
+  colour on the Light theme.
+- `validateContrast()` checks the real pairs: primary and secondary text on
+  the background, muted text at 3:1, `accentInk` on the accent, the accent on
+  the background, and the three status hues on the surface. It does **not**
+  check the border: a 1px divider at 3:1 against the background is the WCAG
+  rule for a *control*, and the shipped graphite theme's border is 1.38:1.
+  A palette edit that drops a theme below the minimum fails the test suite
+  rather than shipping.
+- `themePresetSelector()` is a component of its own
+  (`src/UI/Components/ThemeSelector.{hpp,cpp}`), not a block inside the
+  Settings page: the same grid has to look and behave identically wherever it
+  is drawn, and a widget that only exists inside one page cannot be tested on
+  its own. Its cell rectangles come back to the caller, because a test that
+  recomputes the layout is a second copy of it, and a second copy drifts.
+- **A zero-height `InvisibleButton` is not clickable.** The selector's swatch
+  is drawn 22px tall by the draw list while the button was 0px tall, so the
+  thing the user could see was not the thing the user could click. The test
+  that drives the widget caught it; the button is now the cell's height.
+- `applyTheme()` caches ImGui's base style **per context**
+  (`g_baseContext`): the test suite creates and destroys a context per case,
+  and a base style captured from a destroyed context is a copy of freed
+  memory.
+
+Measured on this machine, 2026-11-14: Debug and Release both build, and the
+six suites are **458 passed, 0 failed** (UITests 34, GameTests 258,
+ProtocolTests 33, SmokeTests 60, CoreTests 48, LicenseTests 25). The app
+runs 162 frames and shuts down with exit code 0 and no `imgui-error`, and the
+theme survives a restart: `appearance.theme_preset` in the settings file
+beside the executable is the whole persistence mechanism, and the startup log
+names the theme it opened in.
+
+## 2026-11-14: a malady preset could run in the wrong world
+
+`MaladyTask::start()` compared the world's name with the configured one with
+`std::equal(world.begin(), world.end(), settings_.world.begin(), cmp)` --
+which compares only as many characters as the **world** name has. A preset
+configured for `STARTX` therefore matched a bot standing in `START`, and the
+cure routine ran in the wrong world. The names are now compared at equal
+length, case-insensitively, the way `update()` already did it. Pinned by
+`MaladyTask.refusesToRunInAWorldItWasNotConfiguredFor`.
+
+Auto Malady and Auto Place & Break are otherwise as they were: **5 of the 11
+maladies are implemented** (the other six are refused by `start()` with
+"this malady has no verified activity yet", and the card's Start button is
+disabled for them), and PnB's budget is spent by the hits that landed rather
+than by the punches that were sent.
+
 ## 2026-11-11: release-only protection pipeline
 
 The owner asked for the release to be protected the way a competitor's binary
@@ -397,14 +553,13 @@ What is **not** finished:
    than guessed at again. See section 5.7.
 3. Door/lock open-closed state is not resolved for rendering. Deliberately
    skipped: the wire data was never verified against a capture.
-4. The palette is **graphite, not the violet of PRD2 §6.2** (owner's request,
+4. The palette was **graphite, not the violet of PRD2 §6.2** (owner's request,
    2026-10-16): near-black surfaces, a grey ramp, a neutral `#D4D4DA` accent, so
    the only colour on screen is a status one. It all lives in
-   `src/UI/UITheme.hpp`. The one external override is the config key
-   `appearance.accent`, which wins over the token at runtime
-   (`UIManager::refreshTheme`): a config that still sets the old green keeps the
-   old green, so the code default and that key have to be changed together. The
-   metrics live in the same file. The remaining §6.3 motion — toast slide-in and
+   `src/UI/UITheme.hpp`. **This paragraph is superseded by the 2026-11-14 block
+   at the top of this file:** the theme is now one of six presets, and the
+   `appearance.accent` override is gone. The metrics live in the same file.
+   The remaining §6.3 motion — toast slide-in and
    the list expand/collapse — is not done.
 5. **World entry is coded but not yet verified live end-to-end.** The chain
    `enter_game` → `join_request` → inventory → `OnRequestWorldSelectMenu` →
@@ -2465,3 +2620,39 @@ asset whose key matches `discord.large_image` (default `zephyr`), and set
 `bit.ly/LuminousHub`, the same link the Settings page uses.
 
 `Core/Version.hpp` holds the version constant that appears in the presence.
+
+## 2026-11-15: Google sign-in fallback is a separate BrowserHost helper exe
+
+WebView2 is optional on Windows Server VPSen, so the Google pane dead-ended
+there. The Chromium/CDP fallback was restructured into a standalone CLI helper
+exe so Zephyr never links against browser internals:
+
+- New `tools/BrowserHost/main.cpp`: Console subsystem exe (Console subsystem),
+  links `ZephyrEngine.lib`, following `vs\ProxyLiveCheck.vcxproj` convention.
+  Spawns `chrome\chrome.exe` (bundled beside the exe via PostBuild xcopy from
+  `..\gl_server_1.6\chrome\`) with `--remote-debugging-port` on loopback, talks
+  CDP over a raw RFC 6455 WebSocket (`CdpSocket`), attaches to a page target via
+  `Target.attachToTarget` (+ `setAutoAttach`) for a sessionId, then polls
+  `document.cookie` through `Runtime.evaluate` until an `ltoken` appears.
+  Prints one JSON object to stdout: `{"state":"Success","ltoken":"..."}` or
+  `{"state":"Failed","detail":"..."}`. Exit codes 0 / 1 / 2.
+- `ZEPHYR_CHROMIUM_PATH` overrides the chrome search exclusively inside
+  BrowserHost; `ZEPHYR_BROWSER_HOST_PATH` overrides the host search exclusively
+  in `BrowserSignIn`. Otherwise `findBrowserHost()` searches beside `Zephyr.exe`,
+  then a shallow scan (2 levels deep) under the exe dir so a copy placed in a
+  subfolder is still discovered. The found path is cached; if the cached file
+  moves or disappears, the next sign-in re-scans. Returns empty (and shows an
+  error) when not found.
+- `src/Network/HttpClient.cpp`: `parseUrl` gained `ws://`/`wss://` scheme
+  support so the CDP WebSocket URL parses (port taken from the URL, not
+  overridden to 80).
+- `src/UI/Login/BrowserSignIn.cpp`: reworked as a thin launcher `SignInBackend`.
+  `start()` synchronously spawns `BrowserHost.exe` via `CreateProcessW`
+  (stdout pipe inherited), `WaitForSingleObject`, `drainStdout`, then parses the
+  JSON into `state`/`ltoken`/`detail`/`accountName`. No debug logging.
+- Bundled chrome folder is copied to the output dir by `PostBuild` xcopy in
+  `vs/BrowserHost.vcxproj`.
+
+All six suites green on Debug x64, 2026-11-15: UITests 50, GameTests 279,
+ProtocolTests 33, SmokeTests 60, CoreTests 48, LicenseTests 25 — 0 failed each.
+No live game session run. Tree dirty; do not commit without user say-so.

@@ -158,6 +158,33 @@ void Inventory::applyUpdate(size_t slot, uint16_t itemId, uint32_t count) {
     ++version_;
 }
 
+bool Inventory::remove(uint16_t itemId, uint32_t count) {
+    if (itemId == kEmptySlot || count == 0) {
+        return false;
+    }
+    std::lock_guard lock(mutex_);
+    const uint32_t requested = count;
+    for (size_t i = 0; i < slots_.size() && count > 0; ++i) {
+        if (slots_[i] != itemId) {
+            continue;
+        }
+        const uint32_t removed = std::min(count, counts_[i]);
+        count -= removed;
+        counts_[i] -= removed;
+        if (counts_[i] == 0) {
+            slots_[i] = kEmptySlot;
+        }
+    }
+    if (count == requested) {
+        return false;
+    }
+    if (selected_ == itemId && std::find(slots_.begin(), slots_.end(), itemId) == slots_.end()) {
+        selected_ = kEmptySlot;
+    }
+    ++version_;
+    return true;
+}
+
 protocol::VariantList Inventory::toVariantList() const {
     std::lock_guard lock(mutex_);
     protocol::VariantList list;

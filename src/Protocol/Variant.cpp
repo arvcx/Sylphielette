@@ -211,6 +211,20 @@ Variant::Type Variant::type() const noexcept {
     return kInt32;
 }
 
+core::Status Variant::validateForWire(int depth) const {
+    if (const auto* text = std::get_if<std::string>(&value_); text != nullptr &&
+        text->size() > kMaxStringLength) {
+        return Error(core::ErrorCode::PACKET_TOO_LARGE, "variant string exceeds the size limit");
+    }
+    if (isList()) {
+        if (depth >= kMaxVariantDepth) {
+            return Error(core::ErrorCode::PACKET_INVALID_TYPE, "variant nesting is too deep");
+        }
+        return asList().validateForWire(depth + 1);
+    }
+    return core::Status::ok();
+}
+
 void Variant::serialize(ByteWriter& writer) const {
     writer.writeU8(type());
     switch (value_.index()) {
@@ -277,6 +291,10 @@ Result<Variant> Variant::parse(ByteReader& reader, int depth) {
     if (reader.overflowed()) {
         return Error(core::ErrorCode::PACKET_TRUNCATED, "variant type byte missing");
     }
+    if ((type == kInt32 || type == kUInt32 || type == kFloat32) &&
+        !reader.has(sizeof(uint32_t))) {
+        return Error(core::ErrorCode::PACKET_TRUNCATED, "variant scalar truncated");
+    }
 
     switch (type) {
     case kInt32: return Variant(static_cast<int32_t>(reader.readU32()));
@@ -293,6 +311,7 @@ Result<Variant> Variant::parse(ByteReader& reader, int depth) {
         if (reader.overflowed()) {
             return Error(core::ErrorCode::PACKET_TRUNCATED, "variant string body truncated");
         }
+        if (bytes.empty()) return Variant(std::string{});
         return Variant(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
     }
     case kFloat32: return Variant(reader.readF32());

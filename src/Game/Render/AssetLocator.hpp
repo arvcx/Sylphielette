@@ -52,6 +52,9 @@ struct AssetProbe {
 /// normal case and not a failure.
 [[nodiscard]] AssetProbe probeAssetRoot(const std::string& root);
 
+/// Resolves one atlas in the downloaded, installed, or flat asset layout.
+[[nodiscard]] std::string findAtlasFile(const std::string& root, const std::string& fileName);
+
 /// The directory the running executable lives in, or an empty string when it
 /// cannot be determined. This is the portable-install location: an `items.dat`
 /// dropped next to `Zephyr.exe` is read without any configuration, which is the

@@ -48,7 +48,7 @@ public:
 
     /// `punchDelayMs` / `placeDelayMs` are the pacing floors between two
     /// punches and between two placements; the Tile pacer owns the real
-    /// interval, exactly like the chat spammer's.
+    /// interval. A zero delay follows the bot's live Farm setting.
     PlaceBreakTask(uint16_t blockItem, uint32_t mask, uint32_t punchDelayMs = 110,
                    uint32_t placeDelayMs = 110);
 
@@ -152,7 +152,8 @@ private:
     CellAction lastAction_ = CellAction::Skip;
     int32_t lastTileX_ = 0;
     int32_t lastTileY_ = 0;
-    uint64_t nextActionAtMs_ = 0;
+    uint64_t delayStartedAtMs_ = 0;
+    CellAction delayedAction_ = CellAction::Skip;
     int32_t anchorX_ = -1;
     int32_t anchorY_ = -1;
     // Break-above-first budget: foreign block sitting on the tile directly

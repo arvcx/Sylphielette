@@ -504,7 +504,11 @@ Result<GameUpdatePacket> GameUpdatePacket::parse(std::span<const uint8_t> payloa
     packet.particleRotation_ = reader.readF32();
     packet.intX_ = reader.readI32();
     packet.intY_ = reader.readI32();
-    const uint32_t extraSize = reader.readU32();
+    const uint32_t declaredExtraSize = reader.readU32();
+    // Inventory deltas are a fixed header when the extended bit is clear.
+    const bool inventoryDelta = packet.packetType_ == packetType::kModifyItemInventory &&
+                                (packet.flags_ & updateFlags::kExtended) == 0;
+    const uint32_t extraSize = inventoryDelta ? 0 : declaredExtraSize;
     if (reader.overflowed()) {
         return Error(core::ErrorCode::PACKET_TRUNCATED, "GameUpdatePacket header is truncated");
     }

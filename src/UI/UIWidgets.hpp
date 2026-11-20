@@ -190,8 +190,13 @@ float toggleSwitchWidth(const std::string& label);
 ///
 /// Returns true while the value is changing, exactly like ImGui::SliderInt, so
 /// `IsItemDeactivatedAfterEdit()` after the call says when an edit ended.
+///
+/// A manual text input box sits beside the slider, so a delay can be typed in
+/// instead of dragged. When `ended` is non-null it receives true on the frame an
+/// edit (drag release or text input finish) actually ended, which is the moment
+/// to persist.
 bool delaySlider(const std::string& id, const std::string& label, int& value, int minMs, int maxMs,
-                 float labelWidth = 0.0f);
+                 float labelWidth = 0.0f, bool* ended = nullptr);
 
 /// One square of a reachGrid().
 struct GridCell {
@@ -282,6 +287,10 @@ std::string formatClock(uint64_t milliseconds);
 /// ADM-1/ADM-2) and Windows blocks Explorer drag-and-drop onto an elevated
 /// window (UIPI), so dropping a file only works in a Debug run.
 bool pickTextFile(const std::string& title, std::string& outPath);
+
+/// Picks an existing .lua file, or a destination with overwrite confirmation.
+bool pickLuaFile(const std::string& title, std::string& outPath,
+                 const std::string& suggestedName = {});
 
 /// Reads a .txt file chosen from the picker or dropped on the window. Refuses
 /// anything that is not a .txt or is larger than 8 MB, strips a UTF-8 BOM, and

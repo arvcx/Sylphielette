@@ -11,7 +11,9 @@
 #include <vector>
 
 #include "Network/Socks5UdpRelay.hpp"
+#include "UI/Login/BrowserSignIn.hpp"
 #include "UI/Login/GoogleSignIn.hpp"
+#include "UI/Login/WebView2Runtime.hpp"
 #include "UI/PanelContext.hpp"
 
 namespace zephyr::ui {
@@ -25,6 +27,7 @@ public:
 private:
     void drawWorkspace(PanelContext& context, BotDetailPanel* detail);
     void drawCreateForm(PanelContext& context);
+    void drawBulkTokens(PanelContext& context);
 
     /// Asks the task pool whether the configured proxy can carry ENet, and
     /// records the answer for the frame that follows.
@@ -62,6 +65,7 @@ private:
 
     /// A manually pasted ltoken.
     std::string manualLtoken_;
+    std::vector<char> bulkTokens_{'\0'};
 
     // Per-bot proxy. Set on the creation form and copied into BotConfig.
     std::string proxyHost_;
@@ -93,12 +97,18 @@ private:
     /// successful create or a new attempt.
     std::string createError_;
 
-    /// The Google sign-in. `googleStatus_` is the line the form shows while the
-    /// pane is open or after it finished; the token itself only survives long
-    /// enough to be written to SecureStorage and attached to the bot being
-    /// created or edited, and is never kept in a member.
-    std::unique_ptr<GoogleSignIn> googleSignIn_;
-    std::string googleStatus_;
+    /// The Google sign-in. A WebView2 pane runs when the Runtime is installed;
+    /// otherwise a spawned Chromium drives the same flow through its debugger.
+    /// `signInStatus_` is the line the form shows while the browser is open or
+    /// after it finished; the token itself only survives long enough to be
+    /// written to SecureStorage and attached to the bot being created or edited,
+    /// and is never kept in a member.
+    std::unique_ptr<SignInBackend> signInBackend_;
+
+    /// Lazily creates (once) the backend the machine supports and returns it.
+    SignInBackend* ensureSignIn();
+
+    std::string signInStatus_;
     /// Key the captured token was stored under, so a bot created right after a
     /// sign-in picks it up. Empty when no token is waiting.
     std::string pendingLtokenKey_;

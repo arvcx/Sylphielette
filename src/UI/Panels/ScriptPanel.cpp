@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
@@ -145,6 +146,99 @@ StatusKind scriptStateKind(scripting::ScriptState state) {
 
 } // namespace
 
+void ScriptPanel::importScript(PanelContext& context) {
+    std::string path;
+    if (!pickLuaFile("Import Lua script", path)) {
+        return;
+    }
+
+    namespace fs = std::filesystem;
+    auto& scripts = *context.app->scripts;
+    try {
+        const fs::path source(std::u8string(path.begin(), path.end()));
+        const std::string name = source.filename().string();
+        if (source.extension() != ".lua") {
+            notify("Choose a .lua file to import", StatusKind::Error);
+            return;
+        }
+        const auto valid = scripting::LuaManager::validateScriptName(name);
+        if (!valid.isOk()) {
+            notify(valid.error().toString(), StatusKind::Error);
+            return;
+        }
+
+        std::error_code error;
+        constexpr std::uintmax_t kMaxScriptBytes = 8 * 1024 * 1024;
+        const auto size = fs::file_size(source, error);
+        if (error || size > kMaxScriptBytes) {
+            notify(error ? "Could not read the Lua file" : "The Lua file exceeds 8 MB",
+                   StatusKind::Error);
+            return;
+        }
+
+        const fs::path destination = fs::path(scripts.scriptsDirectory()) / source.filename();
+        if (scripts.find(name) != nullptr ||
+            !fs::copy_file(source, destination, fs::copy_options::none, error)) {
+            notify(!error || error == std::errc::file_exists
+                       ? "A script named " + name + " already exists"
+                       : "Import failed: " + error.message(),
+                   StatusKind::Error);
+            return;
+        }
+        const auto loaded = scripts.loadScript(name);
+        if (loaded.hasError()) {
+            fs::remove(destination, error);
+            notify(error ? "Import failed and the copied file could not be removed"
+                         : loaded.error().toString(),
+                   StatusKind::Error);
+            return;
+        }
+        if (!editor_.dirty()) {
+            context.selectedScript = name;
+        }
+        notify("Imported " + name, StatusKind::Success);
+    } catch (const fs::filesystem_error& error) {
+        notify("Import failed: " + error.code().message(), StatusKind::Error);
+    }
+}
+
+void ScriptPanel::exportScript(PanelContext& context) {
+    namespace fs = std::filesystem;
+    auto& scripts = *context.app->scripts;
+    const auto* script = scripts.find(context.selectedScript);
+    if (script == nullptr) {
+        return;
+    }
+
+    try {
+        const fs::path directory(scripts.scriptsDirectory());
+        const fs::path source = script->info().path.empty()
+                                    ? directory / script->info().name
+                                    : fs::path(script->info().path);
+        std::string path;
+        if (!pickLuaFile("Export saved Lua script", path, source.filename().string())) {
+            return;
+        }
+        const fs::path destination(std::u8string(path.begin(), path.end()));
+        std::error_code error;
+        if (destination.extension() != ".lua") {
+            notify("Use the .lua extension for the export", StatusKind::Error);
+            return;
+        }
+        if (fs::equivalent(destination.parent_path(), directory, error)) {
+            notify("Choose a destination outside Zephyr's scripts folder", StatusKind::Error);
+            return;
+        }
+        if (!fs::copy_file(source, destination, fs::copy_options::overwrite_existing, error)) {
+            notify("Export failed: " + error.message(), StatusKind::Error);
+            return;
+        }
+        notify("Exported " + script->info().name, StatusKind::Success);
+    } catch (const fs::filesystem_error& error) {
+        notify("Export failed: " + error.code().message(), StatusKind::Error);
+    }
+}
+
 bool ScriptPanel::isRunning(PanelContext& context) const {
     if (context.app == nullptr || context.app->scripts == nullptr) {
         return false;
@@ -239,6 +333,8 @@ void ScriptPanel::drawActions(PanelContext& context) {
     bool remove = false;
     bool viewError = false;
     bool showConsole = false;
+    bool importFile = false;
+    bool exportFile = false;
 
     if (beginActionBar("executor_actions")) {
         const ImGuiStyle& style = ImGui::GetStyle();
@@ -302,6 +398,9 @@ void ScriptPanel::drawActions(PanelContext& context) {
                 drawBotBinding(context, space(38));
                 ImGui::Separator();
             }
+            importFile = ImGui::MenuItem("Import .lua...");
+            exportFile = ImGui::MenuItem("Export saved .lua...", nullptr, false, script != nullptr);
+            ImGui::Separator();
             if (ImGui::MenuItem("Show files", nullptr, showList_)) showList_ = !showList_;
             if (ImGui::MenuItem("Scan scripts")) {
                 const auto scanned = app.scripts->scanScriptsDirectory();
@@ -315,6 +414,12 @@ void ScriptPanel::drawActions(PanelContext& context) {
     }
     endActionBarRow();
 
+    if (importFile) {
+        importScript(context);
+    }
+    if (exportFile) {
+        exportScript(context);
+    }
     if (run) {
         if (!running && editor_.dirty()) {
             // Asked for, not assumed: the run goes ahead on the file on disk and

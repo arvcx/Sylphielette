@@ -16,6 +16,7 @@ constexpr float kPreviewHeight = 22.0f;
 
 bool themePresetSelector(const char* id, ThemePreset& selected, ImVec2 cellRects[6]) {
     ImGui::PushID(id);
+    const auto colors = palette();
 
     // Three columns keeps every preset in two rows.
     // Cap very wide containers so the swatches do not become long colour bars.
@@ -47,13 +48,14 @@ bool themePresetSelector(const char* id, ThemePreset& selected, ImVec2 cellRects
         // The whole cell is one button, so the click target is the tile rather
         // than the few pixels of label text inside it.
         const bool pressed = ImGui::InvisibleButton("##theme", ImVec2(cellWidth, cellHeight),
-                                                    ImGuiButtonFlags_MouseButtonLeft);
+                                                    ImGuiButtonFlags_EnableNav);
         const ImVec2 cellMin = ImGui::GetItemRectMin();
         const ImVec2 cellMax = ImGui::GetItemRectMax();
         if (cellRects != nullptr) {
             cellRects[i] = cellMin;
         }
         const bool hovered = ImGui::IsItemHovered();
+        const bool focused = ImGui::IsItemFocused();
 
         ImDrawList* draw = ImGui::GetWindowDrawList();
         // The preview: the theme's own background, surface and accent, side by
@@ -78,9 +80,10 @@ bool themePresetSelector(const char* id, ThemePreset& selected, ImVec2 cellRects
             draw->AddRect(cellMin, cellMax, ImGui::GetColorU32(preview.accent), 6.0f, 0, 2.0f);
             draw->AddText(ImGui::GetFont(), ImGui::GetFontSize() * 0.85f,
                           ImVec2(cellMax.x - space(3) - 9.0f, cellMin.y + space(1) + 3.0f),
-                          ImGui::GetColorU32(preview.accent), "\xE2\x9C\x93");
-        } else if (hovered) {
-            draw->AddRect(cellMin, cellMax, ImGui::GetColorU32(preview.borderStrong), 6.0f, 0,
+                          ImGui::GetColorU32(preview.accentInk), "\xE2\x9C\x93");
+        } else if (hovered || focused) {
+            draw->AddRect(cellMin, cellMax,
+                          ImGui::GetColorU32(focused ? colors.accent : colors.borderStrong), 6.0f, 0,
                           1.0f);
         }
 
@@ -89,7 +92,7 @@ bool themePresetSelector(const char* id, ThemePreset& selected, ImVec2 cellRects
         draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
                       ImVec2(cellMin.x + (cellWidth - nameSize.x) * 0.5f,
                              swatchMax.y + space(1)),
-                      ImGui::GetColorU32(isSelected ? preview.accent : preview.textSecondary),
+                      ImGui::GetColorU32(isSelected ? colors.accent : colors.textSecondary),
                       themePresetName(preset));
 
         if (hovered) {

@@ -1,4 +1,5 @@
 #include "UI/Render/EmbeddedAtlases.hpp"
+#include "Game/Render/SpriteAtlas.hpp"
 
 #include <array>
 #include <cwchar>
@@ -20,6 +21,26 @@ namespace {
 
 constexpr std::string_view kFilePrefix = "tiles_page";
 constexpr std::string_view kFileSuffix = ".rttex";
+
+struct NamedAtlas {
+    std::string_view file;
+    const wchar_t* resource;
+};
+
+constexpr NamedAtlas kNamedAtlases[] = {
+    {game::kSeedAtlas, L"ATLAS_SEED"},
+    {"player_head.rttex", L"ATLAS_PLAYER_HEAD"},
+    {"player_face.rttex", L"ATLAS_PLAYER_FACE"},
+    {"player_arm.rttex", L"ATLAS_PLAYER_ARM"},
+    {"player_puncharm.rttex", L"ATLAS_PLAYER_PUNCHARM"},
+};
+
+const wchar_t* namedResource(std::string_view file) {
+    for (const auto& atlas : kNamedAtlases) {
+        if (file == atlas.file) return atlas.resource;
+    }
+    return nullptr;
+}
 
 /// The page number `name` refers to, or 0 when it is not "tiles_pageN.rttex"
 /// with N inside the embedded range. A leading zero, a sign, a stray character or
@@ -80,7 +101,9 @@ bool lookupResource(const wchar_t* name, const void** data, size_t* size) {
 
 } // namespace
 
-bool isEmbeddedAtlas(const std::string& name) { return embeddedPageNumber(name) != 0; }
+bool isEmbeddedAtlas(const std::string& name) {
+    return namedResource(name) != nullptr || embeddedPageNumber(name) != 0;
+}
 
 size_t embeddedAtlasCount() noexcept {
 #if defined(_WIN32)
@@ -88,7 +111,8 @@ size_t embeddedAtlasCount() noexcept {
     // module. On any other platform there is no .rc and no FindResource, so the
     // honest answer is none -- claiming eighteen would make the pages that
     // report this state lie.
-    return static_cast<size_t>(kEmbeddedTilePageLast - kEmbeddedTilePageFirst + 1);
+    return static_cast<size_t>(kEmbeddedTilePageLast - kEmbeddedTilePageFirst + 1) +
+           std::size(kNamedAtlases);
 #else
     return 0;
 #endif
@@ -97,17 +121,21 @@ size_t embeddedAtlasCount() noexcept {
 bool loadEmbeddedAtlas(const std::string& name, std::span<const uint8_t>& out) {
 #if defined(_WIN32)
     const int page = embeddedPageNumber(name);
-    if (page == 0) {
+    const wchar_t* resource = namedResource(name);
+    if (page == 0 && resource == nullptr) {
         return false;
     }
     // The casing here and in ZephyrAtlases.rc has to agree; PE resource names
     // are matched case-insensitively but keeping them identical stops a rename in
     // one file from looking correct while the other silently misses.
     std::array<wchar_t, 32> resourceName{};
-    std::swprintf(resourceName.data(), resourceName.size(), L"ATLAS_TILES_PAGE%d", page);
+    if (resource == nullptr) {
+        std::swprintf(resourceName.data(), resourceName.size(), L"ATLAS_TILES_PAGE%d", page);
+        resource = resourceName.data();
+    }
     const void* data = nullptr;
     size_t bytes = 0;
-    if (!lookupResource(resourceName.data(), &data, &bytes)) {
+    if (!lookupResource(resource, &data, &bytes)) {
         return false;
     }
     out = std::span<const uint8_t>(static_cast<const uint8_t*>(data), bytes);

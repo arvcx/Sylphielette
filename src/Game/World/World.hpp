@@ -337,7 +337,10 @@ public:
     /// remaining health is tracked here against the item's own `blockHealth` --
     /// the client's rule: damage accumulates until the item is spent and the
     /// tile clears. Returns true when this hit cleared the tile.
-    bool applyTileDamage(int32_t x, int32_t y, int32_t damage);
+    bool applyTileDamage(int32_t x, int32_t y, int32_t damage, bool clearOnDepletion = true);
+
+    /// Applies a confirmed server break, removing the foreground first.
+    [[nodiscard]] bool applyTileBreak(int32_t x, int32_t y);
 
     /// Remaining health of whatever stands on the tile: from the damage seen so
     /// far, or the item's `blockHealth`. 0 when that is unknown (no item

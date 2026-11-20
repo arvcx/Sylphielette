@@ -17,6 +17,7 @@
 
 #include "Bot/Automation/AutomationManager.hpp"
 #include "Bot/Farming/FactoryPlan.hpp"
+#include "Bot/Farming/PlantHarvestPlan.hpp"
 #include "Core/Json.hpp"
 
 namespace zephyr::game {
@@ -95,7 +96,8 @@ struct FarmStats {
 /// Farming task for one bot.
 class FarmingTask final : public AutomationTask {
 public:
-    explicit FarmingTask(FarmProfile profile) : profile_(std::move(profile)) {}
+    explicit FarmingTask(FarmProfile profile, bool plantAboveSupport = false)
+        : profile_(std::move(profile)), plantAboveSupport_(plantAboveSupport) {}
 
     const char* name() const override { return "farming"; }
     core::Status start(Bot& bot) override;
@@ -110,6 +112,8 @@ public:
     [[nodiscard]] uint16_t currentTargetItem() const noexcept { return currentItem_; }
 
 private:
+    bool canPlantAt(const Bot& bot, int32_t x, int32_t y, const game::Tile& tile) const;
+
     struct Target {
         int32_t x = 0;
         int32_t y = 0;
@@ -119,6 +123,7 @@ private:
     TaskState plant(Bot& bot, const Target& target, uint64_t nowMs);
 
     FarmProfile profile_;
+    bool plantAboveSupport_ = false;
     FarmStats stats_{};
     GrowthClock growth_;
     std::deque<Target> queue_;
@@ -160,9 +165,44 @@ struct RotationPlan {
     uint32_t farmSeconds = 120;
     uint32_t homeSeconds = 30;
     uint32_t seedDropAmount = 100;
+    uint32_t seedStorageThreshold = 0;
+    uint32_t restSeconds = 0;
+    uint32_t gemLimit = 0;
+    bool replant = true;
 };
 
 [[nodiscard]] RotationPlan rotationPlanFromConfig(const BotConfig& config);
+
+class PlantHarvestTask final : public AutomationTask {
+public:
+    static constexpr char kName[] = "plant-harvest";
+    explicit PlantHarvestTask(PlantHarvestPlan plan) : plan_(std::move(plan)) {}
+    [[nodiscard]] const char* name() const override { return kName; }
+    [[nodiscard]] core::Status validate(const Bot& bot) const;
+    core::Status start(Bot& bot) override;
+    TaskState update(Bot& bot, uint64_t now) override;
+    void stop(Bot& bot) override;
+    [[nodiscard]] bool restartable() const override { return false; }
+
+private:
+    enum class Phase { Farm, Storage, Deposit };
+    void enter(Bot& bot, Phase phase);
+    TaskState fail(Bot& bot, std::string_view reason);
+    TaskState farm(Bot& bot, uint64_t now);
+    TaskState deposit(Bot& bot, uint64_t now);
+
+    PlantHarvestPlan plan_;
+    Phase phase_ = Phase::Farm;
+    bool arrived_ = false;
+    uint64_t warpAt_ = 0;
+    uint64_t worldGeneration_ = 0;
+    uint64_t phaseAt_ = 0;
+    uint64_t dropAt_ = 0;
+    uint32_t cropBeforeDrop_ = 0;
+    uint16_t crop_ = 0;
+    std::unique_ptr<FarmingTask> farmer_;
+    std::unique_ptr<AutomationTask> collector_;
+};
 
 class FactoryTask final : public AutomationTask {
 public:
@@ -213,7 +253,7 @@ public:
     core::JsonValue toJson() const override;
 
 private:
-    enum class Phase : uint8_t { Farm, SeedStorage, Home };
+    enum class Phase : uint8_t { Farm, SeedStorage, Home, Rest };
     void enter(Phase phase, uint64_t nowMs);
     void nextFarm(uint64_t nowMs);
     bool worldReady(Bot& bot, std::string_view target, uint64_t nowMs);
@@ -223,6 +263,7 @@ private:
     Phase phase_ = Phase::Farm;
     size_t farmIndex_ = 0;
     uint64_t phaseAtMs_ = 0;
+    uint64_t restUntilMs_ = 0;
     uint64_t warpRequestedAtMs_ = 0;
     bool warpFailed_ = false;
     bool dropRequested_ = false;

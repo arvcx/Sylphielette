@@ -56,11 +56,11 @@ core::Status decodeImage(std::span<const uint8_t> data, AtlasImage& out) {
     reader.seek(6);
     (void)reader.readU8(); // version
     (void)reader.readU8(); // reserved
-    const int32_t width = reader.readI32();
     const int32_t height = reader.readI32();
+    const int32_t width = reader.readI32();
     const int32_t format = reader.readI32();
-    (void)reader.readI32(); // original width
     (void)reader.readI32(); // original height
+    (void)reader.readI32(); // original width
     (void)reader.readU8();  // has alpha
     const uint8_t compressed = reader.readU8();
     (void)reader.readU16(); // reserved flags
@@ -68,8 +68,8 @@ core::Status decodeImage(std::span<const uint8_t> data, AtlasImage& out) {
     for (int i = 0; i < 16; ++i) {
         (void)reader.readI32(); // reserved
     }
-    (void)reader.readI32(); // mipmap width
     (void)reader.readI32(); // mipmap height
+    (void)reader.readI32(); // mipmap width
     const int32_t bufferLength = reader.readI32();
 
     if (format != kFormatRgba) {

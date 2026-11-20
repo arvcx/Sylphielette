@@ -34,19 +34,18 @@ enum Column {
     kColWorld,
     kColPosition,
     kColGems,
+    kColMalady,
 };
-
-/// What ImGui adds on top of a declared fixed width (cell padding + border).
-constexpr float kColumnOverhead = 11.0f;
-
-/// Widths are chosen in draw() from the table's actual width: the nine columns
-/// keep their topology, and Gems stays a fixed column with a stretch spacer
-/// after it. A data table never scrolls horizontally here (G-4/G-11), so
-/// squeezing instead would clip the last column where ImGui hover-tests nothing.
 
 /// The page's reference width. Used only to decide whether the statistics strip
 /// fits four tiles on one row.
 constexpr float kStatTileMinWidth = 150.0f;
+
+std::string compactGems(uint64_t gems) {
+    if (gems >= 1000000) return formatCount(gems);
+    if (gems >= 1000) return std::to_string(gems / 1000) + "K";
+    return std::to_string(gems);
+}
 
 /// A bot is "online" for the counters when its session is up, which is the same
 /// rule the header uses: connected, in a world, or on its way into one.
@@ -126,9 +125,8 @@ void FleetPanel::draw(PanelContext& context) {
     uint64_t totalGems = 0;
     bool hasGemBalance = false;
     for (const bot::BotSnapshot& snapshot : rows) {
-        const bot::Bot* liveBot = app.bots->find(snapshot.id);
-        if (liveBot != nullptr && liveBot->hasBalance()) {
-            totalGems += liveBot->gems();
+        if (snapshot.hasGemBalance) {
+            totalGems += snapshot.gems;
             hasGemBalance = true;
         }
         if (countedOnline(snapshot)) {
@@ -185,9 +183,15 @@ void FleetPanel::draw(PanelContext& context) {
     // One compact strip along the bottom. It is measured once and subtracted
     // from the table's height, so the table's last row can never land on top of
     // the counters -- which is what drew a stray "8" onto the stats line.
-    const float stripRowHeight = ImGui::GetTextLineHeightWithSpacing();
-    const float statStripHeight =
-        stripRowHeight * 2.0f + ImGui::GetStyle().ItemSpacing.y + 4.0f;
+    const float statGap = style.ItemSpacing.x;
+    const float stripWidth = ImGui::GetContentRegionAvail().x;
+    const int statColumns = stripWidth >= 4.0f * kStatTileMinWidth + 3.0f * statGap ? 4 : 2;
+    const float statTileWidth =
+        (stripWidth - (static_cast<float>(statColumns) - 1.0f) * statGap) /
+        static_cast<float>(statColumns);
+    const float statTileHeight = ImGui::GetFrameHeight() + space(1);
+    const float statStripHeight = static_cast<float>(4 / statColumns) *
+                                  (statTileHeight + style.ItemSpacing.y) + space(2);
     // The maintenance row at the bottom of the page gets one frame height
     // reserved here, so the table cannot push it below the fold.
     const float maintenanceHeight =
@@ -203,36 +207,37 @@ void FleetPanel::draw(PanelContext& context) {
     // the right edge at 1120 and every width below that. DataTable keeps the
     // columns resizable and reorderable, with no horizontal scroll (G-4).
     const float fleetWidth = ImGui::GetContentRegionAvail().x;
-    float idW = 36.0f;
+    const float idW = ImGui::CalcTextSize("8888").x;
     float nameW = 180.0f;
     float levelW = 64.0f;
-    float pingW = 56.0f;
+    float pingW = 62.0f;
     float statusW = 110.0f;
     float proxyW = 100.0f;
     float worldW = 84.0f;
     float positionW = 80.0f;
     float gemsW = 56.0f;
-    if (fleetWidth < 880.0f) {
-        idW = 32.0f;
+    float maladyW = 170.0f;
+    if (fleetWidth < 1020.0f) {
         nameW = 110.0f;
         levelW = 56.0f;
-        pingW = 48.0f;
+        pingW = 58.0f;
         statusW = 80.0f;
         proxyW = 80.0f;
         worldW = 70.0f;
         positionW = 70.0f;
         gemsW = 56.0f;
+        maladyW = 123.0f;
     }
-    if (fleetWidth < 760.0f) {
-        idW = 28.0f;
+    if (fleetWidth < 850.0f) {
         nameW = 90.0f;
         levelW = 48.0f;
-        pingW = 40.0f;
+        pingW = 54.0f;
         statusW = 70.0f;
         proxyW = 64.0f;
         worldW = 56.0f;
         positionW = 58.0f;
-        gemsW = 44.0f;
+        gemsW = 48.0f;
+        maladyW = 94.0f;
     }
 
     DataTable table("##fleetlist",
@@ -244,8 +249,10 @@ void FleetPanel::draw(PanelContext& context) {
                      {"Proxy", proxyW, false, true, false, false},
                      {"World", worldW, false, true, false, false},
                      {"Position", positionW, false, true, false, false},
-                     {"Gems", gemsW, false, true, true, false}},
-                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY);
+                     {"Gems", gemsW, false, true, true, false},
+                     {"Malady", maladyW, false, true, false, false}},
+                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
+                    DataTable::ColumnLayout::Fixed, true);
 
     // Rows are packed: a fleet page exists to show as many bots as fit, and the
     // default CellPadding.y leaves a band of empty space under every name.
@@ -270,12 +277,14 @@ void FleetPanel::draw(PanelContext& context) {
                 const float nameWidth = table.nextColumn(kColName);
                 const bool selected = context.selectedBotId == snapshot.id;
                 const std::string shownName = ellipsize(botDisplayName(snapshot), nameWidth);
+                ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.5f, 0.0f));
                 if (ImGui::Selectable(shownName.c_str(), selected,
                                       ImGuiSelectableFlags_SpanAllColumns |
                                           ImGuiSelectableFlags_AllowOverlap,
                                       ImVec2(nameWidth, 0.0f))) {
                     context.selectedBotId = snapshot.id;
                 }
+                ImGui::PopStyleVar();
                 // Right-click opens the row menu. ImGui needs the item to have
                 // been hovered *and* the button pressed in this frame, and the
                 // popup keyed by id so two rows never share one.
@@ -305,8 +314,11 @@ void FleetPanel::draw(PanelContext& context) {
                     setTooltip(botDisplayName(snapshot));
                 }
 
-                // Level: nothing on the wire carries it.
-                table.emptyCell(kColLevel, "-");
+                if (snapshot.hasLevel) {
+                    table.textCell(kColLevel, std::to_string(snapshot.level));
+                } else {
+                    table.emptyCell(kColLevel);
+                }
 
                 if (snapshot.pingMs == 0) {
                     table.emptyCell(kColPing);
@@ -314,12 +326,16 @@ void FleetPanel::draw(PanelContext& context) {
                     table.textCell(kColPing, std::to_string(snapshot.pingMs) + " ms");
                 }
 
-                static_cast<void>(table.nextColumn(kColStatus));
+                const float statusWidth = table.nextColumn(kColStatus);
                 const std::string hold = loginHoldLabel(snapshot);
                 const bool held = !hold.empty();
                 const StatusKind statusKind = held ? loginHoldKind(snapshot)
                                                    : botStateKind(snapshot.state);
-                statusDotSmall(statusKind, held ? hold : bot::toString(snapshot.state));
+                const char* stateLabel = bot::toString(snapshot.state);
+                const float labelWidth = ImGui::CalcTextSize(held ? hold.c_str() : stateLabel).x;
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
+                                    std::max(0.0f, (statusWidth - labelWidth - 12.0f) * 0.5f));
+                statusDotSmall(statusKind, held ? hold : stateLabel);
                 ImGui::SameLine(0.0f, 4.0f);
                 textEllipsized(held ? hold : bot::toString(snapshot.state),
                                ImGui::GetContentRegionAvail().x, statusKind);
@@ -351,11 +367,25 @@ void FleetPanel::draw(PanelContext& context) {
                                                      std::to_string(snapshot.y));
                 }
 
-                const bot::Bot* liveBot = app.bots->find(snapshot.id);
-                if (liveBot != nullptr && liveBot->hasBalance()) {
-                    table.textCell(kColGems, std::to_string(liveBot->gems()));
+                if (snapshot.hasGemBalance) {
+                    const std::string exact = std::to_string(snapshot.gems);
+                    const std::string compact = compactGems(snapshot.gems);
+                    table.textCell(kColGems, compact);
+                    if (compact != exact && ImGui::IsItemHovered()) setTooltip(exact);
                 } else {
-                    table.emptyCell(kColGems, "-");
+                    table.emptyCell(kColGems);
+                }
+
+                if (snapshot.maladyName.empty()) {
+                    table.emptyCell(kColMalady);
+                } else {
+                    std::string label = snapshot.maladyName;
+                    if (snapshot.maladyRemainingMs) {
+                        const uint64_t minutes = (*snapshot.maladyRemainingMs + 59999) / 60000;
+                        label += " (" + std::to_string(minutes / 60) + "h " +
+                                 std::to_string(minutes % 60) + "m)";
+                    }
+                    table.textCell(kColMalady, label);
                 }
 
                 if (menuBotId_ == snapshot.id && ImGui::BeginPopup("##fleet_row_menu")) {
@@ -379,68 +409,45 @@ void FleetPanel::draw(PanelContext& context) {
     ImGui::Separator();
     {
         const Palette p = palette();
-        const float gap = style.ItemSpacing.x;
-        const float stripWidth = ImGui::GetContentRegionAvail().x;
-        const float cellWidth = std::max((stripWidth - gap * 3.0f) / 4.0f, 1.0f);
-        const bool oneRow = cellWidth >= kStatTileMinWidth;
-        const float rowHeight = ImGui::GetTextLineHeight() + style.FramePadding.y * 2.0f + 4.0f;
-
-        const auto tile = [&](const char* id, const std::string& label,
+        int statIndex = 0;
+        const auto tile = [&](const std::string& label,
                               const std::string& value, StatusKind kind, const char* hint) {
-            ImGui::PushID(id);
-            // The tile is one item so it occupies exactly one row: the cursor is
-            // advanced by InvisibleButton FIRST, and everything else is painted
-            // with the draw list at absolute positions inside it. Drawing the
-            // item last (as the previous version did) put an invisible button on
-            // top of the label and the value and hid both.
+            if (statIndex++ % statColumns != 0) ImGui::SameLine(0.0f, statGap);
             const ImVec2 origin = ImGui::GetCursorScreenPos();
-            ImGui::InvisibleButton("##tile", ImVec2(cellWidth, rowHeight));
+            ImGui::Dummy(ImVec2(statTileWidth, statTileHeight));
 
             ImDrawList* draw = ImGui::GetWindowDrawList();
-            draw->AddRectFilled(origin, ImVec2(origin.x + cellWidth, origin.y + rowHeight),
+            draw->AddRectFilled(origin, ImVec2(origin.x + statTileWidth, origin.y + statTileHeight),
                                 ImGui::ColorConvertFloat4ToU32(
                                     ImVec4(p.surfaceRaised.x, p.surfaceRaised.y,
                                            p.surfaceRaised.z, 1.0f)),
                                 activeTheme().rounding);
 
-            const float textY = origin.y + (rowHeight - ImGui::GetTextLineHeight()) * 0.5f;
+            const float textY = origin.y + (statTileHeight - ImGui::GetTextLineHeight()) * 0.5f;
             draw->AddText(ImVec2(origin.x + 9.0f, textY),
                           ImGui::ColorConvertFloat4ToU32(
                               ImVec4(p.textMuted.x, p.textMuted.y, p.textMuted.z, 1.0f)),
                           label.c_str());
 
             const float valueWidth = ImGui::CalcTextSize(value.c_str()).x;
-            draw->AddText(ImVec2(origin.x + cellWidth - valueWidth - 9.0f, textY),
+            draw->AddText(ImVec2(origin.x + statTileWidth - valueWidth - 9.0f, textY),
                           ImGui::ColorConvertFloat4ToU32(statusColor(kind)), value.c_str());
 
             if (hint != nullptr && ImGui::IsItemHovered()) {
                 setTooltip(hint);
             }
-            ImGui::PopID();
-            if (oneRow) {
-                ImGui::SameLine(0.0f, gap);
-            } else {
-                ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + rowHeight + gap));
-            }
         };
 
-        tile("fleet_online", "Online", std::to_string(online), StatusKind::Success,
+        tile("Online", std::to_string(online), StatusKind::Success,
              "connected, or on its way into a world");
-        tile("fleet_offline", "Offline", std::to_string(offline), StatusKind::Idle,
+        tile("Offline", std::to_string(offline), StatusKind::Idle,
              "not connected");
-        tile("fleet_total", "Total", std::to_string(total), StatusKind::Neutral,
+        tile("Total", std::to_string(total), StatusKind::Neutral,
              "every bot in the fleet");
-        tile("fleet_gems", "Gems", hasGemBalance ? std::to_string(totalGems) : "-",
-             StatusKind::Idle, "Total of reported balances");
+        const std::string gemTotal = hasGemBalance ? std::to_string(totalGems) : "-";
+        tile("Gems", hasGemBalance ? compactGems(totalGems) : "-", StatusKind::Idle,
+             hasGemBalance ? gemTotal.c_str() : nullptr);
 
-        // The tile layout moves the cursor with SetCursorScreenPos. When the
-        // strip wraps to a second row, the last move points at empty space, and
-        // ImGui asserts if the page ends without submitting an item there (it
-        // reads the move as extending the parent without a size). A zero-size
-        // Dummy is that item; it has no visual effect.
-        if (!oneRow) {
-            ImGui::Dummy(ImVec2(0.0f, 1.0f));
-        }
     }
 
     // --- bulk maintenance (less dominant, PRD 3.2 #4) --------------------- //

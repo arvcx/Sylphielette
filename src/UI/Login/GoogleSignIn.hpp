@@ -61,7 +61,24 @@ struct GoogleSignInResult {
 /// Only one may run at a time: a second start() while one is running is refused.
 /// The object owns the worker thread and joins it in its destructor, so it must
 /// outlive the sign-in; hold it in the panel that started it.
-class GoogleSignIn {
+class SignInBackend {
+public:
+    virtual ~SignInBackend() = default;
+
+    /// Opens the browser and begins the flow, on a worker thread. See
+    /// GoogleSignIn::start for the argument contract. Returns false when a
+    /// sign-in is already running or the browser could not be started;
+    /// result().detail explains which.
+    virtual bool start(std::string startUrl, std::string email, std::string newAccountName = {}) = 0;
+
+    /// The current result. Safe to call every frame from the UI thread.
+    [[nodiscard]] virtual GoogleSignInResult result() const = 0;
+
+    /// Asks the worker to close the browser and stop. Idempotent.
+    virtual void cancel() = 0;
+};
+
+class GoogleSignIn : public SignInBackend {
 public:
     GoogleSignIn();
     ~GoogleSignIn();

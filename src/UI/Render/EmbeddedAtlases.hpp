@@ -5,8 +5,8 @@
 // The shipped artifact is a single Zephyr.exe with no `assets/` folder beside
 // it, so a machine with no Growtopia install and no network would otherwise draw
 // every tile as a flat id block. `tiles_page1.rttex` .. `tiles_page18.rttex` are
-// carried as RCDATA resources (see vs/ZephyrAtlases.rc) and read here, which is
-// what lets a lone exe render real sprites.
+// carried as RCDATA resources alongside the seed and base avatar atlases
+// (see vs/ZephyrAtlases.rc), so a standalone exe can render them.
 //
 // The read is Win32 `FindResource`, so this lives in the UI layer beside the
 // cache that consumes it rather than in the game layer: the engine target stays

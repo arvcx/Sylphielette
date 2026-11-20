@@ -189,6 +189,7 @@ void ItemPanel::draw(PanelContext& context) {
     const char* kFlags[] = {"Any", "Returnable", "Public", "Holiday", "Untradeable"};
     ImGui::SetNextItemWidth(120.0f);
     ImGui::Combo("##flag", &flag_, kFlags, 5);
+    toggleSwitch("items_follow_search", "Preview first result", followSearch_);
 
     ImGui::Separator();
 
@@ -256,6 +257,10 @@ void ItemPanel::draw(PanelContext& context) {
             });
         }
 
+        if (followSearch_) {
+            selectedItem_ = matches.empty() ? -1 : static_cast<int>(matches.front());
+        }
+
         if (table.begin(ImVec2(0.0f, splitHeight))) {
             for (const uint32_t id : matches) {
                 ImGui::PushID(static_cast<int>(id));
@@ -276,6 +281,7 @@ void ItemPanel::draw(PanelContext& context) {
                                           ImGuiSelectableFlags_None,
                                           ImVec2(nameWidth, 0.0f))) {
                         selectedItem_ = static_cast<int>(id);
+                        followSearch_ = false;
                         // A click copies the id: it is the value a script, a
                         // bots.json or a preset needs, and retyping it from the
                         // id column is where a wrong id comes from.
@@ -294,7 +300,7 @@ void ItemPanel::draw(PanelContext& context) {
 
         ImGui::TableNextColumn();
         const zephyr::game::ItemDefinition* definition =
-            app.items.find(static_cast<uint32_t>(std::max(0, selectedItem_)));
+            selectedItem_ < 0 ? nullptr : app.items.find(static_cast<uint32_t>(selectedItem_));
         // The detail pane fills its cell (the old 480px cap left an unused
         // block on the right at 1100x700) and shares the split height, so it
         // scrolls inside itself instead of pushing the page taller.

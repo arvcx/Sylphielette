@@ -1,7 +1,10 @@
 #include "UI/Panels/AccountFile.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <string>
+
+#include "Bot/ProviderToken.hpp"
 
 namespace zephyr::ui {
 
@@ -41,9 +44,20 @@ bool isComment(std::string_view line) {
     return line.size() >= 2 && line[0] == '/' && line[1] == '/';
 }
 
-} // namespace
+bool isBulkToken(std::string_view value) {
+    if (bot::looksLikeProviderToken(value)) {
+        bot::BotCredentials credentials;
+        return bot::parseProviderToken(value, credentials);
+    }
+    const auto bar = value.find('|');
+    if (bar == std::string_view::npos) return looksLikeLtoken(value);
+    return looksLikeLtoken(value.substr(0, bar)) &&
+           value.find("||") == std::string_view::npos && value.back() != '|' &&
+           std::count(value.begin(), value.end(), '|') == 3 &&
+           looksLikeLtoken(value);
+}
 
-AccountFile parseAccountFile(std::string_view text) {
+AccountFile parseLines(std::string_view text, bool tokensOnly) {
     AccountFile out;
     std::size_t lineNumber = 0;
     std::size_t cursor = 0;
@@ -68,6 +82,30 @@ AccountFile parseAccountFile(std::string_view text) {
         }
 
         const std::size_t bar = line.find('|');
+        if (tokensOnly) {
+            FileAccount account;
+            const auto name = trim(line.substr(0, bar));
+            const auto token = bar == std::string_view::npos ? std::string_view{}
+                                                           : trim(line.substr(bar + 1));
+            const bool hasName = !name.empty() && name.size() <= 40 &&
+                                 name.find_first_of(":;\t") == std::string_view::npos &&
+                                 !looksLikeLtoken(name);
+            const auto firstField = token.substr(0, token.find('|'));
+            // Keyed provider parsing can ignore an unkeyed prefix. Preserve
+            // that prefix as the explicit name if the remainder is valid.
+            if (hasName && firstField.find(':') != std::string_view::npos && isBulkToken(token)) {
+                account.name = name;
+                account.ltoken = token;
+            } else if (isBulkToken(line)) {
+                account.ltoken = line;
+            } else if (hasName && isBulkToken(token)) {
+                account.name = name;
+                account.ltoken = token;
+            }
+            if (account.isToken()) out.accounts.push_back(std::move(account));
+            else out.rejectedLines.push_back(lineNumber);
+            continue;
+        }
         if (bar == std::string_view::npos) {
             if (looksLikeLtoken(line)) {
                 FileAccount account;
@@ -97,6 +135,16 @@ AccountFile parseAccountFile(std::string_view text) {
         out.accounts.push_back(std::move(account));
     }
     return out;
+}
+
+} // namespace
+
+AccountFile parseAccountFile(std::string_view text) {
+    return parseLines(text, false);
+}
+
+AccountFile parseBulkTokens(std::string_view text) {
+    return parseLines(text, true);
 }
 
 } // namespace zephyr::ui

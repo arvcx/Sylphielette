@@ -107,6 +107,7 @@ private:
 
     AppContext context_;
     StartupOptions options_;
+    EventBus::Subscription clientIdentitySubscription_;
     bool started_ = false;
     uint64_t lastFrameMs_ = 0;
     /// Uptime at which the next license heartbeat is due. Zero means "not

@@ -4,6 +4,19 @@
 
 namespace zephyr::bot {
 
+void FleetState::recordGeigerFind(std::span<const std::pair<uint16_t, uint32_t>> items) {
+    const std::unique_lock lock(mutex_);
+    ++geigerTotals_.finds;
+    for (const auto& [id, count] : items) {
+        if (count > 0) geigerTotals_.items[id] += count;
+    }
+}
+
+GeigerTotals FleetState::geigerTotals() const {
+    const std::shared_lock lock(mutex_);
+    return geigerTotals_;
+}
+
 // ---------------------------------------------------------------------------
 // AutomationConfig
 // ---------------------------------------------------------------------------

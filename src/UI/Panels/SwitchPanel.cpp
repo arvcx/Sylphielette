@@ -528,15 +528,7 @@ void SwitchPanel::importAccounts(PanelContext& context, const std::string& text)
             }
         };
         if (account.isToken()) {
-            // A name that already exists is refused *before* createFromToken:
-            // that call stores the token under `ltoken.bot.<name>` first, so a
-            // duplicate would overwrite the existing bot's token and then fail
-            // to create anything.
-            const std::string name = nextName("token_bot");
-            if (app.bots->find(name) != nullptr) {
-                fail("a bot named " + name + " already exists");
-                continue;
-            }
+            const std::string name = app.bots->uniqueTokenBotName();
             zephyr::bot::BotConfig config;
             config.name = name;
             const core::Result<uint32_t> id =

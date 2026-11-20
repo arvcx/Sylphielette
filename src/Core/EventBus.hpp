@@ -41,6 +41,7 @@ enum class EventType : uint16_t {
     BotConnected = 12,
     BotDisconnected = 13,
     BotError = 14,
+    ClientIdentityConfirmed = 15,
 
     // World / player
     WorldEntered = 20,
