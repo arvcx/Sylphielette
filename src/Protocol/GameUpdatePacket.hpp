@@ -123,6 +123,7 @@ inline constexpr uint8_t kPunchHit = 5;
 
 /// The fist's item id, the `value` a punch carries.
 inline constexpr uint32_t kFistItemId = 18;
+inline constexpr uint16_t kWrenchItemId = 32;
 } // namespace actionId
 
 /// `animation_type` of an Npc packet.

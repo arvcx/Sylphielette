@@ -188,6 +188,7 @@ struct Tile {
     [[nodiscard]] bool isOpenToPublic() const noexcept { return has(tileFlags::kIsOpenToPublic); }
     [[nodiscard]] bool hasExtra() const noexcept { return extraKind != tileExtra::kNone; }
     [[nodiscard]] bool isSign() const noexcept { return extraKind == tileExtra::kSign; }
+    [[nodiscard]] bool isWrenchable(const ItemDatabase* items) const;
     [[nodiscard]] bool isLock() const noexcept { return extraKind == tileExtra::kLock; }
     [[nodiscard]] bool isDoor() const noexcept {
         return extraKind == tileExtra::kDoor || extraKind == tileExtra::kVipEntrance ||

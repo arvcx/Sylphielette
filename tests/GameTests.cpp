@@ -3192,7 +3192,7 @@ struct CollectingBot {
     }
 };
 
-LUM_TEST(PlantHarvest, restocksByDoorAndWaitsForDepositInventoryConfirmation) {
+LUM_TEST(PlantHarvest, restocksByDoorAndRotatesWithoutDroppingHarvest) {
     std::vector<std::string> textFrames;
     std::vector<uint32_t> picked;
     bool planted = false;
@@ -3208,11 +3208,12 @@ LUM_TEST(PlantHarvest, restocksByDoorAndWaitsForDepositInventoryConfirmation) {
     client.pacer().setSettings(pacing);
     client.dispatchPacket(inventoryPacket(inventoryBlob(30, {})));
 
-    LUM_CHECK(!bot::PlantHarvestTask({"FARM", "STORE|a", "store:b", 3}).validate(client).isOk());
-    LUM_CHECK(!bot::PlantHarvestTask({"FARM", "STORE|", "DEPOSIT", 3}).validate(client).isOk());
-    LUM_CHECK(!bot::PlantHarvestTask({"FARM", "STORE|a|b", "DEPOSIT", 3}).validate(client).isOk());
-    LUM_CHECK(!bot::PlantHarvestTask({"FARM", "STORE", "DEPOSIT", 2}).validate(client).isOk());
-    bot::PlantHarvestTask task({"FARM", "STORE|SEEDS", "DEPOSIT:DROPS", 3});
+    LUM_CHECK(!bot::PlantHarvestTask({{"FARM"}, "STORE|", 3}).validate(client).isOk());
+    LUM_CHECK(!bot::PlantHarvestTask({{"FARM"}, "STORE|a|b", 3}).validate(client).isOk());
+    LUM_CHECK(!bot::PlantHarvestTask({{"FARM"}, "STORE", 2}).validate(client).isOk());
+    LUM_CHECK(!bot::PlantHarvestTask({{"FARM", "bad|"}, "STORE", 3}).validate(client).isOk());
+    LUM_CHECK(!bot::PlantHarvestTask({{"FARM", "store|DOOR"}, "STORE", 3}).validate(client).isOk());
+    bot::PlantHarvestTask task({{"FARM", "", "FARM2|NEXT"}, "STORE|SEEDS", 3});
     LUM_CHECK(task.start(client).isOk());
 
     ENetAddress address{};
@@ -3293,26 +3294,18 @@ LUM_TEST(PlantHarvest, restocksByDoorAndWaitsForDepositInventoryConfirmation) {
 
     client.dispatchPacket(inventoryPacket(inventoryBlob(30, {{3, 10, 0}, {2, 200, 0}})));
     step(2600);
-    step(2700);
-    LUM_CHECK(sent("name|DEPOSIT|DROPS\n"));
     LUM_CHECK(!sent("action|drop"));
-    load("DEPOSIT");
-    step(2800);
-    LUM_CHECK(sent("action|drop\n|itemID|2\n"));
-    LUM_CHECK(!sent("action|drop\n|itemID|3\n"));
-    client.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnDialogRequest,
-        {{"embed_data", "itemID|2|"}, {"add_text_input", "count|Amount|1|3|"},
-         {"end_dialog", "drop_item|Cancel|OK|"}}));
-    client.tick(2800);
-    LUM_CHECK(sent("dialog_name|drop_item\nitemID|2|\ncount|200\n"));
-    step(2900);
-    LUM_CHECK_EQ(client.world().name(), "DEPOSIT");
-    LUM_CHECK_EQ(client.state(), bot::BotState::InWorld);
-    client.dispatchPacket(inventoryPacket(inventoryBlob(30, {{3, 10, 0}})));
-    step(3000);
+    step(121400);
+    step(121401);
+    LUM_CHECK(sent("name|FARM2|NEXT\n"));
+    load("FARM2");
+    step(121500);
+    step(241500);
     textFrames.clear();
-    step(3100);
+    step(241501);
     LUM_CHECK(sent("name|FARM\n"));
+    LUM_CHECK_EQ(client.inventory().countOf(2), 200u);
+    LUM_CHECK(!sent("action|drop"));
     task.stop(client);
     connection.setPacketSink({});
 }
@@ -3935,8 +3928,16 @@ LUM_TEST(Bot, autoAcceptsOnlyLockAccessDialogsWhenEnabled) {
     if (!socket.connected()) return;
     std::vector<std::string> answers;
     std::vector<std::string> commands;
+    std::vector<uint32_t> pickups;
     connection.setPacketSink([&](bool outgoing, const GamePacket& packet) {
-        if (!outgoing || packet.netId() != netid::Text) return;
+        if (!outgoing) return;
+        if (packet.netId() == netid::GameUpdatePacket) {
+            const auto update = protocol::GameUpdatePacket::fromPacket(packet);
+            if (update.hasValue() && update.value().packetType() == protocol::packetType::kItemActivateObjectRequest) {
+                pickups.push_back(update.value().value());
+            }
+        }
+        if (packet.netId() != netid::Text) return;
         const std::string command = packet.asText();
         if (command.starts_with("action|dialog_return")) answers.push_back(command);
         else commands.push_back(command);
@@ -4018,6 +4019,59 @@ LUM_TEST(Bot, autoAcceptsOnlyLockAccessDialogsWhenEnabled) {
         }
         LUM_CHECK_EQ(client.inventory().countOf(2), static_cast<uint32_t>(remaining));
     }
+
+    config.startPaused = false;
+    config.autoFarm.autoCollect = true;
+    config.pacing.chatMs = 0;
+    config.pacing.walkMs = 0;
+    client.updateConfig(config);
+    client.tick(2000);
+    LUM_CHECK(client.hasBackgroundCollector());
+    config.startPaused = true;
+    client.updateConfig(config);
+    client.pacer().reset(0);
+
+    bot::BotConfig::ChatSpamSettings spam;
+    spam.messages = {std::string(201, 'x')};
+    client.setChatSpam(spam);
+    LUM_CHECK(!client.startChatSpam().isOk());
+    spam.messages = {"first", "second"};
+    spam.intervalMs = 500;
+    client.setChatSpam(spam);
+    LUM_CHECK(client.startChatSpam().isOk());
+    client.tick(2100);
+    client.tick(2300);
+    LUM_CHECK_EQ(client.chatSpamSentCount().value_or(0), uint64_t{1});
+    client.tick(2600);
+    LUM_CHECK_EQ(client.chatSpamSentCount().value_or(0), uint64_t{2});
+    client.stopChatSpam();
+    client.tick(3200);
+    LUM_CHECK(!client.chatSpamSentCount().has_value());
+    LUM_CHECK(client.hasBackgroundCollector());
+    LUM_CHECK(client.automation()->idle());
+    const auto sent = [&](std::string_view line) {
+        return std::count(commands.begin(), commands.end(), line);
+    };
+    LUM_CHECK_EQ(sent("action|input\n|text|first\n"), 1);
+    LUM_CHECK_EQ(sent("action|input\n|text|second\n"), 1);
+
+    client.setCollectRangeTiles(2);
+    fixture.drop(80, 16, 9, 5);
+    fixture.drop(81, 16, 6, 5);
+    client.tick(3300);
+    LUM_CHECK_EQ(pickups.size(), size_t{1});
+    LUM_CHECK_EQ(pickups.front(), 81u);
+    client.tick(3400);
+    client.tick(3500);
+    client.tick(3600);
+    LUM_CHECK_EQ(pickups.size(), size_t{2});
+    LUM_CHECK_EQ(pickups.back(), 80u);
+    LUM_CHECK(client.hasBackgroundCollector());
+    config.autoFarm.autoCollect = false;
+    client.updateConfig(config);
+    client.tick(4700);
+    LUM_CHECK_EQ(pickups.size(), size_t{2});
+    LUM_CHECK(!client.hasBackgroundCollector());
 }
 
 LUM_TEST(Bot, preservesActionRowsAndQuickExitInLockDialogs) {
@@ -4680,28 +4734,18 @@ LUM_TEST(AutoCollect, walksToARemoteDropAndCollectsItOnArrival) {
     LUM_CHECK_EQ(task.stats().attempted, uint64_t{1});
 }
 
-LUM_TEST(AutoCollect, aPacedWalkKeepsTheSameTarget) {
+LUM_TEST(AutoCollect, anUnreachableDropDoesNotDelayNearbyPickups) {
     CollectingBot fixture;
     fixture.drop(78, 16, 9, 5);
-    fixture.drop(79, 16, 6, 5);
-    fixture.bot.pacer().setSettings({.walkMs = 4000, .tileMs = 0, .chatMs = 0,
-                                     .inventoryMs = 0, .warpMs = 0, .jitterMs = 0});
-
+    fixture.bot.world().world().applyTileUpdate(9, 5, game::Tile{.foreground = 255});
     bot::CollectProfile profile;
     profile.range = 2;
     bot::AutoCollectTask task(profile);
     LUM_CHECK(task.start(fixture.bot).isOk());
-    const uint64_t now = 5000;
-    static_cast<void>(task.update(fixture.bot, now));
-    // The next near drop cannot steal the selected remote target while the
-    // first walk step is waiting for its pacer slot.
-    static_cast<void>(task.update(fixture.bot, now));
+    static_cast<void>(task.update(fixture.bot, 1000));
     LUM_CHECK_EQ(task.stats().attempted, uint64_t{0});
-    LUM_CHECK_EQ(fixture.bot.pacer().refused(), uint64_t{1});
-    static_cast<void>(fixture.bot.players().updatePosition(4242, 9.0f * 32.0f, 5.0f * 32.0f,
-                                                           0, 0, game::PlayerState::Idle));
-    fixture.bot.pacer().reset(now + 1);
-    static_cast<void>(task.update(fixture.bot, now + 1));
+    fixture.drop(79, 16, 6, 5);
+    static_cast<void>(task.update(fixture.bot, 1100));
     LUM_CHECK_EQ(task.stats().attempted, uint64_t{1});
 }
 
@@ -4746,12 +4790,10 @@ LUM_TEST(AutoCollect, retriesAnObjectWhoseSendFailed) {
     LUM_CHECK(task.start(fixture.bot).isOk());
     static_cast<void>(task.update(fixture.bot, 1000));
     LUM_CHECK_EQ(task.stats().attempted, uint64_t{1});
-    // There is no connection here, so the send failed and the object is still in
-    // the world. Retrying it is the correct behaviour: the alternative is
-    // remembering a uid for a request that never left, which silently drops the
-    // item. The server removes an object from our world once it has it, so a
-    // *successful* send is never repeated.
+    // A failed send is retried after a short delay.
     static_cast<void>(task.update(fixture.bot, 1100));
+    LUM_CHECK_EQ(task.stats().attempted, uint64_t{1});
+    static_cast<void>(task.update(fixture.bot, 1000 + profile.cycleDelayMs));
     LUM_CHECK_EQ(task.stats().attempted, uint64_t{2});
 }
 
@@ -5649,11 +5691,31 @@ LUM_TEST(DirtFarm, checksBothShaftsBeforeEditingALayeredWorld) {
                                                    game::PlayerState::Idle));
     bot::DirtFarmTask task({}, true);
     LUM_CHECK(task.start(fixture.bot).isOk());
+    fixture.bot.world().world().applyTileUpdate(width - 2, doorRow + 2, game::Tile{.foreground = 99});
+    fixture.bot.world().world().applyTileUpdate(width - 3, doorRow + 5, game::Tile{});
+    LUM_CHECK(task.start(fixture.bot).isOk());
 
     game::Tile obstacle;
     obstacle.foreground = 99;
     fixture.bot.world().world().applyTileUpdate(width - 1, doorRow + 3, obstacle);
     LUM_CHECK(!task.start(fixture.bot).isOk());
+    fixture.bot.world().world().applyTileUpdate(width - 1, doorRow + 3, game::Tile{.foreground = 2});
+
+    auto config = fixture.bot.configSnapshot();
+    config.startPaused = false;
+    config.autoFarm.autoCollect = true;
+    fixture.bot.updateConfig(config);
+    fixture.bot.tick(1000);
+    LUM_CHECK(fixture.bot.hasBackgroundCollector());
+
+    config.startPaused = true;
+    fixture.bot.updateConfig(config);
+    auto* automation = fixture.bot.automation();
+    const auto started = automation->stats().started;
+    LUM_CHECK(automation->enqueue(std::make_shared<bot::DirtFarmTask>(bot::DirtFarmTask::Completion{}, true), 1).isOk());
+    fixture.bot.tick(1100);
+    LUM_CHECK(!fixture.bot.hasBackgroundCollector());
+    LUM_CHECK_EQ(automation->stats().started, started + 1);
 }
 
 LUM_TEST(PlaceBreak, changingFarmDelayUpdatesAnAlreadyRunningPreset) {
@@ -6234,23 +6296,24 @@ LUM_TEST(AutoFarm, theCompositeDrivesTheCollectorOnlyWhenTheSwitchIsOn) {
 
 LUM_TEST(AutoCollect, theSwitchStartsAndStopsTheCollectorWithoutTheButton) {
     // The AutoCollect switch is a standing order: on means a collector runs
-    // without a Collect press, off ends exactly the task the switch started.
-    CollectingBot fixture{false};
+    // after an explicit switch-on even if the bot started paused.
+    CollectingBot fixture;
     fixture.drop(78, 16, 6, 6);
 
     fixture.bot.tick(1000);
-    LUM_CHECK(!fixture.bot.automation()->hasTaskNamed("auto-collect"));
+    LUM_CHECK(!fixture.bot.hasBackgroundCollector());
 
     bot::BotConfig::AutoFarmSettings settings;
     settings.autoCollect = true;
     fixture.bot.setAutoFarmSettings(settings);
     fixture.bot.tick(1000);
-    LUM_CHECK(fixture.bot.automation()->hasTaskNamed("auto-collect"));
+    LUM_CHECK(fixture.bot.hasBackgroundCollector());
+    LUM_CHECK(fixture.bot.automation()->idle());
 
     settings.autoCollect = false;
     fixture.bot.setAutoFarmSettings(settings);
     fixture.bot.tick(2000);
-    LUM_CHECK(!fixture.bot.automation()->hasTaskNamed("auto-collect"));
+    LUM_CHECK(!fixture.bot.hasBackgroundCollector());
 }
 
 LUM_TEST(AutoCollect, runningPresetReadsEditedIgnoreIds) {
@@ -8141,6 +8204,35 @@ LUM_TEST(AutoBuyWl, theConfigRoundTripsThroughBotsJson) {
         LUM_CHECK_EQ(bot->config().pnbPunchMs, uint32_t{250});
         LUM_CHECK_EQ(bot->config().pnbPlaceMs, uint32_t{175});
     }
+}
+
+LUM_TEST(BotManager, plantMigratesSingleFarmAndPersistsAnOrderedList) {
+    TempTree tree("plant-multiple-farms");
+    const ScopedEnv home("ZEPHYR_HOME", tree.path.string());
+    const auto file = tree.path / "bots" / "bots.json";
+    std::filesystem::create_directories(file.parent_path());
+    writeTextFile(file, R"({"bots":[{"name":"planter","username":"planter","plant_harvest":{"farm":"FIRST|DOOR","storage":"STORE","deposit":"DEP","seed":3}}]})");
+    const game::ItemDatabase items;
+    const std::vector<std::string> expected{"FIRST|DOOR", "SECOND", "THIRD|DOOR2"};
+    {
+        bot::BotManager manager(nullptr, nullptr, &items);
+        LUM_CHECK(manager.load().isOk());
+        auto* planter = manager.find(std::string_view("planter"));
+        LUM_CHECK(planter != nullptr);
+        auto config = planter->configSnapshot();
+        LUM_CHECK_EQ(config.plantHarvest.farms.size(), size_t{1});
+        LUM_CHECK_EQ(config.plantHarvest.farms.front(), expected.front());
+        config.plantHarvest.farms = expected;
+        planter->updateConfig(std::move(config));
+        LUM_CHECK(manager.save().isOk());
+    }
+    bot::BotManager manager(nullptr, nullptr, &items);
+    LUM_CHECK(manager.load().isOk());
+    const auto* planter = manager.find(std::string_view("planter"));
+    LUM_CHECK(planter != nullptr);
+    LUM_CHECK(planter->config().plantHarvest.farms == expected);
+    LUM_CHECK_EQ(planter->config().plantHarvest.storage, "STORE");
+    LUM_CHECK_EQ(planter->config().plantHarvest.seed, 3u);
 }
 
 LUM_TEST(PlaceBreak, anOldThreeByThreeMaskMovesOntoTheFiveByFiveGrid) {    // The grid grew from 3x3 to 5x5 on 2026-11-10 and the bit numbers moved

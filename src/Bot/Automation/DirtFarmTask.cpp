@@ -37,6 +37,16 @@ bool editable(const game::World& world, int32_t x, int32_t y, uint32_t uid) {
     return lockIndex < 0 || world.hasLockAccess(lockIndex % width, lockIndex / width, uid);
 }
 
+bool lowerCropCell(const game::World& world, int32_t x, int32_t y, uint32_t uid) {
+    {
+        const auto guard = world.readGuard();
+        const uint16_t item = world.tileAt(x, y).foreground;
+        if ((item != 0 && item != kDirt && item != kRock && item != kDirtSeed) ||
+            world.isWalkable(x, y + 1)) return false;
+    }
+    return editable(world, x, y, uid);
+}
+
 } // namespace
 
 core::Status DirtFarmTask::start(Bot& bot) {
@@ -54,6 +64,7 @@ core::Status DirtFarmTask::start(Bot& bot) {
         return Error(ErrorCode::INVALID_ARGUMENT, "Dirt Farm needs room above and below the bot");
     }
 
+    const uint32_t uid = player->userId > 0 ? static_cast<uint32_t>(player->userId) : 0;
     for (int32_t x = 0; x < width; ++x) {
         uint16_t roof = 0;
         uint16_t trench = 0;
@@ -68,14 +79,14 @@ core::Status DirtFarmTask::start(Bot& bot) {
             trench = world.tileAt(x, y + 2).foreground;
         }
         const bool edge = x == 0 || x == width - 1;
+        const bool checkTrench = !layered_ || edge;
         if ((roof != 0 && roof != kDirt) ||
-            (trench != 0 && trench != kDirt && trench != kRock)) {
+            (checkTrench && trench != 0 && trench != kDirt && trench != kRock)) {
             return Error(ErrorCode::INVALID_ARGUMENT, "Dirt Farm found an obstacle in its work rows")
                 .with("column", std::to_string(x));
         }
-        const uint32_t uid = player->userId > 0 ? static_cast<uint32_t>(player->userId) : 0;
         if (((edge ? roof != 0 : roof != kDirt) && !editable(world, x, y - 1, uid)) ||
-            (trench != 0 && !editable(world, x, y + 2, uid))) {
+            (checkTrench && trench != 0 && !editable(world, x, y + 2, uid))) {
             return Error(ErrorCode::INVALID_ARGUMENT, "Dirt Farm cannot edit a tile in its work rows")
                 .with("column", std::to_string(x));
         }
@@ -145,7 +156,10 @@ TaskState DirtFarmTask::update(Bot& bot, uint64_t now) {
         const auto guard = world.readGuard();
         foreground = world.tileAt(column_, targetY).foreground;
     }
-    if (foreground == desired) {
+    const uint32_t uid = player->userId > 0 ? static_cast<uint32_t>(player->userId) : 0;
+    const bool skipLowerTile = layered_ && !workingOnRoof_ && !edge &&
+        (foreground == kDirtSeed || !lowerCropCell(world, column_, targetY, uid));
+    if (foreground == desired || skipLowerTile) {
         attempts_ = 0;
         nextActionAt_ = 0;
         punchProgressDeadline_ = 0;
@@ -168,7 +182,6 @@ TaskState DirtFarmTask::update(Bot& bot, uint64_t now) {
         return TaskState::Waiting;
     }
     if (now < nextActionAt_) return TaskState::Waiting;
-    const uint32_t uid = player->userId > 0 ? static_cast<uint32_t>(player->userId) : 0;
     if ((foreground != 0 && foreground != kDirt && (workingOnRoof_ || foreground != kRock)) ||
         !editable(world, column_, targetY, uid)) {
         return fail("tile " + std::to_string(column_) + "," + std::to_string(targetY) +
@@ -226,7 +239,7 @@ TaskState DirtFarmTask::update(Bot& bot, uint64_t now) {
     return TaskState::Waiting;
 }
 
-core::Status DirtFarmTask::planLayers(const Bot& bot) {
+core::Status DirtFarmTask::planLayers(Bot& bot) {
     const auto& world = bot.world().world();
     lower_.clear();
     crops_.clear();
@@ -240,7 +253,8 @@ core::Status DirtFarmTask::planLayers(const Bot& bot) {
     replantPending_ = false;
     doorX_ = -1;
     int32_t bedrockY = -1;
-    const uint32_t uid = bot.localPlayer()->userId;
+    const auto userId = bot.localPlayer()->userId;
+    const uint32_t uid = userId > 0 ? static_cast<uint32_t>(userId) : 0;
     for (int32_t x = 1; x < width_ - 1; ++x) {
         if (world.tileAt(x, walkY_).foreground == kMainDoor) doorX_ = x;
     }
@@ -280,20 +294,37 @@ core::Status DirtFarmTask::planLayers(const Bot& bot) {
             lower_.push_back({x, y, Work::Enter});
         }
     }
-    for (int32_t y = walkY_ + 2; y + 1 <= bedrockY; y += 2) {
-        lower_.push_back({width_ - 1, y, Work::Enter});
-        for (int32_t x = width_ - 2; x >= 1; --x) {
-            const uint16_t foreground = world.tileAt(x, y).foreground;
-            if ((foreground != kDirtSeed && !canClear(x, y)) ||
-                world.isWalkable(x, y + 1) || !editable(world, x, y, uid)) {
-                return Error(ErrorCode::INVALID_ARGUMENT, "Cannot prepare lower farm row")
-                    .with("tile", std::to_string(x) + "," + std::to_string(y));
-            }
-            if (foreground != kDirtSeed) lower_.push_back({x, y, Work::Clear});
-            lower_.push_back({x, y, Work::Enter});
-            lower_.push_back({x, y, Work::Plant});
-            crops_.push_back({x, y, Work::Harvest});
+    const auto addCrop = [&](int32_t x, int32_t y) {
+        if (world.tileAt(x, y).foreground != kDirtSeed) lower_.push_back({x, y, Work::Clear});
+        lower_.push_back({x, y, Work::Enter});
+        lower_.push_back({x, y, Work::Plant});
+        crops_.push_back({x, y, Work::Harvest});
+    };
+    size_t possible = 0;
+    for (int32_t y = walkY_ + 2; y < bedrockY; y += 2) {
+        possible += static_cast<size_t>(width_ - 2);
+        int32_t right = width_ - 2;
+        if (lowerCropCell(world, right, y, uid)) {
+            lower_.push_back({width_ - 1, y, Work::Enter});
+            do {
+                addCrop(right, y);
+                --right;
+            } while (right > 0 && lowerCropCell(world, right, y, uid));
         }
+        if (right > 0 && lowerCropCell(world, 1, y, uid)) {
+            lower_.push_back({0, y, Work::Enter});
+            for (int32_t x = 1; x <= right && lowerCropCell(world, x, y, uid); ++x) {
+                addCrop(x, y);
+            }
+        }
+    }
+    if (crops_.empty()) {
+        return Error(ErrorCode::INVALID_ARGUMENT,
+                     "No lower crop row is reachable from either shaft with solid ground underneath");
+    }
+    if (possible > crops_.size()) {
+        bot.logGame("Dirt Farm: skipping " + std::to_string(possible - crops_.size()) +
+                    " lower tiles that are blocked, protected, unsupported, or beyond an obstruction.");
     }
     for (int32_t y = walkY_ - 3; y >= 1; y -= 2) {
         const int32_t standY = y + 1;

@@ -29,20 +29,6 @@ constexpr float kInspectorMaxFraction = 0.42f;
 constexpr float kMinInspectorWidth = 220.0f;
 constexpr char kWrenchPopup[] = "##world_wrench";
 
-bool isWrenchable(const game::Tile& tile, const game::ItemDatabase* items, uint16_t itemId) {
-    const auto* item = items != nullptr ? items->find(itemId) : nullptr;
-    if (item != nullptr && item->sourceVersion != 0) {
-        return item->hasFlag(game::itemFlags::kWrenchable);
-    }
-    // The fallback catalogues have no property flags. Use the tile data for
-    // the common editable objects until the real items.dat is loaded.
-    constexpr uint16_t mainDoor = 6;
-    return itemId != mainDoor &&
-           (tile.isDoor() || tile.isSign() || tile.isLock() ||
-            tile.extraKind == game::tileExtra::kDisplayBlock ||
-            tile.extraKind == game::tileExtra::kVendingMachine);
-}
-
 /// True when the renderer can draw real sprites: either the disk asset root
 /// holds atlases, or the executable carries the embedded set. The two are not the
 /// same question as "is there an install", which is why the page asks this one
@@ -260,7 +246,7 @@ core::Status WorldPage::requestWrench(zephyr::bot::Bot& bot, int32_t x, int32_t 
         const auto lock = world.readGuard();
         if (const auto* tile = world.tile(x, y)) {
             itemId = tile->foreground != 0 ? tile->foreground : tile->background;
-            if (itemId != 0 && !isWrenchable(*tile, bot.items(), itemId)) {
+            if (itemId != 0 && !tile->isWrenchable(bot.items())) {
                 return core::Error(core::ErrorCode::INVALID_ARGUMENT, "This block cannot be wrenched.");
             }
         }

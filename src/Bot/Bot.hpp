@@ -48,6 +48,8 @@ using core::Result;
 using core::Status;
 
 class AutomationManager;
+class AutoCollectTask;
+class ChatSpamTask;
 class FleetState;
 class FleetModule;
 using FleetHandle = std::shared_ptr<FleetState>;
@@ -530,6 +532,7 @@ public:
         const std::lock_guard lock(mutex_);
         return config_.autoFarm;
     }
+    [[nodiscard]] bool hasBackgroundCollector() const { return autoCollectActive_.load(); }
     void setAutoFarmSettings(const BotConfig::AutoFarmSettings& settings);
     /// Auto-fishing's bait and water tile. The same narrow setter, for the same
     /// reason: a bait change must not re-run `applyConfiguration()`.
@@ -559,6 +562,9 @@ public:
     /// is queued by the Automation tab and cancelled with it. The interval is
     /// clamped to 500..60000 ms because a zero would fire on every tick.
     void setChatSpam(const BotConfig::ChatSpamSettings& settings);
+    core::Status startChatSpam();
+    void stopChatSpam();
+    [[nodiscard]] std::optional<uint64_t> chatSpamSentCount() const;
     /// The world list the `auto-warp-loop` preset rotates through. Only the
     /// values are stored; whether a rotation is running is the task queue's
     /// business. Empty and blank names are dropped, because a blank name would
@@ -1178,8 +1184,13 @@ private:
     std::atomic<bool> factoryResumePending_{false};
     /// True while the AutoCollect switch (not the Collect button) started the
     /// "auto-collect" task, so the tick hook cancels exactly the task it owns.
-    std::atomic<bool> autoCollectArmed_{false};
+    std::atomic<bool> autoCollectActive_{false};
+    uint64_t autoCollectWorld_ = 0;
+    std::unique_ptr<AutoCollectTask> autoCollector_;
+    void tickAutoCollect(uint64_t now);
     ActionPacer pacer_;
+    mutable std::mutex chatSpamMutex_;
+    std::unique_ptr<ChatSpamTask> chatSpam_;
     std::unique_ptr<AutomationManager> automation_;
 
     /// The shared fleet registry, so this bot can see and be seen by the others.

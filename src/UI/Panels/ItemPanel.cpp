@@ -330,9 +330,13 @@ void ItemPanel::draw(PanelContext& context) {
                 textEllipsized(definition->name, ImGui::GetContentRegionAvail().x);
             }
             mutedText("ID #" + std::to_string(definition->id));
-            badge(zephyr::game::toString(definition->category));
-            ImGui::SameLine();
-            badge(definition->typeName());
+            const std::string_view category = zephyr::game::toString(definition->category);
+            const std::string_view type = definition->typeName();
+            badge(std::string(category));
+            if (type != category) {
+                ImGui::SameLine();
+                badge(std::string(type));
+            }
             if (actionButton(icon::Copy, "Copy ID", true,
                              ("Copy " + std::to_string(definition->id)).c_str())) {
                 const std::string idText = std::to_string(definition->id);

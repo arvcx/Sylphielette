@@ -95,7 +95,8 @@ struct WorldCanvasState {
     /// Dropped sprites may be smaller than terrain without shifting their centre.
     float dropScale = 1.0f;
     bool showPlayers = true;
-    bool showPlayerWrenches = false;
+    /// Show wrench targets while the Controls hotbar has the tool selected.
+    bool showWrenches = false;
     bool showWalkable = false;
     /// Draw the item id on tiles that have no sprite.
     bool showMissingIds = true;
@@ -207,7 +208,8 @@ private:
     /// Draws the body and worn clothing, or a marker in flat-block mode.
     bool drawCharacter(const game::Player& player, AtlasTextures& atlas, const ImVec2& origin,
                        float tile, bool flatBlocks, bool showWrench,
-                       const game::ItemDatabase* items) const;
+                       const game::ItemDatabase* items, const AtlasRef& wrench) const;
+    static void drawWrenchIcon(ImDrawList* draw, const AtlasRef& wrench, const ImVec2& topLeft, float size);
 
     /// Adds one sprite from an atlas to the draw list. The ref is a crop of its
     /// atlas -- the request already cut it out -- so the quad is the whole

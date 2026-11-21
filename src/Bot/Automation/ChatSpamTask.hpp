@@ -32,12 +32,6 @@ public:
     core::Status start(Bot& bot) override;
     TaskState update(Bot& bot, uint64_t nowMs) override;
 
-    /// Ask the task to stop; it returns Cancelled on its next update. The UI holds
-    /// the handle and uses this rather than `AutomationManager::cancelAll()`: a
-    /// user spamming chat while farming should not lose the farm to Stop.
-    void requestStop() noexcept { stopRequested_.store(true, std::memory_order_release); }
-    [[nodiscard]] bool stopRequested() const noexcept { return stopRequested_.load(std::memory_order_acquire); }
-    [[nodiscard]] uint32_t intervalMs() const noexcept { return intervalMs_; }
     /// Lines actually sent. Counted on send, so a pacer refusal is not mistaken
     /// for an attempt.
     [[nodiscard]] uint64_t sentCount() const noexcept { return sent_.load(std::memory_order_relaxed); }
@@ -50,7 +44,6 @@ private:
     std::atomic<size_t> index_{0};
     std::atomic<uint64_t> nextSendAtMs_{0};
     std::atomic<uint64_t> sent_{0};
-    std::atomic<bool> stopRequested_{false};
 };
 
 } // namespace zephyr::bot

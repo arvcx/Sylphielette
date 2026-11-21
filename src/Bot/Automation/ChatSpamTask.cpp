@@ -34,6 +34,11 @@ core::Status ChatSpamTask::start(Bot& bot) {
     if (messages_.empty()) {
         return Error(ErrorCode::INVALID_ARGUMENT, "the chat spammer has no messages");
     }
+    if (std::any_of(messages_.begin(), messages_.end(), [](const std::string& line) {
+            return line.size() > 200 || line.find_first_of("\r\n\0", 0, 3) != std::string::npos;
+        })) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "Each chat line must be a single line of at most 200 characters.");
+    }
     if (!bot.hasWorld()) {
         // The same rule as AutoCollectTask: say so rather than sit in the queue
         // reporting success. Chat has nowhere to go without a world.
@@ -50,9 +55,6 @@ core::Status ChatSpamTask::start(Bot& bot) {
 }
 
 TaskState ChatSpamTask::update(Bot& bot, uint64_t now) {
-    if (stopRequested_.load(std::memory_order_acquire)) {
-        return TaskState::Cancelled;
-    }
     if (!bot.hasWorld()) {
         // Between worlds. Waiting rather than failing: a warp cancels automation
         // anyway, so the only way here is a bot that has not joined yet.

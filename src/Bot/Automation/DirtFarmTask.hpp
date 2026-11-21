@@ -14,7 +14,8 @@ public:
     explicit DirtFarmTask(Completion completion = {}, bool layered = false)
         : completion_(std::move(completion)), layered_(layered) {}
 
-    const char* name() const override { return "dirt-farm"; }
+    static constexpr const char* kName = "dirt-farm";
+    const char* name() const override { return kName; }
     core::Status start(Bot& bot) override;
     TaskState update(Bot& bot, uint64_t now) override;
     void stop(Bot& bot) override;
@@ -31,7 +32,7 @@ private:
         Work kind;
     };
 
-    core::Status planLayers(const Bot& bot);
+    core::Status planLayers(Bot& bot);
     TaskState updateLayers(Bot& bot, uint64_t now);
     TaskState doWork(Bot& bot, const TileWork& work, uint64_t now);
     void advanceWork();

@@ -12,6 +12,7 @@
 #include "Game/Render/SpriteAtlas.hpp"
 #include "Game/Text/ColorCodes.hpp"
 #include "Game/World/WeatherType.hpp"
+#include "Protocol/GameUpdatePacket.hpp"
 #include "UI/UIIcons.hpp"
 #include "UI/UITheme.hpp"
 #include "UI/UIWidgets.hpp"
@@ -794,6 +795,27 @@ void WorldCanvas::drawEntities(zephyr::bot::Bot& bot, WorldCanvasState& state,
         }
     }
 
+    const bool wrenchMode = state.showWrenches && state.allowClick;
+    AtlasRef wrench;
+    if (wrenchMode) {
+        const auto* items = bot.items();
+        auto status = AtlasTextures::EntryState::Missing;
+        if (items != nullptr) wrench = atlas.acquireSprite(*items, protocol::actionId::kWrenchItemId, status);
+        const auto& world = bot.world().world();
+        const auto guard = world.readGuard();
+        const float size = std::min(tile * 0.82f, 40.0f);
+        const float inset = (tile - size) * 0.5f;
+        for (int32_t y = firstY; y <= lastY; ++y) {
+            for (int32_t x = firstX; x <= lastX; ++x) {
+                const auto* cell = world.tile(x, y);
+                if (cell == nullptr || !cell->isWrenchable(items)) continue;
+                const ImVec2 topLeft(origin.x + static_cast<float>(x) * tile + inset,
+                                     origin.y + static_cast<float>(y) * tile + inset);
+                drawWrenchIcon(drawList, wrench, topLeft, size);
+            }
+        }
+    }
+
     // Players, the local one last so it sits on top.
     if (state.showPlayers) {
         std::vector<const game::Player*> players = bot.players().snapshot();
@@ -803,18 +825,29 @@ void WorldCanvas::drawEntities(zephyr::bot::Bot& bot, WorldCanvasState& state,
             if (!inView(static_cast<float>(player->x), static_cast<float>(player->y))) {
                 continue;
             }
-            const bool showWrench = player->netId > 0 && state.showPlayerWrenches && state.allowClick;
+            const bool showWrench = player->netId > 0 && wrenchMode;
             if (drawCharacter(*player, atlas, origin, tile, state.flatBlocks || state.performanceMode,
-                              showWrench, bot.items())) {
+                              showWrench, bot.items(), wrench)) {
                 state.clickedWrenchNetId = player->netId;
             }
         }
     }
 }
 
+void WorldCanvas::drawWrenchIcon(ImDrawList* draw, const AtlasRef& wrench,
+                                 const ImVec2& topLeft, float size) {
+    if (wrench.ready()) {
+        addSprite(draw, wrench, topLeft, size, IM_COL32_WHITE);
+        return;
+    }
+    const float width = ImGui::CalcTextSize(icon::Wrench).x * size / ImGui::GetFontSize();
+    draw->AddText(ImGui::GetFont(), size, ImVec2(topLeft.x + (size - width) * 0.5f, topLeft.y),
+                  IM_COL32(210, 224, 232, 255), icon::Wrench);
+}
+
 bool WorldCanvas::drawCharacter(const game::Player& player, AtlasTextures& atlas,
                                 const ImVec2& origin, float tile, bool flatBlocks, bool showWrench,
-                                const game::ItemDatabase* items) const {
+                                const game::ItemDatabase* items, const AtlasRef& wrench) const {
     ImDrawList* draw = ImGui::GetWindowDrawList();
     const float size = std::max(tile, kMinCharacterPixels);
     const ImVec2 anchor(origin.x + (player.worldX / 32.0f + 0.5f) * tile,
@@ -871,8 +904,8 @@ bool WorldCanvas::drawCharacter(const game::Player& player, AtlasTextures& atlas
         const std::string name = game::colorStripped(player.name);
         const float nameWidth = ImGui::CalcTextSize(name.c_str()).x;
         const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
-        const float wrenchWidth = showWrench ? gap + ImGui::CalcTextSize(icon::Wrench).x +
-                                                       2.0f * ImGui::GetStyle().FramePadding.x : 0.0f;
+        const float wrenchSize = ImGui::GetFontSize();
+        const float wrenchWidth = showWrench ? gap + wrenchSize : 0.0f;
         const ImVec2 pos(anchor.x - (nameWidth + wrenchWidth) * 0.5f,
                          anchor.y - size - ImGui::GetFontSize() - 2.0f);
         draw->AddText(ImVec2(pos.x + 1.0f, pos.y + 1.0f), IM_COL32(0, 0, 0, 220), name.c_str());
@@ -881,12 +914,12 @@ bool WorldCanvas::drawCharacter(const game::Player& player, AtlasTextures& atlas
             // Register the button before the canvas so it owns the click
             // wherever its hit area overlaps a tile.
             const ImVec2 cursor = ImGui::GetCursorScreenPos();
-            ImGui::SetCursorScreenPos(ImVec2(pos.x + nameWidth + gap, pos.y));
+            const ImVec2 iconPos(pos.x + nameWidth + gap, pos.y);
+            ImGui::SetCursorScreenPos(iconPos);
             ImGui::PushID(player.netId);
-            ImGui::PushStyleColor(ImGuiCol_Text, palette().warning);
-            const bool clicked = ImGui::SmallButton(icon::Wrench);
-            ImGui::PopStyleColor();
+            const bool clicked = ImGui::InvisibleButton("##player_wrench", ImVec2(wrenchSize, wrenchSize));
             ImGui::PopID();
+            drawWrenchIcon(draw, wrench, iconPos, wrenchSize);
             if (ImGui::IsItemHovered()) {
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                 ImGui::SetTooltip("Open player wrench menu");

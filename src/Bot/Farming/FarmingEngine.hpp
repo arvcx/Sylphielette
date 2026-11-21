@@ -185,20 +185,18 @@ public:
     [[nodiscard]] bool restartable() const override { return false; }
 
 private:
-    enum class Phase { Farm, Storage, Deposit };
+    enum class Phase { Farm, Storage };
     void enter(Bot& bot, Phase phase);
     TaskState fail(Bot& bot, std::string_view reason);
     TaskState farm(Bot& bot, uint64_t now);
-    TaskState deposit(Bot& bot, uint64_t now);
 
     PlantHarvestPlan plan_;
+    size_t farmIndex_ = 0;
     Phase phase_ = Phase::Farm;
     bool arrived_ = false;
     uint64_t warpAt_ = 0;
     uint64_t worldGeneration_ = 0;
     uint64_t phaseAt_ = 0;
-    uint64_t dropAt_ = 0;
-    uint32_t cropBeforeDrop_ = 0;
     uint16_t crop_ = 0;
     std::unique_ptr<FarmingTask> farmer_;
     std::unique_ptr<AutomationTask> collector_;

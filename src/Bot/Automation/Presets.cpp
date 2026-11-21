@@ -10,6 +10,7 @@
 #include "Bot/Automation/DirtFarmTask.hpp"
 #include "Bot/Farming/FarmingEngine.hpp"
 #include "Bot/Farming/NoTileFarming.hpp"
+#include "Bot/Pathfinding/Pathfinder.hpp"
 #include "Core/Logger.hpp"
 #include "Game/Inventory/Inventory.hpp"
 #include "Game/World/World.hpp"
@@ -44,9 +45,7 @@ int32_t tileChebyshev(int32_t ax, int32_t ay, int32_t bx, int32_t by) {
     return static_cast<int32_t>(std::max(dx, dy));
 }
 
-/// The profile a bot's own settings imply for a collect pass. One place rather
-/// than three (the two Collect buttons and the AutoFarm composite) so they
-/// cannot disagree about what "the user's settings" means.
+/// Read the same collection settings for the standalone loop and farm presets.
 CollectProfile collectProfileFrom(const Bot& bot) {
     CollectProfile profile;
     profile.range = bot.collectRangeTiles();
@@ -126,7 +125,7 @@ core::Status AutoCollectTask::start(Bot& bot) {
         LUM_DEBUG(kSubsystem, "auto-collect: bot is in %s, profile wants %s",
                   bot.world().name().c_str(), profile_.world.c_str());
     }
-    sent_.clear();
+    retries_.clear();
     walkingUid_ = 0;
     stats_ = CollectStats{};
     return Status::ok();
@@ -167,105 +166,81 @@ bool AutoCollectTask::collect(Bot& bot, const game::DroppedItem& item, uint64_t 
         --stats_.attempted;
         return false;
     }
+    const auto retryDelay = status.isOk() ? std::max(1000u, profile_.cycleDelayMs) : profile_.cycleDelayMs;
+    retries_[item.uid] = {now + retryDelay, false};
+    if (walkingUid_ == item.uid) walkingUid_ = 0;
     if (!status.isOk()) {
         LUM_DEBUG(kSubsystem, "auto-collect: %s (uid %u)", status.error().toString().c_str(),
                   item.uid);
         return true;
     }
     ++stats_.collected;
-    sent_.push_back(item.uid);
-    (void)now;
     return true;
 }
 
 TaskState AutoCollectTask::update(Bot& bot, uint64_t now) {
-    if (!bot.hasWorld()) {
-        return TaskState::Waiting;
+    if (!bot.hasWorld()) return TaskState::Waiting;
+    if (followBotSettings_) {
+        auto live = collectProfileFrom(bot);
+        profile_.range = live.range;
+        profile_.collectGems = live.collectGems;
+        profile_.collectEssences = live.collectEssences;
+        profile_.blacklist = std::move(live.blacklist);
     }
-    if (followBotSettings_) profile_ = collectProfileFrom(bot);
     ++stats_.ticks;
-
     const game::Player* player = bot.localPlayer();
-    if (player == nullptr) {
-        return TaskState::Waiting;
-    }
-    const int32_t range = profile_.range;
-    // A bag with no free slot cannot take an ordinary item. Checked once per
-    // tick rather than per object, because isFull() takes the inventory lock.
+    if (player == nullptr) return TaskState::Waiting;
+
+    std::erase_if(retries_, [now](const auto& entry) { return entry.second.at <= now; });
     const bool bagFull = bot.inventory().isFull();
+    const auto& world = bot.world().world();
+    const auto drops = world.droppedItems();
+    const game::DroppedItem* nearest = nullptr;
+    int32_t nearestDistance = 0;
     uint32_t sent = 0;
-    uint32_t found = 0;
-    for (const game::DroppedItem& item : bot.world().world().droppedItems()) {
-        if (sent >= profile_.maxPerTick) {
-            break;
-        }
-        // Already sent this pass: the server has not removed it from our world
-        // yet, and collecting twice wastes a slot in the tile clock.
-        if (std::find(sent_.begin(), sent_.end(), item.uid) != sent_.end()) {
-            continue;
-        }
-        if (filtered(item)) {
-            if (item.uid == walkingUid_) {
-                walkingUid_ = 0;
-                bot.stopWalk();
-            }
-            ++stats_.skipped;
-            continue;
-        }
-        if (walkingUid_ != 0 && item.uid != walkingUid_) continue;
+    bool found = false;
+    for (const auto& item : drops) {
         const bool currency = item.itemId == kGemItemId || isEssence(item.itemId);
-        if (bagFull && !currency) {
+        if (filtered(item) || (bagFull && !currency)) {
             ++stats_.skipped;
             continue;
         }
-        ++found;
-        if (tileChebyshev(player->x, player->y, item.tileX(), item.tileY()) > range) {
-            // Selection range and pickup reach are different settings: walk to
-            // every eligible drop, then collect it on arrival.
-            walkingUid_ = item.uid;
-            // walkPath retains its destination: a paced step or another
-            // substep pumps that same walk, and the selected uid never changes.
-            const core::Status walked = bot.walkPath(item.tileX(), item.tileY());
-            if (pacedOut(walked)) {
-                return TaskState::Waiting;
+        found = true;
+        const int32_t distance = tileChebyshev(player->x, player->y, item.tileX(), item.tileY());
+        const bool far = distance > profile_.range;
+        if (const auto retry = retries_.find(item.uid); retry != retries_.end() &&
+            (far || !retry->second.onlyOutOfRange)) continue;
+        if (far) {
+            if (nearest == nullptr || item.uid == walkingUid_ ||
+                (nearest->uid != walkingUid_ && distance < nearestDistance)) {
+                nearest = &item;
+                nearestDistance = distance;
             }
-            if (!walked.isOk()) {
-                LUM_DEBUG(kSubsystem, "auto-collect: %s (uid %u)",
-                          walked.error().toString().c_str(), item.uid);
-                walkingUid_ = 0;
-                ++stats_.skipped;
-            }
-            return TaskState::Waiting;
+            continue;
         }
-        walkingUid_ = 0;
-        if (!collect(bot, item, now)) {
-            // Paced out. Stop rather than burning the rest of the tick.
-            nextActionAtMs_ = bot.pacer().readyAt(ActionKind::Tile);
-            return TaskState::Waiting;
-        }
-        nextActionAtMs_ = bot.pacer().readyAt(ActionKind::Tile);
+        if (sent >= profile_.maxPerTick || !collect(bot, item, now)) return TaskState::Waiting;
         ++sent;
     }
 
-    if (found == 0) {
-        walkingUid_ = 0;
-        ++stats_.passes;
-        // The world has nothing in range, so keep the slate clean: an object we
-        // collected must become collectable again if it reappears, and sent_
-        // grows without bound otherwise.
-        sent_.clear();
-    }
-
-    if (sent == 0) {
-        nextActionAtMs_ = now + profile_.cycleDelayMs;
-        // A full bag with nothing collectable left is the end of the task, not
-        // an idle loop. Checked *after* the pass rather than before it, because a
-        // gem on the ground is still worth collecting with a full bag: stopping
-        // early here would leave money on the floor for as long as the bag stays
-        // full, which for a farming bot is always.
-        if (profile_.stopWhenFull && bagFull) {
-            return TaskState::Completed;
+    if (sent == 0 && nearest != nullptr) {
+        // Take one paced step without using the manual walk, which cancels automation.
+        const auto path = Pathfinder::findDirectional(world, player->x, player->y,
+            nearest->tileX(), nearest->tileY(), bot.config().pathfindingMaxNodes);
+        if (path.hasValue() && path.value().nodes.size() >= 2) {
+            const auto& step = path.value().nodes[1];
+            const auto moved = bot.moveTo(step.x, step.y);
+            if (moved.isOk() || pacedOut(moved)) {
+                walkingUid_ = nearest->uid;
+                return TaskState::Waiting;
+            }
         }
+        retries_[nearest->uid] = {now + std::max(1000u, profile_.cycleDelayMs), true};
+        walkingUid_ = 0;
+        ++stats_.skipped;
+    }
+    if (!found) {
+        ++stats_.passes;
+        if (profile_.stopWhenFull && bagFull) return TaskState::Completed;
     }
     return TaskState::Waiting;
 }

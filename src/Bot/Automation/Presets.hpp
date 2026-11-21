@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <deque>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "Bot/Automation/AutomationManager.hpp"
@@ -98,12 +99,13 @@ private:
     std::vector<uint16_t> allowedItems_;
     bool followBotSettings_;
     CollectStats stats_{};
-    /// Object uids already sent this pass, so a re-scan does not collect the
-    /// same drop twice before the server removes it from our world.
-    std::vector<uint32_t> sent_;
-    /// A paced walk keeps its target rather than switching drops every tick.
+    // Wait for the server or for an unreachable object to become collectable.
+    struct Retry {
+        uint64_t at;
+        bool onlyOutOfRange;
+    };
+    std::unordered_map<uint32_t, Retry> retries_;
     uint32_t walkingUid_ = 0;
-    uint64_t nextActionAtMs_ = 0;
 };
 
 /// The AutoFarm composite (one task that runs the farm and, optionally, the

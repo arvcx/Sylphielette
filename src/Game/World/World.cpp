@@ -43,6 +43,18 @@ std::string readGameString(ByteReader& reader) {
 
 } // namespace
 
+bool Tile::isWrenchable(const ItemDatabase* items) const {
+    const uint16_t id = foreground != 0 ? foreground : background;
+    if (id == 0) return false;
+    const auto* item = items != nullptr ? items->find(id) : nullptr;
+    if (item != nullptr && item->sourceVersion != 0) {
+        return item->hasFlag(itemFlags::kWrenchable);
+    }
+    // Built-in item definitions have no flags, so use known tile extras.
+    return id != 6 && (isDoor() || isSign() || isLock() ||
+                       extraKind == tileExtra::kDisplayBlock || extraKind == tileExtra::kVendingMachine);
+}
+
 const char* tileExtra::extraName(uint8_t kind) noexcept {
     switch (kind) {
     case kDoor: return "Door";

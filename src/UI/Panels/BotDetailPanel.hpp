@@ -6,7 +6,6 @@
 #include "UI/Panels/WorldPage.hpp"
 #include "UI/UIWidgets.hpp"
 
-#include "Bot/Automation/ChatSpamTask.hpp"
 #include "Bot/Bot.hpp"
 
 #include <array>
@@ -37,7 +36,7 @@ private:
     void drawWorld(zephyr::bot::Bot& bot, PanelContext& context);
     void drawWorldControls(zephyr::bot::Bot& bot, PanelContext& context);
     void drawAutomationStats(zephyr::bot::Bot& bot);
-    void drawInventory(zephyr::bot::Bot& bot);
+    void drawInventory(zephyr::bot::Bot& bot, PanelContext& context);
     void drawInventoryItemAction(zephyr::bot::Bot& bot);
     void drawPlayers(zephyr::bot::Bot& bot);
     /// Sub-tabs over the bot's automations: PnB (place and break, with the
@@ -51,7 +50,6 @@ private:
     /// switch read as a place-and-break control.
     void drawFarm(zephyr::bot::Bot& bot, PanelContext& context);
     void drawDirtFarm(zephyr::bot::Bot& bot, PanelContext& context);
-    void drawAutoPlant(zephyr::bot::Bot& bot);
     void drawPlantHarvest(zephyr::bot::Bot& bot, PanelContext& context);
     void drawAutoFishing(zephyr::bot::Bot& bot, PanelContext& context);
     void drawRotation(zephyr::bot::Bot& bot, PanelContext& context);
@@ -149,7 +147,6 @@ private:
     /// run side by side, and `cancelAll()` would take the farm too. A task that
     /// finished or was cancelled by a warp keeps its handle; `stopRequested()`
     /// plus the task's own state is what the card reads.
-    std::shared_ptr<zephyr::bot::ChatSpamTask> chatSpamTask_;
     /// Which bot the handle and the fields describe. Switching bots must not
     /// reuse another bot's task for Stop, nor rewrite the text area mid-typing.
     uint32_t chatSpamBotId_ = 0;
@@ -159,12 +156,10 @@ private:
     /// area's own buffer sync is the only thing writing it.
     std::string chatSpamMessages_;
     std::string chatSpamStatus_;
-    StatusKind chatSpamStatusKind_ = StatusKind::Neutral;
 
     /// Seed selected in the Auto-plant tab. It is an id from the bot's own bag,
     /// 0 = nothing picked, which is why Plant starts disabled: the tab plants the
     /// seed the user chose and nothing else (ReplantTask refuses a non-seed).
-    uint16_t plantSeedId_ = 0;
     uint32_t rotationBotId_ = 0;
     int rotationTab_ = 0;
     std::string rotationFarms_;
@@ -181,8 +176,6 @@ private:
     std::string rotationStatus_;
     StatusKind rotationStatusKind_ = StatusKind::Neutral;
     /// The last Plant outcome on that tab.
-    std::string plantStatus_;
-    StatusKind plantStatusKind_ = StatusKind::Neutral;
 
     /// The AutoCollect quick-action card on the Overview tab. The filters and
     /// range are the bot's own persisted config, not panel state: the card only
@@ -190,8 +183,6 @@ private:
     /// rather than config, the same rule as the chat spammer's.
     uint32_t collectBotId_ = 0;
     std::string collectBlacklistText_;
-    std::string collectStatus_;
-    StatusKind collectStatusKind_ = StatusKind::Neutral;
 
     /// The AutoFishing card. Bait choice lives in the bot's own config (it is a
     /// bag id, like the plant seed), so only the last queue outcome is session

@@ -1023,9 +1023,10 @@ core::Status BotManager::save() const {
         entry.set("factory", std::move(factoryJson));
         const auto& plantHarvest = config.plantHarvest;
         core::JsonValue plantHarvestJson = core::JsonValue::object();
-        plantHarvestJson.set("farm", plantHarvest.farm);
+        core::JsonValue farmWorlds = core::JsonValue::array();
+        for (const auto& farm : plantHarvest.farms) farmWorlds.push(farm);
+        plantHarvestJson.set("farms", std::move(farmWorlds));
         plantHarvestJson.set("storage", plantHarvest.storage);
-        plantHarvestJson.set("deposit", plantHarvest.deposit);
         plantHarvestJson.set("seed", static_cast<int64_t>(plantHarvest.seed));
         entry.set("plant_harvest", std::move(plantHarvestJson));
         const auto& malady = config.malady;
@@ -1200,9 +1201,15 @@ core::Status BotManager::load() {
         const auto plantHarvestJson = entry["plant_harvest"];
         if (plantHarvestJson.isObject()) {
             auto& plan = config.plantHarvest;
-            plan.farm = plantHarvestJson.getString("farm", "");
+            const auto& farms = plantHarvestJson["farms"];
+            if (farms.isArray()) {
+                for (const auto& farm : farms.asArray()) {
+                    if (farm.isString()) plan.farms.push_back(farm.asString());
+                }
+            } else if (auto farm = plantHarvestJson.getString("farm", ""); !farm.empty()) {
+                plan.farms.push_back(std::move(farm));
+            }
             plan.storage = plantHarvestJson.getString("storage", "");
-            plan.deposit = plantHarvestJson.getString("deposit", "");
             plan.seed = static_cast<uint16_t>(std::clamp<int64_t>(
                 plantHarvestJson.getInt("seed", 0), 0, 65535));
         }

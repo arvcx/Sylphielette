@@ -263,19 +263,21 @@ void writeColourAtlas(const std::filesystem::path& path, bool bottomUp) {
 std::unique_ptr<zephyr::game::ItemDatabase> rendererItems(uint32_t wrenchableId = 0) {
     zephyr::protocol::ByteWriter writer;
     writer.writeU16(11);
-    writer.writeU32(4);
-    for (uint32_t id : {2u, 3u, 36u, 4u}) {
+    writer.writeU32(5);
+    for (uint32_t id : {2u, 3u, 36u, 4u, 32u}) {
         // Each item names its own sheet: the seed's tree composite reads
         // tiles_page1 (kTreeAtlas) whatever the item says, so the plain dirt
         // block is kept on another page or the two routes cannot be told apart.
         const char* sheet = id == 3 ? "tiles_page1.rttex"
-                            : id == 36 ? "player_shirt.rttex" : "tiles_page2.rttex";
+                            : id == 36 ? "player_shirt.rttex"
+                            : id == 32 ? "wrench_test.rttex" : "tiles_page2.rttex";
         const size_t sheetLength = std::strlen(sheet);
         writer.writeU32(id);
         writer.writeU16(id == wrenchableId ? zephyr::game::itemFlags::kWrenchable : 0);
         writer.writeU8(id == 3 ? zephyr::game::itemType::kSeed
                                : id == 36 ? zephyr::game::itemType::kClothing
-                                         : zephyr::game::itemType::kForegroundBlock);
+                               : id == 32 ? zephyr::game::itemType::kWrench
+                                          : zephyr::game::itemType::kForegroundBlock);
         writer.writeU8(0);
         writeItemName(writer, id, id == 3 ? "Dirt Seed" : "Dirt");
         writer.writeU16(static_cast<uint16_t>(sheetLength));
@@ -1351,6 +1353,41 @@ LUM_TEST(WorldCanvas, followCameraAppliesZoomFloorAndStopsAtTheWorldEdge) {
     LUM_CHECK(state.panY > 0.0f);
 }
 
+LUM_TEST(WorldCanvas, wrenchModeDrawsAnOverlayOnWrenchableTiles) {
+    ImGuiFixture fixture;
+    const auto items = rendererItems(3);
+    zephyr::bot::Bot bot(1, zephyr::bot::BotConfig{}, nullptr, items.get());
+    loadRendererWorld(bot);
+    AtlasTextures atlas;
+    WorldCanvas canvas;
+    WorldCanvasState state;
+    state.gameLook = true;
+    state.flatBlocks = true;
+    state.showDrops = false;
+    state.showPlayers = false;
+    const auto draw = [&] { canvas.draw(bot, state, atlas, 0); };
+    const auto vertices = [] {
+        for (ImGuiWindow* window : ImGui::GetCurrentContext()->Windows) {
+            if (std::strstr(window->Name, "/##worldcanvas_") != nullptr) return window->DrawList->VtxBuffer.Size;
+        }
+        return 0;
+    };
+    fixture.run(draw, 2);
+    const int baseline = vertices();
+    LUM_CHECK(baseline > 0);
+    LUM_CHECK_EQ(atlas.queuedCount(), size_t{0});
+    state.showWrenches = true;
+    fixture.run(draw);
+    LUM_CHECK(vertices() > baseline);
+    LUM_CHECK(atlas.queuedCount() > 0);
+    atlas.pump(16);
+    const auto failures = atlas.failures();
+    LUM_CHECK(std::find(failures.begin(), failures.end(), "wrench_test.rttex") != failures.end());
+    state.allowClick = false;
+    fixture.run(draw);
+    LUM_CHECK_EQ(vertices(), baseline);
+}
+
 LUM_TEST(WorldCanvas, playerWrenchTakesTheClickAwayFromTheTile) {
     ImGuiFixture fixture;
     auto& io = ImGui::GetIO();
@@ -1369,7 +1406,7 @@ LUM_TEST(WorldCanvas, playerWrenchTakesTheClickAwayFromTheTile) {
     WorldCanvasState state;
     state.gameLook = true;
     state.flatBlocks = true;
-    state.showPlayerWrenches = true;
+    state.showWrenches = true;
     state.minZoomTilePixels = 64.0f;
     const auto draw = [&] { canvas.draw(bot, state, atlas, 0); };
     ImVec2 wrenchCenter;

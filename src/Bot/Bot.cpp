@@ -11,6 +11,8 @@
 
 #include "Bot/Automation/AutomationManager.hpp"
 #include "Bot/Automation/AutoGeigerTask.hpp"
+#include "Bot/Automation/ChatSpamTask.hpp"
+#include "Bot/Automation/DirtFarmTask.hpp"
 #include "Bot/Automation/FleetModule.hpp"
 #include "Bot/Automation/Presets.hpp"
 #include "Bot/Automation/TutorialTask.hpp"
@@ -1087,6 +1089,7 @@ core::Status Bot::start() {
 }
 
 core::Status Bot::stop(DisconnectReason reason) {
+    stopChatSpam();
     worldHandshakeFailed_.store(false);
     waitingForRedirectedMap_.store(false);
     factoryResumePending_.store(false);
@@ -2504,6 +2507,28 @@ core::Status Bot::setDirection(bool facingLeft) {
     return connection_.sendUpdate(packet);
 }
 
+core::Status Bot::startChatSpam() {
+    auto settings = configSnapshot().chatSpam;
+    auto task = std::make_unique<ChatSpamTask>(std::move(settings.messages), settings.intervalMs,
+                                              settings.randomInterval);
+    const std::lock_guard lock(chatSpamMutex_);
+    if (chatSpam_ != nullptr) return Status::ok();
+    const auto status = task->start(*this);
+    if (status.isOk()) chatSpam_ = std::move(task);
+    return status;
+}
+
+void Bot::stopChatSpam() {
+    const std::lock_guard lock(chatSpamMutex_);
+    chatSpam_.reset();
+}
+
+std::optional<uint64_t> Bot::chatSpamSentCount() const {
+    const std::lock_guard lock(chatSpamMutex_);
+    if (chatSpam_ == nullptr) return std::nullopt;
+    return chatSpam_->sentCount();
+}
+
 core::Status Bot::say(std::string_view message) {
     if (message.empty() || message.size() > 200 || message.find_first_of("\r\n") != std::string_view::npos) {
         return Error(ErrorCode::INVALID_ARGUMENT, "chat message must be a single line of 1..200 characters");
@@ -2712,6 +2737,7 @@ Bot::WorldMenu Bot::worldMenu() const {
 }
 
 core::Status Bot::loadWorldData(std::span<const uint8_t> data) {
+    stopChatSpam();
     clearItemDialogs();
     {
         const std::lock_guard lock(particleMutex_);
@@ -4132,6 +4158,22 @@ void Bot::applyServerRefusals(uint64_t now) {
     }
 }
 
+void Bot::tickAutoCollect(uint64_t now) {
+    const bool ready = state() == BotState::InWorld && hasWorld() && localPlayer() != nullptr &&
+                       autoFarmSettings().autoCollect && automation_->idle() && !walking();
+    const uint64_t generation = worldGeneration();
+    if (!ready || generation != autoCollectWorld_) autoCollector_.reset();
+    if (ready && autoCollector_ == nullptr) {
+        CollectProfile profile;
+        profile.stopWhenFull = false;
+        autoCollector_ = std::make_unique<AutoCollectTask>(std::move(profile), std::vector<uint16_t>{}, true);
+        if (!autoCollector_->start(*this).isOk()) autoCollector_.reset();
+        autoCollectWorld_ = generation;
+    }
+    autoCollectActive_.store(autoCollector_ != nullptr);
+    if (autoCollector_ != nullptr) autoCollector_->update(*this, now);
+}
+
 void Bot::tick(uint64_t now) {
     if (pendingModDisconnect_.exchange(false)) {
         static_cast<void>(stop(DisconnectReason::UserRequest));
@@ -4228,6 +4270,7 @@ void Bot::tick(uint64_t now) {
     // a bot that never had a socket (a test fixture) is not mistaken for one that
     // lost it, and one loss is reported once.
     if (connection_.consumeSessionLoss() && isOnline(state_.load())) {
+        stopChatSpam();
         log(core::LogLevel::Warn, "bot %u: the game session is gone (the socket closed)", id_);
         if (automation_) {
             factoryResumePending_.store(automation_->hasTaskNamed("factory"));
@@ -4243,11 +4286,16 @@ void Bot::tick(uint64_t now) {
     applyLockAccessAnswer();
     applyAutoPortal();
     applyItemDialogAnswer(!config_.startPaused);
+    {
+        const std::lock_guard lock(chatSpamMutex_);
+        if (chatSpam_ != nullptr) chatSpam_->update(*this, now);
+    }
+    tickAutoCollect(now);
     if (config_.startPaused) {
-        // A manual Farm start can run after the user connects a paused bot.
-        // Keep the background modules and other automatic work paused.
-        if (hasWorld() && automation_ && automation_->currentTaskName() == "place-break") {
-            automation_->tick(now);
+        // Explicit farm starts can run while background automation is paused.
+        if (hasWorld() && automation_) {
+            const std::string task = automation_->currentTaskName();
+            if (task == "place-break" || task == DirtFarmTask::kName) automation_->tick(now);
         }
         return;
     }
@@ -4311,29 +4359,6 @@ void Bot::tick(uint64_t now) {
             inventoryReceived() && automation_->idle() && factoryResumePending_.exchange(false)) {
             static_cast<void>(automation_->enqueue(
                 std::make_shared<FactoryTask>(configSnapshot().factory), 1));
-        }
-        // The AutoCollect switch is a standing order: on means a collector runs
-        // without a Collect press, off ends it. `armed` marks the tasks this
-        // hook started, so a one-shot queued by the Collect button while the
-        // switch is off is not cancelled by mistake. Farm presets bring their
-        // own collector, so the standalone task is not started over them.
-        if (!config_.autoFarm.autoCollect || automation_->hasTaskNamed(AutoGeigerTask::kName)) {
-            if (autoCollectArmed_.exchange(false) &&
-                automation_->hasTaskNamed("auto-collect")) {
-                static_cast<void>(automation_->cancelTaskNamed("auto-collect"));
-            }
-        } else if (hasWorld() && !automation_->hasTaskNamed("auto-collect") &&
-                   !automation_->hasTaskNamed("auto-farm") &&
-                   !automation_->hasTaskNamed("farm rotation") &&
-                   !automation_->hasTaskNamed(PlantHarvestTask::kName)) {
-            const auto built = PresetLibrary::build("auto-collect", *this);
-            if (built.hasError()) {
-                log(core::LogLevel::Warn,
-                    "bot %u: auto-collect not started: %s", id_,
-                    built.error().toString().c_str());
-            } else if (automation_->enqueue(built.value().front(), 1).isOk()) {
-                autoCollectArmed_.store(true);
-            }
         }
         automation_->tick(now);
     }
