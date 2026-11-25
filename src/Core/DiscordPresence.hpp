@@ -1,13 +1,22 @@
 #pragma once
 
 #include <atomic>
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace zephyr::core {
+
+struct PresenceButton {
+    std::string label;
+    std::string url;
+    bool operator==(const PresenceButton&) const = default;
+};
 
 /// One activity payload, as the user sees it on their Discord profile.
 ///
@@ -20,25 +29,15 @@ struct PresenceActivity {
     std::string state;         ///< third line
     std::string largeImageKey; ///< must match an asset uploaded on the app
     std::string largeImageText;
-    std::string buttonLabel;
-    std::string buttonUrl;
+    std::array<PresenceButton, 2> buttons;
     int32_t partyCurrent = 0;  ///< shown as "current/max" when partyMax > 0
     int32_t partyMax = 0;
+    bool operator==(const PresenceActivity&) const = default;
 };
 
-/// Field-wise equality, so setActivity can skip a send that would change nothing.
-/// Compared against the *pending* value rather than the last one sent: two frames
-/// can legitimately coalesce before the worker runs, and re-sending the newest
-/// one is what makes the final state correct.
-inline bool operator==(const PresenceActivity& a, const PresenceActivity& b) noexcept {
-    return a.details == b.details && a.state == b.state && a.largeImageKey == b.largeImageKey &&
-           a.largeImageText == b.largeImageText && a.buttonLabel == b.buttonLabel &&
-           a.buttonUrl == b.buttonUrl && a.partyCurrent == b.partyCurrent &&
-           a.partyMax == b.partyMax;
-}
-
-inline bool operator!=(const PresenceActivity& a, const PresenceActivity& b) noexcept {
-    return !(a == b);
+namespace discord {
+std::string buildActivityPayload(const PresenceActivity* activity, uint32_t pid, int64_t startedAt,
+                                 std::string_view nonce = {});
 }
 
 /// Discord Rich Presence, spoken directly to Discord's local IPC pipe.
@@ -66,7 +65,7 @@ inline bool operator!=(const PresenceActivity& a, const PresenceActivity& b) noe
 ///  - **The frame thread never blocks.** One worker thread, joined in stop().
 class DiscordPresence {
 public:
-    DiscordPresence() = default;
+    explicit DiscordPresence(std::wstring pipePrefix = L"\\\\.\\pipe\\discord-ipc-");
     ~DiscordPresence();
     DiscordPresence(const DiscordPresence&) = delete;
     DiscordPresence& operator=(const DiscordPresence&) = delete;
@@ -86,8 +85,7 @@ public:
     [[nodiscard]] bool enabled() const;
 
     /// Safe to call from the frame thread every frame: the payload is only sent
-    /// when it differs from the last one accepted, so an idle application sends
-    /// nothing at all.
+    /// when it differs from the latest queued value or Discord reconnects.
     void setActivity(const PresenceActivity& activity);
 
     /// True while the IPC pipe is open and the handshake succeeded.
@@ -106,9 +104,8 @@ private:
     bool enabled_ = true;
     bool dirty_ = false;
     bool stopRequested_ = false;
-    PresenceActivity pending_;
-    PresenceActivity sent_;
-    bool hasSent_ = false;
+    std::optional<PresenceActivity> pending_;
+    const std::wstring pipePrefix_;
     std::atomic<bool> connected_{false};
     std::string lastError_;
     std::thread worker_;

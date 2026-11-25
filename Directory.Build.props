@@ -39,6 +39,18 @@
     <ConformanceMode>true</ConformanceMode>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(ZephyrVersionMajor)'!='' and '$(ZephyrVersionMinor)'!='' and '$(ZephyrVersionPatch)'!=''">
+    <ZephyrVersionDefines>ZEPHYR_VERSION_MAJOR=$(ZephyrVersionMajor);ZEPHYR_VERSION_MINOR=$(ZephyrVersionMinor);ZEPHYR_VERSION_PATCH=$(ZephyrVersionPatch)</ZephyrVersionDefines>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(ZephyrVersionDefines)'!=''">
+    <ClCompile>
+      <PreprocessorDefinitions>$(ZephyrVersionDefines);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ResourceCompile>
+      <PreprocessorDefinitions>$(ZephyrVersionDefines);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ResourceCompile>
+  </ItemDefinitionGroup>
+
   <ItemDefinitionGroup>
     <ClCompile>
       <AdditionalIncludeDirectories>$(ZephyrSourceRoot);$(ZephyrRoot)third_party\enet\include;$(ZephyrRoot)third_party\enet;$(ZephyrRoot)third_party\glfw\include;$(ZephyrRoot)third_party\imgui;$(ZephyrRoot)third_party\imgui\backends;$(VcpkgInstalledDir)\$(VcpkgTriplet)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>

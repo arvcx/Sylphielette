@@ -17,6 +17,22 @@ extern "C" {
 
 namespace zephyr::scripting {
 
+Status LuaRuntime::validateSource(std::string_view source, const std::string& name) {
+    if (state_ == nullptr) return Error(ErrorCode::LUA_RUNTIME_ERROR, "cannot create a Lua state");
+    const std::string chunkName = "=" + name;
+    const int result = luaL_loadbufferx(state_, source.data(), source.size(), chunkName.c_str(), "t");
+    if (result == LUA_OK) {
+        lua_pop(state_, 1);
+        return Status::ok();
+    }
+    const char* message = lua_tostring(state_, -1);
+    const Error error(result == LUA_ERRSYNTAX ? ErrorCode::LUA_SYNTAX_ERROR
+                                               : ErrorCode::LUA_RUNTIME_ERROR,
+                      message != nullptr ? message : "cannot load Lua source");
+    lua_pop(state_, 1);
+    return error;
+}
+
 namespace {
 
 constexpr const char* kSubsystem = "scripting.lua";
@@ -80,22 +96,17 @@ void countHook(lua_State* lua, lua_Debug* /*debug*/) {
     if (runtime == nullptr) {
         return;
     }
-    lua_getfield(lua, LUA_REGISTRYINDEX, kInstructionCounter);
-    const lua_Integer steps = lua_tointeger(lua, -1) + kHookGranularity;
-    lua_pop(lua, 1);
-    lua_pushinteger(lua, steps);
-    lua_setfield(lua, LUA_REGISTRYINDEX, kInstructionCounter);
-
     const ScriptRuntimeConfig& config = runtime->config();
     if (config.instructionBudget == 0) {
         return;
     }
-    if (static_cast<uint64_t>(steps) > config.instructionBudget) {
+    if (runtime->countInstructions(lua, kHookGranularity) > config.instructionBudget) {
         // lua_pushvfstring only understands %d, so the budget is formatted as a
         // Lua integer: %llu would end up in the message verbatim.
         luaL_error(lua, "script exceeded its instruction budget (%d)",
                    static_cast<lua_Integer>(config.instructionBudget));
     }
+    if (runtime->shouldYieldSlice(lua)) lua_yield(lua, 0);
 }
 
 /// The scripting layer's own monotonic millisecond clock. sleep() deadlines are
@@ -196,6 +207,7 @@ Result<std::string> LuaRuntime::run(std::string_view source, std::string_view ch
         return Error(ErrorCode::LUA_RUNTIME_ERROR, "Lua state is not available");
     }
     clearInterrupt();
+    resetInstructionBudget();
 
     const std::string name = "=" + std::string(chunkName);
     if (luaL_loadbuffer(state_, source.data(), source.size(), name.c_str()) != LUA_OK) {
@@ -224,6 +236,7 @@ Result<std::string> LuaRuntime::runCooperative(std::string_view source, std::str
     }
     clearInterrupt();
     abandonCooperative();
+    resetInstructionBudget();
 
     const std::string name = "=" + std::string(chunkName);
     if (luaL_loadbuffer(state_, source.data(), source.size(), name.c_str()) != LUA_OK) {
@@ -246,11 +259,12 @@ Result<std::string> LuaRuntime::runCooperative(std::string_view source, std::str
 
     // lua_resume takes an int* for the result count in Lua 5.4 and later.
     int resultCount = 0;
+    beginCooperativeSlice();
     const int code = lua_resume(thread, state_, 0, &resultCount);
     if (code == LUA_YIELD) {
         suspended_ = true;
-        const lua_Integer requested = lua_tointeger(thread, -1);
-        lua_pop(thread, 1);
+        const lua_Integer requested = resultCount > 0 ? lua_tointeger(thread, -1) : 0;
+        lua_pop(thread, resultCount);
         wakeAtMs_ = nowMs() + (requested > 0 ? static_cast<uint64_t>(requested) : 0);
         publishWaitingFlag();
         lastError_.clear();
@@ -277,12 +291,13 @@ Result<std::string> LuaRuntime::resumeCooperative(uint64_t now) {
         return std::string{};
     }
     clearInterrupt();
+    beginCooperativeSlice();
 
     int resultCount = 0;
     const int code = lua_resume(cooperative_, state_, 0, &resultCount);
     if (code == LUA_YIELD) {
-        const lua_Integer requested = lua_tointeger(cooperative_, -1);
-        lua_pop(cooperative_, 1);
+        const lua_Integer requested = resultCount > 0 ? lua_tointeger(cooperative_, -1) : 0;
+        lua_pop(cooperative_, resultCount);
         suspended_ = true;
         wakeAtMs_ = now + (requested > 0 ? static_cast<uint64_t>(requested) : 0);
         publishWaitingFlag();
@@ -312,9 +327,45 @@ void LuaRuntime::abandonCooperative() {
     }
 }
 
+void LuaRuntime::clearTimers() {
+    if (state_ == nullptr) return;
+    lua_pushnil(state_);
+    lua_setfield(state_, LUA_REGISTRYINDEX, "zephyr.timers");
+}
+
+void LuaRuntime::resetInstructionBudget() {
+    if (state_ == nullptr) return;
+    lua_pushinteger(state_, 0);
+    lua_setfield(state_, LUA_REGISTRYINDEX, kInstructionCounter);
+}
+
+uint64_t LuaRuntime::countInstructions(lua_State* target, uint64_t count) {
+    if (target == cooperative_) return cooperativeInstructions_ += count;
+    lua_getfield(target, LUA_REGISTRYINDEX, kInstructionCounter);
+    const auto steps = static_cast<uint64_t>(lua_tointeger(target, -1)) + count;
+    lua_pop(target, 1);
+    lua_pushinteger(target, static_cast<lua_Integer>(steps));
+    lua_setfield(target, LUA_REGISTRYINDEX, kInstructionCounter);
+    return steps;
+}
+
+void LuaRuntime::beginCooperativeSlice() {
+    if (!yieldedForSlice_) cooperativeInstructions_ = 0;
+    yieldedForSlice_ = false;
+    sliceDeadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(3);
+}
+
+bool LuaRuntime::shouldYieldSlice(lua_State* target) {
+    if (target != cooperative_ || !lua_isyieldable(target) ||
+        std::chrono::steady_clock::now() < sliceDeadline_) return false;
+    yieldedForSlice_ = true;
+    return true;
+}
+
 void LuaRuntime::releaseCooperative() {
     cooperative_ = nullptr;
     suspended_ = false;
+    yieldedForSlice_ = false;
     wakeAtMs_ = 0;
     if (state_ != nullptr) {
         lua_pushnil(state_);
@@ -424,6 +475,7 @@ Result<std::string> LuaRuntime::runDueTimers(uint64_t nowMs) {
     }
     lua_rawgeti(state_, LUA_REGISTRYINDEX, functionRef);
     luaL_unref(state_, LUA_REGISTRYINDEX, functionRef);
+    resetInstructionBudget();
     if (lua_pcall(state_, 0, 0, 0) != LUA_OK) {
         const char* message = lua_tostring(state_, -1);
         const std::string text = message != nullptr ? message : "timer callback error";

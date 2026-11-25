@@ -42,6 +42,8 @@ public:
     virtual TaskState update(Bot& bot, uint64_t nowMs) = 0;
     virtual void stop(Bot&) {}
     [[nodiscard]] virtual bool restartable() const { return true; }
+    [[nodiscard]] virtual bool resumesAfterDisconnect() const { return false; }
+    [[nodiscard]] virtual std::string reconnectWorld() const { return {}; }
     [[nodiscard]] virtual core::JsonValue toJson() const { return core::JsonValue::object(); }
 };
 
@@ -81,12 +83,16 @@ public:
 
     /// Clears the queue and stops the running task.
     void cancelAll();
+    bool suspendForReconnect(std::string_view currentWorld);
+    [[nodiscard]] bool reconnectPending() const;
     /// Cancels the running task only; the queue keeps its order.
     /// page uses it to show whether AutoFarm is on without holding a pointer to
     /// a task the queue may already have completed and erased.
     [[nodiscard]] bool hasTaskNamed(std::string_view name) const;
     /// Removes the first task with this name and stops it if it was running.
     core::Status cancelTaskNamed(std::string_view name);
+    [[nodiscard]] bool hasTask(const TaskPtr& task) const;
+    core::Status cancelTask(const TaskPtr& task);
 
     /// Runs one iteration. Never blocks.
     void tick(uint64_t nowMs);
@@ -101,12 +107,15 @@ public:
     [[nodiscard]] std::vector<std::string> history() const;
 
 private:
+    core::Status cancelMatchingTask(std::string_view name, const AutomationTask* task);
     void finish(TaskEntry& entry, TaskState state, core::Error error = Error::none());
     void record(std::string line);
 
     Bot* owner_ = nullptr;
     mutable std::mutex mutex_;
     std::deque<TaskEntry> queue_;
+    std::string resumeWorld_;
+    bool resumeJoinSent_ = false;
     std::vector<std::string> history_;
     std::atomic<uint64_t> started_{0};
     std::atomic<uint64_t> completed_{0};

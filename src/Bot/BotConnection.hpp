@@ -59,6 +59,7 @@ struct ConnectionSettings {
     bool autoReconnect = true;
     bool useSocks5 = false;
     net::Socks5Options socks5{};
+    bool ignoreHostsFile = false;
 };
 
 struct ConnectionStats {

@@ -929,7 +929,8 @@ bool beginCard(const std::string& id, const std::string& title, float width) {
                           ImVec4(p.surfaceRaised.x, p.surfaceRaised.y, p.surfaceRaised.z, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_Border,
                           ImVec4(p.border.x, p.border.y, p.border.z, 0.72f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, activeTheme().rounding);
+    const ImVec2 padding = ImGui::GetStyle().WindowPadding;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padding.x + space(1), padding.y));
 
     // A content-sized child window, not a group with a rect hand-drawn behind it.
     //
@@ -1488,7 +1489,9 @@ std::string narrow(const std::wstring& wide) {
 
 namespace {
 
-bool pickFile(const std::string& title, std::string& outPath, bool lua,
+enum class FileKind { Text, Lua, Settings };
+
+bool pickFile(const std::string& title, std::string& outPath, FileKind kind,
               const std::string& suggestedName) {
     outPath.clear();
 #if defined(_WIN32)
@@ -1507,11 +1510,13 @@ bool pickFile(const std::string& title, std::string& outPath, bool lua,
             dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
                                (saving ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST));
         }
-        const COMDLG_FILTERSPEC filter = lua ? COMDLG_FILTERSPEC{L"Lua scripts (*.lua)", L"*.lua"}
-                                             : COMDLG_FILTERSPEC{L"Text files (*.txt)", L"*.txt"};
+        const COMDLG_FILTERSPEC filter = kind == FileKind::Settings
+            ? COMDLG_FILTERSPEC{L"Bot settings (*.json)", L"*.json"}
+            : kind == FileKind::Lua ? COMDLG_FILTERSPEC{L"Lua scripts (*.lua)", L"*.lua"}
+                                   : COMDLG_FILTERSPEC{L"Text files (*.txt)", L"*.txt"};
         dialog->SetFileTypes(1, &filter);
         if (saving) {
-            dialog->SetDefaultExtension(L"lua");
+            dialog->SetDefaultExtension(kind == FileKind::Settings ? L"json" : L"lua");
             dialog->SetFileName(widen(suggestedName).c_str());
         }
         const std::wstring wideTitle = widen(title);
@@ -1538,7 +1543,7 @@ bool pickFile(const std::string& title, std::string& outPath, bool lua,
     return picked;
 #else
     static_cast<void>(title);
-    static_cast<void>(lua);
+    static_cast<void>(kind);
     static_cast<void>(suggestedName);
     return false;
 #endif
@@ -1547,12 +1552,17 @@ bool pickFile(const std::string& title, std::string& outPath, bool lua,
 } // namespace
 
 bool pickTextFile(const std::string& title, std::string& outPath) {
-    return pickFile(title, outPath, false, {});
+    return pickFile(title, outPath, FileKind::Text, {});
 }
 
 bool pickLuaFile(const std::string& title, std::string& outPath,
                  const std::string& suggestedName) {
-    return pickFile(title, outPath, true, suggestedName);
+    return pickFile(title, outPath, FileKind::Lua, suggestedName);
+}
+
+bool pickSettingsFile(const std::string& title, std::string& outPath,
+                      const std::string& suggestedName) {
+    return pickFile(title, outPath, FileKind::Settings, suggestedName);
 }
 
 bool readTextFile(const std::string& utf8Path, std::string& text, std::string& error) {

@@ -414,8 +414,8 @@ void Application::tick(double deltaSeconds) {
     // put those frames.
     context().setPump([this](std::chrono::milliseconds duration) { pumpFor(duration); });
 
-    // 1. Deliver queued events on the main thread.
-    context_.events.drain();
+    // 1. Deliver queued events, including Lua callbacks, within the frame's budget.
+    context_.events.drain(std::chrono::milliseconds(4));
 
     // 2. Subsystem ticks.
     if (context_.scripts != nullptr) {
@@ -554,8 +554,11 @@ void Application::updateDiscordPresence() {
     // not it arrives as mojibake on the user's profile.
     activity.largeImageText = std::string(ZEPHYR_DISPLAY_NAME) + " v" + ZEPHYR_VERSION_STRING +
                               " (" + ZEPHYR_CHANNEL + ")";
-    activity.buttonLabel = core::discord::kButtonLabel;
-    activity.buttonUrl = core::discord::kInviteUrl;
+    const auto links = context_.license.clientSettings();
+    activity.buttons = {{{"Zephyr Discord", links.discordUrl.starts_with("https://")
+                                         ? links.discordUrl : core::discord::kInviteUrl},
+                         {"Zephyr Website", links.hubUrl.starts_with("https://")
+                                         ? links.hubUrl : core::kHubUrl}}};
 
     if (context_.bots != nullptr) {
         // snapshots() is a copy under the manager's own lock, so no bot lock is

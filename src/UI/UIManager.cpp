@@ -236,11 +236,10 @@ Status UIManager::initialize(core::Application& application) {
     imguiContext_ = ImGui::CreateContext();
     ImGui::SetCurrentContext(imguiContext_);
     ImGuiIO& io = ImGui::GetIO();
-    // A single fixed window replaces docking: the host owns the viewport, so
-    // there is nothing to dock or undock and no floating panel can escape.
+    // Keep the host fixed in the main viewport. The Console can request a
+    // separate platform window while the main navigation stays in place.
     io.ConfigFlags &= ~ImGuiConfigFlags_DockingEnable;
-    io.ConfigFlags &= ~ImGuiConfigFlags_ViewportsEnable;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_ViewportsEnable;
     io.IniFilename = nullptr;
     io.ConfigWindowsMoveFromTitleBarOnly = true;
 
@@ -539,7 +538,8 @@ void UIManager::drawTitleBar() {
     // Minimise.
     {
         ImGui::SetCursorScreenPos(ImVec2(x, barPos.y));
-        ImGui::InvisibleButton("##minimize", ImVec2(buttonWidth, barSize.y));
+        const bool pressed = ImGui::InvisibleButton("##minimize", ImVec2(buttonWidth, barSize.y),
+                                                    ImGuiButtonFlags_EnableNav);
         const bool hovered = ImGui::IsItemHovered();
         if (hovered) {
             draw->AddRectFilled(ImVec2(x, barPos.y), ImVec2(x + buttonWidth, barPos.y + barSize.y),
@@ -550,7 +550,8 @@ void UIManager::drawTitleBar() {
                              barPos.y + (barSize.y - glyphSize.y) * 0.5f),
                       ImGui::ColorConvertFloat4ToU32(hovered ? rgba(p.textPrimary) : rgba(p.textMuted)),
                       icon::WindowMinimize);
-        if (ImGui::IsItemClicked()) {
+        ImGui::SetItemTooltip("Minimize window");
+        if (pressed) {
             glfwIconifyWindow(window_);
         }
         x += buttonWidth;
@@ -560,18 +561,20 @@ void UIManager::drawTitleBar() {
     // the only red thing on the bar.
     {
         ImGui::SetCursorScreenPos(ImVec2(x, barPos.y));
-        ImGui::InvisibleButton("##close", ImVec2(buttonWidth, barSize.y));
+        const bool pressed = ImGui::InvisibleButton("##close", ImVec2(buttonWidth, barSize.y),
+                                                    ImGuiButtonFlags_EnableNav);
         const bool hovered = ImGui::IsItemHovered();
         if (hovered) {
             draw->AddRectFilled(ImVec2(x, barPos.y), ImVec2(x + buttonWidth, barPos.y + barSize.y),
-                                ImGui::ColorConvertFloat4ToU32(rgba(p.error)));
+                                ImGui::ColorConvertFloat4ToU32(rgba(p.surfaceHover)));
         }
         const ImVec2 glyphSize = ImGui::CalcTextSize(icon::Error);
         draw->AddText(ImVec2(x + (buttonWidth - glyphSize.x) * 0.5f,
                              barPos.y + (barSize.y - glyphSize.y) * 0.5f),
-                      ImGui::ColorConvertFloat4ToU32(hovered ? ImVec4(1, 1, 1, 1) : rgba(p.textMuted)),
+                      ImGui::ColorConvertFloat4ToU32(hovered ? rgba(p.error) : rgba(p.textMuted)),
                       icon::Error);
-        if (ImGui::IsItemClicked()) {
+        ImGui::SetItemTooltip("Close window");
+        if (pressed) {
             windowShouldClose_ = true;
             glfwSetWindowShouldClose(window_, GLFW_TRUE);
         }
@@ -887,25 +890,19 @@ void UIManager::releaseRenderer() {
 }
 
 void UIManager::presentFrame(float red, float green, float blue) {
-    // Panels still process asynchronous results while minimized. Only skip
-    // framebuffer work here, so restoring the window has fresh UI state.
-    if (glfwGetWindowAttrib(window_, GLFW_ICONIFIED) == GLFW_TRUE) {
-        ImGui::EndFrame();
-        return;
-    }
     ImGui::Render();
-    if (d3dContext_ == nullptr || !resizeBackBuffer()) {
-        return;
+    // Skip only the main swap chain when minimized; the Console has its own.
+    if (d3dContext_ != nullptr && glfwGetWindowAttrib(window_, GLFW_ICONIFIED) != GLFW_TRUE &&
+        resizeBackBuffer()) {
+        const float clear[4] = {red, green, blue, 1.0f};
+        d3dContext_->OMSetRenderTargets(1, &renderTarget_, nullptr);
+        d3dContext_->ClearRenderTargetView(renderTarget_, clear);
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        // The software frame cap also applies when Present returns immediately on RDP.
+        static_cast<void>(swapChain_->Present(1, 0));
     }
-    const float clear[4] = {red, green, blue, 1.0f};
-    d3dContext_->OMSetRenderTargets(1, &renderTarget_, nullptr);
-    d3dContext_->ClearRenderTargetView(renderTarget_, clear);
-    // Sets its own viewport and saves and restores the device state around the
-    // draw (imgui_impl_dx11.cpp:120, :344), so nothing here has to.
-    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-    // Keep presentation synced to the display. The software frame cap also
-    // applies when Present returns immediately, for example on some RDP hosts.
-    static_cast<void>(swapChain_->Present(1, 0));
+    ImGui::UpdatePlatformWindows();
+    ImGui::RenderPlatformWindowsDefault();
 }
 
 void UIManager::shutdown() {
@@ -1080,9 +1077,37 @@ void UIManager::requestUpdateCheck() {
     }
 }
 
+void UIManager::drawRecommendedUpdate() {
+    if (context_.app == nullptr) return;
+    const auto settings = context_.app->license.clientSettings();
+    const std::string& latest = settings.latestVersion;
+    if (latest != promptedRelease_ && !latest.empty() &&
+        core::compareVersions(latest, ZEPHYR_VERSION_STRING) > 0) {
+        promptedRelease_ = latest;
+        ImGui::OpenPopup("Update recommended");
+    }
+    if (ImGui::BeginPopupModal("Update recommended", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("Installed: v%s", ZEPHYR_VERSION_STRING);
+        ImGui::Text("Recommended: v%s", promptedRelease_.c_str());
+        ImGui::TextUnformatted("Get the latest release via /license on Discord.");
+        if (ImGui::Button("Join Discord")) {
+            openExternalUrl(settings.discordUrl.starts_with("https://")
+                                ? settings.discordUrl.c_str() : core::discord::kInviteUrl);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Later")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
 bool UIManager::foreground() const {
-    return glfwGetWindowAttrib(window_, GLFW_FOCUSED) == GLFW_TRUE &&
-           glfwGetWindowAttrib(window_, GLFW_ICONIFIED) != GLFW_TRUE;
+    for (const ImGuiViewport* viewport : ImGui::GetPlatformIO().Viewports) {
+        auto* window = static_cast<GLFWwindow*>(viewport->PlatformHandle);
+        if (window && glfwGetWindowAttrib(window, GLFW_FOCUSED) == GLFW_TRUE &&
+            glfwGetWindowAttrib(window, GLFW_ICONIFIED) != GLFW_TRUE) return true;
+    }
+    return false;
 }
 
 int UIManager::frameLimit() const {
@@ -1217,6 +1242,7 @@ bool UIManager::renderFrame() {
 
     setGatedLayout(gated);
     if (gated) {
+        if (console_ != nullptr) console_->closeFloating();
         loginView_.setScale(dpiScale_);
         drawLicenseGate();
         const Palette gateColors = ::zephyr::ui::palette();
@@ -1277,7 +1303,8 @@ bool UIManager::renderFrame() {
             if (console_ != nullptr) {
                 console_->focusBot(botId, botName);
             }
-            page_ = Page::Console;
+            if (console_ != nullptr && console_->floating()) console_->focusFloating();
+            else page_ = Page::Console;
         }
         if (context_.openBotLogsFor != 0) {
             // The Bots table's Log action: the bot's own Logs tab, not the
@@ -1307,7 +1334,13 @@ bool UIManager::renderFrame() {
         }
     }
     endContentRegion();
+    drawRecommendedUpdate();
     endHost();
+    if (console_ != nullptr && console_->drawFloating(context_)) {
+        page_ = Page::Console;
+        if (glfwGetWindowAttrib(window_, GLFW_ICONIFIED) == GLFW_TRUE) glfwRestoreWindow(window_);
+        glfwFocusWindow(window_);
+    }
 
     drawCommandPalette();
     drawNotifications();
@@ -1342,6 +1375,7 @@ void UIManager::drawLicenseGate() {
 
     // The gate owns the whole viewport: there is nothing to dock it into, and
     // the app behind it does not exist yet.
+    ImGui::SetNextWindowViewport(viewport->ID);
     ImGui::SetNextWindowPos(viewport->WorkPos);
     ImGui::SetNextWindowSize(viewport->WorkSize);
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(colors.background.x, colors.background.y,
@@ -1378,12 +1412,11 @@ void UIManager::drawPage(Page page) {
         const char* labels[] = {pageDescriptor(tools[0]).label, pageDescriptor(tools[1]).label,
                                 pageDescriptor(tools[2]).label};
         const int current = page == Page::World ? 0 : page == Page::Console ? 1 : 2;
-        const TextStyleScope tabStyle(TextStyle::H2);
-        const int pressed = sectionTabs("tools_sections", current, labels, IM_ARRAYSIZE(tools), true);
+        const int pressed = sectionTabs("tools_sections", current, labels, IM_ARRAYSIZE(tools));
         if (pressed >= 0) page = tools[pressed];
         page_ = lastTool_ = page;
     }
-    if (page != Page::Bots) pageHeader(page);
+    if (page != Page::Bots && !isToolsPage(page)) pageHeader(page);
     switch (page) {
     case Page::Bots: {
         const char* sections[] = {"Fleet", "Players"};
@@ -1481,7 +1514,9 @@ void UIManager::drawSettings() {
     };
 
     const auto performance = [&] {
-        if (beginCard("settings_performance", "Performance")) {
+        ImGui::PushID("settings_performance");
+        formSection("Performance");
+        {
             int limit = frameLimit();
             ImGui::TextUnformatted("FPS limit");
             ImGui::SetNextItemWidth(-1.0f);
@@ -1499,41 +1534,68 @@ void UIManager::drawSettings() {
                     notify(saved.error().toString(), StatusKind::Error);
                 }
             }
-            formValue("Current frame rate",
-                      std::to_string(std::lround(ImGui::GetIO().Framerate)) + " FPS");
+            propertyRow("Current frame rate",
+                        std::to_string(std::lround(ImGui::GetIO().Framerate)) + " FPS");
             toggle("appearance.performance_mode", "Simplified world rendering", false);
         }
-        endCard();
+        ImGui::PopID();
     };
 
-    const auto preferences = [&] {
-        if (beginCard("settings_appearance", "Appearance")) {
+    const auto appearance = [&] {
+        ImGui::PushID("settings_appearance");
+        formSection("Appearance");
+        {
             themeSelector();
-            ImGui::Separator();
+            ImGui::Spacing();
             toggle("appearance.compact_rows", "Compact rows", true);
             toggle("appearance.animate", "Animations", true);
         }
-        endCard();
-        if (beginCard("settings_startup", "Startup")) {
+        ImGui::PopID();
+    };
+    const auto preferences = [&] {
+        ImGui::PushID("settings_startup");
+        formSection("Startup");
+        {
             toggle("bots.auto_start", "Start bots on launch", false);
         }
-        endCard();
+        ImGui::PopID();
 
-        if (beginCard("settings_links", "Links")) {
-            if (ImGui::Button("Community")) openExternalUrl(core::discord::kInviteUrl);
-            ImGui::SameLine();
-            if (ImGui::Button("Hub")) openExternalUrl(core::kHubUrl);
+        ImGui::Spacing();
+        ImGui::PushID("settings_bot_network");
+        formSection("Bot connection");
+        {
+            toggle("bots.ignore_hosts_for_direct", "Direct without hosts", false);
+            ImGui::SetItemTooltip("Applies to all bots on the next connection. Custom SOCKS5 takes precedence.");
         }
-        endCard();
+        ImGui::PopID();
+
+        ImGui::Spacing();
+        ImGui::PushID("settings_links");
+        formSection("Links");
+        {
+            const auto links = app.license.clientSettings();
+            if (ImGui::Button("Community")) {
+                openExternalUrl(links.discordUrl.starts_with("https://")
+                                    ? links.discordUrl.c_str() : core::discord::kInviteUrl);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Hub")) {
+                openExternalUrl(links.hubUrl.starts_with("https://")
+                                    ? links.hubUrl.c_str() : core::kHubUrl);
+            }
+        }
+        ImGui::PopID();
     };
     const auto account = [&] {
-        if (beginCard("settings_license", "License")) {
+        ImGui::PushID("settings_license");
+        formSection("License");
+        {
             if (status.licenseText.empty()) {
                 mutedText("No active license");
             } else {
                 textEllipsized(status.licenseText, ImGui::GetContentRegionAvail().x,
                                status.licenseKind);
-                formValue("Expires at", status.licenseExpiry, status.licenseKind);
+                propertyRow("Expires at", status.licenseExpiry, status.licenseKind);
                 if (actionButton(icon::User, "Manage license", licenseDialog_ != nullptr)) {
                     licenseDialog_->open();
                 }
@@ -1546,33 +1608,45 @@ void UIManager::drawSettings() {
                 }
             }
         }
-        endCard();
+        ImGui::PopID();
 
-        if (beginCard("settings_updates", "Updates")) {
-            formValue("Version", status.version);
-            formValue("Status", status.updateText, status.updateKind);
+        ImGui::Spacing();
+        ImGui::PushID("settings_updates");
+        formSection("Updates");
+        {
+            propertyRow("Version", status.version);
+            propertyRow("Status", status.updateText, status.updateKind);
             if (actionButton(icon::Refresh, "Check for updates", status.updateClickable)) {
                 requestUpdateCheck();
             }
         }
-        endCard();
+        ImGui::PopID();
     };
 
     if (beginPanelPage("settings")) {
-        if (ImGui::GetContentRegionAvail().x >= space(165)) {
+        ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(space(3), 0.0f));
+        if (ImGui::GetContentRegionAvail().x >= space(150)) {
             if (ImGui::BeginTable("##settings_columns", 2, ImGuiTableFlags_SizingStretchSame)) {
                 ImGui::TableNextColumn();
-                preferences();
-                ImGui::TableNextColumn();
+                appearance();
+                ImGui::Spacing();
                 performance();
+                ImGui::TableNextColumn();
                 account();
+                ImGui::Spacing();
+                preferences();
                 ImGui::EndTable();
             }
         } else {
+            appearance();
+            ImGui::Spacing();
             performance();
-            preferences();
+            ImGui::Spacing();
             account();
+            ImGui::Spacing();
+            preferences();
         }
+        ImGui::PopStyleVar();
     }
     endPanelPage();
 }

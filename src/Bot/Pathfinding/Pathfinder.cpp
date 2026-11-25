@@ -367,7 +367,7 @@ std::vector<PathNode> Pathfinder::reachable(const game::World& world, int32_t x,
         for (const auto& step : kSteps) {
             const int32_t nx = node.x + step[0];
             const int32_t ny = node.y + step[1];
-            if (!world.inBounds(nx, ny) || !world.isWalkable(nx, ny)) {
+            if (!world.inBounds(nx, ny) || !world.canTraverse(node.x, node.y, nx, ny)) {
                 continue;
             }
             uint8_t& mark = seen[static_cast<size_t>(ny) * width + static_cast<size_t>(nx)];

@@ -31,7 +31,8 @@ private:
     /// Rescans when the bot/world changed, Refresh was pressed, or the
     /// auto-refresh interval elapsed.
     void refreshIfDue(zephyr::bot::Bot& bot);
-    void drawToolbar(zephyr::bot::Bot& bot, core::AppContext& app);
+    void drawToolbar(core::AppContext& app);
+    void drawFilters(core::AppContext& app);
     void drawBlocks();
     void drawFloating(zephyr::bot::Bot& bot);
 

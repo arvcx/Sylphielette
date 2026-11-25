@@ -28,6 +28,8 @@
 
 namespace zephyr::net {
 
+inline constexpr auto kDiscordApprovalPollInterval = std::chrono::seconds(6);
+
 /// Everything the login screen needs to draw itself, for one outcome.
 struct LicenseState {
     bool active = false;
@@ -90,8 +92,8 @@ public:
     [[nodiscard]] bool hasLapsedStoredCode() const;
 
     /// Exchanges a code for an envelope, verifies it, then stores it. Returns
-    /// an inactive state with `reason` set on any failure.
-    [[nodiscard]] LicenseState signIn(std::string_view code);
+    /// an inactive state with `reason` set when approval is pending or sign-in fails.
+    [[nodiscard]] LicenseState signIn(std::string_view code, bool pollApproval = false);
 
     /// Accepts an envelope directly. Used by the Settings page, which already
     /// had a paste box, and by tests.

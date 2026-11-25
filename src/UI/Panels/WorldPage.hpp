@@ -14,6 +14,7 @@
 // database; there is nothing here that is not a real observation.
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "Bot/Bot.hpp"
@@ -56,6 +57,7 @@ private:
     uint16_t wrenchItemId_ = 0;
     zephyr::bot::DialogRequest wrenchDialog_;
     std::string wrenchStatus_;
+    std::optional<std::string> pendingWrenchReply_;
     /// Draw the map the way the game client does: black backdrop, the world's
     /// weather behind the tiles, and none of the engineering overlays. On by
     /// default, since this page exists to show the world; the View menu can turn

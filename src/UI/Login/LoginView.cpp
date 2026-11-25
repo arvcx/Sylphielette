@@ -343,7 +343,8 @@ float LoginView::drawLicenseInput(const LoginState& state, LoginController& cont
     if (buffer != nullptr) {
         submitted = ImGui::InputTextWithHint(
             "##license_code", "XXXX-XXXX-XXXX", buffer, sizeof(LoginState::licenseCode),
-            ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue |
+                (controller.running() ? ImGuiInputTextFlags_ReadOnly : 0));
     }
 
     inputFocused_ = ImGui::IsItemActive();
@@ -365,8 +366,6 @@ float LoginView::drawLoginButton(const LoginState& state, LoginController& contr
     const float s = L.scale;
     const float height = t.buttonHeight * s;
     ImDrawList* draw = ImGui::GetWindowDrawList();
-    (void)state;
-
     const bool running = controller.running();
     bool hasNonSpace = false;
     {
@@ -429,6 +428,9 @@ float LoginView::drawLoginButton(const LoginState& state, LoginController& contr
     {
         ScaledFontScope fontScope(boldFont(), 1.0f);
         const char* label = running ? "Activating..." : "Activate";
+        if (state.phase == LoginPhase::AwaitingDiscord) {
+            label = "Waiting for Discord approval";
+        }
         const ImVec2 labelSize = ImGui::CalcTextSize(label);
         const float radius = 6.5f * s;
         const float gap = t.spaceSm * s;

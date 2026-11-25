@@ -69,7 +69,7 @@ void sortRows(std::vector<Row>& rows, int column, bool ascending) {
             return ascending ? static_cast<int>(a.snapshot.state) < static_cast<int>(b.snapshot.state)
                              : static_cast<int>(a.snapshot.state) > static_cast<int>(b.snapshot.state);
         case kColWorld:
-            return byText(a.snapshot.worldName, b.snapshot.worldName);
+            return byText(botWorldLabel(a.snapshot), botWorldLabel(b.snapshot));
         case kColLevel:
             return ascending ? a.snapshot.level < b.snapshot.level
                              : a.snapshot.level > b.snapshot.level;
@@ -211,7 +211,7 @@ void SwitchPanel::draw(PanelContext& context) {
     }
 
     if (visible.empty()) {
-        emptyState("No bots match the filter", "Clear the filter to see every bot.");
+        emptyState("No bots match the filter");
         if (!status_.empty()) {
             ImGui::Separator();
             coloredText(status_, StatusKind::Idle);
@@ -351,9 +351,7 @@ void SwitchPanel::draw(PanelContext& context) {
                                std::max(0.0f, stateWidth - glyphWidth),
                                botStateKind(snapshot.state));
 
-                table.textCell(columnIndex[kColWorld],
-                               snapshot.worldName.empty() ? "-" : snapshot.worldName,
-                               StatusKind::Idle);
+                table.textCell(columnIndex[kColWorld], botWorldLabel(snapshot), StatusKind::Idle);
                 if (snapshot.hasLevel) {
                     table.textCell(columnIndex[kColLevel],
                                    std::to_string(snapshot.level));

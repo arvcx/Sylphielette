@@ -122,6 +122,14 @@ std::string LicenseData::toJson() const {
         list.push_back(JsonValue(std::string(toString(feature))));
     }
     root.set("features", JsonValue::array(std::move(list)));
+    if (!clientSettings.latestVersion.empty() || !clientSettings.discordUrl.empty() ||
+        !clientSettings.hubUrl.empty()) {
+        JsonValue settings = JsonValue::object();
+        settings.set("latest_version", clientSettings.latestVersion);
+        settings.set("discord_url", clientSettings.discordUrl);
+        settings.set("hub_url", clientSettings.hubUrl);
+        root.set("client_settings", std::move(settings));
+    }
     return root.dump(0);
 }
 
@@ -149,6 +157,10 @@ Result<LicenseData> LicenseData::fromJson(std::string_view json) {
     data.issuedAt = root.getInt("issued_at", 0);
     data.expiresAt = root.getInt("expires_at", 0);
     data.machineId = root.getString("machine_id", "");
+    const JsonValue& settings = root["client_settings"];
+    data.clientSettings.latestVersion = settings.getString("latest_version", "");
+    data.clientSettings.discordUrl = settings.getString("discord_url", "");
+    data.clientSettings.hubUrl = settings.getString("hub_url", "");
     // A missing field means unlimited, because that is what every payload from
     // before the field existed means and it must keep working unchanged. A
     // field that is *present* has to be an integer: getInt() would quietly turn
@@ -343,6 +355,11 @@ const std::string& LicenseManager::licensee() const noexcept {
     static const std::string kEmpty;
     std::lock_guard lock(g_licenseMutex);
     return hasData_ ? data_.licensee : kEmpty;
+}
+
+ClientSettings LicenseManager::clientSettings() const {
+    std::lock_guard lock(g_licenseMutex);
+    return active_ ? data_.clientSettings : ClientSettings{};
 }
 
 bool LicenseManager::hasFeature(Feature feature) const {

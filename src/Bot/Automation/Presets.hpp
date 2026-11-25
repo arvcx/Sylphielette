@@ -73,7 +73,9 @@ struct CollectStats {
     uint64_t passes = 0;       ///< ticks that found nothing
 };
 
-/// Picks up eligible dropped items, walking to those beyond `range` tiles.
+enum class CollectCleanup { None, ClearWorld, DirtFarm };
+
+/// Picks up eligible dropped items within `range` without moving the bot.
 class AutoCollectTask final : public AutomationTask {
 public:
     explicit AutoCollectTask(CollectProfile profile, std::vector<uint16_t> allowedItems = {},
@@ -84,6 +86,7 @@ public:
     const char* name() const override { return "auto-collect"; }
     core::Status start(Bot& bot) override;
     TaskState update(Bot& bot, uint64_t nowMs) override;
+    TaskState updateStanding(Bot& bot, uint64_t nowMs, CollectCleanup cleanup);
     core::JsonValue toJson() const override;
 
     [[nodiscard]] const CollectProfile& profile() const noexcept { return profile_; }
@@ -99,13 +102,8 @@ private:
     std::vector<uint16_t> allowedItems_;
     bool followBotSettings_;
     CollectStats stats_{};
-    // Wait for the server or for an unreachable object to become collectable.
-    struct Retry {
-        uint64_t at;
-        bool onlyOutOfRange;
-    };
-    std::unordered_map<uint32_t, Retry> retries_;
-    uint32_t walkingUid_ = 0;
+    std::unordered_map<uint32_t, uint64_t> retries_;
+    uint64_t trashRetryAt_ = 0;
 };
 
 /// The AutoFarm composite (one task that runs the farm and, optionally, the

@@ -291,6 +291,8 @@ bool pickTextFile(const std::string& title, std::string& outPath);
 /// Picks an existing .lua file, or a destination with overwrite confirmation.
 bool pickLuaFile(const std::string& title, std::string& outPath,
                  const std::string& suggestedName = {});
+bool pickSettingsFile(const std::string& title, std::string& outPath,
+                 const std::string& suggestedName = {});
 
 /// Reads a .txt file chosen from the picker or dropped on the window. Refuses
 /// anything that is not a .txt or is larger than 8 MB, strips a UTF-8 BOM, and

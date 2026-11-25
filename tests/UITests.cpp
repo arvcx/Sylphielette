@@ -49,9 +49,14 @@
 #include "UI/Login/LoginView.hpp"
 #include "UI/Panels/AccountFile.hpp"
 #include "UI/Panels/BotStatusText.hpp"
+#include "UI/Panels/BotsPanel.hpp"
+#include "UI/Panels/FleetPanel.hpp"
+#include "UI/Panels/PlayerPanel.hpp"
 #include "UI/Panels/WorldPage.hpp"
 #include "UI/UIWidgets.hpp"
 #include "UI/Login/BrowserSignIn.hpp"
+#include "UI/Login/TemporaryBrowserProfile.hpp"
+#include "UI/Panels/ConsolePanel.hpp"
 #include "UI/Login/CdpWebSocket.hpp"
 
 // Widget tests, driven through a real ImGui context with no window.
@@ -325,12 +330,12 @@ std::unique_ptr<zephyr::game::ItemDatabase> rendererItems(uint32_t wrenchableId 
     return items;
 }
 
-void loadRendererWorld(zephyr::bot::Bot& bot) {
+void loadRendererWorld(zephyr::bot::Bot& bot, std::string_view name = "TEST") {
     zephyr::protocol::ByteWriter writer;
     writer.writeU16(zephyr::game::kMinMapVersion);
     writer.writeU32(0);
-    writer.writeU16(4);
-    writer.writeBytes("TEST", 4);
+    writer.writeU16(static_cast<uint16_t>(name.size()));
+    writer.writeBytes(name.data(), name.size());
     writer.writeU32(4);
     writer.writeU32(4);
     writer.writeU32(16);
@@ -369,6 +374,106 @@ void loadRendererWorld(zephyr::bot::Bot& bot) {
 }
 
 } // namespace
+
+LUM_TEST(BotsPanel, addBotModalGrowsOnlyWhenAdvancedOptionsOpen) {
+    ImGuiFixture imgui;
+    zephyr::core::AppContext app;
+    app.bots = std::make_shared<zephyr::bot::BotManager>(nullptr, nullptr, &app.items);
+    PanelContext context;
+    context.app = &app;
+    zephyr::ui::BotsPanel panel;
+    const auto draw = [&] { panel.draw(context, nullptr); };
+    imgui.run(draw);
+
+    constexpr const char* modalName = "Add bot##add_bot_modal";
+    imgui.run([&] {
+        ImGui::PushID("bots_workspace");
+        const ImGuiID workspaceId = ImGui::GetID("##page");
+        ImGui::PopID();
+        const auto& windows = ImGui::GetCurrentContext()->Windows;
+        const auto workspace = std::find_if(windows.begin(), windows.end(),
+            [workspaceId](const ImGuiWindow* window) { return window->ChildId == workspaceId; });
+        LUM_CHECK(workspace != windows.end());
+        if (workspace != windows.end()) ImGui::OpenPopup((*workspace)->GetID(modalName));
+        draw();
+    });
+    imgui.run(draw, 3);
+    auto* modal = ImGui::FindWindowByName(modalName);
+    LUM_CHECK(modal != nullptr && modal->Active);
+    if (modal == nullptr || !modal->Active) return;
+
+    const float compactHeight = modal->Size.y;
+    LUM_CHECK(compactHeight < 310.0f);
+    LUM_CHECK_EQ(modal->ScrollMax.y, 0.0f);
+
+    const ImGuiID tabBarId = modal->GetID("##add_bot_modes");
+    const ImGuiID singleTabId = ImHashStr("Single bot", 0, tabBarId);
+    modal->StateStorage.SetInt(ImHashStr("Advanced", 0, singleTabId), 1);
+    imgui.run(draw, 3);
+    LUM_CHECK(modal->Size.y > compactHeight);
+}
+
+LUM_TEST(FleetPanel, emailNameCanBeSelectedAcrossTheNameCell) {
+    ImGuiFixture imgui;
+    zephyr::core::AppContext app;
+    app.bots = std::make_shared<zephyr::bot::BotManager>(nullptr, nullptr, &app.items);
+    zephyr::bot::BotConfig config;
+    config.name = "example.bot@gmail.com";
+    config.username = config.name;
+    const auto created = app.bots->create(config);
+    LUM_CHECK(created.hasValue());
+    if (!created.hasValue()) return;
+
+    PanelContext context;
+    context.app = &app;
+    FleetPanel panel;
+    const auto draw = [&] { panel.draw(context); };
+    imgui.run(draw, 3);
+    auto& tables = ImGui::GetCurrentContext()->Tables;
+    LUM_CHECK_EQ(tables.GetBufSize(), 1);
+    if (tables.GetBufSize() != 1) return;
+    const auto* table = tables.GetByIndex(0);
+    ImGui::GetIO().AddMousePosEvent(table->Columns[1].MaxX - 4.0f,
+                                  (table->RowPosY1 + table->RowPosY2) * 0.5f);
+    imgui.run(draw, 2);
+    ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    imgui.run(draw);
+    ImGui::GetIO().AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    imgui.run(draw);
+    LUM_CHECK_EQ(context.selectedBotId, created.value());
+    LUM_CHECK_EQ(app.bots->find(created.value())->config().username, config.username);
+}
+
+LUM_TEST(PlayerPanel, mergesObserversWithinEachWorld) {
+    ImGuiFixture imgui;
+    zephyr::core::AppContext app;
+    app.bots = std::make_shared<zephyr::bot::BotManager>(nullptr, nullptr, &app.items);
+    const auto addObserver = [&](const char* botName, const char* worldName, int netId) {
+        zephyr::bot::BotConfig config;
+        config.name = botName;
+        const auto created = app.bots->create(config);
+        if (!created.hasValue()) return false;
+        auto* bot = app.bots->find(created.value());
+        loadRendererWorld(*bot, worldName);
+        bot->players().add({.netId = netId, .userId = 42, .name = "SamePlayer"});
+        bot->players().add({.netId = 20, .name = "Guest"});
+        return true;
+    };
+    const bool ready = addObserver("First", "TEST", 1) && addObserver("Second", "TEST", 2) &&
+                       addObserver("Third", "OTHER", 1);
+    LUM_CHECK(ready);
+    if (!ready) return;
+
+    PanelContext context;
+    context.app = &app;
+    zephyr::ui::PlayerPanel panel;
+    imgui.run([&] {
+        panel.draw(context);
+        auto& tables = ImGui::GetCurrentContext()->Tables;
+        LUM_CHECK_EQ(tables.GetBufSize(), 1);
+        if (tables.GetBufSize() == 1) LUM_CHECK_EQ(tables.GetByIndex(0)->RowBgColorCounter, 4);
+    });
+}
 
 LUM_TEST(WorldPage, wrenchModalKeepsTheImGuiStyleStacksBalanced) {
     ImGuiFixture imgui;
@@ -530,7 +635,13 @@ LUM_TEST(WorldPage, wrenchButtonsChainServerDialogsWithoutReusingStaleTargets) {
         draw();
     });
     sendDialog("embed_data|netID|7|\nadd_button|acceptlock|Accept Access|\nend_dialog|popup|Cancel||\n");
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    LUM_CHECK(bot.pacer().allow(zephyr::bot::ActionKind::Tile, static_cast<uint64_t>(now) + 60000));
     click("Accept Access##0");
+    LUM_CHECK_EQ(outgoing.size(), 1u);
+    bot.pacer().reset(0);
+    imgui.run(draw, 2);
     LUM_CHECK_EQ(outgoing.size(), 2u);
     sendDialog("embed_data|netID|8|\nend_dialog|acceptaccess|Cancel|Accept|\n");
     LUM_CHECK_EQ(WorldPageTestAccess::wrenchDialog(page).sequence, 0u);
@@ -585,16 +696,18 @@ LUM_TEST(WorldPage, expandedWrenchDialogStaysCenteredAndCanScroll) {
     LUM_CHECK(window->ScrollMax.y > 0.0f);
 }
 
-LUM_TEST(Navigation, settingsOpensAsAPageAtBothWidths) {
-    for (const float width : {1120.0f, 560.0f}) {
+LUM_TEST(Navigation, settingsOpensFromTheSameNavigationRowAtAllWidths) {
+    for (const float width : {1120.0f, 560.0f, 360.0f}) {
         ImGuiFixture imgui;
         ImGui::GetIO().DisplaySize.x = width;
         Page page = Page::Bots;
         ImVec2 settingsCenter;
         const auto draw = [&] {
+            const float top = ImGui::GetCursorScreenPos().y;
             page = drawTopNavigation(page);
             const ImVec2 min = ImGui::GetItemRectMin();
             const ImVec2 max = ImGui::GetItemRectMax();
+            LUM_CHECK(std::fabs(min.y - top) <= 1.0f);
             settingsCenter = ImVec2((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f);
         };
         imgui.run(draw, 2);
@@ -991,6 +1104,16 @@ LUM_TEST(DelayReadout, switchesToSecondsAtOneThousandMilliseconds) {
 // word in the cell with the server's own sentence (and its duration, when it
 // names one) on the tooltip -- the broadcast is a whole line and was cut to
 // "** sylp..." in a table column.
+LUM_TEST(BotStatusText, showsExitUntilTheWorldMapIsLoaded) {
+    zephyr::bot::BotSnapshot snapshot;
+    LUM_CHECK_EQ(zephyr::ui::botWorldLabel(snapshot), std::string("EXIT"));
+    snapshot.worldName = "TESTWORLD";
+    LUM_CHECK_EQ(zephyr::ui::botWorldLabel(snapshot), std::string("EXIT"));
+    snapshot.worldWidth = 100;
+    snapshot.worldHeight = 60;
+    LUM_CHECK_EQ(zephyr::ui::botWorldLabel(snapshot), snapshot.worldName);
+}
+
 LUM_TEST(BotStatusText, aHoldTokenBecomesAReadableLabel) {
     zephyr::bot::BotSnapshot snapshot;
     LUM_CHECK_MSG(loginHoldLabel(snapshot).empty(), "a bot with no hold claimed one");
@@ -1461,6 +1584,50 @@ LUM_TEST(WorldCanvas, leftPressOnAMapTileStaysHeldUntilRelease) {
     LUM_CHECK(!state.holdingTile);
 }
 
+LUM_TEST(WorldCanvas, previewZoomResetsAfterThreeIdleSeconds) {
+    ImGuiFixture fixture;
+    const auto items = rendererItems();
+    zephyr::bot::Bot bot(1, zephyr::bot::BotConfig{}, nullptr, items.get());
+    loadRendererWorld(bot);
+    AtlasTextures atlas;
+    WorldCanvas canvas;
+    WorldCanvasState state;
+    state.allowClick = false;
+    state.allowZoom = true;
+    state.minTilePixels = 0.0f;
+    state.resetViewAfterIdleSeconds = 3.0;
+    const auto draw = [&] { canvas.draw(bot, state, atlas, 0); };
+
+    auto& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(420.0f, 360.0f);
+    io.DeltaTime = 0.25f;
+    fixture.run(draw, 2);
+    LUM_CHECK_EQ(state.zoomFactor, 1.0f);
+
+    io.AddMousePosEvent(300.0f, 200.0f);
+    fixture.run(draw);
+    io.AddMouseWheelEvent(0.0f, 2.0f);
+    fixture.run(draw);
+    const float zoomedIn = state.zoomFactor;
+    LUM_CHECK(zoomedIn > 1.0f);
+
+    io.AddMouseWheelEvent(0.0f, -1.0f);
+    fixture.run(draw);
+    const float zoomedOut = state.zoomFactor;
+    LUM_CHECK(zoomedOut > 1.0f && zoomedOut < zoomedIn);
+
+    fixture.run(draw, 8); // Two seconds without input
+    io.AddMousePosEvent(310.0f, 200.0f);
+    fixture.run(draw);
+    fixture.run(draw, 11); // Mouse movement restarted the timer
+    LUM_CHECK_EQ(state.zoomFactor, zoomedOut);
+
+    fixture.run(draw);
+    LUM_CHECK_EQ(state.zoomFactor, 1.0f);
+    LUM_CHECK_EQ(state.panX, 0.0f);
+    LUM_CHECK_EQ(state.panY, 0.0f);
+}
+
 LUM_TEST(WorldCanvas, theVisibleTilesAreMeasuredFromTheCanvasOrigin) {
     // The canvas is a child window that does not begin at screen pixel 0. Reading
     // the view from zero is what dropped the right and bottom of every world: at
@@ -1553,6 +1720,30 @@ LUM_TEST(WorldCanvas, zoomChangesHowMuchOfTheWorldIsVisible) {
     LUM_CHECK(kMaxZoom > 1.0f);
     LUM_CHECK(kMinZoomTilePixels >= 1.0f);
     LUM_CHECK(kMinZoomTilePixels <= kMinTilePixels);
+}
+
+LUM_TEST(ConsolePanel, floatingLogRowsAdvanceWithAndWithoutABotTag) {
+    ImGuiFixture fixture;
+    zephyr::core::AppContext app;
+    app.bots = std::make_shared<zephyr::bot::BotManager>(nullptr, nullptr, &app.items);
+    zephyr::ui::PanelContext context;
+    context.app = &app;
+    zephyr::ui::ConsolePanel console;
+    zephyr::bot::Bot client(1, zephyr::bot::BotConfig{.name = "Test bot"}, nullptr, &app.items);
+    for (int i = 0; i < 8; ++i) {
+        zephyr::core::LogRecord appRecord;
+        appRecord.message = "App message";
+        zephyr::core::Logger::instance().submitUi(appRecord);
+        client.logGame("Game message");
+    }
+    console.openFloating();
+    fixture.run([&] { console.drawFloating(context); }, 3);
+    const auto& windows = ImGui::GetCurrentContext()->Windows;
+    const auto found = std::find_if(windows.begin(), windows.end(), [](const ImGuiWindow* window) {
+        return std::string_view(window->Name).find("##consolelog") != std::string_view::npos;
+    });
+    LUM_CHECK(found != windows.end());
+    LUM_CHECK((*found)->ContentSize.y >= 16.0f * ImGui::GetTextLineHeight());
 }
 
 LUM_TEST(GrowtopiaText, aClippedMessageStaysOneRowAndReportsTheCut) {
@@ -2014,41 +2205,29 @@ LUM_TEST(Icons, everyGlyphIsOneCodepointAndIsLoaded) {
     LUM_CHECK_MSG(missing == 0, "an icon constant has no glyph range, so it draws nothing");
 }
 
-LUM_TEST(GrowId, aGeneratedNameLooksLikeAPlayersName) {
-    // The name is typed into Growtopia's "choose your name" form and then becomes
-    // the bot's own name, so it has to be something a player would pick: letters
-    // and digits, a capital first letter, short enough for the bot table, and no
-    // word this repository uses for an unnamed token bot. A fixed engine makes the
-    // draw reproducible; the point of the test is the shape and the spread, not
-    // one specific string.
+LUM_TEST(GrowId, googleSuggestionsAreSevenRandomUppercaseAlphanumerics) {
     std::mt19937 rng(0x5EED1234u);
     std::vector<std::string> names;
     names.reserve(500);
+    bool digitBeforeLast = false;
+    bool lastCanBeLetter = false;
     for (int i = 0; i < 500; ++i) {
         const std::string name = generateGrowId(rng);
-        LUM_CHECK_MSG(name.size() >= 6 && name.size() <= 16, name.c_str());
-        LUM_CHECK_MSG(std::isupper(static_cast<unsigned char>(name.front())) != 0, name.c_str());
-        LUM_CHECK_MSG(std::isdigit(static_cast<unsigned char>(name.back())) != 0, name.c_str());
+        LUM_CHECK_EQ(name.size(), size_t{7});
+        LUM_CHECK_MSG(name.front() >= 'A' && name.front() <= 'Z', name.c_str());
         for (const char c : name) {
-            LUM_CHECK_MSG(std::isalnum(static_cast<unsigned char>(c)) != 0, name.c_str());
+            LUM_CHECK_MSG((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'), name.c_str());
         }
-        std::string lower;
-        lower.reserve(name.size());
-        for (const char c : name) {
-            lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-        }
-        LUM_CHECK_MSG(lower.find("bot") == std::string::npos, name.c_str());
-        LUM_CHECK_MSG(lower.find("token") == std::string::npos, name.c_str());
-        LUM_CHECK_MSG(lower.find("zephyr") == std::string::npos, name.c_str());
+        digitBeforeLast |= name.find_first_of("0123456789") < name.size() - 1;
+        lastCanBeLetter |= name.back() >= 'A' && name.back() <= 'Z';
         names.push_back(name);
     }
 
-    // One name per sign-in, drawn fresh: 500 draws over roughly 128k combinations
-    // collide only a handful of times. A generator stuck on one list entry would
-    // still pass every check above and fail here.
+    LUM_CHECK(digitBeforeLast);
+    LUM_CHECK(lastCanBeLetter);
     std::sort(names.begin(), names.end());
     names.erase(std::unique(names.begin(), names.end()), names.end());
-    LUM_CHECK_MSG(names.size() >= 490, "the generator is not drawing from the whole list");
+    LUM_CHECK_MSG(names.size() >= 490, "the generated names lacked variation");
 }
 
 LUM_TEST(AccountFile, bulkPasteKeepsFullBundlesAndRejectsPasswordLines) {
@@ -2202,10 +2381,27 @@ LUM_TEST(CdpWebSocket, connectRefusedIsAnError) {
     LUM_CHECK(ws.hasError());
 }
 
-LUM_TEST(BrowserSignIn, unknownBrowserFailsFast) {
-    // An explicit ZEPHYR_CHROMIUM_PATH replaces the search entirely, so a
-    // machine that happens to have Chrome still gets a deterministic miss.
-    _putenv_s("ZEPHYR_CHROMIUM_PATH", "C:\\nonexistent\\zephyr-chrome\\chrome.exe");
+LUM_TEST(BrowserSignIn, successiveAttemptsGetSeparateEmptyProfiles) {
+    std::filesystem::path oldPath;
+    {
+        const zephyr::ui::TemporaryBrowserProfile first;
+        LUM_CHECK(!first.path().empty());
+        oldPath = first.path();
+        LUM_CHECK(std::filesystem::create_directory(oldPath / "session-marker"));
+        const zephyr::ui::TemporaryBrowserProfile second;
+        LUM_CHECK(!second.path().empty());
+        LUM_CHECK(first.path() != second.path());
+        LUM_CHECK(std::filesystem::is_empty(second.path()));
+        LUM_CHECK(std::filesystem::exists(oldPath / "session-marker"));
+    }
+    LUM_CHECK(!std::filesystem::exists(oldPath));
+}
+
+LUM_TEST(BrowserSignIn, missingBrowserHostFailsFast) {
+    constexpr char hostSetting[] = "ZEPHYR_BROWSER_HOST_PATH";
+    const auto* original = std::getenv(hostSetting);
+    const std::string previous = original ? original : "";
+    _putenv_s(hostSetting, "C:\\nonexistent\\zephyr-browser\\BrowserHost.exe");
     zephyr::ui::BrowserSignIn signIn;
     LUM_CHECK(signIn.start("https://example.com/", "user@example.com"));
 
@@ -2219,9 +2415,9 @@ LUM_TEST(BrowserSignIn, unknownBrowserFailsFast) {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+    _putenv_s(hostSetting, previous.c_str());
     LUM_CHECK(result.state == zephyr::ui::GoogleSignInState::Failed);
-    LUM_CHECK(result.detail.find("no Chromium or Edge browser was found") !=
-              std::string::npos);
+    LUM_CHECK(result.detail.find("BrowserHost.exe was not found") != std::string::npos);
 }
 
 LUM_TEST_MAIN()

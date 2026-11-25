@@ -103,35 +103,9 @@ bool DataTable::begin(ImVec2 size) {
     // which trips "EndTable() call should only be done while in BeginTable()
     // scope". Because the clipped path depends on where the table lands in the
     // window, that makes it intermittent: it fires on some frames and not others.
-    // Push a transparent header bg so ImGui does not paint its flat rectangle
-    // over the rounded band drawn below. Popped in end().
-    ImGui::PushStyleColor(ImGuiCol_TableHeaderBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-    colorPopped_ = false;
     tableOpen_ = ImGui::BeginTable(id_.c_str(), static_cast<int>(columns_.size()), flags_, size);
-    if (!tableOpen_) {
-        ImGui::PopStyleColor();
-        colorPopped_ = true;
-        return false;
-    }
+    if (!tableOpen_) return false;
     ImGui::TableSetupScrollFreeze(0, 1);
-
-    // A soft, rounded header band. ImGui paints its own flat header rectangle,
-    // so the header bg is set transparent and this draws a rounded bar in its
-    // place -- the tables then match the rounded frame/card language instead of
-    // looking like a spreadsheet. The band is drawn from the table's own top
-    // edge, one header row tall, before any header cell is laid out.
-    {
-        const ImGuiStyle& style = ImGui::GetStyle();
-        const Palette p = palette();
-        const ImVec2 topLeft = ImGui::GetCursorScreenPos();
-        const float headerHeight = ImGui::GetTextLineHeight() + style.CellPadding.y * 2.0f;
-        const float width =
-            size.x > 0.0f ? size.x : ImGui::GetContentRegionAvail().x;
-        ImDrawList* headerDraw = ImGui::GetWindowDrawList();
-        headerDraw->AddRectFilled(topLeft, ImVec2(topLeft.x + width, topLeft.y + headerHeight),
-                                  ImGui::ColorConvertFloat4ToU32(rgba(p.surfaceOverlay, 0.85f)),
-                                  style.FrameRounding);
-    }
 
     for (size_t i = 0; i < columns_.size(); ++i) {
         const TableColumn& column = columns_[i];
@@ -161,10 +135,10 @@ void DataTable::applyHeaderClicks(ImDrawList* draw) {
     // the label is, which is where a user looks for it.
     const ImGuiStyle& style = ImGui::GetStyle();
     const Palette p = palette();
-    const float headerHeight = ImGui::GetTextLineHeight() + style.CellPadding.y * 2.0f;
+    const float labelHeight = ImGui::GetTextLineHeight();
     const float sortWidth = ImGui::CalcTextSize(icon::CaretDown).x + 4.0f;
 
-    ImGui::TableNextRow(ImGuiTableRowFlags_Headers, headerHeight);
+    ImGui::TableNextRow(ImGuiTableRowFlags_Headers, labelHeight + style.CellPadding.y * 2.0f);
 
     // One pass over stable column indices. A visual reorder must never move a
     // row value under a different header.
@@ -182,7 +156,7 @@ void DataTable::applyHeaderClicks(ImDrawList* draw) {
             // A non-sortable header is still a header. The old branch only
             // emitted a dummy item, leaving Password/SOCKS5/HTTP/UDP/GT as
             // anonymous columns on the Proxy page.
-            ImGui::Dummy(ImVec2(std::max(1.0f, ImGui::GetContentRegionAvail().x), headerHeight));
+            ImGui::Dummy(ImVec2(std::max(1.0f, ImGui::GetContentRegionAvail().x), labelHeight));
             const bool hovered = ImGui::IsItemHovered();
             const ImVec2 min = ImGui::GetItemRectMin();
             const ImVec2 max = ImGui::GetItemRectMax();
@@ -192,9 +166,9 @@ void DataTable::applyHeaderClicks(ImDrawList* draw) {
                 label = ellipsize(column.label, max.x - textX);
                 if (center_) textX += (max.x - textX - ImGui::CalcTextSize(label.c_str()).x) * 0.5f;
                 draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
-                              ImVec2(textX, min.y + style.CellPadding.y),
+                              ImVec2(textX, min.y),
                               ImGui::ColorConvertFloat4ToU32(
-                                  rgba(hovered ? p.textMuted : p.textDim)),
+                                  rgba(hovered ? p.textPrimary : p.textSecondary)),
                               label.c_str());
             }
             if (hovered && column.tooltip[0] != '\0') {
@@ -205,9 +179,11 @@ void DataTable::applyHeaderClicks(ImDrawList* draw) {
             continue;
         }
         ImGui::PushID(static_cast<int>(i));
-        ImGui::InvisibleButton("##header", ImVec2(std::max(1.0f, ImGui::GetContentRegionAvail().x),
-                                                  headerHeight));
+        const bool clicked = ImGui::InvisibleButton("##header", ImVec2(std::max(1.0f, ImGui::GetContentRegionAvail().x),
+                                                  labelHeight),
+                               ImGuiButtonFlags_EnableNav);
         const bool hovered = ImGui::IsItemHovered();
+        const bool focused = ImGui::IsItemFocused();
         const bool active = sort_.column == static_cast<int>(i);
         const ImVec2 min = ImGui::GetItemRectMin();
         const ImVec2 max = ImGui::GetItemRectMax();
@@ -221,14 +197,14 @@ void DataTable::applyHeaderClicks(ImDrawList* draw) {
         if (active) {
             const bool ascending = pending_.ascending;
             draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
-                          ImVec2(textX, min.y + style.CellPadding.y),
+                          ImVec2(textX, min.y),
                           ImGui::ColorConvertFloat4ToU32(rgba(p.accent)),
                           ascending ? icon::CaretUp : icon::CaretDown);
             textX += sortWidth;
         }
-        draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(textX, min.y + style.CellPadding.y),
+        draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(textX, min.y),
                       ImGui::ColorConvertFloat4ToU32(
-                          rgba(active ? p.textPrimary : (hovered ? p.textMuted : p.textDim))),
+                          rgba(active || hovered || focused ? p.textPrimary : p.textSecondary)),
                       label.c_str());
         if (hovered) {
             // A header that had to be ellipsised still has to say what it is.
@@ -244,7 +220,7 @@ void DataTable::applyHeaderClicks(ImDrawList* draw) {
                                   : "Click to sort by this column");
             }
         }
-        if (ImGui::IsItemClicked()) {
+        if (clicked) {
             // Clicking the sorted column reverses it; clicking another starts
             // ascending. The convention every table the user already knows uses.
             if (pending_.column == static_cast<int>(i)) {
@@ -265,9 +241,6 @@ void DataTable::end() {
     if (tableOpen_) {
         tableOpen_ = false;
         ImGui::EndTable();
-    }
-    if (!colorPopped_) {
-        ImGui::PopStyleColor(); // TableHeaderBg pushed in begin()
     }
     sortFor(id_.c_str()) = sort_;
 }

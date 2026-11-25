@@ -194,7 +194,7 @@ void ProxyPanel::draw(PanelContext& context, ImTextureID flags) {
     }
 
     if (app.bots == nullptr) {
-        emptyState("proxy pool unavailable", "the bot manager did not start");
+        emptyState("Proxy pool unavailable");
         endPanelPage();
         return;
     }
@@ -280,32 +280,35 @@ void ProxyPanel::draw(PanelContext& context, ImTextureID flags) {
     endToolbarRow();
     // OpenPopup and BeginPopupModal must share the same window ID stack.
     if (openAddPopup) ImGui::OpenPopup("Add proxy##proxy_add_modal");
-    ImGui::SetNextWindowSizeConstraints(ImVec2(420.0f, 0.0f),
-                                        ImVec2(640.0f, ImGui::GetIO().DisplaySize.y * 0.9f));
+    const ImVec2 viewportSize = ImGui::GetMainViewport()->WorkSize;
+    const float dialogWidth = std::min(space(112), viewportSize.x - space(4));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(dialogWidth, 0.0f),
+                                        ImVec2(dialogWidth, viewportSize.y - space(4)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(space(3), space(3)));
     if (ImGui::BeginPopupModal("Add proxy##proxy_add_modal", nullptr,
                                ImGuiWindowFlags_AlwaysAutoResize)) {
-        const float formHeight = std::min(140.0f, ImGui::GetIO().DisplaySize.y * 0.55f);
-        if (ImGui::BeginChild("##proxy_add_form", ImVec2(0.0f, formHeight))) {
-            drawAdd(app);
-        }
-        ImGui::EndChild();
-        ImGui::Dummy(ImVec2(0.0f, 2.0f));
-        if (ImGui::Button("Close", ImVec2(-1.0f, 0.0f))) {
+        drawAdd(app);
+        ImGui::Separator();
+        const float closeWidth = space(20);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
+                             std::max(0.0f, ImGui::GetContentRegionAvail().x - closeWidth));
+        if (ImGui::Button("Close", ImVec2(closeWidth, 0.0f))) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
     }
-    drawTable(app, flags, openAddPopup);
+    ImGui::PopStyleVar();
+    drawTable(app, flags);
     // The count is the table's own footer. With an empty pool the empty state
     // already says there is nothing here, and a "Total: 0 proxy" under it
     // says the same thing a second time.
     if (!app.bots->proxyPool().empty()) {
-        mutedText("Total: " + std::to_string(app.bots->proxyPool().entries().size()) + " proxy");
+        mutedText(countLabel(app.bots->proxyPool().entries().size(), "proxy", "proxies"));
     }
     endPanelPage();
 }
 
-void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags, bool& openAddPopup) {
+void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
     bot::ProxyPool& pool = app.bots->proxyPool();
     const std::vector<ProxyEntry> entries = pool.entries();
     const std::vector<bot::BotSnapshot> bots = app.bots->snapshots();
@@ -331,7 +334,7 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags, bool& openA
 
 
     if (!entries.empty()) {
-        searchInput("proxy_filter", poolFilter_, "Filter host, user or country");
+        searchInput("proxy_filter", poolFilter_, "Search proxies");
         ImGui::SameLine();
         if (toggleSwitch("proxy_show_passwords", "Show passwords", showPasswords_,
                          toggleSwitchWidth("Show passwords"))) {
@@ -342,9 +345,7 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags, bool& openA
     }
 
     if (entries.empty()) {
-        emptyState("No proxies configured",
-                   "Add a SOCKS5 proxy above to route bot connections through it.",
-                   icon::Proxy);
+        emptyState("No proxies configured", {}, icon::Proxy);
         return;
     }
 
@@ -455,7 +456,7 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags, bool& openA
     tableId += showCredentials ? "_credentials" : "_compact";
     tableId += showTimings ? "_timings" : "_no_timings";
     DataTable table(tableId.c_str(), std::move(columns),
-                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
+                    ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
                     DataTable::ColumnLayout::Fixed);
 
     // Sorted before begin(); the header click happened last frame.
@@ -764,20 +765,17 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags, bool& openA
 }
 
 void ProxyPanel::drawAdd(core::AppContext& app) {
-    // One line: ip:port:user:password. User/password are optional — that is
-    // ProxyPool::importText's format (host:port[:user[:password]]), which
-    // also stores the password in SecureStorage and saves the pool.
-    // Bulk import stays on the toolbar Import .txt / dropped files, which
-    // call importPoolText directly; it is intentionally not in this dialog.
-    mutedText("Paste proxy address", true);
-    ImGui::SameLine();
-    textField("proxy_quick_entry", quickEntry_, "ip:port:user:password", 0,
-              ImGui::GetContentRegionAvail().x);
-    ImGui::BeginDisabled(quickEntry_.empty());
-    if (ImGui::Button("Add", ImVec2(-1.0f, 0.0f))) {
+    if (showImport_) {
+        mutedText("One host:port[:user[:password]] per line.", true);
+        textArea("proxy_paste_list", quickEntry_, ImVec2(-1.0f, ImGui::GetTextLineHeightWithSpacing() * 6.0f));
+    } else {
+        textField("proxy_quick_entry", quickEntry_, "host:port[:user[:password]]", 0,
+                  ImGui::GetContentRegionAvail().x);
+    }
+    if (actionButton("", showImport_ ? "Import proxies" : "Add proxy", !quickEntry_.empty(),
+                     nullptr, 0, ImGui::GetContentRegionAvail().x, ButtonVariant::Primary)) {
         if (importPoolText(app, quickEntry_, importMessage_)) quickEntry_.clear();
     }
-    ImGui::EndDisabled();
     if (!importMessage_.empty()) mutedText(importMessage_, true);
 }
 

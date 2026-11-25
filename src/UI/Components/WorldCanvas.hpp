@@ -76,10 +76,12 @@ struct WorldCanvasState {
     float minZoomTilePixels = kMinZoomTilePixels;
     /// Keep the local player in view, with the camera stopping at world edges.
     bool followPlayer = false;
-    /// When false the wheel only scrolls and `zoomFactor` is ignored. The main
-    /// World page owns the zoom; the bot detail picture is a fixed fit and pins
-    /// this off, the same way it owns `allowClick`.
+    /// When false the wheel only scrolls.
     bool allowZoom = false;
+    /// Return to the centred fit after this much time without mouse input.
+    /// Zero keeps the current zoom and scroll offset.
+    double resetViewAfterIdleSeconds = 0.0;
+    double lastViewInputAt = -1.0;
     /// Draw the map the way the game client does: empty tiles are black, the
     /// world's weather paints a sky behind the tiles, and the engineering
     /// overlays (grid, coordinate readout, hover tooltip, selection rect) are

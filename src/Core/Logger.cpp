@@ -286,6 +286,19 @@ void Logger::submit(const LogRecord& record) {
     queueSignal_.notify_one();
 }
 
+void Logger::submitUi(const LogRecord& record) {
+    std::shared_ptr<LogSink> ui;
+    {
+        const std::lock_guard lock(sinksMutex_);
+        const auto found = std::find_if(sinks_.begin(), sinks_.end(), [](const auto& sink) {
+            return std::string_view(sink->name()) == "ui";
+        });
+        if (found == sinks_.end()) return;
+        ui = *found;
+    }
+    ui->write(record);
+}
+
 void Logger::writerLoop() {
     for (;;) {
         std::deque<LogRecord> batch;

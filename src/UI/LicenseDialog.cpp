@@ -18,6 +18,10 @@ void LicenseDialog::draw(std::shared_ptr<net::LicenseService> service, core::Tas
     // A worker that finished while the popup was closed still has to be drained,
     // or its result is lost and the next open would show a stale busy state.
     poll();
+    if (awaitingApproval_ && !busy_ && std::chrono::steady_clock::now() >= nextApprovalPoll_ &&
+        !beginExchange(service, tasks, code_, Mode::PollApproval)) {
+        awaitingApproval_ = false;
+    }
     if (!open_) {
         return;
     }
@@ -75,12 +79,15 @@ void LicenseDialog::draw(std::shared_ptr<net::LicenseService> service, core::Tas
     // and adds days to this license; it is not a replacement code. This is the
     // path a user takes when they are running low or already lapsed.
     // ---------------------------------------------------------------------
+    const bool locked = busy_ || awaitingApproval_;
     formSection("Extend");
     mutedText("Have an extend key? Enter it to add days to this license.");
+    ImGui::BeginDisabled(locked);
     if (textField("##extend_key", extendKey_, "EXT-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX")) {
         status_.clear();
     }
-    ImGui::BeginDisabled(busy_ || extendKey_.empty());
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(locked || extendKey_.empty());
     const bool extend = ImGui::Button("Add days", ImVec2(-1.0f, 0.0f));
     ImGui::EndDisabled();
     if (extend && beginExchange(service, tasks, extendKey_, Mode::Extend)) {
@@ -93,10 +100,12 @@ void LicenseDialog::draw(std::shared_ptr<net::LicenseService> service, core::Tas
     // signed-in user can swap codes without signing out first.
     // ---------------------------------------------------------------------
     formSection("Redeem a different code");
+    ImGui::BeginDisabled(locked);
     if (textField("license_code", code_, "license code")) {
         status_.clear();
     }
-    ImGui::BeginDisabled(busy_ || code_.empty());
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(locked || code_.empty());
     const bool redeem = ImGui::Button("Redeem", ImVec2(-1.0f, 0.0f));
     ImGui::EndDisabled();
     if (redeem && beginExchange(service, tasks, code_, Mode::Redeem)) {
@@ -111,7 +120,7 @@ void LicenseDialog::draw(std::shared_ptr<net::LicenseService> service, core::Tas
 
     ImGui::Spacing();
     ImGui::Separator();
-    ImGui::BeginDisabled(busy_);
+    ImGui::BeginDisabled(locked);
     if (ImGui::Button("Sign out", ImVec2(-1.0f, 0.0f))) {
         // Forgetting the license is immediate and local, so it does not go on the
         // task pool. The gate comes back on the next frame, because UIManager
@@ -140,7 +149,7 @@ bool LicenseDialog::beginExchange(std::shared_ptr<net::LicenseService> service,
     slot_ = slot;
     const core::Status queued = tasks.submit([service, value, mode, slot] {
         net::LicenseState result = mode == Mode::Extend ? service->extendWithKey(value)
-                                                        : service->signIn(value);
+                                                        : service->signIn(value, mode == Mode::PollApproval);
         {
             const std::lock_guard lock(slot->mutex);
             slot->state = std::move(result);
@@ -168,6 +177,13 @@ void LicenseDialog::poll() {
         result = slot->state;
     }
     slot_.reset();
+    awaitingApproval_ = result.reason == "approval_pending";
+    if (awaitingApproval_) {
+        status_ = "Waiting for Discord approval. Check your DMs.";
+        statusKind_ = StatusKind::Neutral;
+        nextApprovalPoll_ = std::chrono::steady_clock::now() + net::kDiscordApprovalPollInterval;
+        return;
+    }
 
     if (result.active) {
         status_ = result.firstActivation ? "Activated. This license is now bound to this PC."

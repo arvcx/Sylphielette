@@ -20,7 +20,10 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "Bot/Automation/AutomationManager.hpp"
 
@@ -31,6 +34,8 @@ class World;
 namespace zephyr::bot {
 
 class Bot;
+struct PathNode;
+struct TutorialProgress;
 
 class TutorialTask final : public AutomationTask {
 public:
@@ -38,6 +43,9 @@ public:
     core::Status start(Bot& bot) override;
     TaskState update(Bot& bot, uint64_t nowMs) override;
     [[nodiscard]] bool restartable() const override { return false; }
+
+    static bool matchesTutorialWorld(std::string_view account, std::string_view world,
+                                     bool redirected);
 
     /// The exact task titles the server prints, in the order it wants them done
     /// (capture lines 229..2736). Stage i is complete once this title has been
@@ -65,6 +73,7 @@ public:
     /// questline!` becomes `<name> questline` (capture lines 1362, 2740).
     /// Anything else -- chat, broadcasts, collected-item chatter -- is false.
     static bool completionTitleFrom(const std::string& rawLine, std::string& title);
+    static bool progressFrom(std::string_view packet, TutorialProgress& progress);
 
     // -- tile searches -------------------------------------------------------
     //
@@ -78,6 +87,15 @@ public:
     /// nothing matches.
     static bool findNearestForeground(const game::World& world, int32_t px, int32_t py,
                                       int32_t radius, uint16_t fg, int32_t& outX, int32_t& outY);
+    /// Select a foreground tile next to a reachable standing position.
+    static bool findReachableForeground(const game::World& world, int32_t px, int32_t py,
+                                        uint16_t fg, PathNode& target, PathNode& stance);
+    /// Find a clear outdoor position to build or plant directly above solid ground.
+    static bool findOutdoorPlacement(const game::World& world, int32_t px, int32_t py,
+                                     PathNode& target, PathNode& stance);
+    /// Find the first breakable block below a clear shaft and its approach.
+    static bool findDigTarget(const game::World& world, int32_t px, int32_t py,
+                              PathNode& target, PathNode& stance);
     /// Same search, matching the *background* id. A Cave Background is a
     /// background tile with foreground 0, so the foreground search cannot see it.
     static bool findNearestBackground(const game::World& world, int32_t px, int32_t py,
@@ -102,26 +120,35 @@ private:
     bool actPlaceLock(Bot& bot);
     bool actPunchForeground(Bot& bot, uint16_t fg);
     bool actPunchBackground(Bot& bot, uint16_t bg);
+    bool punchFrom(Bot& bot, const PathNode& target, const PathNode& stance);
     bool actCollectDrop(Bot& bot, uint16_t itemId);
     bool actPlaceItem(Bot& bot, uint16_t itemId);
     bool actDigDown(Bot& bot, uint16_t breakItem);
     bool actSeedDiary(Bot& bot);
     bool actSplice(Bot& bot);
-    bool actSetHome(Bot& bot);
+    bool actSetHome(Bot& bot, uint64_t nowMs);
     /// Throttled status line: one INFO line per stage and per actual action.
     void note(Bot& bot, const char* fmt, const char* arg = nullptr);
 
     std::unordered_set<std::string> seenTitles_;
     std::size_t stage_ = 0;
+    std::size_t resumeStage_ = 0;
+    uint8_t observedCount_ = 0;
     int subStep_ = 0;               // sub-state inside the dialog/splice stages
     bool seedDiaryPending_ = false; // a paced-out complete_seeddiary_tutorial to resend
-    int32_t spliceTX_ = -1;         // the tile of the first splice pair
+    bool welcomePopupPending_ = false;
+    bool welcomePopupClosed_ = false;
+    std::vector<std::pair<int32_t, int32_t>> placedDirt_;
+    int32_t spliceTX_ = -1;         // the rock tree that receives the cave-background seed
     int32_t spliceTY_ = -1;
-    int32_t spliceUX_ = -1;         // and of the second
-    int32_t spliceUY_ = -1;
     int32_t lockTX_ = -1;           // own world lock, for the home step
     int32_t lockTY_ = -1;
+    bool homeRespawned_ = false;
+    uint8_t homeWrenchAttempts_ = 0;
+    uint64_t homeDialogSequence_ = 0;
+    uint64_t nextHomeActionAtMs_ = 0;
     std::string lastNoted_;         // last log line, so a retry loop stays quiet
+    std::string checkpointPath_;
     uint64_t stageStartedAtMs_ = 0;
 };
 

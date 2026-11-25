@@ -80,6 +80,7 @@ public:
     /// attached, so a failure is a failure (F-24, fail-closed).
     void setProxy(Socks5Options options) { proxy_ = std::move(options); }
     void clearProxy() { proxy_.reset(); }
+    void setIgnoreHostsFile(bool enabled) { ignoreHostsFile_ = enabled; }
     [[nodiscard]] bool hasProxy() const noexcept { return proxy_.has_value(); }
     [[nodiscard]] const Socks5Options& proxy() const noexcept { return *proxy_; }
 
@@ -110,6 +111,7 @@ public:
 private:
     std::map<std::string, std::string> defaultHeaders_;
     bool insecure_ = false;
+    bool ignoreHostsFile_ = false;
     std::optional<Socks5Options> proxy_;
     CookieJar cookieJar_;
 };

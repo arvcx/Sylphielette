@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "UI/Login/WebView2Runtime.hpp"
+#include "UI/Login/TemporaryBrowserProfile.hpp"
 #include "WebView2.h"
 #include "WebView2EnvironmentOptions.h"
 
@@ -132,7 +133,7 @@ struct GoogleSignIn::Impl {
     GoogleSignInResult result;
 
     // Everything below runs on `worker`.
-    HWND hwnd = nullptr;
+    std::atomic<HWND> hwnd{nullptr};
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> webview;
     std::string startUrl;
@@ -544,9 +545,7 @@ struct GoogleSignIn::Impl {
         return out;
     }
 
-    void createWebView() {
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-
+    void createWebView(const std::filesystem::path& userDataDir) {
         ComPtr<ICoreWebView2EnvironmentOptions> options =
             Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
         if (options != nullptr) {
@@ -555,22 +554,6 @@ struct GoogleSignIn::Impl {
             // sign-in a human performs.
             options->put_AdditionalBrowserArguments(L"--disable-features=msWebOOUI,msPdfOOUI");
         }
-
-        // A fresh profile per pane, so no Google account is remembered between
-        // sign-ins: the pane opens on a blank email form and nothing about the
-        // previous account is left on disk. The cost is Google's own: an unknown
-        // browser profile can draw a verification/captcha that a known one does
-        // not, and there is no chooser to pick from. `start()` refuses while a
-        // pane is running, so this copy is never deleted under a live one.
-        const std::wstring userData = [] {
-            wchar_t buffer[MAX_PATH] = {};
-            GetTempPathW(MAX_PATH, buffer);
-            std::wstring path = std::wstring(buffer) + L"zephyr_webview2";
-            std::error_code ignored;
-            std::filesystem::remove_all(path, ignored);
-            return path;
-        }();
-        const std::wstring userDataDir = userData;
 
         HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
             nullptr, userDataDir.c_str(), options.Get(),
@@ -665,6 +648,7 @@ struct GoogleSignIn::Impl {
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            if (self != nullptr) self->hwnd.store(nullptr);
             PostQuitMessage(0);
             return 0;
         default:
@@ -673,9 +657,6 @@ struct GoogleSignIn::Impl {
     }
 
     void run() {
-        running.store(true);
-        setResult(GoogleSignInState::Running, {}, {});
-
         // The Runtime is a separate product install: part of Windows 11, nearly
         // always on Windows 10, and absent from a clean Windows Server 2016/2019
         // -- the machine a user rents as a VPS. It is made available before the
@@ -685,6 +666,13 @@ struct GoogleSignIn::Impl {
         const WebView2BootstrapResult runtime = ensureWebView2Runtime();
         if (!runtime.available) {
             setResult(GoogleSignInState::Failed, {}, runtime.detail);
+            running.store(false);
+            return;
+        }
+
+        const TemporaryBrowserProfile profile;
+        if (profile.path().empty()) {
+            setResult(GoogleSignInState::Failed, {}, "could not create a clean sign-in profile");
             running.store(false);
             return;
         }
@@ -706,18 +694,27 @@ struct GoogleSignIn::Impl {
             return;
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        if (cancelRequested.load()) PostMessageW(hwnd, WM_CLOSE, 0, 0);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
 
-        createWebView();
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        if (SUCCEEDED(com)) {
+            createWebView(profile.path());
+        } else {
+            setResult(GoogleSignInState::Failed, {}, "could not initialize the sign-in browser");
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
         MSG message = {};
         while (GetMessageW(&message, nullptr, 0, 0) > 0) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
 
-        controller = nullptr;
+        if (controller) controller->Close();
         webview = nullptr;
+        controller = nullptr;
+        if (SUCCEEDED(com)) CoUninitialize();
         {
             std::lock_guard lock(resultMutex);
             if (result.state == GoogleSignInState::Running) {
@@ -758,10 +755,11 @@ bool GoogleSignIn::start(std::string startUrl, std::string email, std::string ne
     impl_->newAccountName = std::move(newAccountName);
     impl_->nameSubmitted = false;
     {
-        // A name reported by the previous run belongs to that run's account.
         const std::lock_guard lock(impl_->resultMutex);
-        impl_->result.accountName.clear();
+        impl_->result = {};
+        impl_->result.state = GoogleSignInState::Running;
     }
+    impl_->running.store(true);
     impl_->worker = std::thread([impl = impl_.get()] { impl->run(); });
     return true;
 }
@@ -779,9 +777,7 @@ void GoogleSignIn::cancel() {
         return;
     }
     impl_->cancelRequested.store(true);
-    if (impl_->hwnd != nullptr) {
-        PostMessageW(impl_->hwnd, WM_CLOSE, 0, 0);
-    }
+    if (const HWND hwnd = impl_->hwnd.load()) PostMessageW(hwnd, WM_CLOSE, 0, 0);
 }
 
 } // namespace zephyr::ui

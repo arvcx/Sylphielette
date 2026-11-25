@@ -51,14 +51,16 @@ void LicenseClient::setBaseUrl(std::string baseUrl) {
 }
 
 Result<ActivationResponse> LicenseClient::activate(std::string_view code, std::string_view machineId,
-                                                   std::string_view clientVersion, uint32_t timeoutMs) {
+                                                   std::string_view clientVersion, uint32_t timeoutMs,
+                                                   bool pollApproval) {
     core::JsonValue body = core::JsonValue::object();
     body.set("code", std::string(code));
     body.set("machine_id", std::string(machineId));
     body.set("client", std::string(clientVersion));
 
-    Result<HttpResponse> response =
-        http_.postJson(joinUrl(baseUrl_, "/v1/activate"), body.dump(0), timeoutMs);
+    const std::string_view path = pollApproval ? "/v1/activate?discord_approval=poll"
+                                               : "/v1/activate?discord_approval=request";
+    Result<HttpResponse> response = http_.postJson(joinUrl(baseUrl_, path), body.dump(0), timeoutMs);
     if (response.hasError()) {
         LUM_WARN(kSubsystem, "activate failed: %s", response.error().toString().c_str());
         return core::Error(core::ErrorCode::LICENSE_SERVER_UNREACHABLE,

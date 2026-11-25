@@ -266,7 +266,9 @@ void ScriptPanel::draw(PanelContext& context) {
                     "##scriptsplit", 2, ImGuiTableFlags_SizingStretchProp,
                     ImVec2(0.0f, ImGui::GetContentRegionAvail().y));
                 if (splitVisible) {
-                    ImGui::TableSetupColumn("##list", ImGuiTableColumnFlags_WidthFixed, 238.0f);
+                    const float listWidth = std::clamp(ImGui::GetContentRegionAvail().x * 0.27f,
+                                                       space(51), space(66));
+                    ImGui::TableSetupColumn("##list", ImGuiTableColumnFlags_WidthFixed, listWidth);
                     ImGui::TableSetupColumn("##editor", ImGuiTableColumnFlags_WidthStretch);
                     ImGui::TableNextColumn();
                     drawList(context);
@@ -337,59 +339,39 @@ void ScriptPanel::drawActions(PanelContext& context) {
     bool exportFile = false;
 
     if (beginActionBar("executor_actions")) {
-        const ImGuiStyle& style = ImGui::GetStyle();
-        const bool includeConsole = ImGui::GetContentRegionAvail().x >= 640.0f;
-        const int kButtonCount = includeConsole ? 5 : 4;
-        const float optionsWidth = ImGui::CalcTextSize("Options").x + 2.0f * style.FramePadding.x;
-        const float buttonWidth =
-            std::max(70.0f, (ImGui::GetContentRegionAvail().x - optionsWidth -
-                             style.ItemSpacing.x * static_cast<float>(kButtonCount)) /
-                                static_cast<float>(kButtonCount));
-        // Run is the action this page exists for, so it is wider than the
-        // equal share as well as Primary; the rest split what is left.
-        const float runWidth = buttonWidth * 1.4f;
-        const float otherWidth =
-            std::max(70.0f, (ImGui::GetContentRegionAvail().x - optionsWidth - runWidth -
-                             style.ItemSpacing.x * static_cast<float>(kButtonCount)) /
-                                static_cast<float>(kButtonCount - 1));
+        const bool includeConsole = ImGui::GetContentRegionAvail().x >= space(138);
 
-        // E-13: Run on an unsaved buffer would run the file, not what is on
-        // screen, and the difference is invisible until the script misbehaves.
-        // The button stays enabled but the tooltip says what will happen, rather
-        // than being disabled — the user may well mean "run the file".
-        std::string runTooltip = running ? "Stop the running script" : "Run the selected script";
-        if (!running && editor_.dirty()) {
-            runTooltip =
-                "Unsaved changes: running now executes the file on disk, not this buffer. "
-                "Save first.";
-        }
+        const char* runTooltip = running ? "Stop the running script" : "Run the editor buffer";
 
         run = actionButton(running ? icon::Stop : icon::Run, running ? "Stop" : "Run",
-                           script != nullptr, runTooltip.c_str(), 0, runWidth,
-                           ButtonVariant::Primary);
+                           script != nullptr && (running || loadedScript_ == name), runTooltip, 0, space(24),
+                           running ? ButtonVariant::Secondary : ButtonVariant::Primary);
         ImGui::SameLine();
-        save = actionButton(icon::Save, editor_.dirty() ? "Save *" : "Save", script != nullptr,
-                            "Write the buffer back to disk", 0, otherWidth,
+        save = actionButton(icon::Save, editor_.dirty() ? "Save *" : "Save",
+                            script != nullptr && loadedScript_ == name,
+                            "Write the buffer back to disk", 0, space(22),
                             ButtonVariant::Secondary);
-        ImGui::SameLine();
+        ImGui::SameLine(0.0f, space(4));
         remove = actionButton(icon::Delete, confirmDelete_ ? "Sure?" : "Delete",
                               script != nullptr,
                               confirmDelete_ ? "Click again to confirm removing this script"
                                              : "Remove the script",
-                              0, otherWidth, ButtonVariant::Destructive);
+                              0, space(23), confirmDelete_ ? ButtonVariant::Destructive
+                                                          : ButtonVariant::Quiet);
         ImGui::SameLine();
         viewError = actionButton(icon::ViewError, "Error", script != nullptr,
-                                 "Last error reported by the script", 0, otherWidth,
-                                 ButtonVariant::Secondary);
+                                 "Last error reported by the script", 0, 0.0f,
+                                 ButtonVariant::Quiet);
         if (includeConsole) {
             ImGui::SameLine();
             showConsole = actionButton(icon::Console, "Console", true,
-                                       "Open the Console page", 0, otherWidth,
+                                       "Open the Console page", 0, 0.0f,
                                        ButtonVariant::Quiet);
         }
 
         ImGui::SameLine();
-        if (ImGui::Button("Options", ImVec2(optionsWidth, 0.0f))) {
+        if (actionButton(icon::Settings, "Options", true, nullptr, 0, 0.0f,
+                         ButtonVariant::Quiet)) {
             ImGui::OpenPopup("##executor_options");
         }
         if (ImGui::BeginPopup("##executor_options")) {
@@ -400,6 +382,7 @@ void ScriptPanel::drawActions(PanelContext& context) {
             }
             importFile = ImGui::MenuItem("Import .lua...");
             exportFile = ImGui::MenuItem("Export saved .lua...", nullptr, false, script != nullptr);
+            if (!includeConsole) showConsole = ImGui::MenuItem("Console");
             ImGui::Separator();
             if (ImGui::MenuItem("Show files", nullptr, showList_)) showList_ = !showList_;
             if (ImGui::MenuItem("Scan scripts")) {
@@ -421,18 +404,10 @@ void ScriptPanel::drawActions(PanelContext& context) {
         exportScript(context);
     }
     if (run) {
-        if (!running && editor_.dirty()) {
-            // Asked for, not assumed: the run goes ahead on the file on disk and
-            // the status line says so, because silently saving would discard the
-            // user's choice of what to run and silently refusing would be a lie
-            // about what Run did.
-            status_ = "Running " + name + " from disk (unsaved changes were not run)";
-        } else {
-            const core::Status result =
-                running ? app.scripts->stop(name) : app.scripts->run(name);
-            status_ = result.isOk() ? (running ? "Stopped " + name : "Running " + name)
-                                    : result.error().toString();
-        }
+        const core::Status result = running ? app.scripts->stop(name)
+                                            : app.scripts->run(name, 0, editor_.source());
+        status_ = result.isOk() ? (running ? "Stopped " + name : "Ran " + name)
+                                : name + ": " + result.error().toString();
     }
     if (save) {
         const core::Status result = app.scripts->saveScript(name, editor_.source());
@@ -483,7 +458,7 @@ void ScriptPanel::drawList(PanelContext& context) {
     DataTable table("##scriptlist",
                     {{"Name", 0.0f, true, true, false, false},
                      {"State", 92.0f, false, true, false, false}},
-                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                    ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
                         ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit);
 
     // Sorted before begin(), so the click that changed the order last frame
@@ -578,7 +553,10 @@ void ScriptPanel::drawEditor(PanelContext& context) {
     core::AppContext& app = *context.app;
     scripting::LuaScript* script = app.scripts->find(context.selectedScript);
     if (script == nullptr) {
-        mutedText("Select a script");
+        if (ImGui::BeginChild("##empty_editor", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders)) {
+            emptyState("No script open", {}, icon::Executor);
+        }
+        ImGui::EndChild();
         return;
     }
 
@@ -635,6 +613,7 @@ void ScriptPanel::drawEditor(PanelContext& context) {
         return;
     }
 
+    if (!info.lastError.empty()) coloredText(info.name + ": " + info.lastError, StatusKind::Error, true);
     editor_.draw(info.name, ScriptEditor::Callbacks{}, isRunning(context));
     // Ctrl+S inside the editor reports the intent; save here, where the
     // ScriptManager is reachable.

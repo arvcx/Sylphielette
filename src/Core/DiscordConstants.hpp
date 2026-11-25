@@ -23,6 +23,5 @@ inline constexpr const char* kLargeImageKey = "zephyr";
 /// than through a URL shortener, so it survives the shortener being rate-limited
 /// or gone and reads as a Discord link at a glance.
 inline constexpr const char* kInviteUrl = "https://discord.gg/GUZtptNGkw";
-inline constexpr const char* kButtonLabel = "Join Discord";
 
 } // namespace zephyr::core::discord

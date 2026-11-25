@@ -19,6 +19,8 @@
 #include "Bot/Automation/AutoGeigerTask.hpp"
 #include "Bot/Automation/PlaceBreakTask.hpp"
 #include "Bot/Automation/DirtFarmTask.hpp"
+#include "Bot/Automation/AutoClearWorldTask.hpp"
+#include "Bot/Automation/WorldSetupTask.hpp"
 #include "Bot/Automation/TutorialTask.hpp"
 #include "Bot/Farming/FarmingEngine.hpp"
 #include "Bot/Farming/NoTileFarming.hpp"
@@ -49,6 +51,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 #include <memory>
 #include <span>
@@ -1389,6 +1392,26 @@ LUM_TEST(Bot, recordsWrenchRefusalsFromServerConsoleAndSystemBubbles) {
     LUM_CHECK_EQ(client.lastWrenchDenial().text, noAccess);
 }
 
+LUM_TEST(Bot, worldLogShowsTheConsoleCopyOfTaggedChatWithoutWireMetadata) {
+    bot::Bot client(1, bot::BotConfig{}, nullptr, nullptr);
+    client.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnTalkBubble,
+                                             {{"text", "CP:_PL:0_OID:_asd"}, {"netID", "15"}}));
+    client.dispatchPacket(callFunctionText(protocol::callFunction::kOnConsoleMessage,
+                                          "CP:_PL:0_OID:_CT:[W]_ `2<ZepPanda18>`` asd"));
+    client.dispatchPacket(callFunctionText(protocol::callFunction::kOnConsoleMessage,
+                                          "CP:0_PL:4_OID:_CT:[SB]_ Broadcast_with_underscores"));
+    client.dispatchPacket(callFunctionText(protocol::callFunction::kOnConsoleMessage,
+                                          "CP: ordinary server text"));
+
+    const auto records = client.gameLogRecords();
+    LUM_CHECK_EQ(records.size(), size_t{3});
+    if (records.size() != 3) return;
+    LUM_CHECK_EQ(records[0].message, std::string("[W] `2<ZepPanda18>`` asd"));
+    LUM_CHECK_EQ(records[1].message, std::string("[SB] Broadcast_with_underscores"));
+    LUM_CHECK_EQ(records[2].message, std::string("CP: ordinary server text"));
+    LUM_CHECK(std::ranges::all_of(records, &bot::BotLogRecord::worldMessage));
+}
+
 LUM_TEST(WorldScan, countsBlocksDropsGemsAndLocks) {
     // GrowScan's engine half: one pass over a world built in the real wire
     // format. The assertions are the contract the page draws from â€” per-layer
@@ -1483,12 +1506,14 @@ LUM_TEST(Bot, decodesTheSendInventoryStateBlob) {
     auto& inventory = testBot.inventory();
     inventory.clear();
     LUM_CHECK_EQ(inventory.usedSlots(), size_t{0});
+    LUM_CHECK_EQ(testBot.serverInventoryCapacity(), uint32_t{0});
 
     // Two items and one explicit gap (id 0), which is the empty sentinel and
     // must not occupy a slot.
     testBot.dispatchPacket(inventoryPacket(inventoryBlob(
-        60, {{16, 50, 0}, {3, 1, 0}, {0, 0, 0}})));
+        16, {{16, 50, 0}, {3, 1, 0}, {0, 0, 0}})));
 
+    LUM_CHECK_EQ(testBot.serverInventoryCapacity(), uint32_t{16});
     LUM_CHECK_EQ(inventory.itemAt(0), uint16_t{16});
     LUM_CHECK_EQ(inventory.itemAt(1), uint16_t{3});
     LUM_CHECK_EQ(inventory.usedSlots(), size_t{2});
@@ -1500,6 +1525,7 @@ LUM_TEST(Bot, decodesTheSendInventoryStateBlob) {
     // A second state replaces the first rather than merging into it: the server
     // sends the whole bag every time, so a stale item has to disappear.
     testBot.dispatchPacket(inventoryPacket(inventoryBlob(60, {{42, 7, 0}})));
+    LUM_CHECK_EQ(testBot.serverInventoryCapacity(), uint32_t{60});
     LUM_CHECK_EQ(inventory.usedSlots(), size_t{1});
     LUM_CHECK(!inventory.has(16));
     LUM_CHECK(inventory.has(42));
@@ -1507,6 +1533,11 @@ LUM_TEST(Bot, decodesTheSendInventoryStateBlob) {
     // A truncated blob is dropped rather than read past the end.
     testBot.dispatchPacket(inventoryPacket(std::vector<uint8_t>{0, 0, 0}));
     LUM_CHECK_EQ(inventory.usedSlots(), size_t{1});
+    auto truncated = inventoryBlob(80, {{16, 1, 0}});
+    truncated.pop_back();
+    testBot.dispatchPacket(inventoryPacket(std::move(truncated)));
+    LUM_CHECK_EQ(testBot.serverInventoryCapacity(), uint32_t{60});
+    LUM_CHECK(inventory.has(42));
 
     // A count larger than the bag is stopped at the last slot instead of
     // writing out of bounds.
@@ -1516,6 +1547,9 @@ LUM_TEST(Bot, decodesTheSendInventoryStateBlob) {
     }
     testBot.dispatchPacket(inventoryPacket(inventoryBlob(250, many)));
     LUM_CHECK_EQ(inventory.usedSlots(), game::kTotalSlots);
+    LUM_CHECK_EQ(testBot.serverInventoryCapacity(), uint32_t{250});
+    LUM_CHECK(testBot.stop().isOk());
+    LUM_CHECK_EQ(testBot.serverInventoryCapacity(), uint32_t{0});
 }
 
 LUM_TEST(Bot, answersTheLogonAcceptanceWithEnterGame) {
@@ -3195,12 +3229,15 @@ struct CollectingBot {
 LUM_TEST(PlantHarvest, restocksByDoorAndRotatesWithoutDroppingHarvest) {
     std::vector<std::string> textFrames;
     std::vector<uint32_t> picked;
+    std::vector<GameUpdatePacket> tileActions;
     bool planted = false;
     bool harvested = false;
     CollectingBot fixture;
     LUM_CHECK(fixture.items->loadFromBuffer(makeItemsDat({
         {.id = 2, .name = "Dirt", .actionType = itemType::kForegroundBlock, .collisionType = 1},
-        {.id = 3, .name = "Dirt Seed", .actionType = itemType::kSeed}
+        {.id = 3, .name = "Dirt Seed", .actionType = itemType::kSeed},
+        {.id = 11, .name = "Rock Seed", .actionType = itemType::kSeed},
+        {.id = 13, .name = "Spliced Seed", .actionType = itemType::kSeed},
     })).isOk());
     auto& client = fixture.bot;
     auto pacing = client.pacer().settings();
@@ -3247,6 +3284,7 @@ LUM_TEST(PlantHarvest, restocksByDoorAndRotatesWithoutDroppingHarvest) {
                 picked.push_back(update.value().value());
             }
             if (update.value().packetType() == protocol::packetType::kTileChangeRequest) {
+                tileActions.push_back(update.value());
                 planted |= update.value().value() == 3;
                 harvested |= update.value().value() == protocol::actionId::kFistItemId;
             }
@@ -3259,7 +3297,8 @@ LUM_TEST(PlantHarvest, restocksByDoorAndRotatesWithoutDroppingHarvest) {
         world.begin(std::string(name), 4, 4, 16);
         for (int y = 0; y < 4; ++y) {
             for (int x = 0; x < 4; ++x) {
-                const uint16_t item = name != "FARM" ? 0 : y == 2 ? 2 : (x == 2 && y == 1) ? 3 : 0;
+                const uint16_t item = y == 2 && (name == "FARM" || name == "SPLICE") ? 2 :
+                    name == "FARM" && x == 2 && y == 1 ? 3 : 0;
                 WorldBuilder::tile(world.writer, item, 0, 0, 0);
             }
         }
@@ -3307,7 +3346,399 @@ LUM_TEST(PlantHarvest, restocksByDoorAndRotatesWithoutDroppingHarvest) {
     LUM_CHECK_EQ(client.inventory().countOf(2), 200u);
     LUM_CHECK(!sent("action|drop"));
     task.stop(client);
+
+    load("FARM");
+    client.dispatchPacket(inventoryPacket(inventoryBlob(30, {})));
+    LUM_CHECK(!bot::PlantHarvestTask({{"SPLICE"}, "STORE", 3, true, 3}).validate(client).isOk());
+    LUM_CHECK(!bot::PlantHarvestTask({{"SPLICE"}, "STORE", 3, true, 2}).validate(client).isOk());
+    bot::PlantHarvestTask splice({{"SPLICE"}, "STORE|SEEDS", 3, true, 11});
+    LUM_CHECK(splice.start(client).isOk());
+    textFrames.clear();
+    picked.clear();
+    tileActions.clear();
+    const auto spliceStep = [&](uint64_t now) {
+        LUM_CHECK(splice.update(client, now) == bot::TaskState::Waiting);
+    };
+    spliceStep(242000);
+    LUM_CHECK(sent("name|STORE|SEEDS\n"));
+    load("STORE");
+    fixture.drop(81, 3, 1, 1);
+    fixture.drop(82, 11, 1, 1);
+    spliceStep(242100);
+    LUM_CHECK(picked == std::vector<uint32_t>{81});
+    client.dispatchPacket(inventoryPacket(inventoryBlob(30, {{3, 2}})));
+    spliceStep(242200);
+    LUM_CHECK((picked == std::vector<uint32_t>{81, 82}));
+    LUM_CHECK(!sent("name|SPLICE\n"));
+    client.dispatchPacket(inventoryPacket(inventoryBlob(30, {{3, 2}, {11, 2}})));
+    spliceStep(242300);
+    spliceStep(242400);
+    LUM_CHECK(sent("name|SPLICE\n"));
+    load("SPLICE");
+    for (uint64_t now : {242500u, 243000u}) {
+        const size_t before = tileActions.size();
+        spliceStep(now);
+        if (tileActions.size() != before + 1) {
+            LUM_CHECK_EQ(tileActions.size(), before + 1);
+            break;
+        }
+        const auto first = tileActions.back();
+        LUM_CHECK_EQ(first.value(), 3u);
+        spliceStep(now + 50);
+        LUM_CHECK_EQ(tileActions.size(), before + 1);
+        auto& world = client.world().world();
+        world.applyTileUpdate(first.intX(), first.intY(), game::Tile{.foreground = 3});
+        LUM_CHECK(client.inventory().remove(3, 1));
+        spliceStep(now + 100);
+        if (tileActions.size() != before + 2) {
+            LUM_CHECK_EQ(tileActions.size(), before + 2);
+            break;
+        }
+        const auto& second = tileActions.back();
+        LUM_CHECK_EQ(second.value(), 11u);
+        LUM_CHECK_EQ(second.intX(), first.intX());
+        LUM_CHECK_EQ(second.intY(), first.intY());
+        world.applyTileUpdate(first.intX(), first.intY(), game::Tile{.foreground = 11});
+        LUM_CHECK(client.inventory().remove(11, 1));
+        spliceStep(now + 150);
+        LUM_CHECK_EQ(tileActions.size(), before + 2);
+        world.applyTileUpdate(first.intX(), first.intY(),
+                              game::Tile{.foreground = 13, .flags = game::tileFlags::kWasSpliced});
+        spliceStep(now + 200);
+    }
+    LUM_CHECK_EQ(tileActions.size(), size_t{4});
+    LUM_CHECK(splice.update(client, 243250) == bot::TaskState::Completed);
+    splice.stop(client);
     connection.setPacketSink({});
+
+    LUM_CHECK(fixture.items->loadFromBuffer(makeItemsDat({
+        {.id = 6, .name = "White Door", .actionType = itemType::kDoor},
+        {.id = bot::kSetupSmallLock, .name = "Small Lock", .actionType = itemType::kLock},
+        {.id = bot::kSetupSignalJammer, .name = "Signal Jammer", .actionType = itemType::kForegroundBlock},
+    })).isOk());
+    const auto setupMap = [&](std::string_view name) {
+        WorldBuilder builder;
+        builder.begin(std::string(name), 5, 5, 25);
+        for (int y = 0; y < 5; ++y) {
+            for (int x = 0; x < 5; ++x) {
+                WorldBuilder::tile(builder.writer, x == 2 && y == 2 ? 6 : 0, 0, 0, 0);
+            }
+        }
+        LUM_CHECK(client.loadWorldData(builder.finish()).isOk());
+        client.players().setLocalPlayer(4242);
+        LUM_CHECK(client.players().updatePosition(4242, 2, 2, 0, 0, game::PlayerState::Idle));
+    };
+    setupMap("BUILDWORLD");
+    client.dispatchPacket(inventoryPacket(inventoryBlob(30, {})));
+    auto config = client.configSnapshot();
+    config.autoFarm.autoCollect = true;
+    config.pacing = client.pacer().settings();
+    client.updateConfig(config);
+    auto setup = std::make_shared<bot::WorldSetupTask>(std::make_shared<bot::AutoClearWorldTask>(),
+        bot::WorldSetupPlan{.smallLock = true, .jammer = true, .storage = "SUPPLY|LOCKER"});
+    LUM_CHECK(client.automation()->enqueue(setup, 1).isOk());
+    std::vector<GameUpdatePacket> requests;
+    textFrames.clear();
+    connection.setPacketSink([&](bool outgoing, const GamePacket& packet) {
+        if (!outgoing) return;
+        if (packet.netId() == netid::Text || packet.netId() == netid::GameMessage) {
+            textFrames.push_back(packet.asText());
+        } else if (const auto update = GameUpdatePacket::fromPacket(packet); update.hasValue()) {
+            requests.push_back(update.value());
+        }
+    });
+    bool visitedStorage = false;
+    bool returned = false;
+    std::array<uint32_t, 2> counts{};
+    size_t returnedStacks = 0;
+    size_t installed = 0;
+    for (uint64_t now = 250000; now < 285000 && !client.automation()->idle(); now += 100) {
+        requests.clear();
+        textFrames.clear();
+        client.pacer().reset(0);
+        client.tick(now);
+        const auto setBag = [&] {
+            client.dispatchPacket(inventoryPacket(inventoryBlob(30,
+                {{bot::kSetupSmallLock, counts[0]}, {bot::kSetupSignalJammer, counts[1]}})));
+        };
+        for (const auto& command : textFrames) {
+            if (command.find("name|SUPPLY|LOCKER\n") != std::string::npos) {
+                visitedStorage = true;
+                setupMap("SUPPLY");
+                fixture.drop(101, bot::kSetupSmallLock, 2, 2);
+                fixture.drop(102, bot::kSetupSignalJammer, 2, 2);
+            } else if (command.find("name|BUILDWORLD\n") != std::string::npos) {
+                returned = true;
+                LUM_CHECK_EQ(counts[0], 1u);
+                LUM_CHECK_EQ(counts[1], 1u);
+                setupMap("BUILDWORLD");
+            } else if (command.starts_with("action|drop")) {
+                const auto id = command.find("|202\n") != std::string::npos
+                    ? bot::kSetupSmallLock : bot::kSetupSignalJammer;
+                client.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnDialogRequest,
+                    {{"end_dialog", "drop_item|Cancel|OK|"},
+                     {"embed_data", "itemID|" + std::to_string(id) + "|"}}));
+            } else if (command.find("dialog_name|drop_item\n") != std::string::npos) {
+                const size_t slot = command.find("itemID|202") != std::string::npos ? 0 : 1;
+                LUM_CHECK(command.find("count|2") != std::string::npos);
+                counts[slot] = 1;
+                setBag();
+                fixture.drop(201 + static_cast<uint32_t>(slot),
+                             slot == 0 ? bot::kSetupSmallLock : bot::kSetupSignalJammer, 2, 2);
+                ++returnedStacks;
+            }
+        }
+        for (const auto& request : requests) {
+            if (request.packetType() == packetType::kItemActivateObjectRequest) {
+                LUM_CHECK(request.value() == 101 || request.value() == 102);
+                if (request.value() != 101 && request.value() != 102) continue;
+                counts[request.value() - 101] = 3;
+                client.world().world().removeDroppedItem(request.value());
+                setBag();
+            } else if (request.packetType() == packetType::kTileChangeRequest) {
+                const auto id = request.value();
+                LUM_CHECK(id == bot::kSetupSmallLock || id == bot::kSetupSignalJammer);
+                if (id != bot::kSetupSmallLock && id != bot::kSetupSignalJammer) continue;
+                const size_t slot = id == bot::kSetupSmallLock ? 0 : 1;
+                LUM_CHECK_EQ(request.intX(), static_cast<int32_t>(slot + 1));
+                LUM_CHECK_EQ(request.intY(), 1);
+                client.world().world().applyTileUpdate(request.intX(), request.intY(),
+                    game::Tile{.foreground = static_cast<uint16_t>(id)});
+                counts[slot] = 0;
+                setBag();
+                ++installed;
+            }
+        }
+    }
+    connection.setPacketSink({});
+    LUM_CHECK(visitedStorage && returned && client.automation()->idle());
+    LUM_CHECK_EQ(returnedStacks, size_t{2});
+    LUM_CHECK_EQ(installed, size_t{2});
+    LUM_CHECK(!client.worldSetupSupplyFilter());
+}
+
+LUM_TEST(WorldSetup, recoversFirstLockAndStocksOneJammerBeforeFindingAWorld) {
+    struct Work final : bot::AutomationTask {
+        const char* name() const override { return bot::AutoClearWorldTask::kName; }
+        core::Status start(bot::Bot&) override { ++starts; return core::Status::ok(); }
+        bot::TaskState update(bot::Bot&, uint64_t) override { return bot::TaskState::Waiting; }
+        int starts = 0;
+    };
+    std::vector<std::string> candidates;
+    std::vector<protocol::GameUpdatePacket> tileActions;
+    std::vector<std::string> inventoryActions;
+    std::vector<uint32_t> pickups;
+    CollectingBot fixture;
+    auto& client = fixture.bot;
+    auto& connection = client.connection();
+    ENetAddress address{};
+    address.host = ENET_HOST_TO_NET_32(0x7F000001);
+    std::unique_ptr<ENetHost, decltype(&enet_host_destroy)> host(
+        enet_host_create(&address, 1, 2, 0, 0), &enet_host_destroy);
+    LUM_CHECK(host != nullptr);
+    if (!host) return;
+    LUM_CHECK_EQ(enet_host_compress_with_range_coder(host.get()), 0);
+    host->checksum = enet_crc32;
+    host->usingNewPacketForServer = 1;
+    auto& socket = *connection.eventWrapper();
+    LUM_CHECK(socket.connect({"127.0.0.1", host->address.port}).isOk());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!socket.connected() && std::chrono::steady_clock::now() < deadline) {
+        ENetEvent event{};
+        if (enet_host_service(host.get(), &event, 1) > 0 && event.type == ENET_EVENT_TYPE_RECEIVE) {
+            enet_packet_destroy(event.packet);
+        }
+        socket.service();
+    }
+    LUM_CHECK(socket.connected());
+    if (!socket.connected()) return;
+    connection.setPacketSink([&](bool outgoing, const GamePacket& packet) {
+        if (!outgoing) return;
+        if (packet.netId() == netid::GameMessage) {
+            const auto frame = packet.asText();
+            const auto name = frame.find("name|");
+            if (frame.starts_with("action|join_request") && name != std::string::npos) {
+                candidates.push_back(frame.substr(name + 5, frame.find('\n', name) - name - 5));
+            }
+        } else if (packet.netId() == netid::Text) {
+            inventoryActions.push_back(packet.asText());
+        } else if (const auto update = GameUpdatePacket::fromPacket(packet); update.hasValue()) {
+            if (update.value().packetType() == packetType::kTileChangeRequest) {
+                tileActions.push_back(update.value());
+            } else if (update.value().packetType() == packetType::kItemActivateObjectRequest) {
+                pickups.push_back(update.value().value());
+            }
+        }
+    });
+    connection.armPacketCapture(std::chrono::seconds(30));
+    const auto entered = [&](const std::string& name) {
+        WorldBuilder builder;
+        builder.begin(name, 100, 60, 6000);
+        for (int i = 0; i < 6000; ++i) WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+        LUM_CHECK(client.loadWorldData(builder.finish()).isOk());
+        client.players().setLocalPlayer(4242);
+        client.players().add({.netId = 4242, .userId = 7, .name = "Picker", .x = 5, .y = 5});
+    };
+    const auto bag = [&](uint32_t firstLocks, uint32_t jammers) {
+        client.dispatchPacket(inventoryPacket(inventoryBlob(30, {
+            {bot::kSetupUntradeableWorldLock, firstLocks, 0},
+            {bot::kSetupSignalJammer, jammers, 0},
+        })));
+    };
+    bag(0, 0);
+    const auto work = std::make_shared<Work>();
+    auto setup = std::make_shared<bot::WorldSetupTask>(work,
+        bot::WorldSetupPlan{.jammer = true, .storage = "SUPPLY|DOOR", .randomWorld = true,
+                            .maxAttempts = 2, .lock = bot::SetupLock::FirstWorld, .reclaimWorld = "HOME"});
+    LUM_CHECK(client.automation()->enqueue(setup, 1).isOk());
+    const auto tick = [&](uint64_t now) { client.pacer().reset(0); client.tick(now); };
+    tick(1000);
+    tick(1100);
+    LUM_CHECK_EQ(candidates.size(), size_t{1});
+    if (candidates.size() != 1) return;
+    LUM_CHECK_EQ(candidates[0], std::string("HOME"));
+    entered("HOME");
+    client.handleTileUpdate(6, 5, {.foreground = bot::kSetupUntradeableWorldLock,
+                                  .extraKind = tileExtra::kLock, .objectData = 7});
+    tick(1200);
+    tick(1300);
+    LUM_CHECK_EQ(tileActions.size(), size_t{1});
+    if (tileActions.size() != 1) return;
+    LUM_CHECK_EQ(tileActions.back().value(), protocol::actionId::kFistItemId);
+    LUM_CHECK_EQ(tileActions.back().intX(), 6);
+    client.handleTileUpdate(6, 5, {});
+    fixture.drop(777, bot::kSetupUntradeableWorldLock, 6, 5);
+    tick(1600);
+    LUM_CHECK_EQ(pickups.size(), size_t{1});
+    if (!pickups.empty()) LUM_CHECK_EQ(pickups.front(), uint32_t{777});
+    bag(1, 0);
+    tick(3200);
+    tick(3300);
+    tick(3400);
+    LUM_CHECK_EQ(candidates.size(), size_t{2});
+    if (candidates.size() != 2) return;
+    LUM_CHECK_EQ(candidates[1], std::string("SUPPLY|DOOR"));
+    entered("SUPPLY");
+    fixture.drop(778, bot::kSetupSignalJammer, 6, 5);
+    tick(3500);
+    tick(3600);
+    LUM_CHECK_EQ(pickups.size(), size_t{2});
+    if (pickups.size() == 2) LUM_CHECK_EQ(pickups.back(), uint32_t{778});
+    bag(1, 5);
+    tick(5200);
+    client.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnDialogRequest,
+        {{"end_dialog", "drop_item|Cancel|OK|"}, {"embed_data", "itemID|226|"}}));
+    tick(5300);
+    LUM_CHECK(std::ranges::any_of(inventoryActions, [](const auto& action) {
+        return action.find("dialog_name|drop_item\n") != std::string::npos &&
+               action.find("count|4\n") != std::string::npos;
+    }));
+    bag(1, 1);
+    tick(5400);
+    tick(5500);
+    tick(5600);
+    LUM_CHECK_EQ(candidates.size(), size_t{3});
+    if (candidates.size() != 3) return;
+    LUM_CHECK_EQ(candidates[2].size(), size_t{5});
+    entered(candidates[2]);
+    client.handleTileUpdate(4, 5, {.foreground = bot::kSetupWorldLock,
+                                  .extraKind = tileExtra::kLock, .objectData = 43});
+    tick(5700);
+    LUM_CHECK_EQ(tileActions.size(), size_t{1});
+    tick(7300);
+    LUM_CHECK_EQ(candidates.size(), size_t{4});
+    if (candidates.size() != 4) return;
+    LUM_CHECK(candidates[2] != candidates[3]);
+    entered(candidates[3]);
+    tick(7400);
+    tick(8000);
+    LUM_CHECK_EQ(tileActions.size(), size_t{2});
+    if (tileActions.size() != 2) return;
+    LUM_CHECK_EQ(tileActions.back().value(), bot::kSetupUntradeableWorldLock);
+    const auto x = tileActions.back().intX(), y = tileActions.back().intY();
+    client.handleTileUpdate(x, y, {.foreground = bot::kSetupUntradeableWorldLock});
+    tick(8100);
+    LUM_CHECK_EQ(work->starts, 0);
+    client.handleTileUpdate(x, y, {.foreground = bot::kSetupUntradeableWorldLock,
+                                  .extraKind = tileExtra::kLock, .objectData = 7});
+    tick(8200);
+    tick(8300);
+    tick(8400);
+    LUM_CHECK_EQ(work->starts, 0);
+    LUM_CHECK_EQ(tileActions.size(), size_t{3});
+    if (tileActions.size() != 3) return;
+    const auto jx = tileActions.back().intX(), jy = tileActions.back().intY();
+    LUM_CHECK_EQ(tileActions.back().value(), bot::kSetupSignalJammer);
+    LUM_CHECK_EQ(std::abs(jx - x) + std::abs(jy - y), 1);
+    client.handleTileUpdate(jx, jy, {.foreground = bot::kSetupSignalJammer});
+    tick(8500);
+    tick(8600);
+    LUM_CHECK_EQ(work->starts, 1);
+    LUM_CHECK_EQ(setup->reconnectWorld(), candidates[3]);
+    LUM_CHECK_EQ(candidates.size(), size_t{4});
+
+    LUM_CHECK(client.automation()->cancelTask(setup).isOk());
+    candidates.clear();
+    pickups.clear();
+    constexpr auto huge = static_cast<uint16_t>(bot::SetupLock::Huge);
+    client.dispatchPacket(inventoryPacket(inventoryBlob(30, {})));
+    auto restock = std::make_shared<bot::WorldSetupTask>(std::make_shared<Work>(),
+        bot::WorldSetupPlan{.storage = "SUPPLY|DOOR", .randomWorld = true, .lock = bot::SetupLock::Huge});
+    LUM_CHECK(client.automation()->enqueue(restock, 1).isOk());
+    tick(9000);
+    tick(9100);
+    LUM_CHECK_EQ(candidates.size(), size_t{1});
+    if (candidates.size() != 1) return;
+    LUM_CHECK_EQ(candidates.front(), std::string("SUPPLY|DOOR"));
+    entered("SUPPLY");
+    fixture.drop(779, huge, 6, 5);
+    tick(9200);
+    tick(9300);
+    LUM_CHECK_EQ(pickups.size(), size_t{1});
+    if (!pickups.empty()) LUM_CHECK_EQ(pickups.front(), uint32_t{779});
+    client.dispatchPacket(inventoryPacket(inventoryBlob(30, {{huge, 1}})));
+    tick(11000);
+    tick(11100);
+    tick(11200);
+    LUM_CHECK_EQ(candidates.size(), size_t{2});
+    if (candidates.size() != 2) return;
+    LUM_CHECK_EQ(candidates.back().size(), size_t{5});
+}
+
+LUM_TEST(WorldSetup, helperWaitsForLeaderAndForLockAccess) {
+    struct Work final : bot::AutomationTask {
+        const char* name() const override { return bot::AutoClearWorldTask::kName; }
+        core::Status start(bot::Bot&) override { ++starts; return core::Status::ok(); }
+        bot::TaskState update(bot::Bot&, uint64_t) override { return bot::TaskState::Waiting; }
+        int starts = 0;
+    };
+    CollectingBot leaderBot, helperBot;
+    auto leaderWork = std::make_shared<Work>();
+    auto helperWork = std::make_shared<Work>();
+    auto leader = std::make_shared<bot::WorldSetupTask>(leaderWork, bot::WorldSetupPlan{});
+    auto helper = std::make_shared<bot::WorldSetupTask>(helperWork, leader);
+    LUM_CHECK(leaderBot.bot.automation()->enqueue(leader, 1).isOk());
+    LUM_CHECK(helperBot.bot.automation()->enqueue(helper, 1).isOk());
+    helperBot.bot.players().add({.netId = 4242, .userId = 7, .name = "Helper", .x = 5, .y = 5});
+    helperBot.bot.dispatchPacket(inventoryPacket(inventoryBlob(30, {})));
+    game::Tile lock{.foreground = bot::kSetupWorldLock, .extraKind = tileExtra::kLock, .objectData = 9};
+    helperBot.bot.handleTileUpdate(6, 5, lock);
+    helperBot.bot.tick(1000);
+    LUM_CHECK_EQ(helperWork->starts, 0);
+    leaderBot.bot.tick(1100);
+    LUM_CHECK_EQ(leaderWork->starts, 1);
+    helperBot.bot.tick(1200);
+    helperBot.bot.tick(1300);
+    helperBot.bot.tick(1400);
+    LUM_CHECK_EQ(helperWork->starts, 0);
+    lock.accessUids.push_back(7);
+    helperBot.bot.handleTileUpdate(6, 5, lock);
+    helperBot.bot.tick(1500);
+    LUM_CHECK_EQ(helperWork->starts, 1);
+    LUM_CHECK_EQ(helper->reconnectWorld(), std::string("START"));
+    LUM_CHECK(helperBot.bot.automation()->hasTask(helper));
+    LUM_CHECK(helperBot.bot.automation()->cancelTask(helper).isOk());
+    LUM_CHECK(leaderBot.bot.automation()->hasTask(leader));
 }
 
 LUM_TEST(AutoGeiger, aggregatesFindsAndItemCountsAcrossBots) {
@@ -3966,6 +4397,11 @@ LUM_TEST(Bot, autoAcceptsOnlyLockAccessDialogsWhenEnabled) {
         LUM_CHECK_EQ(commands[0], std::string("action|input\n|text|halo\n"));
         LUM_CHECK(commands[1].starts_with("action|wrench\n|netid|"));
     }
+    client.dispatchPacket(callFunctionText(protocol::callFunction::kOnConsoleMessage,
+        "Owner wants to add you to a Small Lock. Wrench yourself to accept."));
+    client.tick(1002);
+    LUM_CHECK_EQ(commands.size(), size_t{3});
+    if (commands.size() == 3) LUM_CHECK(commands.back().starts_with("action|wrench\n|netid|"));
     client.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnDialogRequest,
         {{"dialog_name", "popup|"}, {"button", "1|acceptlock|noop|"},
          {"embed_data", "netID|12|"}}));
@@ -3979,6 +4415,10 @@ LUM_TEST(Bot, autoAcceptsOnlyLockAccessDialogsWhenEnabled) {
             "netID|12|\nbuttonClicked|acceptlock"));
         LUM_CHECK_EQ(answers[1], bot::Bot::dialogReturnText("acceptaccess", ""));
     }
+    client.dispatchPacket(callFunctionText(protocol::callFunction::kOnConsoleMessage,
+        "Picker was given access to a Small Lock."));
+    client.tick(1005);
+    LUM_CHECK_EQ(commands.size(), size_t{3});
 
     auto advanceNetwork = [&] {
         ENetEvent event{};
@@ -4063,6 +4503,9 @@ LUM_TEST(Bot, autoAcceptsOnlyLockAccessDialogsWhenEnabled) {
     LUM_CHECK_EQ(pickups.front(), 81u);
     client.tick(3400);
     client.tick(3500);
+    LUM_CHECK_EQ(pickups.size(), size_t{1});
+    LUM_CHECK_EQ(client.localPlayer()->x, 5);
+    LUM_CHECK(client.players().updatePosition(4242, 7, 5, 0, 0, game::PlayerState::Idle));
     client.tick(3600);
     LUM_CHECK_EQ(pickups.size(), size_t{2});
     LUM_CHECK_EQ(pickups.back(), 80u);
@@ -4072,6 +4515,34 @@ LUM_TEST(Bot, autoAcceptsOnlyLockAccessDialogsWhenEnabled) {
     client.tick(4700);
     LUM_CHECK_EQ(pickups.size(), size_t{2});
     LUM_CHECK(!client.hasBackgroundCollector());
+
+    client.world().world().removeDroppedItem(80);
+    client.world().world().removeDroppedItem(81);
+    config.chatOwner = "  rusteu  ";
+    config.autoFarm.autoCollect = true;
+    client.updateConfig(config);
+    const int32_t startX = client.localPlayer()->x;
+    game::Player owner;
+    owner.netId = 7;
+    owner.name = "\x60wRustEu\x60\x60";
+    owner.x = startX + 5;
+    owner.y = client.localPlayer()->y;
+    client.players().add(owner);
+    fixture.drop(82, 16, startX + 2, owner.y);
+    client.pacer().reset(0);
+    client.tick(4800);
+    LUM_CHECK_EQ(client.localPlayer()->x, startX + 1);
+    LUM_CHECK(client.hasBackgroundCollector());
+    LUM_CHECK_EQ(pickups.size(), size_t{3});
+    LUM_CHECK_EQ(pickups.back(), 82u);
+    LUM_CHECK(client.players().updatePosition(owner.netId, startX + 2, owner.y, 0, 0,
+                                               game::PlayerState::Idle));
+    client.tick(4900);
+    LUM_CHECK_EQ(client.localPlayer()->x, startX + 1);
+    client.players().remove(owner.netId);
+    client.tick(5000);
+    LUM_CHECK_EQ(client.localPlayer()->x, startX + 1);
+    LUM_CHECK(client.hasBackgroundCollector());
 }
 
 LUM_TEST(Bot, preservesActionRowsAndQuickExitInLockDialogs) {
@@ -4553,6 +5024,44 @@ LUM_TEST(Tutorial, readsTheServersOwnProgressLines) {
     LUM_CHECK(!bot::TutorialTask::completionTitleFrom("", title));
 }
 
+LUM_TEST(Tutorial, followsTheServersFtueCounterAndNextTaskWithoutConsoleText) {
+    constexpr char punch[] = "\x97\xc3\xc3\xc2\xff\x91\x99\x01\x04\x09\x04\x05"
+                             "\xb4" "Welcome to Growtopia" "\xb5" "`oPunch Dirt Blocks``"
+                             "\x05\xa0\x90";
+    constexpr char collect[] = "\x97\xc3\xc3\xc2\xff\x91\x99\x01\x05\x09\x01\x02"
+                               "\xb4" "Welcome to Growtopia" "\xb6" "`oCollect Dirt Seeds``"
+                               "\x06\xa0\x90";
+    const std::string punchPacket(punch, sizeof(punch) - 1);
+    const std::string collectPacket(collect, sizeof(collect) - 1);
+    bot::TutorialProgress progress;
+    LUM_CHECK(bot::TutorialTask::progressFrom(punchPacket, progress));
+    LUM_CHECK_EQ(progress.title, "Punch Dirt Blocks");
+    LUM_CHECK_EQ(progress.count, 4u);
+    LUM_CHECK_EQ(progress.goal, 5u);
+    LUM_CHECK(!bot::TutorialTask::progressFrom(std::string_view(collectPacket).substr(0, 30), progress));
+
+    CollectingBot fixture;
+    auto& client = fixture.bot;
+    client.dispatchPacket(variantCallFunction(protocol::callFunction::kFTUESetBeginingState,
+                                              {protocol::Variant(int32_t{1})}));
+    auto sync = [&](const std::string& packet) {
+        client.dispatchPacket(variantCallFunction(protocol::callFunction::kOnFtueButtonDataSet,
+                                                  {protocol::Variant(packet)}));
+    };
+    bot::TutorialTask task;
+    LUM_CHECK(task.start(client).isOk());
+    sync(punchPacket);
+    LUM_CHECK(task.update(client, 100) == bot::TaskState::Waiting);
+    LUM_CHECK_EQ(std::string(task.stageTitle()), "Punch Dirt Blocks");
+
+    sync(collectPacket);
+    LUM_CHECK(task.update(client, 200) == bot::TaskState::Waiting);
+    LUM_CHECK_EQ(std::string(task.stageTitle()), "Collect Dirt Seeds");
+    sync(punchPacket);
+    LUM_CHECK(task.update(client, 300) == bot::TaskState::Waiting);
+    LUM_CHECK_EQ(std::string(task.stageTitle()), "Collect Dirt Seeds");
+}
+
 LUM_TEST(Tutorial, findsTheTutorialTargets) {
     // The searches the stage machine acts on: nearest-first, clamped to the
     // world, and able to tell a foreground block from a background item.
@@ -4604,6 +5113,276 @@ LUM_TEST(Tutorial, findsTheTutorialTargets) {
     LUM_CHECK(!bot::TutorialTask::findForeground(world, 999, x, y));
 }
 
+LUM_TEST(Tutorial, approachesDirtTreesFromAReachableTileAndResumesAfterTheLock) {
+    CollectingBot fixture;
+    LUM_CHECK(fixture.items->loadFromBuffer(makeItemsDat({
+        {.id = 2, .name = "Dirt", .actionType = itemType::kForegroundBlock, .collisionType = 1},
+        {.id = 3, .name = "Dirt Seed", .actionType = itemType::kSeed, .collisionType = 1},
+        {.id = 9640, .name = "My First World Lock", .actionType = itemType::kLock},
+    })).isOk());
+    WorldBuilder builder;
+    builder.begin("TUTORIAL", 56, 25, 56 * 25);
+    for (int32_t y = 0; y < 25; ++y) {
+        for (int32_t x = 0; x < 56; ++x) {
+            uint16_t fg = y == 22 ? 2 : 0;
+            if (x == 53 && y == 22) fg = 3;
+            if (x == 43 && y == 23) fg = 9640;
+            WorldBuilder::tile(builder.writer, fg, 0, 0, 0);
+        }
+    }
+    auto& client = fixture.bot;
+    LUM_CHECK(client.loadWorldData(builder.finish()).isOk());
+    const auto& world = client.world().world();
+    LUM_CHECK(!world.isWalkable(52, 22));
+    const bot::PathRequest oldApproach{.startX = 45, .startY = 23, .goalX = 52, .goalY = 22};
+    LUM_CHECK(bot::Pathfinder::find(world, oldApproach).hasError());
+    bot::PathNode target;
+    bot::PathNode stance;
+    LUM_CHECK(bot::TutorialTask::findReachableForeground(world, 45, 23, 3, target, stance));
+    LUM_CHECK_EQ(target.x, 53);
+    LUM_CHECK_EQ(target.y, 22);
+    LUM_CHECK(world.isWalkable(stance.x, stance.y));
+    LUM_CHECK(bot::Pathfinder::isAdjacent(world, stance.x, stance.y, target.x, target.y));
+    LUM_CHECK(bot::Pathfinder::findDirectional(world, 45, 23, stance.x, stance.y).hasValue());
+
+    bot::TutorialTask task;
+    LUM_CHECK(task.start(client).isOk());
+    LUM_CHECK_EQ(std::string(task.stageTitle()), "Punch Dirt Trees");
+}
+
+LUM_TEST(Tutorial, movesOutsideTheHouseToBuildAndPlantOnSolidGround) {
+    CollectingBot fixture;
+    LUM_CHECK(fixture.items->loadFromBuffer(makeItemsDat({
+        {.id = 2, .name = "Dirt", .actionType = itemType::kForegroundBlock, .collisionType = 1},
+    })).isOk());
+    WorldBuilder builder;
+    builder.begin("TUTORIAL", 8, 4, 32);
+    for (int32_t y = 0; y < 4; ++y) {
+        for (int32_t x = 0; x < 8; ++x) {
+            const uint16_t ground = y == 3 ? 2 : 0;
+            const uint16_t wall = x < 4 && y < 3 ? 14 : 0;
+            WorldBuilder::tile(builder.writer, ground, wall, 0, 0);
+        }
+    }
+    LUM_CHECK(fixture.bot.loadWorldData(builder.finish()).isOk());
+    const auto& world = fixture.bot.world().world();
+    bot::PathNode target;
+    bot::PathNode stance;
+    LUM_CHECK(bot::TutorialTask::findOutdoorPlacement(world, 2, 2, target, stance));
+    LUM_CHECK(target.x >= 4 && stance.x >= 4);
+    LUM_CHECK_EQ(target.y, 2);
+    LUM_CHECK(world.tile(target.x, target.y)->foreground == 0);
+    LUM_CHECK(!world.isWalkable(target.x, target.y + 1));
+    LUM_CHECK(bot::Pathfinder::findDirectional(world, 2, 2, stance.x, stance.y).hasValue());
+}
+
+LUM_TEST(Tutorial, descendsTheOpenShaftBeforePunchingTheNextBlock) {
+    CollectingBot fixture;
+    LUM_CHECK(fixture.items->loadFromBuffer(makeItemsDat({
+        {.id = 10, .name = "Rock", .actionType = itemType::kForegroundBlock, .collisionType = 1},
+    })).isOk());
+    WorldBuilder builder;
+    builder.begin("TUTORIAL", 3, 12, 36);
+    for (int32_t y = 0; y < 12; ++y) {
+        for (int32_t x = 0; x < 3; ++x) {
+            WorldBuilder::tile(builder.writer, x == 1 && y == 9 ? 10 : 0, 0, 0, 0);
+        }
+    }
+    LUM_CHECK(fixture.bot.loadWorldData(builder.finish()).isOk());
+    const auto& world = fixture.bot.world().world();
+    bot::PathNode target;
+    bot::PathNode stance;
+    LUM_CHECK(bot::TutorialTask::findDigTarget(world, 1, 2, target, stance));
+    LUM_CHECK_EQ(target.x, 1);
+    LUM_CHECK_EQ(target.y, 9);
+    LUM_CHECK_EQ(stance.y, 8);
+    LUM_CHECK(bot::Pathfinder::findDirectional(world, 1, 2, stance.x, stance.y).hasValue());
+}
+
+LUM_TEST(Tutorial, holdsTheRockStageUntilTwoSeedsAreInTheBag) {
+    CollectingBot fixture;
+    auto& client = fixture.bot;
+    client.dispatchPacket(variantCallFunction(protocol::callFunction::kFTUESetBeginingState,
+                                              {protocol::Variant(int32_t{1})}));
+    client.dispatchPacket(inventoryPacket(inventoryBlob(16, {{11, 1, 0}})));
+    bot::TutorialTask task;
+    LUM_CHECK(task.start(client).isOk());
+    for (size_t i = 0; i <= 8; ++i) {
+        const std::string line = std::string("Congratulations, You have completed the task: ") +
+                                 bot::TutorialTask::kStageTitles[i];
+        client.dispatchPacket(variantCallFunction(protocol::callFunction::kOnConsoleMessage,
+                                                  {protocol::Variant(line)}));
+    }
+    LUM_CHECK(task.update(client, 100) == bot::TaskState::Waiting);
+    LUM_CHECK_EQ(std::string(task.stageTitle()), "Break Rocks to Collect Rock Seeds");
+
+    client.dispatchPacket(inventoryPacket(inventoryBlob(16, {{11, 2, 0}})));
+    LUM_CHECK(task.update(client, 200) == bot::TaskState::Waiting);
+    LUM_CHECK_EQ(std::string(task.stageTitle()), "Open Seed Diary");
+}
+
+static std::unique_ptr<ENetHost, decltype(&enet_host_destroy)> connectTutorialLoopback(bot::Bot& bot) {
+    ENetAddress address{};
+    address.host = ENET_HOST_TO_NET_32(0x7F000001);
+    std::unique_ptr<ENetHost, decltype(&enet_host_destroy)> host(
+        enet_host_create(&address, 1, 2, 0, 0), &enet_host_destroy);
+    LUM_CHECK(host != nullptr);
+    if (!host) return host;
+    LUM_CHECK_EQ(enet_host_compress_with_range_coder(host.get()), 0);
+    host->checksum = enet_crc32;
+    host->usingNewPacketForServer = 1;
+    auto& socket = *bot.connection().eventWrapper();
+    LUM_CHECK(socket.connect({"127.0.0.1", host->address.port}).isOk());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!socket.connected() && std::chrono::steady_clock::now() < deadline) {
+        ENetEvent event{};
+        if (enet_host_service(host.get(), &event, 1) > 0 && event.type == ENET_EVENT_TYPE_RECEIVE) {
+            enet_packet_destroy(event.packet);
+        }
+        socket.service();
+    }
+    LUM_CHECK(socket.connected());
+    if (!socket.connected()) host.reset();
+    return host;
+}
+
+LUM_TEST(Tutorial, splicesTheConfirmedRockTreeWithACaveBackgroundSeed) {
+    std::vector<GameUpdatePacket> placements;
+    CollectingBot fixture;
+    LUM_CHECK(fixture.items->loadFromBuffer(makeItemsDat({
+        {.id = 2, .name = "Dirt", .actionType = itemType::kForegroundBlock, .collisionType = 1},
+        {.id = 11, .name = "Rock Seed", .actionType = itemType::kSeed},
+        {.id = 15, .name = "Cave Background Seed", .actionType = itemType::kSeed},
+    })).isOk());
+    auto& client = fixture.bot;
+    WorldBuilder builder;
+    builder.begin("TUTORIAL", 4, 4, 16);
+    for (int32_t y = 0; y < 4; ++y) {
+        for (int32_t x = 0; x < 4; ++x) {
+            WorldBuilder::tile(builder.writer, y == 2 ? 2 : 0, 0, 0, 0);
+        }
+    }
+    LUM_CHECK(client.loadWorldData(builder.finish()).isOk());
+    client.players().setLocalPlayer(4242);
+    LUM_CHECK(client.players().updatePosition(4242, 1, 1, 0, 0, game::PlayerState::Idle));
+    client.dispatchPacket(variantCallFunction(protocol::callFunction::kFTUESetBeginingState,
+                                              {protocol::Variant(int32_t{1})}));
+    client.dispatchPacket(inventoryPacket(inventoryBlob(16, {{11, 2, 0}, {15, 2, 0}})));
+
+    const auto host = connectTutorialLoopback(client);
+    if (!host) return;
+    auto& connection = client.connection();
+    connection.setPacketSink([&](bool outgoing, const GamePacket& packet) {
+        if (!outgoing) return;
+        const auto update = GameUpdatePacket::fromPacket(packet);
+        if (update.hasValue() && update.value().packetType() == protocol::packetType::kTileChangeRequest) {
+            placements.push_back(update.value());
+        }
+    });
+    connection.armPacketCapture(std::chrono::seconds(10));
+
+    bot::TutorialTask task;
+    LUM_CHECK(task.start(client).isOk());
+    for (size_t i = 0; i <= 10; ++i) {
+        const std::string line = std::string("Congratulations, You have completed the task: ") +
+                                 bot::TutorialTask::kStageTitles[i];
+        client.dispatchPacket(variantCallFunction(protocol::callFunction::kOnConsoleMessage,
+                                                  {protocol::Variant(line)}));
+    }
+    LUM_CHECK(task.update(client, 100) == bot::TaskState::Waiting);
+    LUM_CHECK_EQ(placements.size(), size_t{1});
+    if (placements.empty()) return;
+    LUM_CHECK_EQ(placements[0].value(), 11u);
+    const auto x = placements[0].intX();
+    const auto y = placements[0].intY();
+    LUM_CHECK(task.update(client, 200) == bot::TaskState::Waiting);
+    LUM_CHECK_EQ(placements.size(), size_t{1});
+
+    game::Tile tree;
+    tree.foreground = 11;
+    client.world().world().applyTileUpdate(x, y, tree);
+    LUM_CHECK(task.update(client, 300) == bot::TaskState::Waiting);
+    LUM_CHECK_EQ(placements.size(), size_t{2});
+    if (placements.size() < 2) return;
+    LUM_CHECK_EQ(placements[1].value(), 15u);
+    LUM_CHECK_EQ(placements[1].intX(), x);
+    LUM_CHECK_EQ(placements[1].intY(), y);
+}
+
+LUM_TEST(Tutorial, resumesActiveSetHomeAndAnswersTheMatchingLockInGenericText) {
+    std::vector<GameUpdatePacket> wrenches;
+    std::vector<std::pair<uint32_t, std::string>> textFrames;
+    CollectingBot fixture;
+    LUM_CHECK(fixture.items->loadFromBuffer(makeItemsDat({
+        {.id = 9640, .name = "My First World Lock", .actionType = itemType::kLock},
+    })).isOk());
+    auto& client = fixture.bot;
+    WorldBuilder builder;
+    builder.begin("TUTORIAL", 4, 4, 16);
+    for (int32_t y = 0; y < 4; ++y) {
+        for (int32_t x = 0; x < 4; ++x) {
+            WorldBuilder::tile(builder.writer, x == 1 && y == 1 ? 9640 : 0, 0, 0, 0);
+        }
+    }
+    LUM_CHECK(client.loadWorldData(builder.finish()).isOk());
+    client.players().setLocalPlayer(4242);
+    LUM_CHECK(client.players().updatePosition(4242, 2, 1, 0, 0, game::PlayerState::Idle));
+    client.dispatchPacket(variantCallFunction(protocol::callFunction::kFTUESetBeginingState,
+                                              {protocol::Variant(int32_t{1})}));
+    const auto host = connectTutorialLoopback(client);
+    if (!host) return;
+    auto& connection = client.connection();
+    connection.setPacketSink([&](bool outgoing, const GamePacket& packet) {
+        if (!outgoing) return;
+        if (packet.netId() == netid::Text || packet.netId() == netid::GameMessage) {
+            textFrames.emplace_back(packet.netId(), packet.asText());
+        } else if (const auto update = GameUpdatePacket::fromPacket(packet);
+                   update.hasValue() && update.value().packetType() == protocol::packetType::kTileChangeRequest) {
+            wrenches.push_back(update.value());
+        }
+    });
+    connection.armPacketCapture(std::chrono::seconds(10));
+
+    constexpr char activeHome[] = "\x97\xc3\xc3\xc3\x06\x91\x99\x06\x00\x01\x00\x01"
+                                  "\xa8" "Set Home" "\xd9\x21" "`oSet your World Lock as a Home``"
+                                  "\x01\xa0\x90";
+    client.dispatchPacket(variantCallFunction(protocol::callFunction::kOnFtueButtonDataSet,
+        {protocol::Variant(std::string(activeHome, sizeof(activeHome) - 1))}));
+    bot::TutorialTask task;
+    LUM_CHECK(task.start(client).isOk());
+    LUM_CHECK(task.update(client, 100) == bot::TaskState::Waiting);
+    LUM_CHECK(textFrames.empty());
+    LUM_CHECK_EQ(wrenches.size(), size_t{1});
+    if (wrenches.empty()) return;
+    LUM_CHECK_EQ(wrenches[0].value(), 32u);
+    LUM_CHECK_EQ(wrenches[0].intX(), 1);
+    LUM_CHECK_EQ(wrenches[0].intY(), 1);
+
+    auto showLock = [&](int32_t x) {
+        const auto dialog = "embed_data|tilex|" + std::to_string(x) + "|\n"
+            "embed_data|tiley|1|\nadd_button|set_as_home_world|Set as Home World|noflags|0|0|\n"
+            "end_dialog|lock_edit|Cancel|OK|\n";
+        client.dispatchPacket(variantCallFunction(protocol::callFunction::kOnDialogRequest,
+                                                  {protocol::Variant(dialog)}));
+    };
+    showLock(0);
+    LUM_CHECK(task.update(client, 200) == bot::TaskState::Waiting);
+    LUM_CHECK(textFrames.empty());
+    LUM_CHECK(task.update(client, 2600) == bot::TaskState::Waiting);
+    LUM_CHECK(task.update(client, 2601) == bot::TaskState::Waiting);
+    LUM_CHECK_EQ(wrenches.size(), size_t{2});
+
+    showLock(1);
+    LUM_CHECK(task.update(client, 2700) == bot::TaskState::Waiting);
+    LUM_CHECK_EQ(textFrames.size(), size_t{1});
+    if (textFrames.empty()) return;
+    LUM_CHECK_EQ(textFrames[0].first, netid::Text);
+    LUM_CHECK_EQ(textFrames[0].second,
+                 bot::Bot::dialogReturnText("lock_edit", bot::TutorialTask::lockHomeReturnFields(1, 1)));
+    client.dispatchPacket(variantCallFunction(protocol::callFunction::kOnRequestWorldSelectMenu, {}));
+    LUM_CHECK(task.update(client, 2800) == bot::TaskState::Completed);
+}
+
 LUM_TEST(Bot, flagsTutorialSessionsAndRecordsTheirProgress) {
     // Three facts the auto tutorial needs and nothing else sets: the FTUE flag,
     // the server's own progress lines, and the Seed Diary RML push.
@@ -4636,6 +5415,59 @@ LUM_TEST(Bot, flagsTutorialSessionsAndRecordsTheirProgress) {
         {protocol::Variant(std::string("show_seed_diary_ui"))}));
     LUM_CHECK(fixture.bot.consumeSeedDiaryShown());
     LUM_CHECK(!fixture.bot.consumeSeedDiaryShown());
+}
+
+LUM_TEST(Tutorial, welcomePopupStartsTheSessionAndWorldSelectFinishesIt) {
+    CollectingBot fixture;
+    auto& client = fixture.bot;
+    client.dispatchPacket(variantCallFunction(protocol::callFunction::kShowStartFTUEPopup, {}));
+    LUM_CHECK(client.isFtueSession());
+    LUM_CHECK(client.consumeTutorialWelcomePopup());
+    LUM_CHECK(!client.consumeTutorialWelcomePopup());
+    client.dispatchPacket(variantCallFunction(protocol::callFunction::kShowStartFTUEPopup, {}));
+    bot::TutorialTask task;
+    LUM_CHECK(task.start(client).isOk());
+    LUM_CHECK(task.update(client, 100) == bot::TaskState::Waiting);
+
+    client.dispatchPacket(variantCallFunction(protocol::callFunction::kOnRequestWorldSelectMenu, {}));
+    LUM_CHECK(!client.hasWorld());
+    LUM_CHECK(task.update(client, 200) == bot::TaskState::Completed);
+}
+
+LUM_TEST(Tutorial, ownWorldAfterExplicitRefusalStartsOnceAndTimeoutDoesNotSkip) {
+    LUM_CHECK(bot::TutorialTask::matchesTutorialWorld("start", "start", false));
+    LUM_CHECK(bot::TutorialTask::matchesTutorialWorld("start", "start4002", true));
+    LUM_CHECK(!bot::TutorialTask::matchesTutorialWorld("start", "start4002", false));
+    LUM_CHECK(!bot::TutorialTask::matchesTutorialWorld("start", "startfarm", true));
+    CollectingBot fixture(false);
+    auto& client = fixture.bot;
+    auto config = client.configSnapshot();
+    config.autoTutorial = true;
+    client.updateConfig(std::move(config));
+    client.dispatchPacket(setHasGrowIdPacket("Start"));
+    auto console = [&](const char* line) {
+        client.dispatchPacket(variantCallFunction(protocol::callFunction::kOnConsoleMessage,
+                                                  {protocol::Variant(std::string(line))}));
+    };
+    console("Welcome to the tutorial!");
+    client.tick(100);
+    LUM_CHECK(!client.automation()->hasTaskNamed("auto-tutorial"));
+
+    console("You must complete the tutorial first!");
+    client.tick(200);
+    LUM_CHECK(client.isFtueSession());
+    LUM_CHECK(client.automation()->hasTaskNamed("auto-tutorial"));
+
+    bot::TutorialTask task;
+    LUM_CHECK(task.start(client).isOk());
+    LUM_CHECK(task.update(client, 300) == bot::TaskState::Waiting);
+    LUM_CHECK(task.update(client, 300301) == bot::TaskState::Failed);
+    LUM_CHECK_EQ(task.stage(), size_t{0});
+
+    client.tick(300301);
+    LUM_CHECK(!client.automation()->hasTaskNamed("auto-tutorial"));
+    client.tick(300400);
+    LUM_CHECK(!client.automation()->hasTaskNamed("auto-tutorial"));
 }
 
 LUM_TEST(Bot, keepsOneDeviceIdentityAcrossSessions) {
@@ -4696,7 +5528,7 @@ LUM_TEST(Bot, honoursARequestForAFreshTokenOnce) {
     LUM_CHECK(after.lastError.find("password") != std::string::npos);
 }
 
-LUM_TEST(AutoCollect, picksUpAnItemInRangeAndWalksAfterOneFarAway) {
+LUM_TEST(AutoCollect, picksUpAnItemInRangeAndIgnoresOneFarAway) {
     CollectingBot fixture;
     fixture.drop(78, 16, 6, 6);   // one tile away
     fixture.drop(79, 16, 22, 22); // across the map
@@ -4707,14 +5539,13 @@ LUM_TEST(AutoCollect, picksUpAnItemInRangeAndWalksAfterOneFarAway) {
     LUM_CHECK(task.start(fixture.bot).isOk());
     LUM_CHECK_EQ(static_cast<int>(task.update(fixture.bot, 1000)),
                  static_cast<int>(bot::TaskState::Waiting));
-    // Only the near drop was sent for: no pickup was attempted for the remote
-    // drop before its walk completed.
+    // Only the nearby drop gets a pickup request.
     LUM_CHECK_EQ(task.stats().attempted, uint64_t{1});
     // Not an empty pass: one object was found, so `passes` must not advance.
     LUM_CHECK_EQ(task.stats().passes, uint64_t{0});
 }
 
-LUM_TEST(AutoCollect, walksToARemoteDropAndCollectsItOnArrival) {
+LUM_TEST(AutoCollect, aRemoteDropOnlyBecomesEligibleAfterTheBotMovesIntoRange) {
     CollectingBot fixture;
     fixture.drop(78, 16, 9, 5);
 
@@ -4724,11 +5555,9 @@ LUM_TEST(AutoCollect, walksToARemoteDropAndCollectsItOnArrival) {
     LUM_CHECK(task.start(fixture.bot).isOk());
     static_cast<void>(task.update(fixture.bot, 1000));
     LUM_CHECK_EQ(task.stats().attempted, uint64_t{0});
-    LUM_CHECK_EQ(fixture.bot.pacer().allowed(), uint64_t{1});
+    LUM_CHECK_EQ(fixture.bot.pacer().allowed(), uint64_t{0});
 
-    // Offline sends cannot move the bot. The server's position echo is what
-    // completes this walk in production, so provide the equivalent position.
-    fixture.bot.stopWalk();
+    // Model movement from another feature bringing the bot into range.
     static_cast<void>(fixture.bot.players().updatePosition(4242, 9, 5, 0, 0, game::PlayerState::Idle));
     static_cast<void>(task.update(fixture.bot, 1100));
     LUM_CHECK_EQ(task.stats().attempted, uint64_t{1});
@@ -5116,6 +5945,29 @@ LUM_TEST(Bot, listStatsUseTrackAndNumericBuxWithAnInventoryFallback) {
     LUM_CHECK_EQ(client.inventory().countOf(112), 13u);
 }
 
+LUM_TEST(Bot, trackGemBalanceUpdatesTheAccountAndList) {
+    bot::Bot client(1, bot::BotConfig{}, nullptr, nullptr);
+    client.inventory().applyUpdate(0, 112, 13);
+    LUM_CHECK(!client.hasBalance());
+
+    client.dispatchTrack("Level|47\r\nGems_balance|4294967296\r\n");
+    LUM_CHECK(client.hasBalance());
+    LUM_CHECK_EQ(client.gems(), uint64_t{4294967296});
+    LUM_CHECK_EQ(client.snapshot().gems, client.gems());
+    LUM_CHECK_EQ(client.snapshot().level, 47u);
+
+    for (const auto* packet : {"Music|on\n", "Gems_balance|-1\n", "Gems_balance|123g\n",
+                               "Gems_balance|18446744073709551616\n"}) {
+        client.dispatchTrack(packet);
+        LUM_CHECK_EQ(client.gems(), uint64_t{4294967296});
+    }
+
+    client.dispatchTrack("Gems_balance|0\n");
+    LUM_CHECK(client.snapshot().hasGemBalance);
+    LUM_CHECK_EQ(client.snapshot().gems, 0u);
+    LUM_CHECK_EQ(client.inventory().countOf(112), 13u);
+}
+
 LUM_TEST(Bot, detectsMaladyFromOwnConsoleMessages) {
     bot::Bot client(1, bot::BotConfig{}, nullptr, nullptr);
     const auto console = [&](std::string line) {
@@ -5155,6 +6007,23 @@ LUM_TEST(Bot, detectsMaladyFromOwnConsoleMessages) {
     LUM_CHECK_EQ(client.activeMalady(), std::string("Brainworms"));
     console("You no longer have any malady.");
     LUM_CHECK(client.activeMalady().empty());
+    const auto serverMalady = [&](const char* value) {
+        client.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnSetBux,
+                                                {{"malady", value}}));
+    };
+    serverMalady("1");
+    LUM_CHECK(client.snapshot().hasMalady);
+    LUM_CHECK(client.snapshot().maladyName.empty());
+    console("Torn Punching Muscle: Recovered! (Malady: Torn Punching Muscle! Reduced Punch Damage mod removed)");
+    LUM_CHECK(!client.snapshot().hasMalady);
+    console("Torn Punching Muscle: Injured! (Malady: Torn Punching Muscle! Reduced Punch Damage mod added)");
+    LUM_CHECK(client.snapshot().hasMalady);
+    LUM_CHECK_EQ(client.snapshot().maladyName, std::string("Torn Punching Muscle"));
+    serverMalady("0");
+    LUM_CHECK(!client.snapshot().hasMalady);
+    serverMalady("1");
+    static_cast<void>(client.stop());
+    LUM_CHECK(!client.snapshot().hasMalady);
     for (const char* target : bot::kMaladyTargets) {
         console(std::string("You have the ") + target + " malady.");
         LUM_CHECK_EQ(client.activeMalady(), std::string(target));
@@ -5615,7 +6484,7 @@ LUM_TEST(Bot, showsServerWorldListsAndRecentlyLoadedWorlds) {
     LUM_CHECK_EQ(fixture.bot.state(), bot::BotState::Connected);
 }
 
-LUM_TEST(DirtFarm, surveysBothEdgesAndKeepsTheRoofOpenAtTheEnds) {
+LUM_TEST(DirtFarm, startsAtTheNearestEdgeAndKeepsTheRoofOpenAtBothEnds) {
     CollectingBot fixture;
     LUM_CHECK(fixture.items->loadFromBuffer(makeItemsDat({
         {.id = 2, .name = "Dirt", .collisionType = 1, .blockHealth = 18}})).isOk());
@@ -5639,17 +6508,35 @@ LUM_TEST(DirtFarm, surveysBothEdgesAndKeepsTheRoofOpenAtTheEnds) {
             4242, x, row, 0, 0, game::PlayerState::Idle));
     };
     position(0);
+    ENetAddress address{};
+    address.host = ENET_HOST_TO_NET_32(0x7F000001);
+    std::unique_ptr<ENetHost, decltype(&enet_host_destroy)> host(
+        enet_host_create(&address, 1, 2, 0, 0), &enet_host_destroy);
+    LUM_CHECK(host != nullptr);
+    if (!host) return;
+    LUM_CHECK_EQ(enet_host_compress_with_range_coder(host.get()), 0);
+    host->checksum = enet_crc32;
+    host->usingNewPacketForServer = 1;
+    auto& socket = *fixture.bot.connection().eventWrapper();
+    LUM_CHECK(socket.connect({"127.0.0.1", host->address.port}).isOk());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!socket.connected() && std::chrono::steady_clock::now() < deadline) {
+        ENetEvent event{};
+        if (enet_host_service(host.get(), &event, 1) > 0 && event.type == ENET_EVENT_TYPE_RECEIVE) {
+            enet_packet_destroy(event.packet);
+        }
+        socket.service();
+    }
+    LUM_CHECK(socket.connected());
+    if (!socket.connected()) return;
     int completed = 0;
     bot::DirtFarmTask task([&completed](bot::Bot&) { ++completed; });
     LUM_CHECK(task.start(fixture.bot).isOk());
-    LUM_CHECK_EQ(task.update(fixture.bot, 1000), bot::TaskState::Waiting);
-
-    position(width - 1);
     uint64_t tick = 1100;
-    for (int x = width - 1; x >= 0; --x) {
+    for (int x = 0; x < width; ++x) {
         position(x);
         LUM_CHECK_EQ(task.update(fixture.bot, tick++), bot::TaskState::Waiting);
-        const auto expected = x == 0 ? bot::TaskState::Completed : bot::TaskState::Waiting;
+        const auto expected = x == width - 1 ? bot::TaskState::Completed : bot::TaskState::Waiting;
         LUM_CHECK_EQ(task.update(fixture.bot, tick++), expected);
     }
     const auto& world = fixture.bot.world().world();
@@ -5664,7 +6551,7 @@ LUM_TEST(DirtFarm, surveysBothEdgesAndKeepsTheRoofOpenAtTheEnds) {
     LUM_CHECK(!task.start(fixture.bot).isOk());
 }
 
-LUM_TEST(DirtFarm, checksBothShaftsBeforeEditingALayeredWorld) {
+LUM_TEST(DirtFarm, startsWithShallowBedrockOrAnIncompleteShaft) {
     CollectingBot fixture;
     LUM_CHECK(fixture.items->loadFromBuffer(makeItemsDat({
         {.id = 2, .name = "Dirt", .actionType = itemType::kForegroundBlock, .collisionType = 1},
@@ -5691,6 +6578,17 @@ LUM_TEST(DirtFarm, checksBothShaftsBeforeEditingALayeredWorld) {
                                                    game::PlayerState::Idle));
     bot::DirtFarmTask task({}, true);
     LUM_CHECK(task.start(fixture.bot).isOk());
+    fixture.bot.world().world().applyTileUpdate(2, doorRow + 1, game::Tile{.foreground = 8});
+    LUM_CHECK(task.start(fixture.bot).isOk());
+    fixture.bot.world().world().applyTileUpdate(2, doorRow + 1, game::Tile{.foreground = 2});
+    for (int y = bedrockRow; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            fixture.bot.world().world().applyTileUpdate(x, y, game::Tile{.foreground = 2});
+        }
+    }
+    LUM_CHECK(task.start(fixture.bot).isOk());
+    fixture.bot.world().world().applyTileUpdate(width - 2, doorRow + 1, game::Tile{});
+    LUM_CHECK(task.start(fixture.bot).isOk());
     fixture.bot.world().world().applyTileUpdate(width - 2, doorRow + 2, game::Tile{.foreground = 99});
     fixture.bot.world().world().applyTileUpdate(width - 3, doorRow + 5, game::Tile{});
     LUM_CHECK(task.start(fixture.bot).isOk());
@@ -5698,7 +6596,7 @@ LUM_TEST(DirtFarm, checksBothShaftsBeforeEditingALayeredWorld) {
     game::Tile obstacle;
     obstacle.foreground = 99;
     fixture.bot.world().world().applyTileUpdate(width - 1, doorRow + 3, obstacle);
-    LUM_CHECK(!task.start(fixture.bot).isOk());
+    LUM_CHECK(task.start(fixture.bot).isOk());
     fixture.bot.world().world().applyTileUpdate(width - 1, doorRow + 3, game::Tile{.foreground = 2});
 
     auto config = fixture.bot.configSnapshot();
@@ -5714,8 +6612,855 @@ LUM_TEST(DirtFarm, checksBothShaftsBeforeEditingALayeredWorld) {
     const auto started = automation->stats().started;
     LUM_CHECK(automation->enqueue(std::make_shared<bot::DirtFarmTask>(bot::DirtFarmTask::Completion{}, true), 1).isOk());
     fixture.bot.tick(1100);
-    LUM_CHECK(!fixture.bot.hasBackgroundCollector());
+    LUM_CHECK(fixture.bot.hasBackgroundCollector());
     LUM_CHECK_EQ(automation->stats().started, started + 1);
+}
+
+LUM_TEST(DirtFarm, assignsOppositeEdgesInTheSameWorldAndHandsOffAVacatedLane) {
+    CollectingBot right;
+    CollectingBot left;
+    CollectingBot standby;
+    WorldBuilder builder;
+    builder.begin("COOPFARM", 6, 9, 54);
+    for (int y = 0; y < 9; ++y) {
+        for (int x = 0; x < 6; ++x) {
+            const uint16_t item = y == 3 && x == 2 ? 6 : y == 8 ? 8 : y > 3 ? 2 : 0;
+            WorldBuilder::tile(builder.writer, item, 0, 0, 0);
+        }
+    }
+    const auto map = builder.finish();
+    for (auto* fixture : {&right, &left, &standby}) {
+        LUM_CHECK(fixture->bot.loadWorldData(map).isOk());
+        fixture->bot.players().setLocalPlayer(4242);
+        LUM_CHECK(fixture->bot.players().updatePosition(4242, 2, 3, 0, 0, game::PlayerState::Idle));
+    }
+    bot::DirtFarmTask first({}, true), second({}, true), third({}, true);
+    LUM_CHECK(first.start(right.bot).isOk());
+    LUM_CHECK(second.start(left.bot).isOk());
+    LUM_CHECK(third.start(standby.bot).isOk());
+    LUM_CHECK(right.bot.gameLogRecords().back().message.ends_with("Starting at the right edge."));
+    LUM_CHECK(left.bot.gameLogRecords().back().message.ends_with("Starting at the left edge."));
+    LUM_CHECK(standby.bot.gameLogRecords().back().message.ends_with("Waiting for a free farm lane."));
+    LUM_CHECK(third.update(standby.bot, 1000) == bot::TaskState::Waiting);
+    second.stop(left.bot);
+    third.update(standby.bot, 2000);
+    LUM_CHECK(std::ranges::any_of(standby.bot.gameLogRecords(), [](const auto& record) {
+        return record.message.ends_with("taking over the left lane.");
+    }));
+}
+
+LUM_TEST(DirtFarm, fourSelectedWorkersGetDistinctCorridors) {
+    WorldBuilder builder;
+    builder.begin("FOURFARM", 6, 14, 84);
+    for (int y = 0; y < 14; ++y) {
+        for (int x = 0; x < 6; ++x) {
+            const uint16_t item = y == 3 && x == 2 ? 6 : y == 13 ? 8 : y > 3 ? 2 : 0;
+            WorldBuilder::tile(builder.writer, item, 0, 0, 0);
+        }
+    }
+    const auto map = builder.finish();
+    constexpr std::array expectedRows{"12", "6", "8", "10"};
+    const auto team = std::make_shared<bot::DirtFarmTeam>(expectedRows.size());
+    std::array<CollectingBot, expectedRows.size()> bots;
+    std::vector<std::unique_ptr<bot::DirtFarmTask>> workers;
+    for (size_t i = 0; i < bots.size(); ++i) {
+        auto& client = bots[i].bot;
+        LUM_CHECK(client.loadWorldData(map).isOk());
+        client.players().setLocalPlayer(4242);
+        LUM_CHECK(client.players().updatePosition(4242, 5, 3, 0, 0, game::PlayerState::Idle));
+        workers.push_back(std::make_unique<bot::DirtFarmTask>(team, i));
+        LUM_CHECK(workers.back()->start(client).isOk());
+        LUM_CHECK(client.gameLogRecords().back().message.ends_with(
+            std::string("lower rows: ") + expectedRows[i]));
+    }
+    LUM_CHECK(workers[0]->update(bots[0].bot, 1000) == bot::TaskState::Waiting);
+    LUM_CHECK(workers[1]->update(bots[1].bot, 1000) == bot::TaskState::Waiting);
+    LUM_CHECK(bots[1].bot.gameLogRecords().back().message.ends_with("lower rows: 6"));
+    workers[0]->stop(bots[0].bot);
+    LUM_CHECK(workers[1]->update(bots[1].bot, 2000) == bot::TaskState::Waiting);
+    LUM_CHECK(bots[1].bot.gameLogRecords().back().message.ends_with("opening the shared entrance."));
+}
+
+LUM_TEST(DirtFarm, completesWithLargeTeamsAndSharesDirtWithTwoWorkers) {
+    constexpr int width = 100, height = 60, doorX = 50, doorY = 23, bedrockY = 54;
+    WorldBuilder builder;
+    builder.begin("FARMLOAD", width, height, width * height);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const uint16_t item = y == doorY && x == doorX ? 6 :
+                y >= bedrockY ? 8 : y > doorY ? 2 : 0;
+            WorldBuilder::tile(builder.writer, item, 0, 0, 0);
+        }
+    }
+    const auto map = builder.finish();
+    for (const size_t count : {3u, 10u, 12u, 15u}) {
+        const bool sharing = count == 3;
+        WorldBuilder sharingWorld;
+        if (sharing) {
+            sharingWorld.begin("FARMSHARE", width, height, width * height);
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    const bool roof = y >= 2 && y < doorY && y % 2 == 0 && x >= 5 && x < width - 1;
+                    const uint16_t item = y == doorY && x == doorX ? 6 :
+                        y >= bedrockY ? 8 : y > doorY || roof ? 2 : 0;
+                    WorldBuilder::tile(sharingWorld.writer, item, 0, 0, 0);
+                }
+            }
+        }
+        const auto testMap = sharing ? sharingWorld.finish() : map;
+        struct Worker {
+            std::unique_ptr<CollectingBot> fixture = std::make_unique<CollectingBot>();
+            std::unique_ptr<bot::DirtFarmTask> task;
+            bot::TaskState state = bot::TaskState::Waiting;
+            size_t actions = 0;
+            unsigned respawns = 0;
+            bool receivedDirt = false;
+        };
+        std::vector<Worker> workers(count);
+        ENetAddress address{};
+        address.host = ENET_HOST_TO_NET_32(0x7F000001);
+        std::unique_ptr<ENetHost, decltype(&enet_host_destroy)> host(
+            enet_host_create(&address, count, 2, 0, 0), &enet_host_destroy);
+        LUM_CHECK(host != nullptr);
+        if (!host) return;
+        LUM_CHECK_EQ(enet_host_compress_with_range_coder(host.get()), 0);
+        host->checksum = enet_crc32;
+        host->usingNewPacketForServer = 1;
+        const auto serviceHost = [&](uint32_t timeout) {
+            ENetEvent event{};
+            while (enet_host_service(host.get(), &event, timeout) > 0) {
+                if (event.type == ENET_EVENT_TYPE_RECEIVE) enet_packet_destroy(event.packet);
+                timeout = 0;
+            }
+        };
+
+        const auto team = std::make_shared<bot::DirtFarmTeam>(count);
+        constexpr std::array<uint16_t, 4> trashItems{2, 3, 14, 15};
+        size_t peakActive = 0;
+        size_t tileActionsThisTick = 0;
+        bool donorFinished = false;
+        uint32_t sharedDropUid = 0;
+        for (size_t i = 0; i < count; ++i) {
+            auto& worker = workers[i];
+            LUM_CHECK(worker.fixture->items->loadFromBuffer(makeItemsDat({
+                {.id = 2, .name = "Dirt", .actionType = itemType::kForegroundBlock, .collisionType = 1},
+                {.id = 6, .name = "Main Door", .actionType = itemType::kDoor},
+                {.id = 8, .name = "Bedrock", .actionType = itemType::kForegroundBlock, .collisionType = 1},
+            })).isOk());
+            auto& client = worker.fixture->bot;
+            LUM_CHECK(client.loadWorldData(testMap).isOk());
+            if (sharing && i == 0) {
+                auto settings = client.autoFarmSettings();
+                settings.autoCollect = true;
+                client.setAutoFarmSettings(settings);
+            }
+            client.players().setLocalPlayer(4242);
+            LUM_CHECK(client.players().updatePosition(4242, doorX, doorY, 0, 0, game::PlayerState::Idle));
+            client.dispatchPacket(inventoryPacket(inventoryBlob(30, {{2, 200}, {3, 5}, {14, 7}, {15, 9}, {4, 11}})));
+            auto& socket = *client.connection().eventWrapper();
+            LUM_CHECK(socket.connect({"127.0.0.1", host->address.port}).isOk());
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!socket.connected() && std::chrono::steady_clock::now() < deadline) {
+                serviceHost(1);
+                socket.service();
+            }
+            LUM_CHECK(socket.connected());
+            if (!socket.connected()) return;
+            worker.task = std::make_unique<bot::DirtFarmTask>(team, i);
+            LUM_CHECK(worker.task->start(client).isOk());
+        }
+        for (auto& worker : workers) {
+            auto& client = worker.fixture->bot;
+            client.connection().armPacketCapture(std::chrono::minutes(5));
+            client.connection().setPacketSink([&, sharing](
+                                                  bool outgoing, const GamePacket& packet) {
+                if (!outgoing) return;
+                if (packet.netId() == netid::Text) {
+                    const std::string text = packet.asText();
+                    if (text == "action|drop\n|itemID|2\n") {
+                        LUM_CHECK(sharing && donorFinished && &worker == &workers.front());
+                        client.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnDialogRequest,
+                            {{"embed_data", "itemID|2|"}, {"end_dialog", "drop_item|Cancel|OK|"}}));
+                        return;
+                    }
+                    if (text.starts_with("action|dialog_return\ndialog_name|drop_item\n")) {
+                        const auto amount = static_cast<uint32_t>(
+                            protocol::pipeInt(protocol::parsePipeMap(text), "count", 0));
+                        LUM_CHECK(amount > 0 && client.inventory().remove(2, amount));
+                        const auto* player = client.localPlayer();
+                        ++sharedDropUid;
+                        for (auto& member : workers) {
+                            member.fixture->bot.world().world().addDroppedItem(game::DroppedItem{
+                                sharedDropUid, 2, static_cast<uint8_t>(amount), 0,
+                                static_cast<float>(player->x * 32), static_cast<float>(player->y * 32)});
+                        }
+                        return;
+                    }
+                    const bool trashRequest = text.starts_with("action|trash\n");
+                    const bool trashAnswer = text.starts_with("action|dialog_return\ndialog_name|trash_item\n");
+                    if (trashRequest || trashAnswer) {
+                        const auto item = static_cast<uint16_t>(std::stoi(text.substr(text.find("itemID|") + 7)));
+                        LUM_CHECK(item == 2 || item == 3 || item == 14 || item == 15);
+                        if (trashRequest) {
+                            const auto& world = client.world().world();
+                            for (int x = 1; x < width - 1; ++x) {
+                                for (int y = doorY - 1; y >= 1; y -= 2) {
+                                    LUM_CHECK_EQ(world.tileAt(x, y).foreground, uint16_t{2});
+                                }
+                            }
+                            client.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnDialogRequest,
+                                {{"embed_data", "itemID|" + std::to_string(item) + "|"},
+                                 {"end_dialog", "trash_item|Cancel|OK|"}}));
+                        } else {
+                            const auto amount = client.inventory().countOf(item);
+                            LUM_CHECK_EQ(text, bot::Bot::dialogReturnText(
+                                "trash_item", bot::Bot::itemDialogFields(item, amount)));
+                            LUM_CHECK(client.inventory().remove(item, amount));
+                        }
+                        return;
+                    }
+                }
+                if (packet.netId() == netid::Text && packet.asText() == "action|respawn\n") {
+                    if (++worker.respawns == 2) {
+                        for (const uint16_t item : trashItems) LUM_CHECK(!client.inventory().has(item));
+                    } else if (sharing && &worker != &workers.front()) {
+                        const auto amount = client.inventory().countOf(2);
+                        LUM_CHECK(client.inventory().remove(2, amount));
+                    }
+                    client.players().updatePosition(4242, doorX, doorY, 0, 0, game::PlayerState::Idle);
+                    return;
+                }
+                const auto update = GameUpdatePacket::fromPacket(packet);
+                if (!update.hasValue()) return;
+                const auto& action = update.value();
+                if (action.packetType() == packetType::kItemActivateObjectRequest && sharing) {
+                    for (const auto& drop : client.world().world().droppedItems()) {
+                        if (drop.uid != action.value()) continue;
+                        LUM_CHECK(&worker != &workers.front());
+                        worker.receivedDirt = true;
+                        client.inventory().applyUpdate(5, 2, drop.count);
+                        for (auto& member : workers) {
+                            member.fixture->bot.world().world().removeDroppedItem(drop.uid);
+                        }
+                        break;
+                    }
+                    return;
+                }
+                if (action.packetType() != packetType::kTileChangeRequest) return;
+                LUM_CHECK(!sharing || action.value() != 3);
+                const int x = action.intX(), y = action.intY();
+                LUM_CHECK(y < bedrockY);
+                ++worker.actions;
+                ++tileActionsThisTick;
+                const bool punch = action.value() == protocol::actionId::kFistItemId;
+                if (!punch) LUM_CHECK(client.inventory().remove(static_cast<uint16_t>(action.value()), 1));
+                for (auto& recipient : workers) {
+                    auto& world = recipient.fixture->bot.world().world();
+                    if (punch) {
+                        world.applyTileBreak(x, y);
+                    } else {
+                        auto tile = world.tileAt(x, y);
+                        tile.foreground = static_cast<uint16_t>(action.value());
+                        world.applyTileUpdate(x, y, tile);
+                    }
+                }
+            });
+        }
+
+        constexpr uint64_t tickMs = 200, budgetMs = 600000;
+        uint64_t elapsed = 0;
+        while (elapsed < budgetMs) {
+            elapsed += tickMs;
+            tileActionsThisTick = 0;
+            bool active = false;
+            for (auto& worker : workers) {
+                if (bot::isTerminal(worker.state)) continue;
+                auto& client = worker.fixture->bot;
+                if (sharing && &worker != &workers.front() && worker.respawns == 1 && !donorFinished) {
+                    active = true;
+                    continue;
+                }
+                client.pacer().reset(0);
+                client.tick(elapsed);
+                worker.state = worker.task->update(client, elapsed);
+                if (sharing && &worker == &workers.front() && !donorFinished) {
+                    donorFinished = std::ranges::any_of(client.gameLogRecords(), [](const auto& log) {
+                        return log.message == "Dirt Farm: planned work finished.";
+                    });
+                }
+                if (bot::isTerminal(worker.state)) worker.task->stop(client);
+                else active = true;
+                client.connection().eventWrapper()->service();
+            }
+            serviceHost(0);
+            peakActive = std::max(peakActive, tileActionsThisTick);
+            if (!active) break;
+        }
+        size_t completed = 0, participants = 0;
+        for (auto& worker : workers) {
+            worker.fixture->bot.connection().setPacketSink({});
+            completed += worker.state == bot::TaskState::Completed;
+            participants += worker.actions > 0;
+            LUM_CHECK_EQ(worker.respawns, 2u);
+            if (sharing && &worker != &workers.front()) LUM_CHECK(worker.receivedDirt);
+            const auto& bag = worker.fixture->bot.inventory();
+            for (const uint16_t item : trashItems) LUM_CHECK(!bag.has(item));
+            LUM_CHECK_EQ(bag.countOf(4), 11u);
+        }
+        const auto& world = workers.front().fixture->bot.world().world();
+        size_t lowerCleared = 0, upperBuilt = 0;
+        for (int x = 1; x < width - 1; ++x) {
+            for (int y = 53; y >= doorY + 2; y -= 2) lowerCleared += world.tileAt(x, y).foreground == 0;
+            for (int y = doorY - 1; y >= 1; y -= 2) upperBuilt += world.tileAt(x, y).foreground == 2;
+        }
+        std::cout << "DirtFarm 100x60 | bots=" << count << " | completed=" << completed
+                  << " | participants=" << participants << " | peak actions/tick=" << peakActive
+                  << " | lower=" << lowerCleared << " | upper=" << upperBuilt
+                  << " | simulated seconds=" << elapsed / 1000.0 << '\n';
+        LUM_CHECK_EQ(completed, count);
+        LUM_CHECK_EQ(participants, count);
+        LUM_CHECK_EQ(lowerCleared, 1470u);
+        LUM_CHECK_EQ(upperBuilt, 1078u);
+    }
+}
+
+LUM_TEST(Bot, harvestStateClearsOnlyTheTreeEvenWhenAnotherPlayerHarvests) {
+    CollectingBot fixture;
+    LUM_CHECK(fixture.items->loadFromBuffer(makeItemsDat({
+        {.id = 2, .name = "Dirt", .actionType = itemType::kForegroundBlock},
+        {.id = 3, .name = "Dirt Seed", .actionType = itemType::kSeed},
+    })).isOk());
+    auto& world = fixture.bot.world().world();
+    world.applyTileUpdate(4, 4, game::Tile{.foreground = 3, .background = 14});
+    world.applyTileUpdate(5, 4, game::Tile{.foreground = 2, .background = 14});
+    protocol::GameUpdatePacket harvest;
+    harvest.setPacketType(protocol::packetType::kTileTreeState);
+    harvest.setIntX(4);
+    harvest.setIntY(4);
+    fixture.bot.dispatchPacket(harvest);
+    fixture.bot.dispatchPacket(harvest);
+    LUM_CHECK_EQ(world.tileAt(4, 4).foreground, uint16_t{0});
+    LUM_CHECK_EQ(world.tileAt(4, 4).background, uint16_t{14});
+    harvest.setIntX(5);
+    fixture.bot.dispatchPacket(harvest);
+    LUM_CHECK_EQ(world.tileAt(5, 4).foreground, uint16_t{2});
+}
+
+LUM_TEST(AutoClearWorld, resumesAfterRejoiningAndOnlyTrashesClearWorldWaste) {
+    struct ClearWork final : bot::AutomationTask {
+        const char* name() const override { return taskName; }
+        bool resumesAfterDisconnect() const override { return true; }
+        core::Status start(bot::Bot&) override { ++starts; return core::Status::ok(); }
+        bot::TaskState update(bot::Bot&, uint64_t) override { return bot::TaskState::Waiting; }
+        const char* taskName = bot::AutoClearWorldTask::kName;
+        int starts = 0;
+    };
+
+    std::vector<std::string> frames;
+    CollectingBot fixture;
+    auto& client = fixture.bot;
+    auto& automation = *client.automation();
+    auto work = std::make_shared<ClearWork>();
+    LUM_CHECK(automation.enqueue(work, 1).isOk());
+    client.tick(1000);
+    LUM_CHECK_EQ(work->starts, 1);
+    LUM_CHECK(automation.suspendForReconnect(client.world().name()));
+    client.setState(bot::BotState::Error);
+    client.tick(1100);
+    LUM_CHECK_EQ(work->starts, 1);
+
+    ENetAddress address{};
+    address.host = ENET_HOST_TO_NET_32(0x7F000001);
+    std::unique_ptr<ENetHost, decltype(&enet_host_destroy)> host(
+        enet_host_create(&address, 1, 2, 0, 0), &enet_host_destroy);
+    LUM_CHECK(host != nullptr);
+    if (!host) return;
+    LUM_CHECK_EQ(enet_host_compress_with_range_coder(host.get()), 0);
+    host->checksum = enet_crc32;
+    host->usingNewPacketForServer = 1;
+    auto& connection = client.connection();
+    auto& socket = *connection.eventWrapper();
+    LUM_CHECK(socket.connect({"127.0.0.1", host->address.port}).isOk());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!socket.connected() && std::chrono::steady_clock::now() < deadline) {
+        ENetEvent event{};
+        if (enet_host_service(host.get(), &event, 1) > 0 && event.type == ENET_EVENT_TYPE_RECEIVE) {
+            enet_packet_destroy(event.packet);
+        }
+        socket.service();
+    }
+    LUM_CHECK(socket.connected());
+    if (!socket.connected()) return;
+    connection.setPacketSink([&](bool outgoing, const GamePacket& packet) {
+        if (outgoing && packet.netId() != protocol::netid::GameUpdatePacket) {
+            frames.push_back(packet.asText());
+        }
+    });
+    connection.armPacketCapture(std::chrono::seconds(30));
+    client.world().reset("");
+    client.players().clear();
+    client.setState(bot::BotState::Connected);
+    client.tick(1200);
+    LUM_CHECK(std::ranges::any_of(frames, [](const auto& frame) {
+        return frame.find("action|join_request") != std::string::npos &&
+               frame.find("START") != std::string::npos;
+    }));
+    LUM_CHECK_EQ(work->starts, 1);
+
+    WorldBuilder world;
+    world.begin("START", 1, 1, 1);
+    WorldBuilder::tile(world.writer, 0, 0, 0, 0);
+    LUM_CHECK(client.loadWorldData(world.finish()).isOk());
+    client.tick(1300);
+    LUM_CHECK_EQ(work->starts, 1);
+    client.players().setLocalPlayer(4242);
+    LUM_CHECK(client.players().updatePosition(4242, 0, 0, 0, 0, game::PlayerState::Idle));
+    client.tick(1400);
+    LUM_CHECK_EQ(work->starts, 1);
+    client.dispatchPacket(inventoryPacket(inventoryBlob(2, {{98, 200, 0}, {15, 200, 0}})));
+    auto settings = client.autoFarmSettings();
+    settings.autoCollect = true;
+    client.setAutoFarmSettings(settings);
+    fixture.drop(501, 98, 0, 0);
+    fixture.drop(502, 15, 0, 0);
+    client.tick(1500);
+    LUM_CHECK_EQ(work->starts, 2);
+    LUM_CHECK(std::ranges::find(frames, std::string("action|trash\n|itemID|15\n")) != frames.end());
+    LUM_CHECK(std::ranges::find(frames, std::string("action|trash\n|itemID|98\n")) == frames.end());
+    client.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnDialogRequest,
+        {{"embed_data", "itemID|15|"}, {"add_text_input", "count|Amount|200|3|"},
+         {"end_dialog", "trash_item|Cancel|OK|"}}));
+    client.tick(1501);
+    LUM_CHECK(std::ranges::find(frames, std::string(
+        "action|dialog_return\ndialog_name|trash_item\nitemID|15|\ncount|200\n")) != frames.end());
+
+    LUM_CHECK(automation.cancelTaskNamed(work->name()).isOk());
+    work->taskName = bot::DirtFarmTask::kName;
+    LUM_CHECK(automation.enqueue(work, 1).isOk());
+    client.dispatchPacket(inventoryPacket(inventoryBlob(3, {{2, 200, 0}, {3, 200, 0}, {14, 200, 0}})));
+    fixture.drop(503, 2, 0, 0);
+    fixture.drop(504, 3, 0, 0);
+    fixture.drop(505, 14, 0, 0);
+    frames.clear();
+    client.tick(5000);
+    LUM_CHECK(std::ranges::find(frames, std::string("action|trash\n|itemID|14\n")) != frames.end());
+    LUM_CHECK(std::ranges::find(frames, std::string("action|trash\n|itemID|2\n")) == frames.end());
+    LUM_CHECK(std::ranges::find(frames, std::string("action|trash\n|itemID|3\n")) == frames.end());
+    LUM_CHECK(automation.suspendForReconnect("START"));
+    LUM_CHECK(client.stop(bot::DisconnectReason::UserRequest).isOk());
+    LUM_CHECK(!automation.reconnectPending());
+    LUM_CHECK(automation.idle());
+}
+
+LUM_TEST(AutoClearWorld, threeBotsClearDirtLavaAndBackgroundWhilePreservingBedrock) {
+    CollectingBot first, second, third;
+    auto bots = std::array{&first, &second, &third};
+    const auto items = makeItemsDat({
+        {.id = 2, .name = "Dirt", .actionType = itemType::kForegroundBlock,
+         .collisionType = 1, .blockHealth = 6},
+        {.id = 4, .name = "Lava", .actionType = 0x10, .collisionType = 1, .blockHealth = 24},
+        {.id = 8, .name = "Bedrock", .actionType = itemType::kForegroundBlock,
+         .collisionType = 1, .blockHealth = 6},
+        {.id = 14, .name = "Cave Background", .actionType = itemType::kBackgroundBlock,
+         .blockHealth = 6},
+    });
+    WorldBuilder world;
+    world.begin("TEAMCLEAR", 3, 5, 15);
+    for (int y = 0; y < 5; ++y) {
+        for (int x = 0; x < 3; ++x) {
+            const uint16_t foreground = y == 2 ? (x == 1 ? 4 : 2) : y == 4 ? 8 : 0;
+            WorldBuilder::tile(world.writer, foreground,
+                               x == 1 && y == 3 ? 14 : 0, 0, 0);
+        }
+    }
+    const auto map = world.finish();
+    ENetAddress address{};
+    address.host = ENET_HOST_TO_NET_32(0x7F000001);
+    std::unique_ptr<ENetHost, decltype(&enet_host_destroy)> host(
+        enet_host_create(&address, bots.size(), 2, 0, 0), &enet_host_destroy);
+    LUM_CHECK(host != nullptr);
+    if (!host) return;
+    LUM_CHECK_EQ(enet_host_compress_with_range_coder(host.get()), 0);
+    host->checksum = enet_crc32;
+    host->usingNewPacketForServer = 1;
+    std::vector<std::pair<int, int>> punches;
+    std::unordered_set<const CollectingBot*> workers;
+    std::unordered_set<const CollectingBot*> respawned;
+    for (auto* fixture : bots) {
+        auto& bot = fixture->bot;
+        LUM_CHECK(fixture->items->loadFromBuffer(items).isOk());
+        LUM_CHECK(bot.loadWorldData(map).isOk());
+        bot.players().setLocalPlayer(4242);
+        LUM_CHECK(bot.players().updatePosition(4242, 1, 1, 0, 0, game::PlayerState::Idle));
+        auto& connection = bot.connection();
+        auto& socket = *connection.eventWrapper();
+        LUM_CHECK(socket.connect({"127.0.0.1", host->address.port}).isOk());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!socket.connected() && std::chrono::steady_clock::now() < deadline) {
+            ENetEvent event{};
+            if (enet_host_service(host.get(), &event, 1) > 0 && event.type == ENET_EVENT_TYPE_RECEIVE) {
+                enet_packet_destroy(event.packet);
+            }
+            socket.service();
+        }
+        LUM_CHECK(socket.connected());
+        if (!socket.connected()) return;
+        connection.setPacketSink([&, fixture](bool outgoing, const GamePacket& packet) {
+            if (!outgoing) return;
+            if (packet.netId() == netid::Text && packet.asText() == "action|respawn\n") {
+                LUM_CHECK(respawned.insert(fixture).second);
+                return;
+            }
+            const auto update = GameUpdatePacket::fromPacket(packet);
+            if (update.hasValue() && update.value().packetType() == packetType::kTileChangeRequest &&
+                update.value().value() == protocol::actionId::kFistItemId) {
+                LUM_CHECK(!respawned.contains(fixture));
+                workers.insert(fixture);
+                punches.emplace_back(update.value().intX(), update.value().intY());
+            }
+        });
+        connection.armPacketCapture(std::chrono::seconds(30));
+        const auto preset = bot::PresetLibrary::build(bot::AutoClearWorldTask::kName, bot);
+        LUM_CHECK(preset.hasValue());
+        if (preset.hasValue()) LUM_CHECK(bot.automation()->enqueue(preset.value().front(), 1).isOk());
+    }
+    std::vector<std::pair<int, int>> cleared;
+    for (uint64_t now = 1000; now < 12000; now += 200) {
+        punches.clear();
+        for (auto* fixture : bots) fixture->bot.tick(now);
+        for (const auto& [x, y] : punches) {
+            for (auto* fixture : bots) {
+                LUM_CHECK(fixture->bot.world().world().applyTileBreak(x, y));
+            }
+            cleared.emplace_back(x, y);
+        }
+    }
+    for (auto* fixture : bots) {
+        fixture->bot.connection().setPacketSink({});
+        LUM_CHECK(fixture->bot.automation()->idle());
+        LUM_CHECK_EQ(fixture->bot.world().world().tileAt(1, 2).foreground, uint16_t{0});
+        LUM_CHECK_EQ(fixture->bot.world().world().tileAt(1, 4).foreground, uint16_t{8});
+    }
+    if (cleared.size() >= 4) LUM_CHECK((cleared[3] == std::pair{1, 3}));
+    LUM_CHECK_EQ(cleared.size(), size_t{4});
+    LUM_CHECK_EQ(workers.size(), bots.size());
+    LUM_CHECK_EQ(respawned.size(), bots.size());
+}
+
+LUM_TEST(DirtFarm, digsAroundAnOpenRowThenRepairsTheFloor) {
+    CollectingBot fixture;
+    LUM_CHECK(fixture.items->loadFromBuffer(makeItemsDat({
+        {.id = 2, .name = "Dirt", .actionType = itemType::kForegroundBlock, .collisionType = 1},
+        {.id = 3, .name = "Dirt Seed", .actionType = itemType::kSeed, .growTime = 30},
+        {.id = 4, .name = "Lava", .actionType = itemType::kForegroundBlock, .collisionType = 1},
+        {.id = 6, .name = "Main Door", .actionType = itemType::kDoor},
+        {.id = 8, .name = "Bedrock", .actionType = itemType::kForegroundBlock, .collisionType = 1},
+    })).isOk());
+    WorldBuilder builder;
+    builder.begin("LAVAFARM", 5, 10, 50);
+    for (int y = 0; y < 10; ++y) {
+        for (int x = 0; x < 5; ++x) {
+            uint16_t item = y >= 9 ? 8 : y > 3 ? 2 : 0;
+            if (x == 0 && y == 3) item = 2;
+            if (x == 2 && y == 2) item = 6;
+            if (y == 4 && x > 0 && x < 4) item = 0;
+            if ((x == 2 || x == 3) && y == 7) item = 4;
+            if (x == 1 && y == 7) item = 0;
+            const uint16_t background = x == 3 && y == 6 ? 14 : x == 2 && y == 6 ? 15 : 0;
+            WorldBuilder::tile(builder.writer, item, background, 0, 0);
+        }
+    }
+    auto& client = fixture.bot;
+    LUM_CHECK(client.loadWorldData(builder.finish()).isOk());
+    client.players().setLocalPlayer(4242);
+    LUM_CHECK(client.players().updatePosition(4242, 4, 3, 0, 0, game::PlayerState::Idle));
+    client.dispatchPacket(inventoryPacket(inventoryBlob(30, {{2, 200}, {3, 6}})));
+    auto config = client.configSnapshot();
+    config.autoFarm.autoCollect = true;
+    config.collectRangeTiles = 1;
+    config.pacing = client.pacer().settings();
+    client.updateConfig(config);
+    fixture.drop(98, 112, 4, 3);
+    fixture.drop(97, 112, 0, 8);
+
+    ENetAddress address{};
+    address.host = ENET_HOST_TO_NET_32(0x7F000001);
+    std::unique_ptr<ENetHost, decltype(&enet_host_destroy)> host(
+        enet_host_create(&address, 1, 2, 0, 0), &enet_host_destroy);
+    LUM_CHECK(host != nullptr);
+    if (host == nullptr) return;
+    LUM_CHECK_EQ(enet_host_compress_with_range_coder(host.get()), 0);
+    host->checksum = enet_crc32;
+    host->usingNewPacketForServer = 1;
+    auto& connection = client.connection();
+    auto& socket = *connection.eventWrapper();
+    LUM_CHECK(socket.connect({"127.0.0.1", host->address.port}).isOk());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!socket.connected() && std::chrono::steady_clock::now() < deadline) {
+        ENetEvent event{};
+        if (enet_host_service(host.get(), &event, 1) > 0 && event.type == ENET_EVENT_TYPE_RECEIVE) {
+            enet_packet_destroy(event.packet);
+        }
+        socket.service();
+    }
+    LUM_CHECK(socket.connected());
+    if (!socket.connected()) return;
+
+    std::vector<GameUpdatePacket> actions;
+    connection.setPacketSink([&](bool outgoing, const GamePacket& packet) {
+        if (!outgoing) return;
+        const auto update = GameUpdatePacket::fromPacket(packet);
+        if (!update.hasValue()) return;
+        const auto type = update.value().packetType();
+        if (type == packetType::kTileChangeRequest || type == packetType::kItemActivateObjectRequest) {
+            actions.push_back(update.value());
+        }
+    });
+    connection.armPacketCapture(std::chrono::seconds(30));
+    auto task = std::make_shared<bot::DirtFarmTask>(bot::DirtFarmTask::Completion{}, true);
+    LUM_CHECK(client.automation()->enqueue(task, 1).isOk());
+    auto& world = client.world().world();
+    std::vector<std::pair<int, int>> breaks;
+    bool resumed = false;
+    bool harvested = false;
+    bool collectedDuringWork = false;
+    bool repairedLava = false;
+    bool filledFloorHole = false;
+    std::optional<std::pair<int, int>> ignoredLavaStance;
+    bool triedAnotherStance = false;
+    bool seedRetriedFromNeighbor = false;
+    int failedSeedAttempts = 0;
+    int planted = 0;
+    uint64_t firstPlantConfirmedAt = 0;
+    uint64_t lastRowBreakAt = 0;
+    uint64_t firstHarvestAt = 0;
+    bool sawFirstTileAction = false;
+    bool crossedOpenRow = false;
+    bool collectedFloatingSeeds = false;
+    bool gatheredExtraDirt = false;
+    int harvestedTrees = 0;
+    uint64_t lavaBrokenAt = 0;
+    bool lavaDropsSpawned = false;
+    int lavaPickupAttempts = 0;
+    bool lavaSeedPickedUp = false;
+    for (uint64_t tick = 1000; tick < 520000 && !(repairedLava && filledFloorHole); tick += 200) {
+        if (lavaBrokenAt != 0 && !lavaDropsSpawned && tick >= lavaBrokenAt + 800) {
+            fixture.drop(100, 4, 2, 7);
+            fixture.drop(101, 5, 2, 7);
+            lavaDropsSpawned = true;
+        }
+        actions.clear();
+        client.pacer().reset(0);
+        client.tick(tick);
+        crossedOpenRow |= lastRowBreakAt != 0 && !collectedFloatingSeeds &&
+                          client.localPlayer()->x == 2 && client.localPlayer()->y == 4;
+        const auto lines = client.gameLogRecords();
+        const bool running = client.automation()->hasTaskNamed(bot::DirtFarmTask::kName);
+        LUM_CHECK_MSG(running, lines.empty() ? "no farm log" : lines.back().message);
+        if (!running) break;
+        if (!resumed && client.localPlayer()->x == 4 && client.localPlayer()->y == 8) {
+            LUM_CHECK(task->start(client).isOk());
+            resumed = true;
+        }
+        for (const auto& action : actions) {
+            if (action.packetType() == packetType::kItemActivateObjectRequest) {
+                if (action.value() == 98) {
+                    collectedDuringWork = true;
+                    LUM_CHECK_EQ(client.localPlayer()->x, 4);
+                    LUM_CHECK_EQ(client.localPlayer()->y, 3);
+                    world.removeDroppedItem(98);
+                    continue;
+                }
+                if (action.value() == 97) {
+                    LUM_CHECK(tick > 1000);
+                    world.removeDroppedItem(97);
+                    continue;
+                }
+                if (action.value() == 96) {
+                    collectedFloatingSeeds = true;
+                    world.removeDroppedItem(96);
+                    client.dispatchPacket(inventoryPacket(inventoryBlob(30, {{3, 6}})));
+                    continue;
+                }
+                if (action.value() == 100 || action.value() == 101) {
+                    // Delay the server's first pickup confirmation.
+                    if (action.value() == 100 && ++lavaPickupAttempts == 1) continue;
+                    lavaSeedPickedUp |= action.value() == 101;
+                    world.removeDroppedItem(action.value());
+                    continue;
+                }
+                if (action.value() == 95) gatheredExtraDirt = true;
+                world.removeDroppedItem(action.value());
+                client.dispatchPacket(inventoryPacket(inventoryBlob(
+                    30, {{2, client.inventory().countOf(2) + 2}, {3, client.inventory().countOf(3)}})));
+                continue;
+            }
+            const int x = action.intX();
+            const int y = action.intY();
+            if (!sawFirstTileAction) {
+                sawFirstTileAction = true;
+                LUM_CHECK_EQ(client.inventory().countOf(2), 200u);
+                LUM_CHECK_EQ(action.value(), protocol::actionId::kFistItemId);
+                LUM_CHECK_EQ(x, 4);
+                LUM_CHECK_EQ(y, 4);
+                client.dispatchPacket(inventoryPacket(inventoryBlob(30, {})));
+            }
+            const auto old = world.tileAt(x, y).foreground;
+            if (action.value() == protocol::actionId::kFistItemId) {
+                LUM_CHECK(y < 9);
+                breaks.emplace_back(x, y);
+                if (x == 1 && y == 6) {
+                    lastRowBreakAt = tick;
+                    fixture.drop(96, 3, 4, 3);
+                }
+                if (old == 3) {
+                    if (firstHarvestAt == 0) {
+                        firstHarvestAt = tick;
+                        fixture.drop(95, 2, 4, 3);
+                    }
+                    ++harvestedTrees;
+                    harvested = true;
+                    fixture.drop(99, 2, x, y);
+                }
+                if (old == 4) {
+                    LUM_CHECK(client.inventory().has(2));
+                    if (x == 3) continue;
+                    const auto* player = client.localPlayer();
+                    const std::pair position{player->x, player->y};
+                    if (!ignoredLavaStance) ignoredLavaStance = position;
+                    if (position == *ignoredLavaStance) continue;
+                    triedAnotherStance = true;
+                    lavaBrokenAt = tick;
+                }
+                if (old == 0) LUM_CHECK_EQ(world.tileAt(x, y).background, uint16_t{14});
+                LUM_CHECK(world.applyTileBreak(x, y));
+            } else {
+                if (action.value() == 3 && !harvested) {
+                    LUM_CHECK(!client.inventory().has(2));
+                    if (x == 2 && y == 4) {
+                        ++failedSeedAttempts;
+                        continue;
+                    }
+                    if (x == 3 && y == 4) {
+                        if (client.localPlayer()->x == x && client.localPlayer()->y == y) continue;
+                        seedRetriedFromNeighbor = true;
+                        firstPlantConfirmedAt = tick;
+                    }
+                    if (planted == 0) LUM_CHECK(x == 3 && y == 4);
+                    ++planted;
+                    LUM_CHECK(client.inventory().remove(3, 1));
+                }
+                if (action.value() == 2) {
+                    LUM_CHECK(gatheredExtraDirt);
+                    LUM_CHECK_EQ(harvestedTrees, planted);
+                    LUM_CHECK(client.inventory().remove(2, 1));
+                    if (x == 2 && y == 7) {
+                        LUM_CHECK(lavaPickupAttempts >= 2 && lavaSeedPickedUp);
+                        repairedLava = true;
+                    }
+                    if (x == 1 && y == 7) filledFloorHole = true;
+                }
+                auto placed = world.tileAt(x, y);
+                placed.foreground = static_cast<uint16_t>(action.value());
+                world.applyTileUpdate(x, y, placed);
+            }
+        }
+    }
+    connection.setPacketSink({});
+    const std::vector<std::pair<int, int>> initialBreaks{{4, 4}, {4, 5}, {4, 6}, {4, 7}, {4, 8},
+                                                       {3, 8}, {2, 8}, {1, 8}, {0, 8}, {0, 7},
+                                                       {0, 6}, {0, 5}, {0, 4}, {0, 3}};
+    LUM_CHECK(breaks.size() >= initialBreaks.size() &&
+              std::equal(initialBreaks.begin(), initialBreaks.end(), breaks.begin()));
+    LUM_CHECK(harvested);
+    LUM_CHECK(collectedFloatingSeeds);
+    LUM_CHECK(gatheredExtraDirt);
+    LUM_CHECK(sawFirstTileAction);
+    LUM_CHECK(!crossedOpenRow);
+    LUM_CHECK(collectedDuringWork);
+    LUM_CHECK(repairedLava);
+    LUM_CHECK(filledFloorHole);
+    LUM_CHECK(resumed);
+    LUM_CHECK(triedAnotherStance);
+    LUM_CHECK(seedRetriedFromNeighbor);
+    LUM_CHECK(lastRowBreakAt > 0 && firstPlantConfirmedAt > lastRowBreakAt);
+    LUM_CHECK(firstHarvestAt >= firstPlantConfirmedAt + 30000 &&
+              firstHarvestAt < firstPlantConfirmedAt + 35000);
+    LUM_CHECK_EQ(planted, 6);
+    LUM_CHECK_EQ(client.inventory().countOf(3), 0u);
+    LUM_CHECK_EQ(failedSeedAttempts, 4);
+    LUM_CHECK_EQ(world.tileAt(2, 7).foreground, uint16_t{2});
+    LUM_CHECK_EQ(world.tileAt(1, 7).foreground, uint16_t{2});
+    LUM_CHECK_EQ(world.tileAt(1, 6).foreground, uint16_t{0});
+    LUM_CHECK_EQ(world.tileAt(3, 6).background, uint16_t{0});
+    LUM_CHECK_EQ(world.tileAt(2, 6).background, uint16_t{15});
+    LUM_CHECK_EQ(world.tileAt(3, 7).foreground, uint16_t{4});
+    const auto records = client.gameLogRecords();
+    LUM_CHECK(std::ranges::any_of(records, [](const auto& record) {
+        return record.message.starts_with("Dirt Farm skipped 3,7:");
+    }));
+    LUM_CHECK_EQ(world.tileAt(4, 9).foreground, uint16_t{8});
+    LUM_CHECK_EQ(world.tileAt(0, 9).foreground, uint16_t{8});
+
+    LUM_CHECK(client.automation()->cancelTaskNamed(bot::DirtFarmTask::kName).isOk());
+    WorldBuilder upper;
+    upper.begin("UPPERFARM", 7, 10, 70);
+    for (int y = 0; y < 10; ++y) {
+        for (int x = 0; x < 7; ++x) {
+            const uint16_t item = y == 6 && x == 1 ? 6 : y == 9 ? 8 : 0;
+            WorldBuilder::tile(upper.writer, item, 0, 0, 0);
+        }
+    }
+    LUM_CHECK(client.loadWorldData(upper.finish()).isOk());
+    client.players().setLocalPlayer(4242);
+    LUM_CHECK(client.players().updatePosition(4242, 6, 6, 0, 0, game::PlayerState::Idle));
+    client.dispatchPacket(inventoryPacket(inventoryBlob(30, {{2, 200}})));
+    bool respawned = false;
+    int restockX = 0;
+    std::vector<std::pair<int, int>> upperPlacements;
+    connection.setPacketSink([&](bool outgoing, const GamePacket& packet) {
+        if (!outgoing) return;
+        if (packet.netId() == netid::Text && packet.asText() == "action|respawn\n") {
+            respawned = true;
+        }
+        const auto update = GameUpdatePacket::fromPacket(packet);
+        if (!update.hasValue()) return;
+        const auto& action = update.value();
+        if ((action.packetType() == packetType::kTileChangeRequest && action.value() == 2) ||
+            (action.packetType() == packetType::kItemActivateObjectRequest && action.value() == 94)) {
+            actions.push_back(action);
+        }
+    });
+    LUM_CHECK(client.automation()->enqueue(std::make_shared<bot::DirtFarmTask>(
+        bot::DirtFarmTask::Completion{}, true), 1).isOk());
+    for (uint64_t tick = 600000; tick < 640000 && upperPlacements.size() < 11; tick += 200) {
+        actions.clear();
+        client.pacer().reset(0);
+        client.tick(tick);
+        if (respawned) {
+            respawned = false;
+            LUM_CHECK(client.players().updatePosition(4242, 1, 6, 0, 0, game::PlayerState::Idle));
+        }
+        for (const auto& action : actions) {
+            if (action.packetType() == packetType::kItemActivateObjectRequest) {
+                restockX = std::clamp(client.localPlayer()->x, 1, 5);
+                client.world().world().removeDroppedItem(94);
+                client.dispatchPacket(inventoryPacket(inventoryBlob(30, {{2, 200}})));
+                continue;
+            }
+            upperPlacements.emplace_back(action.intX(), action.intY());
+            client.world().world().applyTileUpdate(action.intX(), action.intY(), game::Tile{.foreground = 2});
+            if (upperPlacements.size() == 10) {
+                client.dispatchPacket(inventoryPacket(inventoryBlob(30, {})));
+                fixture.drop(94, 2, 4, 2);
+            }
+        }
+    }
+    connection.setPacketSink({});
+    LUM_CHECK(restockX > 1);
+    const std::vector<std::pair<int, int>> zigzag{{1, 5}, {2, 5}, {3, 5}, {4, 5}, {5, 5},
+                                                 {5, 3}, {4, 3}, {3, 3}, {2, 3}, {1, 3}, {restockX, 1}};
+    LUM_CHECK(upperPlacements == zigzag);
 }
 
 LUM_TEST(PlaceBreak, changingFarmDelayUpdatesAnAlreadyRunningPreset) {
@@ -6464,6 +8209,25 @@ LUM_TEST(ClientIdentity, theTwoLoginPacketsDifferWhereTheyShouldAndAgreeWhereThe
     LUM_CHECK_EQ(c.gameVersion, std::string("5.61"));
     LUM_CHECK_EQ(c.webPlatformIds, c.redirectPlatformIds);
     LUM_CHECK_EQ(c.valKey, std::string("40db4045f2d8c572efe8c4a060605726"));
+}
+
+LUM_TEST(ClientIdentity, explicitPlatformIsConsistentAcrossGameLoginHops) {
+    using bot::ClientPlatform;
+    constexpr std::pair<ClientPlatform, std::string_view> profiles[] = {
+        {ClientPlatform::Windows, "0,1,1"},
+        {ClientPlatform::Android, "3,1,1"},
+        {ClientPlatform::Ios, "1"},
+        {ClientPlatform::MacOs, "2,1,1"},
+    };
+    for (const auto& [platform, expected] : profiles) {
+        bot::BotCredentials credentials;
+        credentials.platform = platform;
+        LUM_CHECK_EQ(credentials.greetingPlatformId("3,1,1", "0,1,1"), std::string(expected));
+        const auto door = credentials.doorIdentity("3,1,1", "29", "0,1,1");
+        LUM_CHECK_EQ(door.platformId, std::string(expected));
+        LUM_CHECK_EQ(door.deviceVersion,
+                     std::string(platform == ClientPlatform::Android ? "29" : "0"));
+    }
 }
 
 LUM_TEST(ClientIdentity, aMobileTokenClaimsTheAndroidClient) {
@@ -8063,6 +9827,61 @@ fs::path seedLegacyProfile(const fs::path& local) {
 
 } // namespace
 
+LUM_TEST(Tutorial, goesToSetHomeWithoutRequiringOrRecordingTheOptionalDiscovery) {
+    TempTree tree("tutorial-optional-discovery");
+    const ScopedEnv home("ZEPHYR_HOME", tree.path.string());
+    CollectingBot fixture;
+    auto& client = fixture.bot;
+    client.dispatchPacket(setHasGrowIdPacket("TutorialTest"));
+    client.dispatchPacket(variantCallFunction(protocol::callFunction::kFTUESetBeginingState,
+                                              {protocol::Variant(int32_t{1})}));
+    client.dispatchPacket(inventoryPacket(inventoryBlob(16, {{11, 2, 0}})));
+    for (size_t i = 0; i <= 12; ++i) {
+        const std::string line = std::string("Congratulations, You have completed the task: ") +
+                                 bot::TutorialTask::kStageTitles[i];
+        client.dispatchPacket(variantCallFunction(protocol::callFunction::kOnConsoleMessage,
+                                                  {protocol::Variant(line)}));
+    }
+    bot::TutorialTask task;
+    LUM_CHECK(task.start(client).isOk());
+    LUM_CHECK(task.update(client, 100) == bot::TaskState::Waiting);
+    LUM_CHECK_EQ(std::string(task.stageTitle()), "Set your World Lock as a Home");
+
+    const core::Storage storage(tree.path.string());
+    const auto checkpoint = storage.readJson(storage.path("bots/tutorial/TUTORIALTEST.json"));
+    LUM_CHECK(checkpoint.hasValue());
+    if (!checkpoint.hasValue()) return;
+    LUM_CHECK_EQ(checkpoint.value().getString("last_confirmed", ""), "Dig Down and Break Lava Blocks");
+}
+
+LUM_TEST(Tutorial, remembersServerProgressWhenTheNextTutorialWorldHasNoStarterLock) {
+    TempTree tree("tutorial-checkpoint");
+    const ScopedEnv home("ZEPHYR_HOME", tree.path.string());
+    CollectingBot fixture;
+    auto& client = fixture.bot;
+    client.dispatchPacket(setHasGrowIdPacket("TutorialTest"));
+    client.dispatchPacket(variantCallFunction(protocol::callFunction::kFTUESetBeginingState,
+                                              {protocol::Variant(int32_t{1})}));
+    client.dispatchPacket(inventoryPacket(inventoryBlob(16, {})));
+    bot::TutorialTask first;
+    LUM_CHECK(first.start(client).isOk());
+    client.dispatchPacket(variantCallFunction(protocol::callFunction::kOnConsoleMessage,
+        {protocol::Variant(std::string("Congratulations, You have completed the task: `oLock the World``."))}));
+    LUM_CHECK(first.update(client, 100) == bot::TaskState::Waiting);
+    LUM_CHECK_EQ(first.stage(), size_t{1});
+    const auto checkpoint = tree.path / "bots" / "tutorial" / "TUTORIALTEST.json";
+    LUM_CHECK(fs::exists(checkpoint));
+
+    client.dispatchPacket(inventoryPacket(inventoryBlob(16, {{9640, 1}})));
+    bot::TutorialTask next;
+    LUM_CHECK(next.start(client).isOk());
+    LUM_CHECK(next.update(client, 200) == bot::TaskState::Waiting);
+    LUM_CHECK_EQ(next.stage(), size_t{0});
+    client.dispatchPacket(inventoryPacket(inventoryBlob(16, {})));
+    LUM_CHECK(next.update(client, 300) == bot::TaskState::Waiting);
+    LUM_CHECK_EQ(next.stage(), size_t{1});
+}
+
 LUM_TEST(ProfileMigration, adoptsTheOldFolderOnceAndLeavesItAsABackup) {
     TempTree tree("profile-migration");
     const fs::path local = tree.path / "LocalAppData";
@@ -8222,7 +10041,10 @@ LUM_TEST(BotManager, plantMigratesSingleFarmAndPersistsAnOrderedList) {
         auto config = planter->configSnapshot();
         LUM_CHECK_EQ(config.plantHarvest.farms.size(), size_t{1});
         LUM_CHECK_EQ(config.plantHarvest.farms.front(), expected.front());
+        LUM_CHECK(!config.plantHarvest.splice);
         config.plantHarvest.farms = expected;
+        config.plantHarvest.splice = true;
+        config.plantHarvest.spliceSeed = 11;
         planter->updateConfig(std::move(config));
         LUM_CHECK(manager.save().isOk());
     }
@@ -8233,6 +10055,76 @@ LUM_TEST(BotManager, plantMigratesSingleFarmAndPersistsAnOrderedList) {
     LUM_CHECK(planter->config().plantHarvest.farms == expected);
     LUM_CHECK_EQ(planter->config().plantHarvest.storage, "STORE");
     LUM_CHECK_EQ(planter->config().plantHarvest.seed, 3u);
+    LUM_CHECK(planter->config().plantHarvest.splice);
+    LUM_CHECK_EQ(planter->config().plantHarvest.spliceSeed, 11u);
+}
+
+LUM_TEST(BotManager, directWithoutHostsUsesOneSettingForNewAndSavedBots) {
+    TempTree tree("direct-without-hosts");
+    const ScopedEnv home("ZEPHYR_HOME", tree.path.string());
+    const auto file = tree.path / "bots" / "bots.json";
+    std::filesystem::create_directories(file.parent_path());
+    writeTextFile(file, R"({"bots":[{"name":"direct","username":"direct","ignore_hosts_for_direct":true},
+                                      {"name":"normal","username":"normal"}]})");
+    const game::ItemDatabase items;
+    constexpr char key[] = "bots.ignore_hosts_for_direct";
+    core::Config config;
+    bot::BotManager manager(nullptr, &config, &items);
+    LUM_CHECK(manager.load().isOk());
+    auto* direct = manager.find(std::string_view("direct"));
+    auto* normal = manager.find(std::string_view("normal"));
+    LUM_CHECK(direct != nullptr && normal != nullptr);
+    if (direct == nullptr || normal == nullptr) return;
+    const auto prepareWithoutLogin = [&](bot::Bot& account) {
+        const auto started = manager.start(account.id());
+        LUM_CHECK(!started.isOk() && started.error().code() == ErrorCode::BOT_CREDENTIALS_MISSING);
+    };
+    prepareWithoutLogin(*direct);
+    LUM_CHECK(!direct->connection().settings().ignoreHostsFile);
+
+    auto automatic = direct->configSnapshot();
+    automatic.proxyFromPool = true;
+    automatic.proxyHost = "127.0.0.1";
+    automatic.proxyPort = 1080;
+    direct->updateConfig(std::move(automatic));
+    config.setBool(key, true);
+    prepareWithoutLogin(*direct);
+    prepareWithoutLogin(*normal);
+    LUM_CHECK(direct->connection().settings().ignoreHostsFile);
+    LUM_CHECK(!direct->connection().settings().useSocks5);
+    LUM_CHECK(normal->connection().settings().ignoreHostsFile);
+    const auto added = manager.create(bot::BotConfig{.name = "new", .username = "new"});
+    LUM_CHECK(added.hasValue());
+    if (!added.hasValue()) return;
+    auto* newest = manager.find(added.value());
+    LUM_CHECK(newest != nullptr);
+    if (newest == nullptr) return;
+    prepareWithoutLogin(*newest);
+    LUM_CHECK(newest->connection().settings().ignoreHostsFile);
+
+    auto manual = normal->configSnapshot();
+    manual.proxyHost = "127.0.0.1";
+    manual.proxyPort = 1080;
+    normal->updateConfig(std::move(manual));
+    prepareWithoutLogin(*normal);
+    LUM_CHECK(normal->connection().settings().useSocks5);
+    LUM_CHECK(!normal->connection().settings().ignoreHostsFile);
+
+    const auto configFile = (tree.path / "config.json").string();
+    LUM_CHECK(config.save(configFile).isOk());
+    core::Config reloaded;
+    LUM_CHECK(reloaded.load(configFile).isOk());
+    LUM_CHECK(reloaded.getBool(key));
+    config.setBool(key, false);
+    LUM_CHECK(direct->connection().settings().ignoreHostsFile);
+    prepareWithoutLogin(*direct);
+    LUM_CHECK(!direct->connection().settings().ignoreHostsFile);
+    for (const auto* host : {"127.0.0.1", "::1"}) {
+        const auto result = net::resolve(host, 17091, true);
+        LUM_CHECK(result.hasValue());
+        LUM_CHECK_EQ(result.value().front().address, std::string(host));
+        LUM_CHECK_EQ(result.value().front().port, uint16_t{17091});
+    }
 }
 
 LUM_TEST(PlaceBreak, anOldThreeByThreeMaskMovesOntoTheFiveByFiveGrid) {    // The grid grew from 3x3 to 5x5 on 2026-11-10 and the bit numbers moved
@@ -8283,6 +10175,102 @@ LUM_TEST(PlaceBreak, anOldThreeByThreeMaskMovesOntoTheFiveByFiveGrid) {    // Th
     if (fresh != nullptr) {
         LUM_CHECK_EQ(fresh->config().placeBreakMask, uint32_t{96});
     }
+}
+
+LUM_TEST(BotSettingsPreset, appliesToSelectedBotsAndRollsBackOnSaveFailure) {
+    TempTree tree("bot-settings-preset");
+    const ScopedEnv home("ZEPHYR_HOME", tree.path.string());
+    ItemDatabase items;
+    items.loadBuiltIn();
+    bot::BotManager manager(nullptr, nullptr, &items);
+    bot::BotConfig config;
+    config.name = "preset-source";
+    config.autoFarm.autoCollect = true;
+    config.autoFarm.itemBlacklist = {2, 4};
+    config.collectRangeTiles = 6;
+    config.autoTutorial = true;
+    const auto source = manager.create(config);
+    bot::BotConfig target;
+    target.username = "unchanged-account";
+    target.name = "target-one";
+    const auto first = manager.create(target);
+    target.name = "target-two";
+    const auto second = manager.create(target);
+    target.name = "excluded";
+    const auto excluded = manager.create(target);
+    LUM_CHECK(source.hasValue() && first.hasValue() && second.hasValue() && excluded.hasValue());
+    if (!source.hasValue() || !first.hasValue() || !second.hasValue() || !excluded.hasValue()) return;
+
+    const auto document = bot::BotSettingsPreset::fromConfig(config).toJson();
+    LUM_CHECK(document["username"].isNull());
+    const auto preset = bot::BotSettingsPreset::fromJson(document);
+    LUM_CHECK(preset.hasValue());
+    if (!preset.hasValue()) return;
+    const std::vector<uint32_t> selected{first.value(), second.value()};
+    const auto file = tree.path / "bots" / "bots.json";
+    std::filesystem::create_directories(file);
+    LUM_CHECK(!manager.applySettingsPreset(preset.value(), selected).isOk());
+    LUM_CHECK(!manager.find(first.value())->configSnapshot().autoFarm.autoCollect);
+    LUM_CHECK(!manager.find(second.value())->configSnapshot().autoFarm.autoCollect);
+    std::filesystem::remove(file);
+    LUM_CHECK(manager.applySettingsPreset(preset.value(), selected).isOk());
+    LUM_CHECK(manager.find(first.value())->configSnapshot().autoFarm.autoCollect);
+    LUM_CHECK(manager.find(second.value())->configSnapshot().autoTutorial);
+    LUM_CHECK(!manager.find(excluded.value())->configSnapshot().autoFarm.autoCollect);
+    LUM_CHECK_EQ(manager.find(first.value())->configSnapshot().username, target.username);
+
+    auto invalid = document;
+    invalid.set("auto_enter_portals", "false");
+    LUM_CHECK(bot::BotSettingsPreset::fromJson(invalid).hasError());
+    bot::BotSettingsPreset off;
+    off.collect = bot::BotSettingsPreset::Collect{{}, 5};
+    LUM_CHECK(manager.applySettingsPreset(off, {first.value()}).isOk());
+
+    bot::BotManager loaded(nullptr, nullptr, &items);
+    LUM_CHECK(loaded.load().isOk());
+    const auto* reloadedFirst = loaded.find(std::string_view("target-one"));
+    const auto* reloadedSecond = loaded.find(std::string_view("target-two"));
+    LUM_CHECK(reloadedFirst != nullptr && reloadedSecond != nullptr);
+    if (reloadedFirst == nullptr || reloadedSecond == nullptr) return;
+    LUM_CHECK(!reloadedFirst->configSnapshot().autoFarm.autoCollect);
+    LUM_CHECK(reloadedSecond->configSnapshot().autoFarm.autoCollect);
+}
+
+LUM_TEST(ClientIdentity, customValuesRoundTripForOneBot) {
+    TempTree tree("bot-client-overrides");
+    const ScopedEnv home("ZEPHYR_HOME", tree.path.string());
+    ItemDatabase items;
+    items.loadBuiltIn();
+
+    bot::BotConfig custom;
+    custom.name = "custom";
+    custom.clientMac = "02:04:06:08:0A:0C";
+    custom.clientRid = std::string(32, 'A');
+    custom.clientWk = "NONE0";
+    custom.clientProtocol = 230;
+    custom.clientPlatform = bot::ClientPlatform::MacOs;
+    bot::BotConfig defaults;
+    defaults.name = "defaults";
+    {
+        bot::BotManager manager(nullptr, nullptr, &items);
+        LUM_CHECK(manager.create(custom).hasValue());
+        LUM_CHECK(manager.create(defaults).hasValue());
+        LUM_CHECK(manager.save().isOk());
+    }
+
+    bot::BotManager loaded(nullptr, nullptr, &items);
+    LUM_CHECK(loaded.load().isOk());
+    const auto* first = loaded.find(std::string_view("custom"));
+    const auto* second = loaded.find(std::string_view("defaults"));
+    LUM_CHECK(first != nullptr && second != nullptr);
+    if (first == nullptr || second == nullptr) return;
+    LUM_CHECK_EQ(first->config().clientMac, custom.clientMac);
+    LUM_CHECK_EQ(first->config().clientRid, custom.clientRid);
+    LUM_CHECK_EQ(first->config().clientWk, custom.clientWk);
+    LUM_CHECK_EQ(first->config().clientProtocol, custom.clientProtocol);
+    LUM_CHECK(first->config().clientPlatform == bot::ClientPlatform::MacOs);
+    LUM_CHECK_EQ(second->config().clientProtocol, uint32_t{0});
+    LUM_CHECK(second->config().clientPlatform == bot::ClientPlatform::Auto);
 }
 
 LUM_TEST(ChatSpam, randomIntervalRoundTripsThroughBotsJson) {

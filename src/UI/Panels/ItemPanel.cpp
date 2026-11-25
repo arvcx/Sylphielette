@@ -21,9 +21,7 @@
 
 namespace zephyr::ui {
 
-/// The selected item's sprite on a checkerboard tile, iOS-specimen style: a
-/// big tile first, the name underneath. The checkerboard is what makes
-/// transparency read as transparency instead of "the palette is broken".
+/// The selected item's sprite on a checkerboard that shows transparency.
 /// The sprite comes from the same texture cache the world renderer uses
 /// (context.atlas); when it is not resident yet the honest fallback is the
 /// flat placeholder block carrying the real id.
@@ -97,32 +95,21 @@ static void drawItemSpecimen(AtlasTextures* atlas, const game::ItemDefinition* d
                       ImGui::ColorConvertFloat4ToU32(ImVec4(1.0f, 1.0f, 1.0f, 0.9f)),
                       idText.c_str());
     }
-    ImGui::Dummy(ImVec2(0.0f, size));
+    ImGui::Dummy(ImVec2(size, size));
 }
 
 void ItemPanel::drawAssets(PanelContext& context) {
     core::AppContext& app = *context.app;
 
-    // The asset section is gone: tiles are downloaded automatically on first run
-    // and there is nothing to point at. The only thing worth a row is the honest
-    // state of the sprite set, because without it every tile draws as a flat id
-    // block and that would otherwise be a silent surprise. The embedded set
-    // counts too: with sprites compiled into the executable an empty cache is no
-    // longer "tiles render as blocks", and saying so would be a lie the renderer
-    // contradicts on the very next page.
-    formSection("Sprite atlases");
     const size_t onDisk = app.assets.atlasCount;
     const size_t embedded = embeddedAtlasCount();
     if (onDisk == 0 && embedded == 0) {
-        coloredText("No sprite atlases available; tiles render as plain blocks carrying "
-                    "their item ID.",
-                    StatusKind::Warning, true);
-    } else if (onDisk == 0) {
-        // Embedded atlases exist; nothing to say — the renderer draws them.
+        coloredText("Sprite atlases unavailable. Previews show item IDs.", StatusKind::Warning,
+                    true);
     } else {
-        coloredText(std::to_string(onDisk) + " atlases on disk, " + std::to_string(embedded) +
-                        " built in.",
-                    StatusKind::Success);
+        if (ImGui::GetContentRegionAvail().x >= space(125)) ImGui::SameLine(0.0f, space(4));
+        mutedText(std::to_string(onDisk) + " sprite atlases cached, " +
+                  std::to_string(embedded) + " built in");
     }
 }
 
@@ -130,13 +117,14 @@ void ItemPanel::draw(PanelContext& context) {
     core::AppContext& app = *context.app;
     beginPanelPage("items");
 
-    // The source line is always shown, because whether a real items.dat was
-    // read decides how much of the panel is real data.
-    mutedText("Source: " + app.items.source() + "  (" + std::to_string(app.items.size()) +
-              " items)");
-    drawAssets(context);
+    const auto drawCatalogueStatus = [&] {
+        textEllipsized(countLabel(app.items.size(), "item") + " from " + app.items.source(),
+                       ImGui::GetContentRegionAvail().x * 0.57f, StatusKind::Idle);
+        drawAssets(context);
+    };
     if (!app.items.loaded()) {
-        emptyState("item database not loaded", "place data/items.dat in the storage data directory");
+        drawCatalogueStatus();
+        emptyState("Item database unavailable", "Place data/items.dat in the storage data directory.");
         endPanelPage();
         return;
     }
@@ -151,9 +139,12 @@ void ItemPanel::draw(PanelContext& context) {
         context.atlas->pump(budget);
     }
 
+    const float filterWidth = ImGui::GetContentRegionAvail().x;
+    const float previewWidth = toggleSwitchWidth("Preview first result");
+    const bool filtersFit = filterWidth >= space(156);
     searchInput("items_query", query_, "Search by name or ID");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(140.0f);
+    if (filtersFit) ImGui::SameLine();
+    ImGui::SetNextItemWidth(space(35));
     // The combo's labels and the enum it filters by are built from the SAME list,
     // and the selection is the enum itself, not a shifted index. The old code did
     // `static_cast<ItemCategory>(category_ - 1)`, which assumed index 1 is enum
@@ -187,20 +178,24 @@ void ItemPanel::draw(PanelContext& context) {
     // The real flag word is 16 bits wide; these are the bits the game itself
     // documents, so the filter only offers what can actually be read.
     const char* kFlags[] = {"Any", "Returnable", "Public", "Holiday", "Untradeable"};
-    ImGui::SetNextItemWidth(120.0f);
+    ImGui::SetNextItemWidth(space(30));
     ImGui::Combo("##flag", &flag_, kFlags, 5);
-    toggleSwitch("items_follow_search", "Preview first result", followSearch_);
+    if (filtersFit && filterWidth >= space(158) + previewWidth) ImGui::SameLine();
+    toggleSwitch("items_follow_search", "Preview first result", followSearch_, previewWidth);
 
+    ImGui::Spacing();
+    drawCatalogueStatus();
     ImGui::Separator();
 
     // Both halves share one height: the list scrolls inside it (ScrollY on the
     // table below) and the detail pane scrolls inside it too, so at 1100x700
     // neither side clips and the page itself does not need to scroll.
-    const float splitHeight = std::max(120.0f, ImGui::GetContentRegionAvail().y);
+    const float splitHeight = std::max(
+        1.0f, ImGui::GetContentRegionAvail().y - ImGui::GetStyle().CellPadding.y * 2.0f);
 
     // List + detail.
-    const bool ItemsplitVisible = ImGui::BeginTable("##itemsplit", 2, ImGuiTableFlags_SizingStretchProp);
-    if (ItemsplitVisible) {
+    const bool splitVisible = ImGui::BeginTable("##itemsplit", 2, ImGuiTableFlags_SizingStretchProp);
+    if (splitVisible) {
         // The list keeps a share, not a fixed 260: on the 720px minimum that left
         // the detail pane at roughly a third of the page and clipped long values.
         ImGui::TableSetupColumn(
@@ -219,7 +214,7 @@ void ItemPanel::draw(PanelContext& context) {
         DataTable table("##itemlist",
                         {{"ID", 60.0f, false, true, true, false},
                          {"Name", 0.0f, true, true, false, false}},
-                        ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                        ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
                             ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollY);
 
         // Filter and sort *before* begin(). The header click that changed the
@@ -306,7 +301,7 @@ void ItemPanel::draw(PanelContext& context) {
         // scrolls inside itself instead of pushing the page taller.
         const bool detailVisible = ImGui::BeginChild(
             "##item_detail", ImVec2(ImGui::GetContentRegionAvail().x, splitHeight),
-            ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_AlwaysVerticalScrollbar);
+            ImGuiChildFlags_AlwaysUseWindowPadding);
         if (detailVisible && definition == nullptr) {
             emptyState("Select an item");
         } else if (detailVisible) {
@@ -321,10 +316,9 @@ void ItemPanel::draw(PanelContext& context) {
             // classification on its right. The metadata groups follow directly
             // below it with normal spacing, so the pane reads as one block
             // instead of a floating tile over a distant table.
-            const float heroTop = ImGui::GetCursorPosY();
-            constexpr float kHeroSize = 96.0f;
-            drawItemSpecimen(context.atlas, definition, kHeroSize);
+            drawItemSpecimen(context.atlas, definition, space(20));
             ImGui::SameLine();
+            ImGui::BeginGroup();
             {
                 TextStyleScope title(TextStyle::H2);
                 textEllipsized(definition->name, ImGui::GetContentRegionAvail().x);
@@ -338,14 +332,13 @@ void ItemPanel::draw(PanelContext& context) {
                 badge(std::string(type));
             }
             if (actionButton(icon::Copy, "Copy ID", true,
-                             ("Copy " + std::to_string(definition->id)).c_str())) {
+                             ("Copy " + std::to_string(definition->id)).c_str(),
+                             0, 0.0f, ButtonVariant::Quiet)) {
                 const std::string idText = std::to_string(definition->id);
                 ImGui::SetClipboardText(idText.c_str());
                 notify(definition->name + " (ID " + idText + ") copied", StatusKind::Success);
             }
-            // The right-hand column can end above the sprite's bottom edge;
-            // close the hero row at the taller of the two.
-            ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), heroTop + kHeroSize + space(1)));
+            ImGui::EndGroup();
             // The description is real item data (the trailing string of the
             // items.dat record), not filler: some records carry "No info."
             // here. It belongs with the item, directly under its identity,
@@ -420,8 +413,10 @@ void ItemPanel::draw(PanelContext& context) {
             // Two columns only when each cell still leaves a propertyRow
             // readable (label + value); the split-list width is untouched,
             // so the name column keeps its minimum either way.
-            if (ImGui::GetContentRegionAvail().x >= 440.0f &&
-                ImGui::BeginTable("##item_meta", 2, ImGuiTableFlags_SizingStretchProp)) {
+            const float metadataWidth = ImGui::GetContentRegionAvail().x;
+            if (metadataWidth >= space(120) &&
+                ImGui::BeginTable("##item_meta", 2, ImGuiTableFlags_SizingStretchSame,
+                                  ImVec2(metadataWidth, 0.0f))) {
                 ImGui::TableNextColumn();
                 drawGeneral();
                 drawGameplay();

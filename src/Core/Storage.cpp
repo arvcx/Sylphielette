@@ -255,36 +255,45 @@ Status Storage::readFile(const std::string& path, std::string& out) const {
 }
 
 Status Storage::writeFileAtomic(const std::string& path, std::string_view contents) const {
-    const fs::path target(path);
-    Status dirStatus = ensureDirectory(target.parent_path().string());
-    if (!dirStatus.isOk()) {
-        return dirStatus;
+    return writeNativeFileAtomic(fs::path(path), contents);
+}
+
+Status Storage::writeNativeFileAtomic(const fs::path& target, std::string_view contents) const {
+    const auto utf8 = target.u8string();
+    const std::string path(utf8.begin(), utf8.end());
+    std::error_code ec;
+    if (!target.parent_path().empty()) {
+        fs::create_directories(target.parent_path(), ec);
+        if (ec) return Error(ErrorCode::STORAGE_UNAVAILABLE, "cannot create parent directory")
+            .with("path", path).with("reason", ec.message());
     }
 
-    const std::string tempPath = path + ".tmp-" + uniqueSuffix();
+    fs::path tempPath = target;
+    tempPath += ".tmp-" + uniqueSuffix();
     {
         std::ofstream stream(tempPath, std::ios::binary | std::ios::trunc);
         if (!stream.is_open()) {
-            return Error(ErrorCode::STORAGE_UNAVAILABLE, "cannot open for writing: " + tempPath)
-                .with("path", tempPath);
+            return Error(ErrorCode::STORAGE_UNAVAILABLE, "cannot open temporary file for writing")
+                .with("path", path);
         }
         stream.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+        stream.close();
         if (!stream.good()) {
-            return Error(ErrorCode::STORAGE_UNAVAILABLE, "write failed: " + tempPath).with("path", tempPath);
+            std::error_code ignored;
+            fs::remove(tempPath, ignored);
+            return Error(ErrorCode::STORAGE_UNAVAILABLE, "write failed").with("path", path);
         }
     }
 
-    std::error_code ec;
-    fs::rename(tempPath, path, ec);
+    fs::rename(tempPath, target, ec);
     if (ec) {
-        // Fall back to copy + remove for cross device renames.
-        fs::copy_file(tempPath, path, fs::copy_options::overwrite_existing, ec);
-        fs::remove(tempPath, ec);
-        if (ec) {
-            return Error(ErrorCode::STORAGE_UNAVAILABLE, "cannot replace file: " + path)
-                .with("path", path)
-                .with("reason", ec.message());
-        }
+        // The temporary file is in the same directory. If replacement fails,
+        // keep the previous file intact and report the original error.
+        std::error_code ignored;
+        fs::remove(tempPath, ignored);
+        return Error(ErrorCode::STORAGE_UNAVAILABLE, "cannot replace file: " + path)
+            .with("path", path)
+            .with("reason", ec.message());
     }
     return Status::ok();
 }

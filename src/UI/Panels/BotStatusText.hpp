@@ -25,6 +25,15 @@ namespace zephyr::ui {
     return snapshot.hiddenBySignalJammer ? hidden : snapshot.name;
 }
 
+[[nodiscard]] inline bool botHasWorld(const bot::BotSnapshot& snapshot) {
+    return snapshot.worldWidth > 0 && snapshot.worldHeight > 0 && !snapshot.worldName.empty();
+}
+
+[[nodiscard]] inline const std::string& botWorldLabel(const bot::BotSnapshot& snapshot) {
+    static const std::string exit = "EXIT";
+    return botHasWorld(snapshot) ? snapshot.worldName : exit;
+}
+
 [[nodiscard]] inline bool botIsBanned(const bot::BotSnapshot& snapshot) {
     return snapshot.state == bot::BotState::Banned || snapshot.loginHoldKind == "banned";
 }

@@ -12,11 +12,14 @@
 
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -26,6 +29,7 @@
 
 #include "Bot/BotManager.hpp"
 #include "Bot/GrowtopiaAuthenticator.hpp"
+#include "Bot/ProviderToken.hpp"
 #include "Core/Application.hpp"
 #include "Core/TaskManager.hpp"
 #include "Game/Net/GrowtopiaLogin.hpp"
@@ -155,8 +159,28 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
     const float height = std::max(ImGui::GetFrameHeight(), available.y - 2.0f);
     const bool stacked = width < 650.0f;
     bool openAddBot = false;
+    bool previewSettings = false;
+    const auto previewPreset = [&](bot::BotSettingsPreset preset, std::string source,
+                                   uint32_t sourceId) {
+        settingsPreset_ = std::move(preset);
+        settingsSource_ = std::move(source);
+        settingsTargets_.clear();
+        for (const auto& row : all) {
+            if (row.id != sourceId && batchSelection_.contains(row.id)) {
+                settingsTargets_.push_back(row.id);
+            }
+        }
+        settingsGroups_.fill(true);
+        previewSettings = true;
+    };
     const auto sidebar = [&] {
-        searchInput("bots_filter", filter_, "Search");
+        const float sidebarWidth = ImGui::GetContentRegionAvail().x;
+        const float addWidth = stacked ? std::min(space(35), sidebarWidth) : sidebarWidth;
+        openAddBot = actionButton(icon::User, "Add bot", true,
+                                  "Add a bot by credentials or by a seller token", 0, addWidth,
+                                  ButtonVariant::Primary);
+        if (stacked && sidebarWidth > addWidth + space(40)) ImGui::SameLine();
+        searchInput("bots_filter", filter_, "Search bots");
         const auto matchesFilter = [&](const bot::BotSnapshot& row) {
             return filter_.empty() ||
                    (botDisplayName(row) + " " + row.worldName).find(filter_) != std::string::npos;
@@ -173,11 +197,35 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
             failed = reconnectBatch_->failed;
             current = reconnectBatch_->current;
         }
-        // The selection row only exists while something is selected. It used
-        // to be always there: "Select all | 0 selected" and a disabled
-        // "Reconnect selected" on every page load, which is two controls that
-        // do nothing and a count of nothing.
+        // Batch selection stays separate from the bot open in the detail pane.
         if (!batchSelection_.empty()) {
+            if (actionButton("", "Import settings", true, nullptr, 1)) {
+                std::string path;
+                if (pickSettingsFile("Import bot settings", path)) {
+                    const std::filesystem::path file(std::u8string_view(
+                        reinterpret_cast<const char8_t*>(path.data()), path.size()));
+                    std::error_code error;
+                    const auto bytes = std::filesystem::file_size(file, error);
+                    if (error || bytes > 1024 * 1024) {
+                        notify("Cannot read bot settings or file exceeds 1 MB", StatusKind::Error);
+                    } else {
+                        std::ifstream input(file, std::ios::binary);
+                        std::string text(static_cast<size_t>(bytes), '\0');
+                        if (!input.read(text.data(), static_cast<std::streamsize>(text.size()))) {
+                            notify("Cannot read bot settings", StatusKind::Error);
+                        } else {
+                            const auto json = core::JsonValue::parse(text);
+                            if (json.hasError()) {
+                                notify(json.error().toString(), StatusKind::Error);
+                            } else {
+                                auto preset = bot::BotSettingsPreset::fromJson(json.value());
+                                if (preset.hasError()) notify(preset.error().toString(), StatusKind::Error);
+                                else previewPreset(std::move(preset.value()), "JSON preset", 0);
+                            }
+                        }
+                    }
+                }
+            }
             ImGui::BeginDisabled(running);
             if (ImGui::SmallButton("Clear selection")) {
                 batchSelection_.clear();
@@ -252,8 +300,11 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
                 }
             }
         }
-        const float footerHeight = 3.0f * ImGui::GetFrameHeightWithSpacing();
-        if (ImGui::BeginChild("##bot_rows", ImVec2(0, -footerHeight), ImGuiChildFlags_Borders)) {
+        ImGui::Separator();
+        const float footerHeight = 2.0f * ImGui::GetFrameHeightWithSpacing() +
+                                   ImGui::GetStyle().ItemSpacing.y + space(1);
+        if (ImGui::BeginChild("##bot_rows", ImVec2(0, -footerHeight), ImGuiChildFlags_None,
+                              ImGuiWindowFlags_NoBackground)) {
             for (const auto& row : all) {
                 if (!matchesFilter(row)) continue;
                 ImGui::PushID(static_cast<int>(row.id));
@@ -261,7 +312,7 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
                 // Smaller checkbox for this dense sidebar. ImGui has no
                 // SmallCheckbox member, so it comes from the theme's style var
                 // (GrabPadding) like the other small controls.
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 2.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(space(1), space(1) * 0.5f));
                 const bool edited = ImGui::Checkbox("##batch", &checked);
                 ImGui::PopStyleVar();
                 if (edited) {
@@ -271,16 +322,18 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
                 ImGui::SameLine();
                 std::string name = botDisplayName(row);
                 const bool banned = botIsBanned(row);
-                if (banned) name += " (BANNED)";
+                if (banned) name += " (Banned)";
                 const bool online = bot::isOnline(row.state);
+                const bool editing = context.selectedBotId == row.id;
+                if (editing) ImGui::PushStyleColor(ImGuiCol_Header, palette().accentSoft);
                 if (online || banned) {
                     ImGui::PushStyleColor(ImGuiCol_Text, statusColor(
                         online ? StatusKind::Success : StatusKind::Error));
                 }
-                const float selectableWidth = ImGui::GetContentRegionAvail().x;
+                const float markerInset = editing ? space(2) : 0.0f;
+                const float selectableWidth = std::max(0.0f, ImGui::GetContentRegionAvail().x - markerInset);
                 const std::string visibleName = ellipsize(name, selectableWidth);
-                if (ImGui::Selectable((visibleName + "###bot_name").c_str(),
-                                      context.selectedBotId == row.id || checked,
+                if (ImGui::Selectable((visibleName + "###bot_name").c_str(), editing,
                                       0, ImVec2(0, ImGui::GetFrameHeight()))) {
                     context.selectedBotId = row.id;
                     if (!running && ImGui::GetIO().KeyCtrl) {
@@ -289,29 +342,60 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
                     }
                 }
                 if (online || banned) ImGui::PopStyleColor();
-                // A name wider than the row is clipped by the Selectable itself,
-                // so the full name (with the BANNED suffix) is disclosed on
-                // hover. Measured, not always-on: short names get no tooltip.
-                // Skipped while the row's popup is open, so it cannot draw
-                // over the right-click menu.
-                if (visibleName != name &&
-                    !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
-                    setTooltip(name);
+                if (editing) {
+                    ImGui::PopStyleColor();
+                    const ImVec2 min = ImGui::GetItemRectMin();
+                    const ImVec2 max = ImGui::GetItemRectMax();
+                    const float markerWidth = std::max(2.0f, space(1) * 0.5f);
+                    const float right = max.x - space(1);
+                    ImGui::GetWindowDrawList()->AddRectFilled(
+                        ImVec2(right - markerWidth, min.y + space(1)),
+                        ImVec2(right, max.y - space(1)),
+                        ImGui::GetColorU32(palette().accent), markerWidth * 0.5f);
                 }
-                if (ImGui::IsItemClicked(ImGuiMouseButton_Right) && (online || !banned)) {
+                if (ImGui::IsItemHovered() && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+                    std::string tooltip = editing ? "Editing " + name : name;
+                    tooltip += "\n";
+                    tooltip += bot::toString(row.state);
+                    if (online && row.pingMs > 0) tooltip += "\n" + std::to_string(row.pingMs) + " ms";
+                    const auto hold = loginHoldLabel(row);
+                    if (!hold.empty()) tooltip += "\n" + hold;
+                    setTooltip(tooltip);
+                }
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
                     context.selectedBotId = row.id;
                     ImGui::OpenPopup("##bot_menu");
                 }
                 if (ImGui::BeginPopup("##bot_menu")) {
-                    const bool actEnabled = !botIsBusy(row.state) && !running;
-                    if (online) {
-                        if (ImGui::MenuItem("Disconnect", nullptr, false, actEnabled)) {
-                            if (bot::Bot* bot = app.bots->find(row.id)) {
-                                static_cast<void>(bot->stop(bot::DisconnectReason::UserRequest));
+                    const bool hasTargets = batchSelection_.size() > batchSelection_.count(row.id);
+                    if (ImGui::MenuItem("Copy settings", nullptr, false, hasTargets)) {
+                        if (const auto* source = app.bots->find(row.id)) {
+                            previewPreset(bot::BotSettingsPreset::fromConfig(source->configSnapshot()),
+                                          botDisplayName(row), row.id);
+                        }
+                    }
+                    if (ImGui::MenuItem("Export settings")) {
+                        if (const auto* source = app.bots->find(row.id)) {
+                            const auto preset = bot::BotSettingsPreset::fromConfig(source->configSnapshot());
+                            std::string path;
+                            if (pickSettingsFile("Export bot settings", path, "zephyr-settings.json")) {
+                                const std::filesystem::path file(std::u8string_view(
+                                    reinterpret_cast<const char8_t*>(path.data()), path.size()));
+                                const auto saved = app.storage.writeNativeFileAtomic(
+                                    file, preset.toJson().dump(2) + "\n");
+                                notify(saved.isOk() ? "Settings exported" : saved.error().toString(),
+                                       saved.isOk() ? StatusKind::Success : StatusKind::Error);
                             }
-                            ImGui::CloseCurrentPopup();
+                        }
+                    }
+                    ImGui::Separator();
+                    if (online) {
+                        if (ImGui::MenuItem("Disconnect", nullptr, false, !running)) {
+                            const auto status = app.bots->stop(row.id);
+                            if (!status.isOk()) notify(status.error().toString(), StatusKind::Error);
                         }
                     } else if (!banned) {
+                        const bool actEnabled = !botIsBusy(row.state) && !running;
                         if (ImGui::MenuItem("Connect", nullptr, false, actEnabled)) {
                             static_cast<void>(startBotAsync(app, row.id));
                             ImGui::CloseCurrentPopup();
@@ -328,108 +412,85 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
             if (!hasMatches) mutedText("No matching bots", true);
         }
         ImGui::EndChild();
-        openAddBot = actionButton(icon::User, "Add bot", true,
-                                  "Add a bot by credentials or by a seller token", 1, 0.0f,
-                                  ButtonVariant::Primary);
+        ImGui::Separator();
+        const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        if (actionButton("", "Start all", true, nullptr, 0, half)) {
+            static_cast<void>(startAllBotsAsync(app));
+        }
+        ImGui::SameLine();
+        if (actionButton("", "Stop all", true, nullptr, 0, half)) {
+            static_cast<void>(app.bots->stopAll());
+        }
         const size_t deleteCount = batchSelection_.empty() ? (app.bots->find(context.selectedBotId) ? 1u : 0u)
                                                            : batchSelection_.size();
         if (actionButton(icon::Delete, deleteCount > 1 ? "Remove selected" : "Remove bot",
                          deleteCount > 0 && !running,
                          "Remove the selected bot(s) and clear their stored credentials", 1, 0.0f,
-                         ButtonVariant::Destructive)) {
+                         ButtonVariant::Quiet)) {
             pendingDeleteIds_.clear();
             if (batchSelection_.empty()) pendingDeleteIds_.push_back(context.selectedBotId);
             else pendingDeleteIds_.assign(batchSelection_.begin(), batchSelection_.end());
             confirmDeleteOpen_ = true;
         }
-        const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-        if (ImGui::Button("Start all", ImVec2(half, 0))) static_cast<void>(startAllBotsAsync(app));
-        ImGui::SameLine();
-        if (ImGui::Button("Stop all", ImVec2(half, 0))) static_cast<void>(app.bots->stopAll());
     };
     const auto details = [&] { if (detail != nullptr) detail->draw(context, true); };
     if (all.empty()) {
-        const float cardWidth = std::min(space(74), width);
-        const auto& style = ImGui::GetStyle();
-        const float cardHeight = textSize(TextStyle::H1) + ImGui::GetTextLineHeight() +
-                                 ImGui::GetFrameHeight() + space(2) +
-                                 3.0f * style.ItemSpacing.y + 2.0f * style.WindowPadding.y;
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (width - cardWidth) * 0.5f);
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::max(0.0f, (available.y - cardHeight) * 0.5f));
-        if (beginCard("empty_fleet", "", cardWidth)) {
-            const auto center = [](float itemWidth) {
-                const float offset = (ImGui::GetContentRegionAvail().x - itemWidth) * 0.5f;
-                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, offset));
-            };
-            {
-                constexpr const char* heading = "No bots yet";
-                const TextStyleScope title(TextStyle::H1);
-                center(ImGui::CalcTextSize(heading).x);
-                ImGui::TextUnformatted(heading);
-            }
-            constexpr const char* description = "Add your first bot to get started.";
-            center(ImGui::CalcTextSize(description).x);
-            mutedText(description, true);
-            ImGui::Dummy(ImVec2(0.0f, space(2)));
-            const float buttonWidth = std::min(space(26), ImGui::GetContentRegionAvail().x);
-            center(buttonWidth);
-            openAddBot = actionButton(icon::User, "Add bot", true, nullptr, 0, buttonWidth,
-                                      ButtonVariant::Primary);
-        }
-        endCard();
+        emptyState("No bots yet", {}, icon::Bots, "Add bot",
+                   [&] { openAddBot = true; });
     } else if (!stacked) {
-        if (ImGui::BeginTable("##bots_workspace_split", 2, ImGuiTableFlags_SizingStretchProp,
-                              ImVec2(width, height))) {
-            ImGui::TableSetupColumn("##list", ImGuiTableColumnFlags_WidthFixed,
-                                    std::clamp(width * 0.20f, 192.0f, 240.0f));
-            ImGui::TableSetupColumn("##details", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            if (ImGui::BeginChild("##bots_sidebar", ImVec2(0, 0), ImGuiChildFlags_Borders)) sidebar();
-            ImGui::EndChild();
-            ImGui::TableNextColumn();
-            if (ImGui::BeginChild("##bots_details", ImVec2(0, 0), ImGuiChildFlags_Borders)) details();
-            ImGui::EndChild();
-            ImGui::EndTable();
-        }
+        const float sidebarWidth = std::clamp(width * 0.25f, space(36), space(64));
+        if (ImGui::BeginChild("##bots_sidebar", ImVec2(sidebarWidth, height),
+                              ImGuiChildFlags_Borders)) sidebar();
+        ImGui::EndChild();
+        ImGui::SameLine(0.0f, space(3));
+        if (ImGui::BeginChild("##bots_details", ImVec2(0, height), ImGuiChildFlags_None,
+                              ImGuiWindowFlags_NoBackground)) details();
+        ImGui::EndChild();
     } else {
-        // Stacked split shares the available height instead of fixed 260/360:
-        // at 1100x700 the fixed pair exceeded the content region and the
-        // details child clipped fleet rows. Both children scroll internally.
         const float sidebarMax = height * 0.6f;
-        const float sidebarH = std::clamp(height * 0.42f, std::min(180.0f, sidebarMax), sidebarMax);
-        const float detailsH = std::max(120.0f, height - sidebarH - space(1));
+        const float sidebarH = std::clamp(height * 0.42f, std::min(space(45), sidebarMax), sidebarMax);
+        const float detailsH = std::max(ImGui::GetFrameHeight(),
+                                        height - sidebarH - ImGui::GetStyle().ItemSpacing.y);
         if (ImGui::BeginChild("##bots_sidebar", ImVec2(0, sidebarH), ImGuiChildFlags_Borders)) sidebar();
         ImGui::EndChild();
         if (ImGui::BeginChild("##bots_details", ImVec2(0, detailsH),
-                              ImGuiChildFlags_Borders)) details();
+                              ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) details();
         ImGui::EndChild();
     }
     if (openAddBot) ImGui::OpenPopup("Add bot##add_bot_modal");
-    // Form height derives from the page content height, not DisplaySize.y:
-    // the old 0.62*DisplaySize form was oversized on small windows.
-    const float formH = std::clamp(height * 0.62f, 240.0f, 420.0f);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(400, 0), ImVec2(560, std::max(320.0f, height + 80.0f)));
+    if (previewSettings) ImGui::OpenPopup("Apply settings##bot_settings");
+    drawSettingsPreview(context);
+    const ImVec2 viewportSize = ImGui::GetMainViewport()->WorkSize;
+    const float modalWidth = std::min(400.0f, viewportSize.x - space(4));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(modalWidth, 0),
+                                        ImVec2(modalWidth, viewportSize.y - space(4)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(space(3), space(3)));
     if (ImGui::BeginPopupModal("Add bot##add_bot_modal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         if (ImGui::BeginTabBar("##add_bot_modes")) {
             if (ImGui::BeginTabItem("Single bot")) {
-                if (ImGui::BeginChild("##add_bot_form", ImVec2(0, formH))) drawCreateForm(context);
-                ImGui::EndChild();
+                ImGui::Spacing();
+                drawCreateForm(context);
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Bulk ltoken")) {
-                if (ImGui::BeginChild("##bulk_token_form", ImVec2(0, formH))) drawBulkTokens(context);
-                ImGui::EndChild();
+                ImGui::Spacing();
+                drawBulkTokens(context);
                 ImGui::EndTabItem();
             }
             ImGui::EndTabBar();
         }
-        if (ImGui::Button("Close", ImVec2(-1, 0))) {
+        ImGui::Separator();
+        const float closeWidth = space(20);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
+                             std::max(0.0f, ImGui::GetContentRegionAvail().x - closeWidth));
+        if (ImGui::Button("Close", ImVec2(closeWidth, 0))) {
             std::ranges::fill(bulkTokens_, '\0');
+            resetGoogleSignIn();
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
     }
+    ImGui::PopStyleVar();
 
     // Batch-delete confirmation, same two-press shape as proxy removal.
     if (confirmAction("bots_delete", confirmDeleteOpen_,
@@ -471,8 +532,72 @@ void BotsPanel::draw(PanelContext& context, BotDetailPanel* detail) {
     drawWorkspace(context, detail);
 }
 
+void BotsPanel::drawSettingsPreview(PanelContext& context) {
+    ImGui::SetNextWindowSizeConstraints(ImVec2(space(96), 0.0f),
+        ImVec2(space(140), ImGui::GetMainViewport()->WorkSize.y - space(6)));
+    if (!ImGui::BeginPopupModal("Apply settings##bot_settings", nullptr,
+                                ImGuiWindowFlags_AlwaysAutoResize)) return;
+
+    mutedText("From " + settingsSource_, true);
+    auto selected = settingsPreset_;
+    const auto onOff = [](bool enabled) { return enabled ? "On" : "Off"; };
+    const auto toggleField = [&](const char* label, size_t index, std::optional<bool>& value) {
+        if (!value) return;
+        const std::string text = std::string(label) + "  " + onOff(*value);
+        ImGui::Checkbox(text.c_str(), &settingsGroups_[index]);
+        if (!settingsGroups_[index]) value.reset();
+    };
+    if (selected.collect) {
+        const auto& collect = *selected.collect;
+        const std::string text = std::string("AutoCollect  ") + onOff(collect.settings.autoCollect);
+        ImGui::Checkbox(text.c_str(), &settingsGroups_[0]);
+        mutedText(std::to_string(collect.radius) + " tiles, " +
+                  std::to_string(collect.settings.itemBlacklist.size()) + " blocked items", true);
+        if (!settingsGroups_[0]) selected.collect.reset();
+    }
+    toggleField("Auto Tutorial", 1, selected.tutorial);
+    toggleField("Auto-enter portals", 2, selected.enterPortals);
+    toggleField("Auto-accept lock access", 3, selected.acceptLockAccess);
+    if (selected.pacing) {
+        ImGui::Checkbox("Action pacing and Place & Break", &settingsGroups_[4]);
+        const auto& pacing = *selected.pacing;
+        mutedText("Punch " + std::to_string(pacing.punchMs) + " ms, place " +
+                  std::to_string(pacing.placeMs) + " ms");
+        if (!settingsGroups_[4]) selected.pacing.reset();
+    }
+
+    const auto proposed = selected.toJson();
+    ImGui::SeparatorText("Selected bots");
+    bool allAvailable = true;
+    for (const uint32_t id : settingsTargets_) {
+        const auto* target = context.app->bots->find(id);
+        if (target == nullptr) {
+            coloredText("A selected bot is no longer available", StatusKind::Error);
+            allAvailable = false;
+            continue;
+        }
+        const auto before = bot::BotSettingsPreset::fromConfig(target->configSnapshot()).toJson();
+        size_t changed = 0;
+        for (const auto& [key, value] : proposed.asObject()) {
+            if (key != "version" && before[key].dump(0) != value.dump(0)) ++changed;
+        }
+        propertyRow(botDisplayName(target->snapshot()), changed == 0
+            ? "No changes" : countLabel(changed, "group") + " to update");
+    }
+    if (actionButton("", "Apply", allAvailable && !selected.empty() && !settingsTargets_.empty(),
+                     nullptr, 0, 0.0f, ButtonVariant::Primary)) {
+        const auto status = context.app->bots->applySettingsPreset(selected, settingsTargets_);
+        notify(status.isOk() ? "Bot settings applied" : status.error().toString(),
+               status.isOk() ? StatusKind::Success : StatusKind::Error);
+        if (status.isOk()) ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
 void BotsPanel::drawBulkTokens(PanelContext& context) {
-    ImGui::TextWrapped("Paste one ltoken per line. Use name|ltoken to name a bot.");
+    coloredText("One ltoken or name|ltoken per line.", StatusKind::Idle, true);
     ImGui::InputTextMultiline(
         "##bulk_ltokens", bulkTokens_.data(), bulkTokens_.size(),
         ImVec2(-1, ImGui::GetTextLineHeightWithSpacing() * 8),
@@ -484,9 +609,8 @@ void BotsPanel::drawBulkTokens(PanelContext& context) {
             return 0;
         },
         &bulkTokens_);
-    ImGui::BeginDisabled(bulkTokens_.front() == '\0');
-    const bool import = ImGui::Button("Import tokens", ImVec2(-1, 0));
-    ImGui::EndDisabled();
+    const bool import = actionButton("", "Import bots", bulkTokens_.front() != '\0', nullptr, 0,
+                                     ImGui::GetContentRegionAvail().x, ButtonVariant::Primary);
     if (!import) return;
 
     auto& bots = *context.app->bots;
@@ -564,48 +688,14 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
         googleUseDirect_ = configBool(app, "proxy.force_direct", googleUseDirect_);
         settingsSeeded_ = true;
     }
-    // The modal's title is the "Add bot" the form used to draw for itself; a
-    // second heading directly under it would be the same words twice.
-
-    // Three ways to sign in, picked from a dropdown. A radio row was too wide
-    // for the sidebar and its labels clipped; a combo shows the current choice
-    // in full and opens the rest on demand. Only the fields for the chosen mode
-    // are shown, which keeps a form that offers three flows from looking like a
-    // wall.
-    ImGui::SeparatorText("Login method");
-    const char* kLoginModes[] = {"Legacy (Grow ID + password)", "Google (browser)",
-                                 "Token (paste ltoken)"};
-    // The Grow ID field is the width reference for this whole form: the password
-    // row shares its line with a Show button, so that field is this width minus
-    // the button, and the method combo above them is set to it too. A full-width
-    // combo over a narrower field is what made the top of the form overhang the
-    // rest of it.
-    const float showButtonWidth = ImGui::CalcTextSize("Show").x +
-                                  ImGui::GetStyle().FramePadding.x * 2.0f;
-    const float formFieldWidth =
-        std::max(ImGui::GetContentRegionAvail().x - showButtonWidth -
-                     ImGui::GetStyle().ItemSpacing.x,
-                 80.0f);
-    ImGui::SetNextItemWidth(formFieldWidth);
+    constexpr const char* kLoginModes[] = {"Grow ID + password", "Google", "ltoken"};
+    ImGui::PushItemWidth(-1.0f);
     if (ImGui::BeginCombo("##login_method", kLoginModes[loginMode_])) {
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < IM_ARRAYSIZE(kLoginModes); ++i) {
             const bool selected = loginMode_ == i;
             if (ImGui::Selectable(kLoginModes[i], selected)) {
                 loginMode_ = i;
-                // A method change clears the pending browser token: it belonged
-                // to the previous choice and attaching it to a different one
-                // would be the exact mix-up the token's own keying avoids.
-                pendingLtokenKey_.clear();
-                pendingLtokenUser_.clear();
-                googleTokenStored_ = false;
-                {
-                    // Every touch of signInStatus_ takes this lock: the fetch task
-                    // writes it from the pool while this frame draws, and a
-                    // concurrent clear()/assign on a std::string is a race, not
-                    // just a stale read.
-                    const std::lock_guard lock(googleUrlMutex_);
-                    signInStatus_.clear();
-                }
+                resetGoogleSignIn();
             }
             if (selected) {
                 ImGui::SetItemDefaultFocus();
@@ -614,46 +704,45 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
         ImGui::EndCombo();
     }
 
-    if (loginMode_ == static_cast<int>(LoginMode::Legacy)) {
-        // Legacy: the Grow ID and password the web handshake uses. Both fields
-        // take the same width, which the combo above them also uses, so the
-        // three rows of this form share one right edge.
-        textField("growid", username_, "Grow ID", 0, formFieldWidth);
-        // Masking is a flag on the same widget rather than a different one, so
-        // Show reveals what was actually typed instead of swapping in a second
-        // field with its own (empty) buffer.
+    const bool legacyMode = loginMode_ == static_cast<int>(LoginMode::Legacy);
+    const bool browserMode = loginMode_ == static_cast<int>(LoginMode::Google);
+    if (legacyMode) {
+        textField("growid", username_, "Grow ID");
+        const auto& style = ImGui::GetStyle();
+        const float revealWidth = std::max(ImGui::CalcTextSize("Show").x,
+                                           ImGui::CalcTextSize("Hide").x) +
+                                  style.FramePadding.x * 2.0f;
+        const float passwordWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x -
+                                                       revealWidth - style.ItemSpacing.x);
         textField("password", password_, "Password",
-                  showPassword_ ? 0 : ImGuiInputTextFlags_Password, formFieldWidth);
-        ImGui::SameLine(0.0f, 4.0f);
-        if (ImGui::SmallButton(showPassword_ ? "Hide" : "Show")) {
+                  showPassword_ ? 0 : ImGuiInputTextFlags_Password, passwordWidth);
+        ImGui::SameLine();
+        if (ImGui::Button(showPassword_ ? "Hide" : "Show", ImVec2(revealWidth, 0))) {
             showPassword_ = !showPassword_;
         }
-    } else if (loginMode_ == static_cast<int>(LoginMode::Google)) {
-        // Google: the email is typed into the pane's Google form for you
-        // (character by character with a randomised pause), so it has to be
-        // right here. The password is yours alone — it is typed in the pane and
-        // never reaches Zephyr. The Grow ID doubles as the fallback bot name
-        // and, for an email with no Growtopia account, the name submitted to the
-        // creation form.
-        textField("google_email", googleEmail_, "Google email", 0, formFieldWidth);
-        // The Grow ID is the account signed into -- and, when this email has no
-        // Growtopia account yet, the name to create. The pane submits it so an
-        // account with no Growtopia side is created without a second visit to
-        // the browser; blank leaves that form to the user.
-        textField("growid_google", username_, "Grow ID  |  or the name to create", 0,
-                  formFieldWidth);
+    } else if (browserMode) {
+        textField("google_email", googleEmail_, "Google email (optional)");
+        textField("growid_google", username_, "Grow ID (optional)");
     } else {
-        // Token: an ltoken obtained elsewhere (a browser, another tool). Two
-        // shapes are accepted: a bare ltoken, or the four-field
-        // `token|rid|mac|wk` an export carries. The identity fields are used to
-        // refresh the token; only the bare token rides the wire. The Grow ID
-        // names the bot.
-        textField("growid_token", username_, "Grow ID", 0, formFieldWidth);
-        textField("manual_ltoken", manualLtoken_, "ltoken  |  token|rid|mac|wk  |  token:..|rid:..",
-                  0, formFieldWidth);
+        textField("manual_ltoken", manualLtoken_, "Paste ltoken");
+        textField("growid_token", username_, "Grow ID (optional)");
     }
 
-    if (ImGui::CollapsingHeader("Options", &showOptions_)) {
+    if (ImGui::CollapsingHeader("Advanced")) {
+        constexpr const char* platforms[] = {"Platform (auto)", "Windows", "Android", "iOS", "macOS"};
+        ImGui::Combo("##client_platform", &clientPlatform_, platforms, IM_ARRAYSIZE(platforms));
+        textField("client_protocol", clientProtocol_, "Protocol (auto)",
+                  ImGuiInputTextFlags_CharsDecimal);
+        textField("client_mac", clientMac_, "MAC (auto)");
+        textField("client_rid", clientRid_, "RID (auto)");
+        textField("client_wk", clientWk_, "WK (auto)");
+        if (!legacyMode && !browserMode &&
+            (bot::looksLikeProviderToken(manualLtoken_) ||
+             std::count(manualLtoken_.begin(), manualLtoken_.end(), '|') >= 3)) {
+            coloredText("Imported token identity takes priority.", StatusKind::Idle, true);
+        }
+    }
+    if (ImGui::CollapsingHeader("Connection & proxy")) {
         // The display name is optional and `BotManager::create` already falls
         // back to the grow id when it is empty, so it only earns a field for
         // the handful of people who run two accounts off one grow id.
@@ -674,6 +763,10 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
         }
         textField("proxyUser", proxyUser_, "Proxy user (optional)");
         passwordField("proxyPass", proxyPass_, "Proxy password (optional)");
+        if (browserMode &&
+            toggleSwitch("google_use_direct", "Bypass proxy for Google sign-in", googleUseDirect_)) {
+            persistBool(app, "proxy.force_direct", googleUseDirect_);
+        }
 
         if (!proxyHost_.empty() && ImGui::Button("Test proxy")) {
             startProxyProbe(app);
@@ -692,6 +785,7 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
             }
         }
     }
+    ImGui::PopItemWidth();
 
     if (toggleSwitch("remember_credentials", "Remember credentials", rememberCredentials_)) {
         persistBool(app, "bots.remember_credentials", rememberCredentials_);
@@ -703,7 +797,6 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
     // installed; otherwise a spawned Chromium drives the same flow through its
     // debugger, so a VPS without WebView2 is not a dead end.
     SignInBackend* backend = ensureSignIn();
-    const bool browserMode = loginMode_ == static_cast<int>(LoginMode::Google);
     if (browserMode) {
         // The worker that fetched the dashboard URL has finished: start the pane,
         // typing the email and password the user entered above.
@@ -729,7 +822,7 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
             // bot will use *is* the name to create, so asking for it twice would
             // ask for the same string. A blank field used to leave the form to the
             // user, which parks a finished Google sign-in on an empty Growtopia
-            // form; a player-shaped name is generated instead, and the bot this
+            // form; a random name is generated instead, and the bot this
             // sign-in creates is named it (see `googleAccountName_`).
             const bool generatedName = username_.empty();
             googleAccountName_ = generatedName ? generateGrowId() : username_;
@@ -738,8 +831,7 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
                 // `performCreate` stores the captured token under that key before
                 // it calls `create` -- which is where a duplicate is refused. So a
                 // name already in the table would overwrite that bot's token and
-                // then fail to create anything. Draw again instead; the space is
-                // 128k wide, so this settles on the first or second try.
+                // then fail to create anything. Draw again if the name is taken locally.
                 for (int attempt = 0;
                      attempt < 8 && app.bots != nullptr &&
                      app.bots->find(googleAccountName_) != nullptr;
@@ -750,107 +842,50 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
                          "[google] no Grow ID typed; the creation form will be given %s",
                          googleAccountName_.c_str());
             }
-            backend->start(url, googleEmail_, googleAccountName_);
+            googleAttemptActive_ = backend->start(url, googleEmail_, googleAccountName_);
+            if (!googleAttemptActive_) {
+                const std::lock_guard lock(googleUrlMutex_);
+                signInStatus_ = "Could not start a new browser sign-in. Try again after the old window closes.";
+            }
         }
     }
-    GoogleSignInResult signIn = backend->result();
-    // A fresh success is consumed exactly once: the token goes to SecureStorage
-    // under the bot's key, and the panel remembers the key rather than the token.
-    if (signIn.state == GoogleSignInState::Success && !signIn.ltoken.empty() &&
-        !googleTokenStored_) {
-        const std::string key =
-            username_.empty() ? std::string("ltoken.pending") : ("ltoken.bot." + username_);
-        const core::Status stored = app.secrets.store(key, signIn.ltoken);
-        if (stored.isOk()) {
-            googleTokenStored_ = true;
-            pendingLtokenKey_ = key;
-            pendingLtokenUser_ = username_;
-            // What the pane actually named the account, which is empty when the
-            // account already had a GrowID and the creation form never appeared.
-            // The bot is named that, not the Google email, because that is the
-            // name the account now has.
-            googleAccountName_ = signIn.accountName;
-            // No "now type the Grow ID" line: the bot is created below whether or
-            // not the form carried a name, because the pane has already proved
-            // which account this is and a second button press adds nothing.
+    const auto signIn = browserMode && googleAttemptActive_ ? backend->result() : GoogleSignInResult{};
+    if (signIn.state == GoogleSignInState::Success && !signIn.ltoken.empty()) {
+        googleAttemptActive_ = false;
+        pendingGoogleToken_ = signIn.ltoken;
+        googleAccountName_ = signIn.accountName;
+        {
             const std::lock_guard lock(googleUrlMutex_);
             signInStatus_.clear();
-        } else {
-            const std::string message = "could not store the token: " + stored.error().toString();
-            {
-                const std::lock_guard lock(googleUrlMutex_);
-                signInStatus_ = message;
-            }
-            notify(message, StatusKind::Error);
         }
-    }
-
-    // A Google sign-in creates the bot on the spot: the pane has already proved
-    // the account, so a second button press is a needless step. It runs once per
-    // sign-in.
-    //
-    // This deliberately does not require the email field: a user who signs in
-    // entirely inside the pane (2FA, an account chooser, the phone) never typed
-    // one, and refusing to create the bot they just signed in for is the whole
-    // bug. A name is needed, so when neither the Grow ID nor the email is known
-    // one is generated, the same way Token mode names an unnamed token bot.
-    if (signIn.state == GoogleSignInState::Success && googleTokenStored_ &&
-        !pendingLtokenKey_.empty() && !googleAutoCreated_) {
-        googleAutoCreated_ = true;
         performCreate(app, context);
     }
 
     if (browserMode) {
         std::string status;
+        bool fetching;
         {
             const std::lock_guard lock(googleUrlMutex_);
             status = signInStatus_;
-        }
-        if (!status.empty()) {
-            coloredText(status, StatusKind::Warning);
+            fetching = googleUrlPending_;
         }
         if (signIn.state == GoogleSignInState::Running) {
-            ImGui::BeginDisabled(true);
-            ImGui::Button("Signing in...", ImVec2(-1.0f, 0.0f));
-            ImGui::EndDisabled();
-            coloredText("Finish any captcha or 2FA in the browser window", StatusKind::Idle, true);
-            if (!googleAccountName_.empty()) {
-                coloredText("If this account has no Growtopia account yet, it is created as " +
-                                googleAccountName_,
-                            StatusKind::Idle, true);
-            }
+            actionButton("", "Finish sign-in in your browser", false, nullptr, 0,
+                         ImGui::GetContentRegionAvail().x, ButtonVariant::Primary);
         } else {
-            // Which path the URL fetch will take, said plainly before the click:
-            // the Add-bot proxy field, then the proxy pool, then direct. A user
-            // should not have to read the log to know what "proxied" means here.
-            {
-                const bool haveForm = !proxyHost_.empty() && proxyPort_ != 0;
-                const char* path = googleUseDirect_ ? "direct"
-                                    : haveForm       ? "Add-bot proxy"
-                                                     : "proxy pool (or direct)";
-                coloredText(std::string("sign-in fetch will use: ") + path, StatusKind::Idle);
-            }
-            if (toggleSwitch("google_use_direct", "Force direct (ignore proxy)",
-                             googleUseDirect_)) {
-                persistBool(app, "proxy.force_direct", googleUseDirect_);
-            }
-            if (ImGui::Button("Sign in with Google", ImVec2(-1.0f, 0.0f))) {
-                googleTokenStored_ = false;
-                googleAutoCreated_ = false;
-                googleAccountName_.clear();
-                pendingLtokenKey_.clear();
-                pendingLtokenUser_.clear();
-                {
-                    const std::lock_guard lock(googleUrlMutex_);
-                    signInStatus_.clear();
-                }
-                googleReportedFailure_.clear();
+            const bool canRetryCreate = !pendingGoogleToken_.empty();
+            const char* signInLabel = fetching ? "Opening Google sign-in..." : "Sign in with Google";
+            if (actionButton("", signInLabel, !fetching, nullptr, 0,
+                             ImGui::GetContentRegionAvail().x,
+                             canRetryCreate ? ButtonVariant::Secondary : ButtonVariant::Primary)) {
+                resetGoogleSignIn();
                 startGoogleSignIn(app);
             }
-            if (signIn.state == GoogleSignInState::Success && !pendingLtokenKey_.empty()) {
-                coloredText("Google sign-in captured; creating the bot...", StatusKind::Success);
-            } else if (signIn.state == GoogleSignInState::Failed && !signIn.detail.empty()) {
-                coloredText("Google sign-in: " + signIn.detail, StatusKind::Warning);
+            if (!fetching && !status.empty()) {
+                coloredText(status, StatusKind::Warning, true);
+            }
+            if (signIn.state == GoogleSignInState::Failed && !signIn.detail.empty()) {
+                coloredText(signIn.detail, StatusKind::Warning, true);
                 // Once per failure, not once per frame: this used to notify on
                 // every frame the failure stood, so one closed window produced a
                 // wall of identical toasts.
@@ -864,46 +899,28 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
         }
     }
 
-    // Whether Create is allowed depends on the mode. Legacy needs id+password.
-    // Google needs only a captured token: the Grow ID is optional and falls back
-    // to the account email, because the sign-in has already proved who the
-    // account is and making the user type the name too is a needless step.
-    // Token mode needs the pasted token; its Grow ID is likewise optional.
-    const bool haveCredentials =
-        (loginMode_ == static_cast<int>(LoginMode::Legacy) && !username_.empty() &&
-         !password_.empty()) ||
-        (browserMode && !pendingLtokenKey_.empty()) ||
-        (loginMode_ == static_cast<int>(LoginMode::Token) && !manualLtoken_.empty());
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(palette().accent.x, palette().accent.y,
-                                                  palette().accent.z, 0.85f));
-    ImGui::BeginDisabled(!haveCredentials);
-    const bool create = ImGui::Button("Create bot", ImVec2(-1.0f, 0.0f));
-    ImGui::EndDisabled();
-    ImGui::PopStyleColor();
-
-    if (!haveCredentials) {
-        if (loginMode_ == static_cast<int>(LoginMode::Legacy)) {
-            coloredText("Enter a Grow ID and a password.", StatusKind::Warning);
-        } else if (browserMode) {
-            coloredText("Sign in with Google first.", StatusKind::Warning);
-        } else {
-            coloredText("Paste an ltoken.", StatusKind::Warning);
-        }
+    const bool haveCredentials = legacyMode ? !username_.empty() && !password_.empty()
+                                : browserMode ? !pendingGoogleToken_.empty()
+                                              : !manualLtoken_.empty();
+    if ((!browserMode || haveCredentials) &&
+        actionButton("", browserMode ? "Retry creating bot" : "Create bot", haveCredentials,
+                     nullptr, 0, ImGui::GetContentRegionAvail().x, ButtonVariant::Primary)) {
+        createError_.clear();
+        performCreate(app, context);
     }
 
     // The last create failure stays under the button until the next attempt, so
     // it is readable on a form a user may have scrolled away from the toast.
     if (!createError_.empty()) {
-        coloredText(createError_, StatusKind::Error);
-    }
-
-    if (create) {
-        createError_.clear();
-        performCreate(app, context);
+        coloredText(createError_, StatusKind::Error, true);
     }
 }
 
 core::Status BotsPanel::performCreate(core::AppContext& app, PanelContext& context) {
+    zephyr::bot::BotConfig config;
+    if (!readClientOverrides(config)) {
+        return core::Error(core::ErrorCode::INVALID_ARGUMENT, createError_);
+    }
     // A bot needs a name and a key for its stored token. In Google and Token
     // modes the Grow ID is optional, so when it is blank the account email is
     // used (Google) or a generic name is derived from the token's key. The email
@@ -930,7 +947,6 @@ core::Status BotsPanel::performCreate(core::AppContext& app, PanelContext& conte
         }
     }
 
-    zephyr::bot::BotConfig config;
     config.name = name_.empty() ? effectiveUser : name_;
     config.username = effectiveUser;
     config.password = password_;
@@ -941,24 +957,7 @@ core::Status BotsPanel::performCreate(core::AppContext& app, PanelContext& conte
     config.proxyPort = proxyPort_;
     config.proxyUser = proxyUser_;
     config.proxyPassword = proxyPass_;
-    // A captured browser token rides its own credential key. The token itself
-    // never enters a config file, only SecureStorage.
-    if (loginMode_ == static_cast<int>(LoginMode::Google) && !pendingLtokenKey_.empty()) {
-        // The token was parked at capture time under the name the form had then,
-        // or under one shared "ltoken.pending" key when it had none. It has to
-        // live under the name this bot is actually created with, or two Google
-        // bots created without a Grow ID would overwrite each other's token.
-        std::string key = pendingLtokenKey_;
-        const std::string wanted = "ltoken.bot." + effectiveUser;
-        if (key != wanted) {
-            const core::Result<std::string> token = app.secrets.load(key);
-            if (token.hasValue() && app.secrets.store(wanted, token.value()).isOk()) {
-                app.secrets.erase(key);
-                key = wanted;
-            }
-        }
-        config.ltokenKey = key;
-    }
+    const bool google = loginMode_ == static_cast<int>(LoginMode::Google);
     // A manually pasted token is stored the same way.
     if (loginMode_ == static_cast<int>(LoginMode::Token) && !manualLtoken_.empty()) {
         const std::string key = "ltoken.bot." + effectiveUser;
@@ -992,7 +991,8 @@ core::Status BotsPanel::performCreate(core::AppContext& app, PanelContext& conte
         }
     }
 
-    const core::Result<uint32_t> id = app.bots->create(config);
+    const core::Result<uint32_t> id = google ? app.bots->createFromToken(effectiveUser, pendingGoogleToken_, config) :
+        app.bots->create(config);
     if (id.hasError()) {
         // A bot that cannot be created says so on the form, where the field the
         // user just filled in is, and in a toast, for the case where they have
@@ -1015,6 +1015,11 @@ core::Status BotsPanel::performCreate(core::AppContext& app, PanelContext& conte
     username_.clear();
     password_.clear();
     serverOverride_.clear();
+    clientProtocol_.clear();
+    clientMac_.clear();
+    clientRid_.clear();
+    clientWk_.clear();
+    clientPlatform_ = 0;
     proxyHost_.clear();
     proxyUser_.clear();
     proxyPass_.clear();
@@ -1031,14 +1036,57 @@ core::Status BotsPanel::performCreate(core::AppContext& app, PanelContext& conte
     googleEmail_.clear();
     googleAccountName_.clear();
     manualLtoken_.clear();
-    pendingLtokenKey_.clear();
-    pendingLtokenUser_.clear();
-    googleTokenStored_ = false;
+    pendingGoogleToken_.clear();
+    googleAttemptActive_ = false;
     {
         const std::lock_guard lock(googleUrlMutex_);
         signInStatus_.clear();
     }
     return core::Status::ok();
+}
+
+bool BotsPanel::readClientOverrides(bot::BotConfig& config) {
+    if (!clientProtocol_.empty()) {
+        const auto* last = clientProtocol_.data() + clientProtocol_.size();
+        int32_t protocol = 0;
+        const auto [end, error] = std::from_chars(clientProtocol_.data(), last, protocol);
+        if (error != std::errc{} || end != last || protocol <= 0) {
+            createError_ = "Protocol must be a positive integer.";
+            return false;
+        }
+        config.clientProtocol = static_cast<uint32_t>(protocol);
+    }
+    const auto isHex32 = [](std::string_view value) {
+        return value.size() == 32 && std::ranges::all_of(value, [](unsigned char c) {
+            return std::isxdigit(c) != 0;
+        });
+    };
+    if (!clientMac_.empty()) {
+        if (clientMac_.size() != 17) {
+            createError_ = "MAC must use the XX:XX:XX:XX:XX:XX format.";
+            return false;
+        }
+        for (size_t i = 0; i < clientMac_.size(); ++i) {
+            const auto c = static_cast<unsigned char>(clientMac_[i]);
+            if ((i % 3 == 2) ? c != ':' : std::isxdigit(c) == 0) {
+                createError_ = "MAC must use the XX:XX:XX:XX:XX:XX format.";
+                return false;
+            }
+        }
+    }
+    if (!clientRid_.empty() && !isHex32(clientRid_)) {
+        createError_ = "RID must contain 32 hexadecimal characters.";
+        return false;
+    }
+    if (!clientWk_.empty() && clientWk_ != "NONE0" && !isHex32(clientWk_)) {
+        createError_ = "WK must contain 32 hexadecimal characters or be NONE0.";
+        return false;
+    }
+    config.clientMac = clientMac_;
+    config.clientRid = clientRid_;
+    config.clientWk = clientWk_;
+    config.clientPlatform = static_cast<bot::ClientPlatform>(clientPlatform_);
+    return true;
 }
 
 /// Asks the task pool whether the proxy can carry ENet.
@@ -1100,6 +1148,19 @@ SignInBackend* BotsPanel::ensureSignIn() {
     return signInBackend_.get();
 }
 
+void BotsPanel::resetGoogleSignIn() {
+    if (googleAttemptActive_ && signInBackend_) signInBackend_->cancel();
+    googleAttemptActive_ = false;
+    googleAccountName_.clear();
+    pendingGoogleToken_.clear();
+    googleReportedFailure_.clear();
+    const std::lock_guard lock(googleUrlMutex_);
+    ++googleUrlRequest_;
+    googleUrlPending_ = false;
+    pendingGoogleUrl_.clear();
+    signInStatus_.clear();
+}
+
 /// Fetches the dashboard's Google entry URL on the task pool.
 ///
 /// The URL is live server data wrapped in the dashboard HTML, so it costs one
@@ -1114,6 +1175,14 @@ SignInBackend* BotsPanel::ensureSignIn() {
 /// whose own IP is in the cooldown. With no pool it falls back to direct, which
 /// is the previous behaviour.
 void BotsPanel::startGoogleSignIn(core::AppContext& app) {
+    bot::BotConfig config;
+    if (!readClientOverrides(config)) return;
+    createError_.clear();
+    auto client = game::growtopiaConstants();
+    if (config.clientProtocol != 0) client.protocol = config.clientProtocol;
+    if (const auto id = bot::clientPlatformId(config.clientPlatform); !id.empty()) {
+        client.webPlatformIds = id;
+    }
     // Resolve the proxy on the UI thread, before scheduling: the pool and the
     // secret store are not touched from the worker. Precedence is deliberate and
     // matches what the user sees on the form: the per-bot proxy typed into this
@@ -1156,8 +1225,10 @@ void BotsPanel::startGoogleSignIn(core::AppContext& app) {
         }
     }
 
+    uint64_t request;
     {
         const std::lock_guard lock(googleUrlMutex_);
+        request = ++googleUrlRequest_;
         googleUrlPending_ = true;
         pendingGoogleUrl_.clear();
         signInStatus_ = proxy.has_value()
@@ -1170,13 +1241,17 @@ void BotsPanel::startGoogleSignIn(core::AppContext& app) {
                  ? (proxy->host + ":" + std::to_string(proxy->port)).c_str()
                  : "direct",
              proxySource);
-    const core::Status scheduled = app.tasks.submit([this, proxy] {
-        bot::GrowtopiaAuthenticator auth;
+    const auto fetchLinks = [this, proxy, request, client = std::move(client),
+                             rid = std::move(config.clientRid), mac = std::move(config.clientMac),
+                             wk = std::move(config.clientWk)] {
+        bot::GrowtopiaAuthenticator auth(client);
+        auth.setIdentity(rid, mac, wk);
         if (proxy.has_value()) {
             auth.setProxy(*proxy);
         }
         const core::Result<game::DashboardLinks> links = auth.fetchDashboardLinks();
         const std::lock_guard lock(googleUrlMutex_);
+        if (request != googleUrlRequest_) return;
         googleUrlPending_ = false;
         if (links.hasError()) {
             LUM_WARN("ui.bots", "[google] dashboard fetch failed: %s",
@@ -1192,7 +1267,8 @@ void BotsPanel::startGoogleSignIn(core::AppContext& app) {
         }
         LUM_INFO("ui.bots", "[google] entry URL obtained (%zu chars), opening the pane", entry.size());
         pendingGoogleUrl_ = entry;
-    });
+    };
+    const core::Status scheduled = app.tasks.submit(fetchLinks);
     if (!scheduled.isOk()) {
         const std::lock_guard lock(googleUrlMutex_);
         googleUrlPending_ = false;

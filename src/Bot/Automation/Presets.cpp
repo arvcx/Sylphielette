@@ -3,14 +3,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cctype>
+#include <span>
 
 #include "Bot/Bot.hpp"
 #include "Bot/Automation/AutoBuyWlTask.hpp"
 #include "Bot/Automation/PlaceBreakTask.hpp"
 #include "Bot/Automation/DirtFarmTask.hpp"
+#include "Bot/Automation/AutoClearWorldTask.hpp"
+#include "Bot/Automation/WorldSetupTask.hpp"
 #include "Bot/Farming/FarmingEngine.hpp"
 #include "Bot/Farming/NoTileFarming.hpp"
-#include "Bot/Pathfinding/Pathfinder.hpp"
 #include "Core/Logger.hpp"
 #include "Game/Inventory/Inventory.hpp"
 #include "Game/World/World.hpp"
@@ -126,7 +128,6 @@ core::Status AutoCollectTask::start(Bot& bot) {
                   bot.world().name().c_str(), profile_.world.c_str());
     }
     retries_.clear();
-    walkingUid_ = 0;
     stats_ = CollectStats{};
     return Status::ok();
 }
@@ -167,8 +168,7 @@ bool AutoCollectTask::collect(Bot& bot, const game::DroppedItem& item, uint64_t 
         return false;
     }
     const auto retryDelay = status.isOk() ? std::max(1000u, profile_.cycleDelayMs) : profile_.cycleDelayMs;
-    retries_[item.uid] = {now + retryDelay, false};
-    if (walkingUid_ == item.uid) walkingUid_ = 0;
+    retries_[item.uid] = now + retryDelay;
     if (!status.isOk()) {
         LUM_DEBUG(kSubsystem, "auto-collect: %s (uid %u)", status.error().toString().c_str(),
                   item.uid);
@@ -179,6 +179,10 @@ bool AutoCollectTask::collect(Bot& bot, const game::DroppedItem& item, uint64_t 
 }
 
 TaskState AutoCollectTask::update(Bot& bot, uint64_t now) {
+    return updateStanding(bot, now, CollectCleanup::None);
+}
+
+TaskState AutoCollectTask::updateStanding(Bot& bot, uint64_t now, CollectCleanup cleanup) {
     if (!bot.hasWorld()) return TaskState::Waiting;
     if (followBotSettings_) {
         auto live = collectProfileFrom(bot);
@@ -191,53 +195,53 @@ TaskState AutoCollectTask::update(Bot& bot, uint64_t now) {
     const game::Player* player = bot.localPlayer();
     if (player == nullptr) return TaskState::Waiting;
 
-    std::erase_if(retries_, [now](const auto& entry) { return entry.second.at <= now; });
+    std::erase_if(retries_, [now](const auto& entry) { return entry.second <= now; });
     const bool bagFull = bot.inventory().isFull();
+    const bool keepSetupSuppliesOnGround = bot.worldSetupSupplyFilter();
+    constexpr uint32_t stackLimit = 200;
+    constexpr uint16_t clearWaste[] = {14, 15, 2, 3}; // Cave Background, Dirt, and their seeds
+    constexpr uint16_t farmWaste[] = {14, 15}; // Dirt Farm needs Dirt and Dirt Seed.
+    const bool cleanupEnabled = cleanup != CollectCleanup::None && !keepSetupSuppliesOnGround;
+    const auto wasteItems = cleanup == CollectCleanup::DirtFarm ?
+        std::span<const uint16_t>(farmWaste) : std::span<const uint16_t>(clearWaste);
     const auto& world = bot.world().world();
     const auto drops = world.droppedItems();
-    const game::DroppedItem* nearest = nullptr;
-    int32_t nearestDistance = 0;
     uint32_t sent = 0;
     bool found = false;
     for (const auto& item : drops) {
         const bool currency = item.itemId == kGemItemId || isEssence(item.itemId);
-        if (filtered(item) || (bagFull && !currency)) {
+        if (filtered(item) || (keepSetupSuppliesOnGround &&
+            (item.itemId == kSetupSmallLock || item.itemId == kSetupSignalJammer))) {
             ++stats_.skipped;
             continue;
         }
-        found = true;
         const int32_t distance = tileChebyshev(player->x, player->y, item.tileX(), item.tileY());
-        const bool far = distance > profile_.range;
-        if (const auto retry = retries_.find(item.uid); retry != retries_.end() &&
-            (far || !retry->second.onlyOutOfRange)) continue;
-        if (far) {
-            if (nearest == nullptr || item.uid == walkingUid_ ||
-                (nearest->uid != walkingUid_ && distance < nearestDistance)) {
-                nearest = &item;
-                nearestDistance = distance;
+        if (distance > profile_.range) continue;
+        if (!currency && (bagFull || cleanupEnabled)) {
+            const uint32_t held = bot.inventory().countOf(item.itemId);
+            const bool blocked = cleanupEnabled ?
+                held >= stackLimit || (bagFull && held == 0) : bagFull;
+            if (blocked) {
+                if (cleanupEnabled && bot.inventoryReceived() && now >= trashRetryAt_) {
+                    for (const auto waste : wasteItems) {
+                        if (held >= stackLimit && waste != item.itemId) continue;
+                        const uint32_t count = bot.inventory().countOf(waste);
+                        if (count == 0) continue;
+                        const auto requested = bot.trash(waste, count);
+                        trashRetryAt_ = now + (requested.isOk() ? 2500 : 250);
+                        break;
+                    }
+                }
+                ++stats_.skipped;
+                continue;
             }
-            continue;
         }
+        found = true;
+        if (retries_.contains(item.uid)) continue;
         if (sent >= profile_.maxPerTick || !collect(bot, item, now)) return TaskState::Waiting;
         ++sent;
     }
 
-    if (sent == 0 && nearest != nullptr) {
-        // Take one paced step without using the manual walk, which cancels automation.
-        const auto path = Pathfinder::findDirectional(world, player->x, player->y,
-            nearest->tileX(), nearest->tileY(), bot.config().pathfindingMaxNodes);
-        if (path.hasValue() && path.value().nodes.size() >= 2) {
-            const auto& step = path.value().nodes[1];
-            const auto moved = bot.moveTo(step.x, step.y);
-            if (moved.isOk() || pacedOut(moved)) {
-                walkingUid_ = nearest->uid;
-                return TaskState::Waiting;
-            }
-        }
-        retries_[nearest->uid] = {now + std::max(1000u, profile_.cycleDelayMs), true};
-        walkingUid_ = 0;
-        ++stats_.skipped;
-    }
     if (!found) {
         ++stats_.passes;
         if (profile_.stopWhenFull && bagFull) return TaskState::Completed;
@@ -298,11 +302,11 @@ TaskState AutoFarmTask::update(Bot& bot, uint64_t now) {
     // said "stop collecting" is the bug this avoids.
     if (!bot.config().autoFarm.autoCollect) {
         collector_.reset();
-    } else if (collector_ != nullptr) {
+    } else if (collector_ != nullptr && !bot.hasBackgroundCollector()) {
         // A completed collect (full bag, nothing left) is not the end of the
         // farm: the farm keeps running and the collector restarts its Waiting
         // loop on the next tick. Only start() is the collector's gate.
-        (void)collector_->update(bot, now);
+        static_cast<void>(collector_->update(bot, now));
     }
     // The farm is the long pole and never completes on its own, so the
     // composite's state is the farm's. A farm that refused (paced out) is a
@@ -718,6 +722,10 @@ const std::vector<PresetLibrary::Preset>& PresetLibrary::all() {
         {"dirt-farm", "dig and plant below the White Door, harvest Dirt, and build above",
          [](const Bot&) -> Result<std::vector<TaskPtr>> {
              return std::vector<TaskPtr>{std::make_shared<DirtFarmTask>(DirtFarmTask::Completion{}, true)};
+         }},
+        {AutoClearWorldTask::kName, "clear reachable foreground and background blocks from the top down",
+         [](const Bot&) -> Result<std::vector<TaskPtr>> {
+             return std::vector<TaskPtr>{std::make_shared<AutoClearWorldTask>()};
          }},
         {"auto-buy-wl", "buy a world lock from the vending world and drop it", buildAutoBuyWl},
     };

@@ -580,6 +580,73 @@ LUM_TEST(LuaManager, runStopAndTick) {
     LUM_CHECK_EQ(manager.runningCount(), size_t{0});
 }
 
+LUM_TEST(LuaManager, runsEditorBufferAndCancelsWaitsAndTimersOnStop) {
+    bot::BotManager bots(nullptr, nullptr, nullptr);
+    bot::BotConfig config;
+    config.name = "offline-fixture";
+    const auto created = bots.create(config);
+    LUM_CHECK(created.hasValue());
+    if (!created.hasValue()) return;
+
+    LuaManager manager(nullptr, nullptr, nullptr, nullptr, &bots, nullptr);
+    const std::string saved = "error('saved file should not run')";
+    const auto script = manager.registerScript("draft", saved);
+    LUM_CHECK(script.hasValue());
+    if (!script.hasValue()) return;
+    const auto status = manager.run("draft", created.value(), R"(
+        local bot = getBot()
+        local snapshot = bot:snapshot()
+        assert(snapshot.id > 0 and not snapshot.inventory_ready)
+        local ready, message = bot:waitForInventory(0)
+        assert(not ready and message:find("inventory did not arrive"))
+        after(1000, function() error("cancelled timer ran") end)
+        bot:waitForWorld("TEST")
+        error("cancelled wait resumed")
+    )");
+    LUM_CHECK(status.isOk());
+    LUM_CHECK_EQ(script.value()->info().source, saved);
+    LUM_CHECK(script.value()->runtime()->suspended());
+    LUM_CHECK(script.value()->runtime()->hasPendingTimers());
+    LUM_CHECK(manager.stop("draft").isOk());
+    LUM_CHECK(!script.value()->runtime()->suspended());
+    LUM_CHECK(!script.value()->runtime()->hasPendingTimers());
+    LUM_CHECK(script.value()->state() == ScriptState::Stopped);
+}
+
+LUM_TEST(LuaManager, worldWaitResumesAndBusyScriptDoesNotStarveOtherScripts) {
+    bot::BotManager bots(nullptr, nullptr, nullptr);
+    bot::BotConfig config;
+    config.name = "world-fixture";
+    const auto created = bots.create(config);
+    LUM_CHECK(created.hasValue());
+    if (!created.hasValue()) return;
+    LuaManager manager(nullptr, nullptr, nullptr, nullptr, &bots, nullptr);
+    LUM_CHECK(manager.registerScript("busy", "while true do end").hasValue());
+    const auto watcher = manager.registerScript("watcher", R"(
+        local bot = getBot()
+        assert(bot:waitForWorld("test", 2000))
+        arrived = bot:snapshot().world
+    )");
+    LUM_CHECK(watcher.hasValue());
+    if (!watcher.hasValue()) return;
+    static_cast<void>(manager.run("busy"));
+    LUM_CHECK(manager.run("watcher", created.value()).isOk());
+    WorldBuilder builder;
+    builder.begin("TEST", 1, 1, 1);
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+    LUM_CHECK(bots.find(created.value())->loadWorldData(builder.finish()).isOk());
+    for (int i = 0; i < 50 && watcher.value()->state() == ScriptState::Running; ++i) {
+        manager.tick(i);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    lua_State* lua = watcher.value()->runtime()->state();
+    lua_getglobal(lua, "arrived");
+    const char* world = lua_tostring(lua, -1);
+    LUM_CHECK(world != nullptr && std::string_view(world) == "TEST");
+    lua_pop(lua, 1);
+    LUM_CHECK(watcher.value()->state() == ScriptState::Stopped);
+}
+
 LUM_TEST(LuaManager, sleepIsResumedByTheManagerTick) {
     LuaManager manager(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     LUM_CHECK(!manager.registerScript("sleeper", "sleep(5)\nfinished = true").hasError());
@@ -721,6 +788,30 @@ LUM_TEST(HotReload, reloadsARunningScriptWhenItsFileChanges) {
     manager.tick(3000);
     manager.tick(4000);
     LUM_CHECK_EQ(manager.hotReloads(), uint64_t{1});
+}
+
+LUM_TEST(HotReload, syntaxErrorKeepsTheCurrentRuntime) {
+    TempDir dir("hotreload-invalid");
+    const auto path = std::filesystem::path(dir.path()) / "watch.lua";
+    { std::ofstream file(path); file << "sleep(60000)"; }
+    core::Storage storage(dir.path());
+    LuaManager manager(nullptr, nullptr, nullptr, nullptr, nullptr, &storage);
+    manager.setScriptsDirectory(dir.path());
+    LUM_CHECK(manager.loadScript("watch.lua").hasValue());
+    LUM_CHECK(manager.run("watch.lua").isOk());
+    auto* script = manager.find("watch.lua");
+    if (script == nullptr) return;
+    auto* const active = script->runtime();
+    manager.setHotReload(true);
+    manager.tick(1000);
+    const auto oldWrite = std::filesystem::last_write_time(path);
+    { std::ofstream file(path); file << "local ="; }
+    std::filesystem::last_write_time(path, oldWrite + std::chrono::seconds(2));
+    manager.tick(2000);
+    LUM_CHECK(script->runtime() == active);
+    LUM_CHECK(script->state() == ScriptState::Running);
+    LUM_CHECK(!script->info().lastError.empty());
+    LUM_CHECK_EQ(manager.hotReloads(), uint64_t{0});
 }
 
 LUM_TEST(HotReload, aScriptThatAlreadyFinishedIsNotRestarted) {
@@ -1278,6 +1369,31 @@ LUM_TEST(ProviderToken, compactEmailPipePlatformParses) {
     LUM_CHECK_EQ(creds.provider.wk, wk);
     LUM_CHECK_EQ(creds.provider.token, token);
     LUM_CHECK_EQ(creds.provider.platform, std::string("0"));
+}
+
+LUM_TEST(ProviderToken, compactColonPlatformDoesNotBecomePartOfTheToken) {
+    const std::string token = std::string(194, 'A') + "==";
+    const std::string rid = "1282AA0012FFF9D14F324846FC9B43CF";
+    const std::string wk = "C38C5B190AE54D1FAE584C3EACA219E5";
+    const std::string mac = "85:30:07:11:4B:37";
+    zephyr::bot::BotCredentials creds;
+    const std::string line = "user@example.com|" + mac + ":" + rid + ":" + wk + ":" +
+                             token + ":0";
+    LUM_CHECK(zephyr::bot::looksLikeProviderToken(line));
+    LUM_CHECK(zephyr::bot::parseProviderToken(line, creds));
+    LUM_CHECK_EQ(creds.provider.token, token);
+    LUM_CHECK_EQ(creds.provider.platform, std::string("0"));
+
+    zephyr::bot::BotCredentials saved;
+    saved.ltoken = "token:" + token + ":0==|rid:" + rid + "|mac:" + mac +
+                   "|wk:" + wk + "|platform:0";
+    LUM_CHECK(zephyr::bot::normalizeProviderToken(saved));
+    LUM_CHECK_EQ(saved.provider.token, token);
+    LUM_CHECK_EQ(saved.ltoken, zephyr::bot::canonicalProviderRecord(creds.provider));
+
+    LUM_CHECK(zephyr::bot::parseProviderToken(line + "|2", creds));
+    LUM_CHECK_EQ(creds.provider.token, token);
+    LUM_CHECK_EQ(creds.provider.platform, std::string("2"));
 }
 
 LUM_TEST(ProviderToken, mascononColonFullParsesWithWk) {

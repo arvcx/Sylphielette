@@ -157,6 +157,8 @@ public:
     void addSink(std::shared_ptr<LogSink> sink);
     void removeSink(const std::string& name);
     void submit(const LogRecord& record);
+    /// Send a game message only to the in-app Console.
+    void submitUi(const LogRecord& record);
 
     void flush();
     [[nodiscard]] LoggerStats stats() const noexcept { return stats_.load(); }

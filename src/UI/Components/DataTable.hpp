@@ -121,9 +121,6 @@ private:
     /// True only when ImGui::BeginTable() actually pushed a table. end() calls
     /// ImGui::EndTable() if and only if this is true — see the note in begin().
     bool tableOpen_ = false;
-    /// True when begin() already popped the transparent header colour (the
-    /// clipped early-out), so end() does not pop a second time.
-    bool colorPopped_ = false;
 };
 
 } // namespace zephyr::ui

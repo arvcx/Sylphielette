@@ -44,6 +44,8 @@ void AutomationManager::cancelAll() {
     {
         std::lock_guard lock(mutex_);
         pending.swap(queue_);
+        resumeWorld_.clear();
+        resumeJoinSent_ = false;
     }
     for (auto& entry : pending) {
         if (entry.task && entry.state == TaskState::Running) {
@@ -52,6 +54,35 @@ void AutomationManager::cancelAll() {
         entry.state = TaskState::Cancelled;
         ++cancelled_;
     }
+}
+
+bool AutomationManager::suspendForReconnect(std::string_view currentWorld) {
+    TaskPtr suspended;
+    {
+        std::lock_guard lock(mutex_);
+        resumeJoinSent_ = false;
+        if (!resumeWorld_.empty()) return true;
+        if (queue_.empty()) return false;
+        auto& entry = queue_.front();
+        if (entry.state != TaskState::Running || !entry.task->resumesAfterDisconnect()) return false;
+
+        resumeWorld_ = entry.task->reconnectWorld();
+        if (resumeWorld_.empty()) resumeWorld_ = currentWorld;
+        if (resumeWorld_.empty()) return false;
+        suspended = entry.task;
+        entry.state = TaskState::Pending;
+        entry.attempts = 0;
+        entry.startedAtMs = 0;
+        record(std::string("waiting to reconnect and resume ") + suspended->name() +
+               " in " + resumeWorld_);
+    }
+    suspended->stop(*owner_);
+    return true;
+}
+
+bool AutomationManager::reconnectPending() const {
+    std::lock_guard lock(mutex_);
+    return !resumeWorld_.empty();
 }
 
 bool AutomationManager::hasTaskNamed(std::string_view name) const {
@@ -65,11 +96,26 @@ bool AutomationManager::hasTaskNamed(std::string_view name) const {
 }
 
 core::Status AutomationManager::cancelTaskNamed(std::string_view name) {
+    return cancelMatchingTask(name, nullptr);
+}
+
+bool AutomationManager::hasTask(const TaskPtr& task) const {
+    std::lock_guard lock(mutex_);
+    return task && std::ranges::any_of(queue_, [&](const TaskEntry& entry) { return entry.task == task; });
+}
+
+core::Status AutomationManager::cancelTask(const TaskPtr& task) {
+    if (!task) return Error(ErrorCode::NOT_RUNNING, "no automation task to cancel");
+    return cancelMatchingTask(task->name(), task.get());
+}
+
+core::Status AutomationManager::cancelMatchingTask(std::string_view name, const AutomationTask* task) {
     TaskPtr running;
     std::string taskName;
     {
         std::lock_guard lock(mutex_);
         const auto found = std::find_if(queue_.begin(), queue_.end(), [&](const TaskEntry& entry) {
+            if (task) return entry.task.get() == task;
             return entry.task && entry.task->name() != nullptr && name == entry.task->name();
         });
         if (found == queue_.end()) {
@@ -78,6 +124,10 @@ core::Status AutomationManager::cancelTaskNamed(std::string_view name) {
         taskName = found->task->name();
         if (found->state == TaskState::Running) {
             running = found->task;
+        }
+        if (found == queue_.begin()) {
+            resumeWorld_.clear();
+            resumeJoinSent_ = false;
         }
         queue_.erase(found);
     }
@@ -106,6 +156,36 @@ void AutomationManager::tick(uint64_t now) {
             return;
         }
         TaskEntry& entry = queue_.front();
+        if (!resumeWorld_.empty()) {
+            const auto botState = owner_->state();
+            const bool atDestination = botState == BotState::InWorld &&
+                                       owner_->world().name() == resumeWorld_;
+            if (!atDestination) {
+                if (botState != BotState::Connected && botState != BotState::InWorld) return;
+                if (!resumeJoinSent_) {
+                    const auto joined = owner_->warpForAutomation(resumeWorld_);
+                    if (!joined.isOk() && joined.error().code() == ErrorCode::BOT_ACTION_RATE_LIMITED) {
+                        return;
+                    }
+                    if (joined.isOk()) {
+                        resumeJoinSent_ = true;
+                        return;
+                    }
+                    record("could not rejoin " + resumeWorld_ + ": " + joined.error().toString());
+                } else {
+                    record("could not rejoin " + resumeWorld_ + ": world entry did not complete");
+                }
+                resumeWorld_.clear();
+                resumeJoinSent_ = false;
+                ++failed_;
+                queue_.pop_front();
+                return;
+            }
+            if (owner_->localPlayer() == nullptr || !owner_->inventoryReceived()) return;
+            record(std::string("resuming ") + entry.task->name() + " in " + resumeWorld_);
+            resumeWorld_.clear();
+            resumeJoinSent_ = false;
+        }
         if (entry.state == TaskState::Pending) {
             const core::Status started = entry.task->start(*owner_);
             if (!started.isOk()) {
@@ -153,7 +233,7 @@ void AutomationManager::tick(uint64_t now) {
                 std::find_if(queue_.begin(), queue_.end(), [&](const TaskEntry& candidate) {
                     return candidate.task == running;
                 });
-            if (found == queue_.end()) {
+            if (found == queue_.end() || found->state != TaskState::Running) {
                 return;
             }
             TaskEntry& entry = *found;

@@ -8,6 +8,7 @@
 // hook enforces an instruction budget so a runaway loop cannot hang a thread.
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -38,6 +39,7 @@ struct ScriptRuntimeConfig {
 
 class LuaRuntime {
 public:
+    Status validateSource(std::string_view source, const std::string& name);
     explicit LuaRuntime(ScriptRuntimeConfig config = {});
     ~LuaRuntime();
 
@@ -74,6 +76,10 @@ public:
     Result<std::string> resumeCooperative(uint64_t nowMs);
     /// Throws away a suspended chunk, used by stop, reload and teardown.
     void abandonCooperative();
+    void clearTimers();
+    void resetInstructionBudget();
+    [[nodiscard]] uint64_t countInstructions(::lua_State* target, uint64_t count);
+    [[nodiscard]] bool shouldYieldSlice(::lua_State* target);
     /// The thread the cooperative chunk runs in, so sleep() can tell whether it
     /// is allowed to yield.
     [[nodiscard]] lua_State* cooperativeThread() const noexcept { return cooperative_; }
@@ -116,6 +122,7 @@ private:
     void installStdlib();
     /// The instruction hook is per thread, so every coroutine needs its own.
     void applyHook(lua_State* target);
+    void beginCooperativeSlice();
     /// Mirrors the suspension state into __zephyr_waiting for the dispatcher.
     void publishWaitingFlag();
     /// Drops the cooperative thread and clears the suspension bookkeeping.
@@ -127,6 +134,9 @@ private:
     size_t* memoryLimit_ = nullptr;
     lua_State* cooperative_ = nullptr;
     bool suspended_ = false;
+    bool yieldedForSlice_ = false;
+    uint64_t cooperativeInstructions_ = 0;
+    std::chrono::steady_clock::time_point sliceDeadline_{};
     uint64_t wakeAtMs_ = 0;
     ScriptRuntimeConfig config_;
     std::string lastError_;

@@ -1,4 +1,6 @@
 #include "Scripting/LuaEvents.hpp"
+#include "Scripting/LuaRuntime.hpp"
+#include "Scripting/ScriptContext.hpp"
 
 #include <atomic>
 
@@ -263,6 +265,9 @@ void LuaEventDispatcher::callListener(LuaEvent event, const Entry& entry,
     // under pcall and make every callback fail to call.
     pushEventTable(event, payload);
 
+    if (const auto* context = fetchContext(lua_); context != nullptr && context->runtime != nullptr) {
+        context->runtime->resetInstructionBudget();
+    }
     if (lua_pcall(lua_, 1, 0, 0) != LUA_OK) {
         const char* message = lua_tostring(lua_, -1);
         recordHandlerError(event, message);
@@ -305,6 +310,9 @@ void LuaEventDispatcher::callGlobalHandler(LuaEvent event,
         argumentCount = 2;
     }
 
+    if (const auto* context = fetchContext(lua_); context != nullptr && context->runtime != nullptr) {
+        context->runtime->resetInstructionBudget();
+    }
     if (lua_pcall(lua_, argumentCount, 0, 0) != LUA_OK) {
         const char* message = lua_tostring(lua_, -1);
         recordHandlerError(event, message);

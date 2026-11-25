@@ -205,9 +205,10 @@ Status LuaManager::reloadScript(const std::string& name) {
     if (!path.empty()) {
         bool ok = false;
         const std::string source = readFileOrEmpty(path, ok);
-        if (ok) {
-            script->setSource(source);
-        }
+        if (!ok) return Error(ErrorCode::LUA_SCRIPT_NOT_FOUND, "cannot open script: " + path);
+        const Status valid = script->validateSource(source);
+        if (!valid.isOk()) return valid;
+        script->setSource(source);
     }
     return script->reload(buildContext(*script));
 }
@@ -290,7 +291,8 @@ ScriptContext LuaManager::buildContext(LuaScript& script) {
     return context;
 }
 
-Status LuaManager::run(const std::string& name, uint32_t botId) {
+Status LuaManager::run(const std::string& name, uint32_t botId,
+                       std::optional<std::string_view> source) {
     LuaScript* script = find(name);
     if (script == nullptr) {
         return Error(ErrorCode::LUA_SCRIPT_NOT_FOUND, "no such script").with("name", name);
@@ -303,7 +305,7 @@ Status LuaManager::run(const std::string& name, uint32_t botId) {
     }
 
     ScriptContext context = buildContext(*script);
-    Status status = script->load(context);
+    Status status = script->load(context, source);
     if (!status.isOk()) {
         return status;
     }
@@ -734,8 +736,6 @@ void LuaManager::checkHotReload() {
             hotReloads_.fetch_add(1);
             LUM_INFO(kSubsystem, "script '%s' reloaded from disk", script->info().name.c_str());
         } else {
-            // The old code stays stopped. Restarting a broken script on every
-            // tick would turn one typo into a loop that fills the log.
             LUM_ERROR(kSubsystem, "script '%s' failed to reload: %s", script->info().name.c_str(),
                       reloaded.error().toString().c_str());
         }
@@ -751,7 +751,14 @@ void LuaManager::tick(uint64_t now) {
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
-    for (LuaScript* script : all()) {
+    const auto scripts = all();
+    if (scripts.empty()) return;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+    nextScript_ %= scripts.size();
+    for (size_t visited = 0; visited < scripts.size(); ++visited) {
+        if (visited != 0 && std::chrono::steady_clock::now() >= deadline) break;
+        LuaScript* script = scripts[nextScript_];
+        nextScript_ = (nextScript_ + 1) % scripts.size();
         if (script->state() != ScriptState::Running) {
             continue;
         }

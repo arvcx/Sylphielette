@@ -15,6 +15,19 @@
 
 namespace zephyr::bot {
 
+enum class ClientPlatform : uint8_t { Auto, Windows, Android, Ios, MacOs };
+
+[[nodiscard]] inline std::string_view clientPlatformId(ClientPlatform platform) {
+    switch (platform) {
+    case ClientPlatform::Windows: return "0,1,1";
+    case ClientPlatform::Android: return "3,1,1";
+    case ClientPlatform::Ios: return "1";
+    case ClientPlatform::MacOs: return "2,1,1";
+    case ClientPlatform::Auto: return {};
+    }
+    return {};
+}
+
 struct BotCredentials {
     std::string username;
     std::string password;
@@ -44,6 +57,8 @@ struct BotCredentials {
     std::string rid;
     std::string mac;
     std::string wk;
+    uint32_t protocolOverride = 0;
+    ClientPlatform platform = ClientPlatform::Auto;
 
     /// How this session authenticates.
     enum class Kind {
@@ -100,6 +115,9 @@ struct BotCredentials {
         if (kind == Kind::ProviderToken) {
             return provider.platform.empty() ? std::string(mobilePlatformIds) : provider.platform;
         }
+        if (const auto platformId = clientPlatformId(platform); !platformId.empty()) {
+            return std::string(platformId);
+        }
         return std::string(kind == Kind::Ltoken ? webPlatformIds : "2");
     }
 
@@ -123,17 +141,17 @@ struct BotCredentials {
     [[nodiscard]] DoorIdentity doorIdentity(std::string_view mobilePlatformIds,
                                             std::string_view mobileDeviceVersion,
                                             std::string_view desktopPlatformIds) const {
-        if (kind == Kind::ProviderToken) {
-            const std::string platform = greetingPlatformId(mobilePlatformIds, desktopPlatformIds);
+        if (kind == Kind::ProviderToken || platform != ClientPlatform::Auto) {
+            const std::string platformId = greetingPlatformId(mobilePlatformIds, desktopPlatformIds);
             // The pair must be a real client: only the mobile triple (3,*) takes
             // the mobile device version. The seller exchange can stamp a desktop
             // claim (0,1,1 / 2,1,1), and pairing that with "29" invents a
             // chimera the retail client never sends (the door-refusal pattern
             // of 2026-10-27b); its device version is the desktop "0".
             const std::string version =
-                (!platform.empty() && platform.front() == '3') ? std::string(mobileDeviceVersion)
-                                                                : std::string("0");
-            return DoorIdentity{platform, version};
+                (!platformId.empty() && platformId.front() == '3') ? std::string(mobileDeviceVersion)
+                                                                  : std::string("0");
+            return DoorIdentity{platformId, version};
         }
         return DoorIdentity{std::string(desktopPlatformIds), std::string("0")};
     }

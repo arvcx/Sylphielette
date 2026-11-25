@@ -103,48 +103,32 @@ void GrowScanPanel::draw(PanelContext& context) {
     }
 
     if (beginPanelPage("growscan_page")) {
-        // Ordered empty states, most fundamental first, each naming its real
-        // reason and the one next step that fixes it. The button only ever
-        // navigates (requestPage, the Executor/Console pattern): it never
-        // promises to start a bot or join a world from here.
-        const auto goToPage = [&context](const char* glyph, const char* label, Page page,
-                                         const char* tooltip) {
-            const float width = 180.0f;
-            ImGui::SetCursorPosX(
-                std::max(0.0f, (ImGui::GetContentRegionAvail().x - width) * 0.5f));
-            if (actionButton(glyph, label, true, tooltip, 0, width)) {
+        const auto showEmpty = [&context](const char* title, Page page, const char* label) {
+            emptyState(title, {}, icon::ViewError, label, [&context, page] {
                 context.requestPage = static_cast<int>(page);
-            }
+            });
         };
         if (bot == nullptr) {
             if (app.bots == nullptr || app.bots->count() == 0) {
-                emptyState("No bots", "A bot has to be running before the ground can be scanned.");
-                goToPage(icon::Bots, "Open Bots page", Page::Bots,
-                         "Go to the Bots page to create a bot");
+                showEmpty("No bots", Page::Bots, "Open Bots");
             } else {
-                emptyState("No bot selected", "Pick the bot whose surroundings you want to scan.");
-                goToPage(icon::Bots, "Open Bots page", Page::Bots,
-                         "Go to the Bots page to pick a bot");
+                showEmpty("No bot selected", Page::Bots, "Open Bots");
             }
         } else if (!bot->hasWorld()) {
             if (!zephyr::bot::isOnline(bot->state())) {
-                emptyState("Bot is not connected", "The scan needs a live session.");
-                goToPage(icon::Bots, "Open Bots page", Page::Bots,
-                         "Go to the Bots page to start the bot");
+                showEmpty("Bot is not connected", Page::Bots, "Open Bots");
             } else {
-                emptyState("No world loaded yet", "Warp the bot into a world to scan it.");
-                goToPage(icon::World, "Open World page", Page::World,
-                         "Go to the World page to warp into a world");
+                showEmpty("No world loaded yet", Page::World, "Open World");
             }
         } else {
             refreshIfDue(*bot);
-            drawToolbar(*bot, app);
+            drawToolbar(app);
             static const char* kTabs[] = {"Blocks", "Floating"};
             const int picked = sectionTabs("growscan_tabs", subTab_, kTabs, 2);
             if (picked >= 0) {
                 subTab_ = picked;
             }
-            ImGui::Dummy(ImVec2(0.0f, 2.0f));
+            drawFilters(app);
             if (subTab_ == 1) {
                 drawFloating(*bot);
             } else {
@@ -186,23 +170,19 @@ void GrowScanPanel::refreshIfDue(zephyr::bot::Bot& bot) {
     ++scanGeneration_;
 }
 
-void GrowScanPanel::drawToolbar(zephyr::bot::Bot& bot, core::AppContext& app) {
-    static_cast<void>(bot);
-    // Two compact rows rather than one long one: the world identity and its
-    // controls first, the filters second. A single row ran out of width at the
-    // documented 720x480 minimum and clipped the search field.
+void GrowScanPanel::drawToolbar(core::AppContext& app) {
     if (beginToolbarRow("growscan_toolbar")) {
         ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(icon::label(icon::ViewError, scannedWorld_.c_str()));
-        setTooltip("The loaded world, as the server sent it");
+        textEllipsized(icon::label(icon::World, scannedWorld_.c_str()),
+                       ImGui::GetContentRegionAvail().x * 0.4f);
         ImGui::SameLine();
-        mutedText(std::to_string(scannedW_) + " x " + std::to_string(scannedH_) + " world");
+        mutedText(std::to_string(scannedW_) + " × " + std::to_string(scannedH_));
 
-        ImGui::SameLine();
-        if (ImGui::Button("Refresh", ImVec2(78.0f, 0.0f))) {
+        ImGui::SameLine(0.0f, space(4));
+        if (actionButton(icon::Refresh, "Refresh", true, "Scan the loaded world again", 0,
+                         0.0f, ButtonVariant::Primary)) {
             forceScan_ = true;
         }
-        setTooltip("Scan the loaded world again now");
 
         ImGui::SameLine();
         if (toggleSwitch("growscan_auto", "Auto", autoRefresh_,
@@ -213,9 +193,9 @@ void GrowScanPanel::drawToolbar(zephyr::bot::Bot& bot, core::AppContext& app) {
                    "count). Nothing changes, nothing is recounted.");
     }
     endToolbarRow();
+}
 
-    // Filters: the search narrows both tabs; the tab-specific control lives on
-    // the same line so the page keeps one filter row rather than a stack.
+void GrowScanPanel::drawFilters(core::AppContext& app) {
     if (beginToolbarRow("growscan_filters")) {
         searchInput("growscan_query", query_, "Filter by item name or ID");
         ImGui::SameLine();
@@ -290,7 +270,7 @@ void GrowScanPanel::drawBlocks() {
                      {"Layer", 42.0f, false, true, false, false},
                      {"Count", 64.0f, false, true, true, false},
                      {"Share", 60.0f, false, true, true, false}},
-                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                    ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
                         ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollY);
 
     // Read the sort before begin(): the header click that changed it happened on
@@ -360,7 +340,7 @@ void GrowScanPanel::drawFloating(zephyr::bot::Bot& bot) {
                      {"Amount", 76.0f, false, true, true, false},
                      {"Nearest", 84.0f, false, true, false, false},
                      {"Distance", 76.0f, false, true, true, false}},
-                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                    ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
                         ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollY);
     if (table.begin(ImVec2(0.0f, ImGui::GetContentRegionAvail().y))) {
         for (const DropGroup& group : groups) {

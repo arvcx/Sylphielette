@@ -57,7 +57,18 @@ void LuaScript::resetState() {
     runtime_.reset();
 }
 
-Status LuaScript::load(ScriptContext context) {
+Status LuaScript::validateSource(std::string_view source) {
+    std::lock_guard lock(mutex_);
+    LuaRuntime checker(config_);
+    const auto result = checker.validateSource(source, info_.name);
+    if (!result.isOk()) {
+        info_.lastError = result.error().toString();
+        ++info_.errors;
+    }
+    return result;
+}
+
+Status LuaScript::load(ScriptContext context, std::optional<std::string_view> source) {
     std::lock_guard lock(mutex_);
     // Everything below runs script code or touches the state: hold the
     // execution lock for the whole load, not only around the chunk.
@@ -94,10 +105,12 @@ Status LuaScript::load(ScriptContext context) {
 
     // runCooperative starts the chunk inside a coroutine, so sleep() suspends
     // the script instead of blocking the engine thread.
-    Result<std::string> result = runtime_->runCooperative(info_.source, info_.name);
+    Result<std::string> result = runtime_->runCooperative(
+        std::string(source.value_or(info_.source)), info_.name);
     if (result.hasError()) {
         info_.state = ScriptState::Error;
         info_.lastError = result.error().toString();
+        ++info_.errors;
         LUM_ERROR(kSubsystem, "script '%s' failed: %s", info_.name.c_str(), info_.lastError.c_str());
         return result.error();
     }
@@ -142,6 +155,7 @@ Status LuaScript::run() {
 }
 
 void LuaScript::step(uint64_t now) {
+    if (!running_.load()) return;
     LuaRuntime* runtime = runtime_.get();
     if (runtime == nullptr) {
         return;
@@ -209,19 +223,14 @@ void LuaScript::refreshFinishedState() {
 }
 
 void LuaScript::stop() {
-    {
-        std::lock_guard<std::recursive_mutex> exec(execLock_);
-        if (events_ != nullptr) {
-            events_->clearAll();
-        }
-        if (runtime_ != nullptr) {
-            // A script suspended in sleep() has to be thrown away, it will never
-            // reach its next line on its own.
-            runtime_->abandonCooperative();
-        }
+    std::lock_guard lock(mutex_);
+    std::lock_guard<std::recursive_mutex> exec(execLock_);
+    if (events_ != nullptr) events_->clearAll();
+    if (runtime_ != nullptr) {
+        runtime_->abandonCooperative();
+        runtime_->clearTimers();
     }
     running_.store(false);
-    std::lock_guard lock(mutex_);
     info_.state = ScriptState::Stopped;
 }
 
@@ -238,6 +247,7 @@ ScriptInfo LuaScript::info() const {
         std::lock_guard lock(mutex_);
         copy = info_;
     }
+    std::lock_guard<std::recursive_mutex> exec(execLock_);
     if (events_ != nullptr) {
         copy.listeners = events_->totalListeners();
         copy.eventsDelivered = events_->deliveredCount();

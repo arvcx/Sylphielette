@@ -229,6 +229,7 @@ bool BotConnection::adoptTheVersionTheServerDemands() {
     auto current = game::growtopiaConstants();
     if (current.gameVersion != sessionClient_.gameVersion) return true;
     GrowtopiaAuthenticator probe(current);
+    probe.setIgnoreHostsFile(settings_.ignoreHostsFile);
     if (settings_.useSocks5) {
         probe.setProxy(settings_.socks5);
     }
@@ -344,7 +345,17 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
     }
     console("Getting Server Address...");
     sessionClient_ = game::growtopiaConstants();
+    if (credentials.protocolOverride != 0) {
+        sessionClient_.protocol = credentials.protocolOverride;
+        sessionClient_.redirectProtocol = credentials.protocolOverride;
+    }
+    if (!credentials.isProvider()) {
+        if (const auto platformId = clientPlatformId(credentials.platform); !platformId.empty()) {
+            sessionClient_.webPlatformIds = platformId;
+        }
+    }
     GrowtopiaAuthenticator authenticator(sessionClient_);
+    authenticator.setIgnoreHostsFile(settings_.ignoreHostsFile);
     authenticator.setProgress([this](const std::string& step) {
         log(core::LogLevel::Debug, "bot %u login: %s", botId_, step.c_str());
     });
@@ -561,6 +572,7 @@ core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
 
     net::SocketOptions socketOptions;
     socketOptions.connectTimeoutMs = settings_.connectTimeoutMs;
+    socketOptions.ignoreHostsFile = settings_.ignoreHostsFile;
     core::Status gameStatus = gameSocket_.connect(gameEndpoint, socketOptions);
     if (!gameStatus.isOk()) {
         connecting_.store(false);
@@ -1016,7 +1028,9 @@ core::Status BotConnection::reconnectTo(const std::string& host, uint16_t port) 
     // destination is put in every SOCKS5 UDP header by the ENet transport.
     net::Endpoint destination{host, port};
 
-    const Status connected = gameSocket_.connect(destination);
+    net::SocketOptions options;
+    options.ignoreHostsFile = settings_.ignoreHostsFile;
+    const Status connected = gameSocket_.connect(destination, options);
     if (!connected.isOk()) {
         publishError(connected.error());
         return connected;
@@ -1089,9 +1103,11 @@ core::Status BotConnection::performLogin(const BotCredentials& credentials) {
         constants.mobilePlatformIds, constants.mobileDeviceVersion, constants.redirectPlatformIds);
     sessionPlatformIds_ = door.platformId;
     sessionDeviceVersion_ = door.deviceVersion;
+    const bool includeBuild = credentials.isProvider() ||
+                              credentials.platform == ClientPlatform::Android;
     std::string answer =
         buildLoginGreeting(std::to_string(constants.protocol), session_.token, loginPlatform,
-                           constants.gameVersion, door.deviceVersion, credentials.isProvider());
+                           constants.gameVersion, door.deviceVersion, includeBuild);
 
     // The client's own words for this step, printed once even though a redirect
     // makes the login text go out more than once: the account is still the same

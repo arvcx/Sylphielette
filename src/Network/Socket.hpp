@@ -31,6 +31,7 @@ struct SocketOptions {
     int sendBufferBytes = 256 * 1024;
     uint32_t connectTimeoutMs = 10000;
     uint32_t readTimeoutMs = 15000;
+    bool ignoreHostsFile = false;
 };
 
 class Socket {

@@ -41,7 +41,6 @@
     <ClCompile>
       <!-- The imgui backends and WebView2 headers are already on the include
            path through Directory.Build.props / ZephyrUI.vcxproj's own defines. -->
-      <PreprocessorDefinitions>ZEPHYR_VERSION_MAJOR=0;ZEPHYR_VERSION_MINOR=1;ZEPHYR_VERSION_PATCH=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <!-- The embedded tile atlases, so this viewer can prove the resource path
          with no .rttex files anywhere on disk. Same resource include path as

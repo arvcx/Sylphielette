@@ -11,6 +11,7 @@
 //                  thread (UI listeners), which keeps widgets thread safe.
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -203,7 +204,7 @@ public:
 
     /// Delivers every queued event on the calling thread. UI calls this once
     /// per frame from main().
-    size_t drain();
+    size_t drain(std::chrono::milliseconds budget = std::chrono::milliseconds::max());
 
     [[nodiscard]] size_t deferredCount() const;
     [[nodiscard]] uint64_t publishedCount() const noexcept { return published_.load(); }

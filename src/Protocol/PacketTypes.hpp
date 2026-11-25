@@ -101,6 +101,8 @@ inline constexpr const char* kSetHasGrowID = "SetHasGrowID";
 // A fresh account gets it on the way into its tutorial world (live capture
 // 2026-10-30: it arrives right after `action|enter_game`, before the map).
 inline constexpr const char* kFTUESetBeginingState = "FTUESetBeginingState";
+inline constexpr const char* kShowStartFTUEPopup = "ShowStartFTUEPopup";
+inline constexpr const char* kOnFtueButtonDataSet = "OnFtueButtonDataSet";
 // An RML UI push rather than a pipe-map dialog: the tutorial's Seed Diary
 // arrives as `OnDialogRequestRML "show_seed_diary_ui"` (capture 2026-10-30).
 // The pipe dialogs still come as OnDialogRequest.

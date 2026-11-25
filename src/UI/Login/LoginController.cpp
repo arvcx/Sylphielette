@@ -111,6 +111,12 @@ bool LoginController::inputEmpty() const {
 }
 
 void LoginController::submit() {
+    if (!running()) {
+        beginSignIn(false);
+    }
+}
+
+void LoginController::beginSignIn(bool pollApproval) {
     if (state_ == nullptr || service_ == nullptr || tasks_ == nullptr) {
         return;
     }
@@ -129,8 +135,10 @@ void LoginController::submit() {
 
     const std::string code(state_->licenseCode);
     state_->error.reset();
-    state_->phase = LoginPhase::Submitting;
-    state_->server = ServerStatus::Checking;
+    if (!pollApproval) {
+        state_->phase = LoginPhase::Submitting;
+        state_->server = ServerStatus::Checking;
+    }
 
     // The worker captures the service and the slot by value: closing the window
     // mid request must not leave it dereferencing memory this object no longer
@@ -138,8 +146,8 @@ void LoginController::submit() {
     auto service = service_;
     auto slot = std::make_shared<Slot>();
     slot_ = slot;
-    core::Status queued = tasks_->submit([service, code, slot] {
-        net::LicenseState result = service->signIn(code);
+    core::Status queued = tasks_->submit([service, code, slot, pollApproval] {
+        net::LicenseState result = service->signIn(code, pollApproval);
         {
             std::lock_guard lock(slot->mutex);
             slot->state = std::move(result);
@@ -147,15 +155,17 @@ void LoginController::submit() {
         slot->finished.store(true, std::memory_order_release);
     });
     if (!queued.isOk()) {
+        slot_.reset();
         running_.store(false, std::memory_order_release);
         state_->server = ServerStatus::Unknown;
+        state_->phase = LoginPhase::Error;
         setError(LoginErrorKind::Busy, std::string(titleFor(LoginErrorKind::Busy)),
                  queued.error().toString(), false);
     }
 }
 
 void LoginController::extend() {
-    if (state_ == nullptr || service_ == nullptr || tasks_ == nullptr) {
+    if (state_ == nullptr || service_ == nullptr || tasks_ == nullptr || running()) {
         return;
     }
     if (inputEmpty()) {
@@ -202,9 +212,17 @@ void LoginController::poll() {
         return;
     }
     auto slot = slot_;
-    if (slot == nullptr || !slot->finished.exchange(false, std::memory_order_acq_rel)) {
+    if (slot == nullptr) {
+        if (state_->phase == LoginPhase::AwaitingDiscord &&
+            std::chrono::steady_clock::now() >= nextApprovalPoll_) {
+            beginSignIn(true);
+        }
         return;
     }
+    if (!slot->finished.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    slot_.reset();
     running_.store(false, std::memory_order_release);
     net::LicenseState result;
     {
@@ -229,6 +247,12 @@ void LoginController::applyResult(const net::LicenseState& result) {
         justSignedIn_.store(true, std::memory_order_release);
         return;
     }
+    if (result.reason == "approval_pending") {
+        state_->phase = LoginPhase::AwaitingDiscord;
+        state_->server = ServerStatus::Online;
+        nextApprovalPoll_ = std::chrono::steady_clock::now() + net::kDiscordApprovalPollInterval;
+        return;
+    }
 
     const LoginErrorKind kind = kindForReason(result.reason);
     state_->phase = LoginPhase::Error;
@@ -243,8 +267,12 @@ void LoginController::applyResult(const net::LicenseState& result) {
     // answering, so the footer reads as online.
     state_->server = kind == LoginErrorKind::ServerUnreachable ? ServerStatus::Offline
                                                                : ServerStatus::Online;
-    setError(kind, std::string(titleFor(kind)), result.message,
-             kind == LoginErrorKind::ServerUnreachable);
+    if (result.reason.starts_with("approval_")) {
+        setError(kind, result.message, {}, false);
+    } else {
+        setError(kind, std::string(titleFor(kind)), result.message,
+                 kind == LoginErrorKind::ServerUnreachable);
+    }
 }
 
 void LoginController::applyRefusal(const std::string& reason, const std::string& message) {

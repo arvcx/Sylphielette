@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <vector>
 
 #include <imgui.h>
@@ -37,10 +39,6 @@ enum Column {
     kColMalady,
 };
 
-/// The page's reference width. Used only to decide whether the statistics strip
-/// fits four tiles on one row.
-constexpr float kStatTileMinWidth = 150.0f;
-
 std::string compactGems(uint64_t gems) {
     if (gems >= 1000000) return formatCount(gems);
     if (gems >= 1000) return std::to_string(gems / 1000) + "K";
@@ -59,6 +57,36 @@ bool countedOnline(const bot::BotSnapshot& snapshot) {
     default:
         return false;
     }
+}
+
+std::string_view liveProxyOf(const bot::BotSnapshot& snapshot) {
+    return snapshot.activeProxy.empty() ? snapshot.proxy : snapshot.activeProxy;
+}
+
+bool failedBot(const bot::BotSnapshot& snapshot) {
+    return snapshot.state == bot::BotState::Error || snapshot.state == bot::BotState::Banned;
+}
+
+void sortFleet(std::vector<bot::BotSnapshot>& rows, int column, bool ascending) {
+    if (column < 0) return;
+    const auto byColumn = [column](const bot::BotSnapshot& a, const bot::BotSnapshot& b) {
+        switch (column) {
+        case kColId: return a.id < b.id;
+        case kColName: return botDisplayName(a) < botDisplayName(b);
+        case kColLevel: return std::tie(a.hasLevel, a.level) < std::tie(b.hasLevel, b.level);
+        case kColPing: return a.pingMs < b.pingMs;
+        case kColStatus: return std::tie(a.loginHoldKind, a.state) < std::tie(b.loginHoldKind, b.state);
+        case kColProxy: return liveProxyOf(a) < liveProxyOf(b);
+        case kColWorld: return botWorldLabel(a) < botWorldLabel(b);
+        case kColPosition: return std::tie(a.x, a.y) < std::tie(b.x, b.y);
+        case kColGems: return std::tie(a.hasGemBalance, a.gems) < std::tie(b.hasGemBalance, b.gems);
+        case kColMalady: return std::tie(a.hasMalady, a.maladyName) < std::tie(b.hasMalady, b.maladyName);
+        default: return false;
+        }
+    };
+    std::stable_sort(rows.begin(), rows.end(), [&](const auto& a, const auto& b) {
+        return ascending ? byColumn(a, b) : byColumn(b, a);
+    });
 }
 
 } // namespace
@@ -94,8 +122,7 @@ void FleetPanel::drawRowMenu(PanelContext& context, uint32_t botId) {
         armedRemove_ = botId;
     }
     if (ImGui::MenuItem("Remove proxy")) {
-        // Empty host is the documented way to say "direct" (AGENTS.md 5.18), so
-        // this is the same door the Session tab uses rather than a second path.
+        // Use the same empty host as the proxy editor to restore direct routing.
         const std::string portText = "0";
         static_cast<void>(app.bots->setProxy(botId, std::string(), portText, std::string(),
                                              std::string()));
@@ -137,16 +164,17 @@ void FleetPanel::draw(PanelContext& context) {
     }
     const std::size_t total = rows.size();
 
-    // The bulk maintenance actions moved to the bottom of the page, below the
-    // table and the statistics strip (PRD 3.2 #4): fleet-wide cleanup must not
-    // compete with the table for the top of the page. See the end of draw().
     const ImGuiStyle& style = ImGui::GetStyle();
-
-    // --- filter ---------------------------------------------------------- //
     searchInput("fleet_filter", filter_, "Search bots");
+    const float onlineWidth = toggleSwitchWidth("Online only");
     ImGui::SameLine();
-    if (toggleSwitch("fleet_online_only", "Online only", onlyOnline_,
-                     toggleSwitchWidth("Online only"))) {
+    const float filterSpace = ImGui::GetContentRegionAvail().x;
+    if (filterSpace < onlineWidth) {
+        ImGui::NewLine();
+    } else {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + filterSpace - onlineWidth);
+    }
+    if (toggleSwitch("fleet_online_only", "Online only", onlyOnline_, onlineWidth)) {
         persistBool(app, "ui.fleet_online_only", onlyOnline_);
     }
 
@@ -164,40 +192,57 @@ void FleetPanel::draw(PanelContext& context) {
             }
             const std::string haystack = botDisplayName(snapshot) + ' ' +
                                          (snapshot.hiddenBySignalJammer ? std::string() : snapshot.username) + ' ' +
-                                         snapshot.worldName + ' ' + snapshot.proxy;
+                                         botWorldLabel(snapshot) + ' ' + snapshot.proxy;
             return haystack.find(filter_) == std::string::npos;
         });
     }
 
-    // --- table ----------------------------------------------------------- //
+    const std::string removeTitle = "Remove " + std::to_string(pendingRemoval_.size()) +
+                                    (pendingRemoval_.size() == 1 ? " bot?" : " bots?");
+    if (confirmAction("fleet_remove_failed", confirmRemoval_, removeTitle,
+                      "The affected bots and their saved credentials will be deleted.",
+                      "Remove bots")) {
+        bool removed = false;
+        for (const bot::BotSnapshot& snapshot : allRows) {
+            if (failedBot(snapshot) && std::ranges::find(pendingRemoval_, snapshot.id) != pendingRemoval_.end() &&
+                app.bots->remove(snapshot.id).isOk()) {
+                removed = true;
+                if (context.selectedBotId == snapshot.id) context.selectedBotId = 0;
+            }
+        }
+        if (removed) static_cast<void>(app.bots->save());
+        pendingRemoval_.clear();
+    }
+
     if (rows.empty()) {
         if (total == 0) {
             emptyState("No bots yet", "Add a bot on the Bots page to see it here.");
         } else {
-            emptyState("No bots match the filter", "Clear the filter to see the whole fleet.");
+            emptyState("No bots match the filter");
         }
         endPanelPage();
         return;
     }
 
-    // One compact strip along the bottom. It is measured once and subtracted
-    // from the table's height, so the table's last row can never land on top of
-    // the counters -- which is what drew a stray "8" onto the stats line.
+    const float footerWidth = ImGui::GetContentRegionAvail().x;
+    const float maintenanceWidth =
+        ImGui::CalcTextSize(icon::Wrench).x + ImGui::CalcTextSize("Maintenance").x + space(6);
     const float statGap = style.ItemSpacing.x;
-    const float stripWidth = ImGui::GetContentRegionAvail().x;
-    const int statColumns = stripWidth >= 4.0f * kStatTileMinWidth + 3.0f * statGap ? 4 : 2;
-    const float statTileWidth =
-        (stripWidth - (static_cast<float>(statColumns) - 1.0f) * statGap) /
-        static_cast<float>(statColumns);
-    const float statTileHeight = ImGui::GetFrameHeight() + space(1);
-    const float statStripHeight = static_cast<float>(4 / statColumns) *
-                                  (statTileHeight + style.ItemSpacing.y) + space(2);
-    // The maintenance row at the bottom of the page gets one frame height
-    // reserved here, so the table cannot push it below the fold.
-    const float maintenanceHeight =
-        ImGui::GetTextLineHeightWithSpacing() + style.ItemSpacing.y + 4.0f;
+    const float minStatWidth = space(23);
+    const bool inlineMaintenance =
+        footerWidth >= 4.0f * minStatWidth + 4.0f * statGap + maintenanceWidth;
+    const float statsWidth =
+        inlineMaintenance ? footerWidth - maintenanceWidth - statGap : footerWidth;
+    const int statColumns = statsWidth >= 4.0f * minStatWidth + 3.0f * statGap ? 4 : 2;
+    const float statWidth =
+        (statsWidth - static_cast<float>(statColumns - 1) * statGap) / static_cast<float>(statColumns);
+    const float footerRowHeight = ImGui::GetFrameHeight();
+    const int footerRows = 4 / statColumns + static_cast<int>(!inlineMaintenance);
+    const float footerHeight = static_cast<float>(footerRows) *
+                                   (footerRowHeight + style.ItemSpacing.y) +
+                               style.ItemSpacing.y * 2.0f + style.SeparatorSize;
     const float tableHeight =
-        std::max(ImGui::GetContentRegionAvail().y - statStripHeight - maintenanceHeight,
+        std::max(ImGui::GetContentRegionAvail().y - footerHeight,
                  ImGui::GetTextLineHeightWithSpacing() * 6.0f);
 
     // Fixed column topology, adaptive widths. Name is the stretch column now:
@@ -251,13 +296,10 @@ void FleetPanel::draw(PanelContext& context) {
                      {"Position", positionW, false, true, false, false},
                      {"Gems", gemsW, false, true, true, false},
                      {"Malady", maladyW, false, true, false, false}},
-                    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
+                    ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
                     DataTable::ColumnLayout::Fixed, true);
+    sortFleet(rows, table.sortedColumn(), table.ascending());
 
-    // Rows are packed: a fleet page exists to show as many bots as fit, and the
-    // default CellPadding.y leaves a band of empty space under every name.
-    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding,
-                        ImVec2(style.CellPadding.x, std::max(style.CellPadding.y - 1.0f, 1.0f)));
     const float tableWidth = ImGui::GetContentRegionAvail().x;
     const bool tableVisible = table.begin(ImVec2(0.0f, tableHeight));
     if (tableVisible) {
@@ -275,13 +317,22 @@ void FleetPanel::draw(PanelContext& context) {
 
                 // The name cell is the row's selector and its right-click target.
                 const float nameWidth = table.nextColumn(kColName);
+                const ImVec2 nameOrigin = ImGui::GetCursorScreenPos();
                 const bool selected = context.selectedBotId == snapshot.id;
-                const std::string shownName = ellipsize(botDisplayName(snapshot), nameWidth);
+                const auto& fullName = botDisplayName(snapshot);
+                std::string_view name = fullName;
+                const auto at = name.find('@');
+                if (at != std::string_view::npos && at > 0 &&
+                    name.find('.', at + 1) != std::string_view::npos) {
+                    name = name.substr(0, at);
+                }
+                const std::string shownName = ellipsize(name, nameWidth);
+                const std::string selector = shownName + "###fleet_name";
                 ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.5f, 0.0f));
-                if (ImGui::Selectable(shownName.c_str(), selected,
+                if (ImGui::Selectable(selector.c_str(), selected,
                                       ImGuiSelectableFlags_SpanAllColumns |
                                           ImGuiSelectableFlags_AllowOverlap,
-                                      ImVec2(nameWidth, 0.0f))) {
+                                      ImVec2(0.0f, ImGui::GetTextLineHeight()))) {
                     context.selectedBotId = snapshot.id;
                 }
                 ImGui::PopStyleVar();
@@ -309,9 +360,11 @@ void FleetPanel::draw(PanelContext& context) {
                         ImGui::OpenPopup("##fleet_row_menu");
                     }
                 }
-                if (shownName != botDisplayName(snapshot) && ImGui::IsItemHovered() &&
+                if (shownName != fullName && ImGui::IsItemHovered() &&
+                    ImGui::IsMouseHoveringRect(nameOrigin,
+                        ImVec2(nameOrigin.x + nameWidth, nameOrigin.y + rowHeight)) &&
                     !ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
-                    setTooltip(botDisplayName(snapshot));
+                    setTooltip(fullName);
                 }
 
                 if (snapshot.hasLevel) {
@@ -326,19 +379,12 @@ void FleetPanel::draw(PanelContext& context) {
                     table.textCell(kColPing, std::to_string(snapshot.pingMs) + " ms");
                 }
 
-                const float statusWidth = table.nextColumn(kColStatus);
                 const std::string hold = loginHoldLabel(snapshot);
                 const bool held = !hold.empty();
                 const StatusKind statusKind = held ? loginHoldKind(snapshot)
                                                    : botStateKind(snapshot.state);
-                const char* stateLabel = bot::toString(snapshot.state);
-                const float labelWidth = ImGui::CalcTextSize(held ? hold.c_str() : stateLabel).x;
-                ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
-                                    std::max(0.0f, (statusWidth - labelWidth - 12.0f) * 0.5f));
-                statusDotSmall(statusKind, held ? hold : stateLabel);
-                ImGui::SameLine(0.0f, 4.0f);
-                textEllipsized(held ? hold : bot::toString(snapshot.state),
-                               ImGui::GetContentRegionAvail().x, statusKind);
+                table.textCell(kColStatus, held ? hold.c_str() : bot::toString(snapshot.state),
+                               statusKind);
                 if (held && ImGui::IsItemHovered()) {
                     setTooltip(snapshot.loginHoldReason.empty() ? hold : snapshot.loginHoldReason);
                 }
@@ -346,21 +392,16 @@ void FleetPanel::draw(PanelContext& context) {
                 // Proxy: the live path, not the configuration. A bot whose
                 // config names a proxy it is not using must not read as proxied
                 // (BotProxyStatus exists for exactly this).
-                const std::string liveProxy = snapshot.activeProxy.empty() ? snapshot.proxy
-                                                                           : snapshot.activeProxy;
+                const std::string_view liveProxy = liveProxyOf(snapshot);
                 if (liveProxy.empty()) {
                     table.emptyCell(kColProxy, "direct");
                 } else {
                     table.textCell(kColProxy, liveProxy);
                 }
 
-                if (snapshot.worldName.empty()) {
-                    table.emptyCell(kColWorld);
-                } else {
-                    table.textCell(kColWorld, snapshot.worldName);
-                }
+                table.textCell(kColWorld, botWorldLabel(snapshot));
 
-                if (snapshot.worldWidth <= 0 || snapshot.worldHeight <= 0) {
+                if (!botHasWorld(snapshot)) {
                     table.emptyCell(kColPosition);
                 } else {
                     table.textCell(kColPosition, std::to_string(snapshot.x) + ":" +
@@ -376,16 +417,16 @@ void FleetPanel::draw(PanelContext& context) {
                     table.emptyCell(kColGems);
                 }
 
-                if (snapshot.maladyName.empty()) {
+                if (!snapshot.hasMalady) {
                     table.emptyCell(kColMalady);
                 } else {
-                    std::string label = snapshot.maladyName;
+                    std::string label = snapshot.maladyName.empty() ? "Active" : snapshot.maladyName;
                     if (snapshot.maladyRemainingMs) {
                         const uint64_t minutes = (*snapshot.maladyRemainingMs + 59999) / 60000;
                         label += " (" + std::to_string(minutes / 60) + "h " +
                                  std::to_string(minutes % 60) + "m)";
                     }
-                    table.textCell(kColMalady, label);
+                    table.textCell(kColMalady, label, StatusKind::Warning);
                 }
 
                 if (menuBotId_ == snapshot.id && ImGui::BeginPopup("##fleet_row_menu")) {
@@ -397,124 +438,91 @@ void FleetPanel::draw(PanelContext& context) {
         }
     }
     table.end();
-    ImGui::PopStyleVar();
 
-    // --- statistics strip ------------------------------------------------ //
-    // One line per tile: label on the left, value on the right, four tiles
-    // across. The previous version stacked a label over an oversize value inside
-    // a group, which is three text rows of vertical space for two pieces of
-    // information -- and a group plus SameLine does not compose with the table's
-    // own layout, which is how the last table row and the counters ended up in
-    // the same band.
     ImGui::Separator();
-    {
-        const Palette p = palette();
-        int statIndex = 0;
-        const auto tile = [&](const std::string& label,
-                              const std::string& value, StatusKind kind, const char* hint) {
-            if (statIndex++ % statColumns != 0) ImGui::SameLine(0.0f, statGap);
-            const ImVec2 origin = ImGui::GetCursorScreenPos();
-            ImGui::Dummy(ImVec2(statTileWidth, statTileHeight));
+    const Palette p = palette();
+    int statIndex = 0;
+    const auto metric = [&](const char* label, const std::string& value,
+                            StatusKind kind, const char* hint) {
+        if (statIndex++ % statColumns != 0) ImGui::SameLine(0.0f, statGap);
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(statWidth, footerRowHeight));
 
-            ImDrawList* draw = ImGui::GetWindowDrawList();
-            draw->AddRectFilled(origin, ImVec2(origin.x + statTileWidth, origin.y + statTileHeight),
-                                ImGui::ColorConvertFloat4ToU32(
-                                    ImVec4(p.surfaceRaised.x, p.surfaceRaised.y,
-                                           p.surfaceRaised.z, 1.0f)),
-                                activeTheme().rounding);
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const float textY = origin.y + (footerRowHeight - ImGui::GetTextLineHeight()) * 0.5f;
+        const float labelWidth = ImGui::CalcTextSize(label).x;
+        const float innerGap = space(2);
+        const float valueSpace = std::max(0.0f, statWidth - labelWidth - innerGap);
+        const std::string shown = ellipsize(value, valueSpace);
+        draw->AddText(ImVec2(origin.x, textY), ImGui::GetColorU32(p.textMuted), label);
+        if (valueSpace > 0.0f) {
+            draw->AddText(ImVec2(origin.x + labelWidth + innerGap, textY),
+                          ImGui::GetColorU32(statusColor(kind)), shown.c_str());
+        }
+        if (ImGui::IsItemHovered()) {
+            if (hint != nullptr) setTooltip(hint);
+            else if (shown != value) setTooltip(value);
+        }
+    };
+    metric("Online", std::to_string(online), StatusKind::Success, "Connected or entering a world");
+    metric("Offline", std::to_string(offline), StatusKind::Idle, "Not connected");
+    metric("Total", std::to_string(total), StatusKind::Neutral, "All bots");
+    const std::string gemTotal = hasGemBalance ? std::to_string(totalGems) : std::string();
+    metric("Gems", hasGemBalance ? compactGems(totalGems) : "-", StatusKind::Neutral,
+           hasGemBalance ? gemTotal.c_str() : nullptr);
 
-            const float textY = origin.y + (statTileHeight - ImGui::GetTextLineHeight()) * 0.5f;
-            draw->AddText(ImVec2(origin.x + 9.0f, textY),
-                          ImGui::ColorConvertFloat4ToU32(
-                              ImVec4(p.textMuted.x, p.textMuted.y, p.textMuted.z, 1.0f)),
-                          label.c_str());
-
-            const float valueWidth = ImGui::CalcTextSize(value.c_str()).x;
-            draw->AddText(ImVec2(origin.x + statTileWidth - valueWidth - 9.0f, textY),
-                          ImGui::ColorConvertFloat4ToU32(statusColor(kind)), value.c_str());
-
-            if (hint != nullptr && ImGui::IsItemHovered()) {
-                setTooltip(hint);
-            }
-        };
-
-        tile("Online", std::to_string(online), StatusKind::Success,
-             "connected, or on its way into a world");
-        tile("Offline", std::to_string(offline), StatusKind::Idle,
-             "not connected");
-        tile("Total", std::to_string(total), StatusKind::Neutral,
-             "every bot in the fleet");
-        const std::string gemTotal = hasGemBalance ? std::to_string(totalGems) : "-";
-        tile("Gems", hasGemBalance ? compactGems(totalGems) : "-", StatusKind::Idle,
-             hasGemBalance ? gemTotal.c_str() : nullptr);
-
+    if (inlineMaintenance) ImGui::SameLine(0.0f, statGap);
+    const float footerSpace = ImGui::GetContentRegionAvail().x;
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, footerSpace - maintenanceWidth));
+    if (actionButton(icon::Wrench, "Maintenance", true, nullptr, 0, maintenanceWidth,
+                     ButtonVariant::Quiet)) {
+        ImGui::OpenPopup("##fleet_maintenance");
     }
-
-    // --- bulk maintenance (less dominant, PRD 3.2 #4) --------------------- //
-    // Fleet-wide cleanup, below the table and the counters. Quiet,
-    // fit-content buttons instead of three full-width raw buttons at the top
-    // of the page. Names and behaviour are unchanged; the remove also drops
-    // the credential SecureStorage holds, which is why it stays in the row
-    // menu's two-press rule on the Bots page rather than here.
-    ImGui::Separator();
-    if (actionButton(icon::Delete, "Remove status", true,
-                     "Remove every bot whose last session ended in an error or a ban",
-                     0, 0.0f, ButtonVariant::Quiet)) {
-        // "Status" in the reference means the bots whose last login was refused
-        // or whose session ended in an error: the ones a user clears out after a
-        // ban wave. It never touches a bot that is merely offline by choice.
-        std::vector<uint32_t> doomed;
-        for (const bot::BotSnapshot& snapshot : allRows) {
-            if (snapshot.state == bot::BotState::Error || snapshot.state == bot::BotState::Banned) {
-                doomed.push_back(snapshot.id);
+    if (ImGui::BeginPopup("##fleet_maintenance")) {
+        if (ImGui::MenuItem("Remove failed bots", nullptr, false,
+                            std::ranges::any_of(allRows, failedBot))) {
+            pendingRemoval_.clear();
+            for (const bot::BotSnapshot& snapshot : allRows) {
+                if (failedBot(snapshot)) pendingRemoval_.push_back(snapshot.id);
+            }
+            confirmRemoval_ = true;
+        }
+        ImGui::SetItemTooltip("Remove bots whose last session ended in an error or a ban");
+        if (ImGui::MenuItem("Remove location-banned proxies")) {
+            // A "location banned" bot is one whose login hold says the account or
+            // its address was refused. The proxy is cleared rather than the bot
+            // deleted, because the account is usually still good and the address is
+            // what was burned.
+            std::vector<uint32_t> cleared;
+            for (const bot::BotSnapshot& snapshot : allRows) {
+                if (snapshot.loginHoldKind == "banned") {
+                    cleared.push_back(snapshot.id);
+                }
+            }
+            for (const uint32_t id : cleared) {
+                static_cast<void>(app.bots->setProxy(id, std::string(), std::string("0"),
+                                                     std::string(), std::string()));
             }
         }
-        for (const uint32_t id : doomed) {
-            static_cast<void>(app.bots->remove(id));
-        }
-        // remove() only drops the in-memory entry; persist so the cleanup
-        // survives a restart without a manual save anywhere (there is none).
-        if (!doomed.empty()) {
-            static_cast<void>(app.bots->save());
-        }
-    }
-    ImGui::SameLine();
-    if (actionButton(icon::Proxy, "Remove location-banned proxies", true,
-                     "Point every location-banned bot back at a direct connection",
-                     0, 0.0f, ButtonVariant::Quiet)) {
-        // A "location banned" bot is one whose login hold says the account or
-        // its address was refused. The proxy is cleared rather than the bot
-        // deleted, because the account is usually still good and the address is
-        // what was burned.
-        std::vector<uint32_t> cleared;
-        for (const bot::BotSnapshot& snapshot : allRows) {
-            if (snapshot.loginHoldKind == "banned") {
-                cleared.push_back(snapshot.id);
+        ImGui::SetItemTooltip("Clear the proxy for bots with a location ban");
+        if (ImGui::MenuItem("Remove offline proxies")) {
+            // Offline bots keep their proxy address so the next start leaves from
+            // the same place, which is deliberate (sticky addressing). Clearing it
+            // for a bot that is *not* running is therefore safe and is what this
+            // button is for: a pool that has gone bad is not worth a reconnect each.
+            std::vector<uint32_t> cleared;
+            for (const bot::BotSnapshot& snapshot : allRows) {
+                if (!countedOnline(snapshot) && !snapshot.proxy.empty()) {
+                    cleared.push_back(snapshot.id);
+                }
+            }
+            for (const uint32_t id : cleared) {
+                static_cast<void>(app.bots->setProxy(id, std::string(), std::string("0"),
+                                                     std::string(), std::string()));
             }
         }
-        for (const uint32_t id : cleared) {
-            static_cast<void>(app.bots->setProxy(id, std::string(), std::string("0"),
-                                                 std::string(), std::string()));
-        }
-    }
-    ImGui::SameLine();
-    if (actionButton(icon::Refresh, "Remove offline proxies", true,
-                     "Clear the proxy of every bot that is not currently connected",
-                     0, 0.0f, ButtonVariant::Quiet)) {
-        // Offline bots keep their proxy address so the next start leaves from
-        // the same place, which is deliberate (sticky addressing). Clearing it
-        // for a bot that is *not* running is therefore safe and is what this
-        // button is for: a pool that has gone bad is not worth a reconnect each.
-        std::vector<uint32_t> cleared;
-        for (const bot::BotSnapshot& snapshot : allRows) {
-            if (!countedOnline(snapshot) && !snapshot.proxy.empty()) {
-                cleared.push_back(snapshot.id);
-            }
-        }
-        for (const uint32_t id : cleared) {
-            static_cast<void>(app.bots->setProxy(id, std::string(), std::string("0"),
-                                                 std::string(), std::string()));
-        }
+        ImGui::SetItemTooltip("Clear the proxy for bots that are offline");
+        ImGui::EndPopup();
     }
 
     endPanelPage();

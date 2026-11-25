@@ -1,6 +1,9 @@
 #include "Game/Players/Player.hpp"
 
 #include <cmath>
+#include <cctype>
+
+#include "Game/Text/ColorCodes.hpp"
 #include <algorithm>
 
 namespace zephyr::game {
@@ -138,6 +141,22 @@ int32_t PlayerManager::localNetId() const {
     return localNetId_;
 }
 
+std::optional<PlayerManager::FollowTiles> PlayerManager::followTiles(std::string_view growId) const {
+    if (growId.empty()) return std::nullopt;
+    const std::lock_guard lock(mutex_);
+    const auto local = players_.find(localNetId_);
+    if (local == players_.end()) return std::nullopt;
+    for (const auto& [id, player] : players_) {
+        if (id == localNetId_ || id <= 0 || player.isLocal || player.invisible) continue;
+        const auto name = colorStripped(player.name);
+        if (std::equal(name.begin(), name.end(), growId.begin(), growId.end(),
+                       [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); })) {
+            return FollowTiles{local->second.x, local->second.y, player.x, player.y};
+        }
+    }
+    return std::nullopt;
+}
+
 std::vector<int32_t> PlayerManager::playersAt(int32_t x, int32_t y) const {
     std::lock_guard lock(mutex_);
     std::vector<int32_t> out;
@@ -158,6 +177,17 @@ std::vector<const Player*> PlayerManager::snapshot() const {
         out.push_back(&player);
     }
     return out;
+}
+
+std::vector<PlayerManager::RosterEntry> PlayerManager::rosterSnapshot() const {
+    std::lock_guard lock(mutex_);
+    std::vector<RosterEntry> roster;
+    roster.reserve(players_.size());
+    for (const auto& [netId, player] : players_) {
+        roster.push_back({netId, player.userId, player.name, player.x, player.y,
+                          player.state, player.isLocal});
+    }
+    return roster;
 }
 
 size_t PlayerManager::size() const {

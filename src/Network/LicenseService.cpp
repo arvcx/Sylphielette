@@ -137,7 +137,7 @@ LicenseState LicenseService::restoreStored() {
     return state;
 }
 
-LicenseState LicenseService::signIn(std::string_view code) {
+LicenseState LicenseService::signIn(std::string_view code, bool pollApproval) {
     const std::string trimmed(code);
     if (trimmed.empty()) {
         return failure("enter your license code", "format");
@@ -145,10 +145,13 @@ LicenseState LicenseService::signIn(std::string_view code) {
 
     LicenseClient client(baseUrl_, http_);
     Result<ActivationResponse> response =
-        client.activate(trimmed, core::LicenseManager::machineId(), ZEPHYR_VERSION_STRING);
+        client.activate(trimmed, core::LicenseManager::machineId(), ZEPHYR_VERSION_STRING,
+                        15000, pollApproval);
     if (response.hasError()) {
         const core::Error& error = response.error();
-        return failure(error.toString(), refusalReason(error));
+        const std::string reason = refusalReason(error);
+        const bool approval = reason.starts_with("approval_");
+        return failure(approval ? std::string(error.message()) : error.toString(), reason);
     }
 
     // The server's say is only a hint. The signature decides.

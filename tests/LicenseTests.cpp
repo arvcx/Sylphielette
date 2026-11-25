@@ -516,6 +516,10 @@ public:
         std::lock_guard lock(mutex_);
         return heartbeatCalls_;
     }
+    [[nodiscard]] std::string activationTarget() const {
+        std::lock_guard lock(mutex_);
+        return activationTarget_;
+    }
     [[nodiscard]] uint16_t port() const { return port_; }
     /// A URL nothing is listening on, for the "server is down" case.
     static std::string unreachableUrl() {
@@ -562,6 +566,11 @@ private:
                 maxBots = heartbeatMaxBots_;
             } else {
                 mode = activateMode_;
+                const size_t firstSpace = head.find(' ');
+                if (firstSpace != std::string::npos) {
+                    const size_t targetStart = firstSpace + 1;
+                    activationTarget_ = head.substr(targetStart, head.find(' ', targetStart) - targetStart);
+                }
             }
             reason = reason_;
         }
@@ -584,11 +593,14 @@ private:
             // offline and a payload alone would be refused, which is exactly the
             // property that makes the server untrusted and worth testing.
             core::JsonValue envelope = core::JsonValue::object();
-            envelope.set("payload",
-                         core::base64Encode(makeLicense(isHeartbeat ? maxBots : 4).toJson()));
+            auto data = makeLicense(isHeartbeat ? maxBots : 4);
+            if (isHeartbeat) {
+                data.clientSettings = {"2.1.0", "https://discord.gg/update", "https://example.com/hub"};
+            }
+            const std::string payload = data.toJson();
+            envelope.set("payload", core::base64Encode(payload));
             const core::Result<std::vector<uint8_t>> signature = crypto::signRsaSha256(
-                makeLicense(isHeartbeat ? maxBots : 4).toJson(),
-                TestKeys::instance().privateKey);
+                payload, TestKeys::instance().privateKey);
             if (signature.hasError()) {
                 return;
             }
@@ -624,12 +636,43 @@ private:
     Mode activateMode_ = Mode::Accept;
     Mode heartbeatMode_ = Mode::Accept;
     std::string reason_ = "revoked";
+    std::string activationTarget_;
     int heartbeatMaxBots_ = 4;
     int heartbeatCalls_ = 0;
 };
 
 std::string serverUrl(const FakeLicenseServer& server) {
     return "http://127.0.0.1:" + std::to_string(server.port());
+}
+
+LUM_TEST(License, discordApprovalWaitsForSignedEnvelope) {
+    FakeLicenseServer server;
+    server.activateWith(FakeLicenseServer::Mode::Refuse, "approval_pending");
+    server.start();
+    net::HttpClient http;
+    const auto file = std::filesystem::temp_directory_path() / "zephyr-test-discord-approval.json";
+    std::filesystem::remove(file);
+    core::SecureStorage storage(file.string());
+    core::LicenseManager manager;
+    manager.setVerificationKey(TestKeys::instance().publicKey);
+    net::LicenseService service(manager, storage, http, serverUrl(server));
+    constexpr std::string_view code = "LUM-TEST-TEST-TEST";
+
+    const auto pending = service.signIn(code);
+    LUM_CHECK(!pending.active && pending.reason == "approval_pending");
+    LUM_CHECK(!service.hasLapsedStoredCode());
+    LUM_CHECK_EQ(server.activationTarget(), "/v1/activate?discord_approval=request");
+
+    server.activateWith(FakeLicenseServer::Mode::Refuse, "approval_denied");
+    const auto denied = service.signIn(code, true);
+    LUM_CHECK(!denied.active && denied.reason == "approval_denied");
+    LUM_CHECK_EQ(server.activationTarget(), "/v1/activate?discord_approval=poll");
+
+    server.activateWith(FakeLicenseServer::Mode::Accept);
+    LUM_CHECK(service.signIn(code, true).active);
+    LUM_CHECK(service.describeActive().active);
+    service.signOut();
+    std::filesystem::remove(file);
 }
 
 LUM_TEST(License, heartbeatAdoptsTheServersBotAllowance) {
@@ -650,11 +693,15 @@ LUM_TEST(License, heartbeatAdoptsTheServersBotAllowance) {
     const net::LicenseState signedIn = service.signIn("LUM-TEST-TEST-TEST");
     LUM_CHECK(signedIn.active);
     LUM_CHECK_EQ(manager.maxBots(), 4);
+    LUM_CHECK(manager.clientSettings().latestVersion.empty());
 
     server.heartbeatMaxBots(12);
     const net::LicenseState beat = service.heartbeat();
     LUM_CHECK(beat.active);
     LUM_CHECK_EQ(manager.maxBots(), 12);
+    LUM_CHECK_EQ(manager.clientSettings().latestVersion, std::string("2.1.0"));
+    LUM_CHECK_EQ(manager.clientSettings().discordUrl, std::string("https://discord.gg/update"));
+    LUM_CHECK_EQ(manager.clientSettings().hubUrl, std::string("https://example.com/hub"));
     LUM_CHECK_EQ(beat.nextHeartbeatSeconds, uint32_t{600});
     LUM_CHECK(!beat.offlineGrace);
     LUM_CHECK_EQ(server.heartbeatCalls(), 1);

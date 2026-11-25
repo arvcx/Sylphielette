@@ -77,7 +77,8 @@ public:
     /// this PC on the first activation.
     [[nodiscard]] Result<ActivationResponse> activate(std::string_view code, std::string_view machineId,
                                                       std::string_view clientVersion,
-                                                      uint32_t timeoutMs = 15000);
+                                                      uint32_t timeoutMs = 15000,
+                                                      bool pollApproval = false);
 
     /// Re-confirms that this license is still entitled to run, and returns a
     /// fresh envelope.

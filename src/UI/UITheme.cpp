@@ -1,3 +1,5 @@
+// Hallmark · redesign: native Zephyr · scope: app · palette: Zephyr presets · posture: restrained
+// Critique: give navigation, the working surface and active controls distinct visual weight.
 #include "UI/UITheme.hpp"
 
 #include <algorithm>
@@ -50,7 +52,7 @@ float effectiveScale() {
 float textSize(TextStyle style) {
     float factor = 1.0f;
     switch (style) {
-    case TextStyle::Caption: factor = 0.85f; break;
+    case TextStyle::Caption: factor = 0.90f; break;
     case TextStyle::Body: factor = 1.0f; break;
     // Card and section titles are one deliberate step over body, bold. This
     // ratio is applied once now that PushFont no longer double-scales by the
@@ -675,7 +677,7 @@ void applyTheme(const Theme& theme) {
     }
 
     // Frames (inputs)
-    set(ImGuiCol_FrameBg, p.surfaceOverlay);
+    set(ImGuiCol_FrameBg, p.surfaceElevated);
     set(ImGuiCol_FrameBgHovered, p.surfaceHover);
     set(ImGuiCol_FrameBgActive, p.surfaceActive);
 
@@ -685,8 +687,8 @@ void applyTheme(const Theme& theme) {
     set(ImGuiCol_TitleBgCollapsed, p.background);
     set(ImGuiCol_MenuBarBg, p.surface);
     setAlpha(ImGuiCol_ScrollbarBg, p.background, 0.0f);
-    set(ImGuiCol_ScrollbarGrab, p.border);
-    set(ImGuiCol_ScrollbarGrabHovered, p.borderStrong);
+    set(ImGuiCol_ScrollbarGrab, p.borderStrong);
+    setAlpha(ImGuiCol_ScrollbarGrabHovered, p.textMuted, 0.68f);
     setAlpha(ImGuiCol_ScrollbarGrabActive, p.accent, 0.55f);
 
     // Accent
@@ -706,7 +708,7 @@ void applyTheme(const Theme& theme) {
     set(ImGuiCol_HeaderActive, p.surfaceActive);
 
     // Tabs share the button colours; the bar itself recedes into the background.
-    set(ImGuiCol_Tab, p.background);
+    set(ImGuiCol_Tab, p.surface);
     set(ImGuiCol_TabHovered, p.surfaceHover);
     set(ImGuiCol_TabSelected, p.surfaceActive);
     set(ImGuiCol_TabSelectedOverline, p.accent);
@@ -718,11 +720,11 @@ void applyTheme(const Theme& theme) {
     set(ImGuiCol_PlotHistogram, p.accent);
     set(ImGuiCol_PlotHistogramHovered, p.accentHover);
 
-    setAlpha(ImGuiCol_TableHeaderBg, p.surfaceOverlay, 0.85f);
+    set(ImGuiCol_TableHeaderBg, p.surfaceElevated);
     setAlpha(ImGuiCol_TableBorderStrong, p.border, 0.0f);
-    setAlpha(ImGuiCol_TableBorderLight, p.border, 0.43f);
+    setAlpha(ImGuiCol_TableBorderLight, p.border, 0.72f);
     setAlpha(ImGuiCol_TableRowBg, p.surface, 0.0f);
-    setAlpha(ImGuiCol_TableRowBgAlt, p.surfaceOverlay, 0.28f);
+    setAlpha(ImGuiCol_TableRowBgAlt, p.surface, 0.62f);
 
     setAlpha(ImGuiCol_TextSelectedBg, p.accent, 0.35f);
     set(ImGuiCol_DockingPreview, p.accentSoft);
@@ -764,7 +766,7 @@ void applyTheme(const Theme& theme) {
     // read as "another card" instead of something that floats above the page.
     style.PopupRounding = theme.rounding + 2.0f;
     // Compact controls use tighter corners than the panels around them.
-    style.FrameRounding = std::clamp(theme.rounding, 0.0f, 5.0f);
+    style.FrameRounding = std::clamp(theme.rounding - 2.0f, 0.0f, 6.0f);
     style.ScrollbarRounding = theme.rounding + 1.0f;
     style.GrabRounding = theme.rounding - 1.0f;
     style.TabRounding = style.FrameRounding;
@@ -783,7 +785,7 @@ void applyTheme(const Theme& theme) {
 
     style.WindowPadding = ImVec2(theme.windowPadding, theme.windowPadding * rowScale);
     style.FramePadding = ImVec2(frame, frame * 0.6f);
-    style.ItemSpacing = ImVec2(spacing, spacing * 0.8f);
+    style.ItemSpacing = ImVec2(spacing, spacing * 0.9f);
     style.ItemInnerSpacing = ImVec2(spacing * 0.6f, spacing * 0.5f);
     style.CellPadding = ImVec2(spacing * 0.6f, frame * 0.5f);
     style.ScrollbarSize = theme.scrollbarSize * rowScale;

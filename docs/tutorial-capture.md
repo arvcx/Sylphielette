@@ -50,13 +50,19 @@ order, and what the captured client actually did:
 | 8 | Break Rocks to Collect Rock Seeds | keeps punching rock, walks over rock seed (**11**) drops. |
 | 9 | Open Seed Diary | `action|wrench \|netid\|1` → WrenchMenu dialog → `dialog_return` `buttonClicked|seed_diary_customization` → server pushes `OnDialogRequestRML "show_seed_diary_ui"` → client sends `action|complete_seeddiary_tutorial`. |
 | 10 | Break Cave Background to Collect Cave Background Seeds | punches cave background (**14**, a BACKGROUND item, foreground 0) and collects seed **15**. |
-| 11 | Splice Rock and Cave Background Seeds | places rock **10** then cave-seed **15** on the same tile, then rock seed **11** then cave-seed **15** on a second tile ("New Item Planted: Rock", then "Sign"). |
+| 11 | Splice Rock and Cave Background Seeds | plants rock seed **11**, then cave seed **15** on the same tile once the Rock Tree is placed. The server confirms the task and records Sign. The capture shows another pair planted after this confirmation. |
 | 12 | Dig Down and Break Lava Blocks | continues down to the lava band and punches lava (**4**); "New Item Discovered: Lava", collects lava seed (**5**). Dying in lava is how the client reached the door step below. |
-| 13 | Discover 5 items! | the five discoveries above (Dirt, Rock, Cave Background, Lava, Sign) complete it. |
+| 13 | Discover 5 items! | the five discoveries above (Dirt, Rock, Cave Background, Lava, Sign) complete it. Auto Tutorial treats this as optional and does not wait for it before Set Home. |
 | 14 | Set your World Lock as a Home | `action|on_use_door_tutorial` → the server starts the **Set Home** questline and freezes/respawns; `action|respawn`; wrench-click the lock tile (item **32** via `TILE_CHANGE_REQ`) → `LockEdit` dialog (`add_label_with_icon … 9640`) → `dialog_return` with `buttonClicked|set_as_home_world`. |
 
 Then: `You have completed Welcome to Growtopia questline!` (after task 8),
 `You have completed Set Home questline!` (after 14), and the world-select menu.
+`action|quit_to_exit` occurs after the world-select menu in this capture.
+
+`OnFtueButtonDataSet` also carries the active task name and its current/goal
+counters. The capture shows **Build Dirt Blocks** with a goal of **10** and
+**Punch Dirt Blocks** with a goal of **5**. A packet naming **Collect Dirt
+Seeds** follows the completion of **Punch Dirt Blocks**.
 
 ## Wire forms worth pinning
 

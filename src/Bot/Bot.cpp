@@ -1,5 +1,7 @@
 ﻿#include "Bot/Bot.hpp"
 
+#include "Bot/BotSettingsPreset.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -8,11 +10,13 @@
 #include <cstddef>
 #include <optional>
 #include <regex>
+#include <utility>
 
 #include "Bot/Automation/AutomationManager.hpp"
 #include "Bot/Automation/AutoGeigerTask.hpp"
 #include "Bot/Automation/ChatSpamTask.hpp"
 #include "Bot/Automation/DirtFarmTask.hpp"
+#include "Bot/Automation/AutoClearWorldTask.hpp"
 #include "Bot/Automation/FleetModule.hpp"
 #include "Bot/Automation/Presets.hpp"
 #include "Bot/Automation/TutorialTask.hpp"
@@ -87,6 +91,22 @@ bool parseNonNegative(std::string_view token, int32_t& out) {
     return true;
 }
 
+// OnConsoleMessage and OnTalkBubble carry the same chat with different bodies.
+std::optional<std::string_view> chatEnvelopeBody(std::string_view text) {
+    if (!text.starts_with("CP:")) return std::nullopt;
+    const size_t player = text.find("_PL:", 3);
+    if (player == std::string_view::npos) return std::nullopt;
+    const size_t object = text.find("_OID:", player + 4);
+    int32_t playerValue = 0;
+    if (object == std::string_view::npos ||
+        !parseNonNegative(text.substr(player + 4, object - player - 4), playerValue)) {
+        return std::nullopt;
+    }
+    const size_t body = text.find('_', object + 5);
+    if (body == std::string_view::npos) return std::nullopt;
+    return text.substr(body + 1);
+}
+
 /// True when a banned-kind server line is about THIS bot, not a global
 /// broadcast naming another player. `classifyGameServerRefusal` returns
 /// banned for any line containing "banned", so a global "AUTO-BANNED BY
@@ -149,16 +169,24 @@ bool parsePosition(std::string_view text, float& x, float& y) noexcept {
 
 void Bot::updateMaladyFromConsole(std::string_view message) {
     const std::string plain = lower(game::colorStripped(message));
-    const bool ownNotice = plain.starts_with("you ") || plain.starts_with("you've ") ||
-                           plain.starts_with("malady:") || plain.starts_with("malady ");
+    bool ownNotice = plain.starts_with("you ") || plain.starts_with("you've ") ||
+                     plain.starts_with("malady:") || plain.starts_with("malady ");
     for (const char* name : kMaladyTargets) {
-        if (plain.starts_with(lower(name) + ": recovered!")) {
+        const std::string key = lower(name);
+        if (plain.starts_with(key + ": recovered!")) {
             const std::lock_guard lock(maladyMutex_);
-            if (activeMalady_ == name) {
+            if (activeMalady_ == nullptr || activeMalady_ == name) {
                 activeMalady_ = nullptr;
                 maladyEndsAtMs_ = 0;
+                malady_.store(false);
             }
             return;
+        }
+        if (plain.starts_with(key + ":") &&
+            plain.find("(malady: " + key + "!") != std::string::npos &&
+            plain.ends_with(" mod added)")) {
+            ownNotice = true;
+            break;
         }
     }
     if (!ownNotice) {
@@ -182,9 +210,10 @@ void Bot::updateMaladyFromConsole(std::string_view message) {
                        plain.find("recovered") != std::string::npos;
     if (cured) {
         const std::lock_guard lock(maladyMutex_);
-        if (named == nullptr || activeMalady_ == named) {
+        if (named == nullptr || activeMalady_ == nullptr || activeMalady_ == named) {
             activeMalady_ = nullptr;
             maladyEndsAtMs_ = 0;
+            malady_.store(false);
         }
         return;
     }
@@ -221,6 +250,7 @@ void Bot::clearMalady() {
     const std::lock_guard lock(maladyMutex_);
     activeMalady_ = nullptr;
     maladyEndsAtMs_ = 0;
+    malady_.store(false);
 }
 
 Bot::Bot(uint32_t id, BotConfig config, core::EventBus* bus, const game::ItemDatabase* items)
@@ -308,6 +338,7 @@ void Bot::applyConfiguration() {
     // The proxy is copied by value because ConnectionSettings outlives this
     // scope and must not hold a view into a config another thread may edit.
     settings.useSocks5 = config_.hasProxy();
+    settings.ignoreHostsFile = connection_.settings().ignoreHostsFile && !settings.useSocks5;
     if (settings.useSocks5) {
         settings.socks5.host = config_.proxyHost;
         settings.socks5.port = config_.proxyPort;
@@ -395,6 +426,12 @@ void Bot::setCollectRangeTiles(int32_t tiles) {
 void Bot::setAutoFarmSettings(const BotConfig::AutoFarmSettings& settings) {
     const std::lock_guard lock(mutex_);
     config_.autoFarm = settings;
+}
+
+void Bot::applySettingsPreset(const BotSettingsPreset& preset) {
+    const std::lock_guard lock(mutex_);
+    preset.applyTo(config_);
+    if (preset.pacing) pacer_.setSettings(config_.pacing);
 }
 
 void Bot::setAutoFishSettings(const BotConfig::AutoFishSettings& settings) {
@@ -596,15 +633,24 @@ std::vector<BotLogRecord> Bot::logRecords() const {
 }
 
 void Bot::logGame(const std::string& message) {
-    std::lock_guard lock(logMutex_);
-    if (gameLogRecords_.size() >= kMaxLogRecords) {
-        gameLogRecords_.erase(gameLogRecords_.begin(),
-                              gameLogRecords_.begin() +
-                                  static_cast<std::ptrdiff_t>(gameLogRecords_.size() / 2));
+    const auto now = std::chrono::system_clock::now();
+    {
+        std::lock_guard lock(logMutex_);
+        if (gameLogRecords_.size() >= kMaxLogRecords) {
+            gameLogRecords_.erase(gameLogRecords_.begin(),
+                                  gameLogRecords_.begin() +
+                                      static_cast<std::ptrdiff_t>(gameLogRecords_.size() / 2));
+        }
+        gameLogRecords_.push_back(BotLogRecord{core::LogLevel::Info, message, now, true});
+        messageLogRevision_.fetch_add(1, std::memory_order_relaxed);
     }
-    gameLogRecords_.push_back(BotLogRecord{core::LogLevel::Info, message,
-                                           std::chrono::system_clock::now()});
-    messageLogRevision_.fetch_add(1, std::memory_order_relaxed);
+    core::LogRecord record;
+    record.subsystem = "game";
+    record.message = message;
+    record.time = now;
+    record.botId = id_;
+    record.botName = name_;
+    core::Logger::instance().submitUi(record);
 }
 
 std::vector<BotLogRecord> Bot::gameLogRecords() const {
@@ -749,6 +795,8 @@ core::Status Bot::resolveCredentials(BotCredentials& out) const {
     out.rid = config_.clientRid;
     out.mac = config_.clientMac;
     out.wk = config_.clientWk;
+    out.protocolOverride = config_.clientProtocol;
+    out.platform = config_.clientPlatform;
 
     // A browser-obtained ltoken takes precedence: the Google flow never sees the
     // password, so when one is stored this bot does not need credentials at all.
@@ -852,10 +900,13 @@ core::Status Bot::start() {
     ftueActive_.store(false);
     tutorialRefused_.store(false);
     tutorialWarped_.store(false);
+    tutorialQueued_.store(false);
     {
         const std::lock_guard lock(tutorialMutex_);
         tutorialCompletions_.clear();
+        tutorialProgress_.reset();
         seedDiaryShown_ = false;
+        tutorialWelcomePopup_ = false;
     }
     if (state_.load() == BotState::InWorld || connection_.connected()) {
         return Error(ErrorCode::ALREADY_RUNNING, "bot is already running").with("bot", name_);
@@ -928,6 +979,8 @@ core::Status Bot::start() {
     // One entry per Start, including the reconnect a token refresh does: this is
     // the count the server keeps.
     recordLoginAttempt();
+    serverInventoryCapacity_.store(0);
+    inventory_.clear();
     status = connection_.connect(credentials);
     if (!status.isOk()) {
         {
@@ -1089,14 +1142,19 @@ core::Status Bot::start() {
 }
 
 core::Status Bot::stop(DisconnectReason reason) {
+    return stopSession(reason, false);
+}
+
+core::Status Bot::stopSession(DisconnectReason reason, bool keepAutomation) {
     stopChatSpam();
     worldHandshakeFailed_.store(false);
     waitingForRedirectedMap_.store(false);
     factoryResumePending_.store(false);
-    if (automation_) {
+    if (automation_ && !keepAutomation) {
         automation_->cancelAll();
     }
     connection_.disconnect(reason);
+    clearItemDialogs();
     {
         const std::lock_guard lock(dialogMutex_);
         lastDialog_.name.clear();
@@ -1109,8 +1167,8 @@ core::Status Bot::stop(DisconnectReason reason) {
     // The bag belongs to the session that carried it. Keeping it after a
     // disconnect showed a stale inventory on a bot that is no longer logged in,
     // and the next login's SendInventoryState replaces it anyway.
+    serverInventoryCapacity_.store(0);
     inventory_.clear();
-    inventoryReceived_.store(false);
     setState(BotState::Disconnected);
     disconnectReason_.store(reason);
     return Status::ok();
@@ -1120,7 +1178,7 @@ core::Status Bot::reconnect() {
     const BotState previous = state_.load();
     const bool resumeFactory = factoryResumePending_.load() ||
         (automation_ && automation_->hasTaskNamed("factory"));
-    stop(DisconnectReason::UserRequest);
+    stopSession(DisconnectReason::UserRequest, automation_ && automation_->reconnectPending());
     if (resumeFactory) factoryResumePending_.store(true);
     // The pacing deadlines belong to the session that just died. Carrying them
     // over would make the first action after a reconnect refused for a delay
@@ -1128,6 +1186,11 @@ core::Status Bot::reconnect() {
     pacer_.reset(nowMs());
     setState(previous == BotState::Error ? BotState::Created : previous);
     return start();
+}
+
+bool Bot::suspendAutomationForReconnect() {
+    return automation_ && configSnapshot().autoReconnect &&
+           automation_->suspendForReconnect(world_.name());
 }
 
 // ---------------------------------------------------------------------------
@@ -1739,11 +1802,21 @@ std::vector<std::string> Bot::consumeTutorialCompletions() {
     return std::move(tutorialCompletions_);
 }
 
+std::optional<TutorialProgress> Bot::consumeTutorialProgress() {
+    const std::lock_guard lock(tutorialMutex_);
+    return std::exchange(tutorialProgress_, std::nullopt);
+}
+
 bool Bot::consumeSeedDiaryShown() {
     const std::lock_guard lock(tutorialMutex_);
     const bool shown = seedDiaryShown_;
     seedDiaryShown_ = false;
     return shown;
+}
+
+bool Bot::consumeTutorialWelcomePopup() {
+    const std::lock_guard lock(tutorialMutex_);
+    return std::exchange(tutorialWelcomePopup_, false);
 }
 
 core::Status Bot::sendTutorialVerb(std::string_view verb) {
@@ -1754,9 +1827,8 @@ core::Status Bot::sendTutorialVerb(std::string_view verb) {
     if (!paced.isOk()) {
         return paced;
     }
-    // GENERIC_TEXT, exactly as the retail client sent both tutorial verbs
-    // (capture L1390 complete_seeddiary_tutorial, L2701 on_use_door_tutorial).
-    return connection_.sendText(protocol::netid::Text, std::string(verb) + "\n");
+    // Keep the capture's text bytes, including a newline only when present.
+    return connection_.sendText(protocol::netid::Text, std::string(verb));
 }
 
 Bot::ChatMoveCommand Bot::parseChatMoveCommand(std::string_view message) {
@@ -2072,14 +2144,16 @@ void Bot::applyItemDialogAnswer(bool allowDismiss) {
 
 void Bot::noteLockAccessOffer(std::string_view text) {
     const std::string plain = lower(game::colorStripped(text));
-    if (plain.find("access") != std::string::npos &&
+    // Area locks can offer access without ever using the word "access".
+    const bool lockInvite = plain.find("wants to add you to ") != std::string::npos &&
+                            plain.find(" lock") != std::string::npos &&
+                            plain.find("wrench yourself to accept") != std::string::npos;
+    if (lockInvite || (plain.find("access") != std::string::npos &&
         (plain.find("wrench yourself") != std::string::npos ||
          plain.find("give you access") != std::string::npos ||
-         plain.find("given you access") != std::string::npos ||
-         plain.find("granted you access") != std::string::npos ||
          plain.find("offered you access") != std::string::npos ||
          plain.find("accept access") != std::string::npos ||
-         plain.find("accept the access") != std::string::npos)) {
+         plain.find("accept the access") != std::string::npos))) {
         lockAccessNotice_.store(true);
     }
 }
@@ -2103,9 +2177,9 @@ void Bot::applyLockAccessAnswer() {
         pendingLockAccessFields_.clear();
         pendingLockAccessUntil_ = 0;
         const int32_t local = localPlayerNetId();
-        if (local > 0 && (!lockAccessProbed_ || lockAccessNotice_.exchange(false))) {
+        const bool offer = local > 0 && lockAccessNotice_.exchange(false);
+        if (local > 0 && (!lockAccessProbed_ || offer)) {
             lockAccessProbed_ = true;
-            lockAccessNotice_.store(false);
             lock.unlock();
             const auto sent = wrenchPlayer(static_cast<uint32_t>(local));
             if (pacedOut(sent)) lockAccessNotice_.store(true);
@@ -2113,7 +2187,6 @@ void Bot::applyLockAccessAnswer() {
         return;
     }
     lockAccessProbed_ = true;
-    lockAccessNotice_.store(false);
     const bool confirm = lastDialog_.name == "acceptaccess" && pendingLockAccessFields_.empty();
     if (!confirm && (lastDialog_.name != "popup" || pendingLockAccessFields_.empty())) return;
     if (!gate(ActionKind::Tile).isOk()) return;
@@ -2573,6 +2646,7 @@ core::Status Bot::leaveWorld() {
     if (!status.isOk()) {
         return status;
     }
+    if (automation_ && automation_->reconnectPending()) automation_->cancelAll();
     stopWalk();
     if (bus_ != nullptr) {
         bus_->publish(std::make_shared<BotWorldEvent>(core::EventType::WorldLeft, id_, world_.name(),
@@ -2656,6 +2730,11 @@ core::Status Bot::warp(std::string_view worldName, bool remember) {
 
 core::Status Bot::warpForAutomation(std::string_view worldName) {
     return warpImpl(worldName, false, false);
+}
+
+void Bot::stopRetryingAutomationWarp(std::string_view worldName) {
+    const std::lock_guard lock(warpMutex_);
+    if (pendingWarpWorld_ == worldName) pendingWarpWorld_.clear();
 }
 
 core::Status Bot::warpImpl(std::string_view worldName, bool remember, bool cancelAutomation) {
@@ -2814,10 +2893,22 @@ void Bot::handleTileUpdate(int32_t x, int32_t y, const game::Tile& tile) {
 // ---------------------------------------------------------------------------
 
 void Bot::dispatchTrack(std::string_view text) {
-    const int32_t level = protocol::pipeInt(protocol::parsePipeMap(text), "Level", -1);
+    const auto fields = protocol::parsePipeMap(text);
+    const int32_t level = protocol::pipeInt(fields, "Level", -1);
     if (level > 0) {
         level_.store(static_cast<uint32_t>(level));
         levelKnown_.store(true);
+    }
+
+    const std::string balanceField = protocol::pipeValue(fields, "Gems_balance");
+    const std::string_view balance = trimView(balanceField);
+    if (!balance.empty()) {
+        uint64_t gems = 0;
+        const auto [end, error] = std::from_chars(balance.data(), balance.data() + balance.size(), gems);
+        if (error == std::errc{} && end == balance.data() + balance.size()) {
+            gems_.store(gems);
+            balanceKnown_.store(true);
+        }
     }
 }
 
@@ -2847,7 +2938,11 @@ void Bot::applyInventoryState(std::span<const uint8_t> data) {
     static_cast<void>(reader.readU8());
     const uint32_t size = reader.readU32();
     const uint16_t itemCount = reader.readU16();
-    inventoryReceived_.store(true);
+    if (size == 0 || reader.remaining() < static_cast<size_t>(itemCount) * 4) {
+        log(core::LogLevel::Warn, "bot %u invalid inventory state (%u items, %u slots)", id_,
+            static_cast<unsigned>(itemCount), static_cast<unsigned>(size));
+        return;
+    }
 
     // The wire sends pairs, not slots: there is no slot number anywhere in the
     // blob. The game fills the hotbar first and then the backpack, so that is
@@ -2856,11 +2951,6 @@ void Bot::applyInventoryState(std::span<const uint8_t> data) {
     inventory_.clear();
     size_t slot = 0;
     for (uint16_t i = 0; i < itemCount; ++i) {
-        if (reader.remaining() < 4) {
-            log(core::LogLevel::Warn, "bot %u inventory truncated at item %u of %u", id_, i,
-                itemCount);
-            break;
-        }
         const uint16_t itemId = reader.readU16();
         const uint8_t amount = reader.readU8();
         static_cast<void>(reader.readU8());   // flag, unused
@@ -2876,6 +2966,7 @@ void Bot::applyInventoryState(std::span<const uint8_t> data) {
         inventory_.applyUpdate(slot, itemId, amount);
         ++slot;
     }
+    serverInventoryCapacity_.store(size);
 
     // Info, not Debug: "did the bag ever arrive" is the one fact a user reporting
     // an empty Inventory tab needs, and at the default level a Debug line leaves
@@ -3058,10 +3149,13 @@ void Bot::dispatchGameUpdate(const protocol::GameUpdatePacket& update) {
         applyTileUpdatePayload(update);
         break;
     case protocol::packetType::kTileTreeState:
-        // On a private server this carries a full tile record in its extra
-        // data. The retail server sends it with extraDataSize == 0 (capture
-        // 2026-10-18), and applyTileUpdatePayload is a no-op in that case.
-        applyTileUpdatePayload(update);
+        if (!update.extraData().empty()) {
+            applyTileUpdatePayload(update);
+        } else if (hasWorld() && update.value() == 0) {
+            // The 2026-10-30 harvest capture sends an empty tree state in place of a fist echo.
+            static_cast<void>(world_.world().applyTileBreak(update.intX(), update.intY(),
+                                                           /*treeOnly=*/true));
+        }
         break;
     case protocol::packetType::kSetCharacterState: {
         // Not a position: `value` is mod state and jump_count/animation_type are
@@ -3310,8 +3404,10 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
             levelKnown_ = true;
         }
         const int32_t mal = protocol::pipeInt(payload, "malady", -1);
-        if (mal >= 0) {
-            malady_ = mal != 0;
+        if (mal == 0) {
+            clearMalady();
+        } else if (mal > 0) {
+            malady_.store(true);
         }
         log(core::LogLevel::Debug, "bot %u balance: %lld coins, %lld gems",
                   static_cast<long long>(coins_), static_cast<long long>(gems_));
@@ -3353,8 +3449,11 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
             // onPlayerJoined/Leave keeps current; an unknown id logs the text
             // alone rather than a blank name.
             const game::Player* speaker = netId != 0 ? players_.find(netId) : nullptr;
-            if (netId <= 0 || netId == players_.localNetId()) recordWrenchDenial(text);
-            logGame(speaker != nullptr ? speaker->name + ": " + text : text);
+            // Chat envelopes also arrive as a complete, channel-tagged console line.
+            if (!chatEnvelopeBody(text)) {
+                if (netId <= 0 || netId == players_.localNetId()) recordWrenchDenial(text);
+                logGame(speaker != nullptr ? speaker->name + ": " + text : text);
+            }
             if (bus_ != nullptr) {
                 bus_->publish(std::make_shared<core::ConsoleEvent>("bubble", text));
             }
@@ -3381,15 +3480,27 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         return;
     }
 
-    if (function == protocol::callFunction::kFTUESetBeginingState) {
-        // A fresh account is marked as being in the first-time-user experience;
-        // this arrives right after enter_game (capture L0004; a four-state body,
-        // no recognised data). The flag is what decides whether automation
-        // queues a TutorialTask -- the session stays in the tutorial world
-        // until the server offers a real world-select menu.
+    if (function == protocol::callFunction::kFTUESetBeginingState ||
+        function == protocol::callFunction::kShowStartFTUEPopup) {
+        // The retail capture has a state event before the map and a welcome
+        // popup after it. Either identifies the tutorial session.
         ftueActive_.store(true);
+        if (function == protocol::callFunction::kShowStartFTUEPopup) {
+            const std::lock_guard lock(tutorialMutex_);
+            tutorialWelcomePopup_ = true;
+        }
         log(core::LogLevel::Info,
             "bot %u: server flagged this session as being in the tutorial world", id_);
+        return;
+    }
+
+    if (function == protocol::callFunction::kOnFtueButtonDataSet) {
+        const auto& data = update.objectData();
+        TutorialProgress progress;
+        if (data.size() > 1 && TutorialTask::progressFrom(data.at(1).asString(), progress)) {
+            const std::lock_guard lock(tutorialMutex_);
+            tutorialProgress_ = std::move(progress);
+        }
         return;
     }
 
@@ -3427,6 +3538,16 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         // in-game sub-tab is exactly this stream plus speech bubbles. Player chat
         // is logged the way the client's own World tab shows it -- who said it,
         // then what -- instead of the `action|input` wrapper it travels in.
+        if (const auto body = chatEnvelopeBody(text)) {
+            const size_t channelEnd = body->starts_with("CT:[") ? body->find("]_") : std::string_view::npos;
+            if (channelEnd != std::string_view::npos) {
+                logGame(std::string(body->substr(3, channelEnd - 2)) + " " +
+                        std::string(trimView(body->substr(channelEnd + 2))));
+            } else if (!body->empty()) {
+                logGame(std::string(trimView(*body)));
+            }
+            return;
+        }
         if (!text.empty()) {
             std::string speaker;
             std::string message;
@@ -3490,7 +3611,7 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
                         refusal.kind.c_str());
                     const std::lock_guard lock(serverTextMutex_);
                     pendingRefusal_ = refusal;
-                } else if (lower(game::colorStripped(text)).find("tutorial") !=
+                } else if (lower(game::colorStripped(text)).find("must complete the tutorial first") !=
                            std::string::npos) {
                     // A world the user asked for was refused because this account
                     // has not finished the tutorial. The remedy is not the
@@ -3576,6 +3697,9 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         // capture shows the menu offered right after the Set-Home task, and a
         // session under the tutorial flag then plays the last beats of it.
         ftueActive_.store(false);
+        if (tutorialQueued_.load()) {
+            tutorialRefused_.store(false);
+        }
         world_.reset("");
         players_.clear();
 
@@ -3646,7 +3770,6 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         "OnOverrideGDPRFromServer",
         "OnClearItemTransforms",
         "OnEventButtonDataSet",
-        "OnFtueButtonDataSet",
         "OnEmoticonDataChanged",
         "HidePearlCurrency",
         "OnFlagMay2019",
@@ -3674,7 +3797,6 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         "OnCountryState",
         // FTUE and May 2019 skin pushes: same class as the rest, and they are the
         // ones the live log still showed at Debug.
-        "ShowStartFTUEPopup",
         "OnPaw2018SkinColor1Changed",
         "OnPaw2018SkinColor2Changed",
     };
@@ -4158,9 +4280,36 @@ void Bot::applyServerRefusals(uint64_t now) {
     }
 }
 
+bool Bot::tickOwnerFollow(uint64_t now) {
+    if (state() != BotState::InWorld || !hasWorld() || !automation_->idle() || walking()) return false;
+    std::string owner;
+    size_t maxNodes;
+    {
+        const std::lock_guard lock(mutex_);
+        owner = config_.chatOwner;
+        maxNodes = config_.pathfindingMaxNodes;
+    }
+    const auto target = players_.followTiles(trimView(owner));
+    if (!target) return false;
+    if (std::max(std::abs(target->localX - target->ownerX),
+                 std::abs(target->localY - target->ownerY)) <= 1 ||
+        now < pacer_.readyAt(ActionKind::Walk)) return true;
+
+    const auto generation = worldGeneration();
+    const auto path = Pathfinder::findDirectional(world_.world(), target->localX, target->localY,
+                                                  target->ownerX, target->ownerY, maxNodes);
+    if (path.hasValue() && path.value().nodes.size() > 1 && generation == worldGeneration() &&
+        state() == BotState::InWorld) {
+        const auto& next = path.value().nodes[1];
+        static_cast<void>(moveTo(next.x, next.y));
+    }
+    return true;
+}
+
 void Bot::tickAutoCollect(uint64_t now) {
     const bool ready = state() == BotState::InWorld && hasWorld() && localPlayer() != nullptr &&
-                       autoFarmSettings().autoCollect && automation_->idle() && !walking();
+                       !worldSearchActive_.load() && !dirtFarmDonating_.load() &&
+                       autoFarmSettings().autoCollect;
     const uint64_t generation = worldGeneration();
     if (!ready || generation != autoCollectWorld_) autoCollector_.reset();
     if (ready && autoCollector_ == nullptr) {
@@ -4171,7 +4320,17 @@ void Bot::tickAutoCollect(uint64_t now) {
         autoCollectWorld_ = generation;
     }
     autoCollectActive_.store(autoCollector_ != nullptr);
-    if (autoCollector_ != nullptr) autoCollector_->update(*this, now);
+    if (autoCollector_ != nullptr) {
+        const auto task = automation_->currentTaskName();
+        // An explicit collector already owns this tick when the queue runs.
+        if (!config_.startPaused && task == "auto-collect") return;
+        auto cleanup = CollectCleanup::None;
+        if (automation_->currentTaskState() == TaskState::Running) {
+            if (task == AutoClearWorldTask::kName) cleanup = CollectCleanup::ClearWorld;
+            if (task == DirtFarmTask::kName) cleanup = CollectCleanup::DirtFarm;
+        }
+        autoCollector_->updateStanding(*this, now, cleanup);
+    }
 }
 
 void Bot::tick(uint64_t now) {
@@ -4180,7 +4339,8 @@ void Bot::tick(uint64_t now) {
         return;
     }
     if (worldHandshakeFailed_.exchange(false)) {
-        static_cast<void>(stop(DisconnectReason::NetworkError));
+        static_cast<void>(stopSession(DisconnectReason::NetworkError,
+                                      suspendAutomationForReconnect()));
         setState(BotState::Error);
         return;
     }
@@ -4227,6 +4387,7 @@ void Bot::tick(uint64_t now) {
             stateEnteredAtMs_.load() == enteredAt) {
             log(core::LogLevel::Warn, "bot %u timed out waiting for world data (%.1f s)", id_,
                 elapsed / 1000.0);
+            static_cast<void>(suspendAutomationForReconnect());
             connection_.disconnect(DisconnectReason::NetworkError,
                                    "timeout waiting for world data");
             disconnectReason_.store(DisconnectReason::NetworkError);
@@ -4249,6 +4410,7 @@ void Bot::tick(uint64_t now) {
         if (startedAt != 0 && now > startedAt && now - startedAt > kChangingSubserverTimeoutMs) {
             log(core::LogLevel::Warn, "bot %u timed out waiting for subserver (%.1f s)", id_,
                 (now - startedAt) / 1000.0);
+            static_cast<void>(suspendAutomationForReconnect());
             connection_.disconnect(DisconnectReason::NetworkError,
                                    "timeout waiting for subserver");
             disconnectReason_.store(DisconnectReason::NetworkError);
@@ -4274,7 +4436,7 @@ void Bot::tick(uint64_t now) {
         log(core::LogLevel::Warn, "bot %u: the game session is gone (the socket closed)", id_);
         if (automation_) {
             factoryResumePending_.store(automation_->hasTaskNamed("factory"));
-            automation_->cancelAll();
+            if (!suspendAutomationForReconnect()) automation_->cancelAll();
         }
         world_.reset("");
         players_.clear();
@@ -4290,13 +4452,15 @@ void Bot::tick(uint64_t now) {
         const std::lock_guard lock(chatSpamMutex_);
         if (chatSpam_ != nullptr) chatSpam_->update(*this, now);
     }
-    tickAutoCollect(now);
+    static_cast<void>(tickOwnerFollow(now));
     if (config_.startPaused) {
         // Explicit farm starts can run while background automation is paused.
-        if (hasWorld() && automation_) {
+        if (automation_) {
             const std::string task = automation_->currentTaskName();
-            if (task == "place-break" || task == DirtFarmTask::kName) automation_->tick(now);
+            if ((task == "place-break" && hasWorld()) || task == DirtFarmTask::kName ||
+                task == AutoClearWorldTask::kName) automation_->tick(now);
         }
+        tickAutoCollect(now);
         return;
     }
     // A click-to-walk target advances one step per tick, which is what lets the
@@ -4307,21 +4471,21 @@ void Bot::tick(uint64_t now) {
             walkStatus.error().toString().c_str());
     }
     applyChatMoveCommand();
-    // The auto tutorial. The flag is set at most once per session, right after
-    // enter_game, and the task is enqueued exactly once: completed/cancelled
-    // exits are full stops, so the session ends at the world-select menu either
-    // way. maxAttempts 1: a second TutorialTask would replay steps whose server
-    // titles are already spent.
+    // Allow one tutorial task per login because the server may already have
+    // confirmed some steps when a task finishes or stops.
     //
     // A seller-token session can reach a different state: no FTUE flag, no
     // tutorial world pushed (the Gazette dialog is all the server sends after
     // enter_game), and any world except the account's own refused with "must
     // complete the tutorial first". The only door such an account opens is its
-    // own world, so when Auto Tutorial is on and the server has flagged that
-    // state (either signal), warp there once. The warp refuses cleanly while
-    // paced out and retries next tick; latched only when the join went out.
-    if (config_.autoTutorial && !hasWorld() && !tutorialWarped_.load() &&
-        (ftueActive_.load() || tutorialRefused_.load())) {
+    // own world, so warp there once after an explicit refusal. A normal FTUE
+    // login gets SendMapData from the server. Only latch the warp on a sent join.
+    const bool autoTutorial = [this] {
+        const std::lock_guard lock(mutex_);
+        return config_.autoTutorial;
+    }();
+    if (autoTutorial && !hasWorld() && tutorialRefused_.load() &&
+        !tutorialWarped_.load() && !tutorialQueued_.load()) {
         std::string own = growId();
         for (char& c : own) {
             c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
@@ -4338,21 +4502,18 @@ void Bot::tick(uint64_t now) {
             }
         }
     }
-    // Enqueue when the tutorial world is loaded: either the FTUE flag says so,
-    // or we warped to the account's own world for exactly this reason.
-    std::string ownWorld = growId();
-    for (char& c : ownWorld) {
-        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    }
-    const bool inTutorialWorld = ftueActive_.load() ||
-                                 (tutorialWarped_.load() && !ownWorld.empty() &&
-                                  world_.name() == ownWorld);
-    if (config_.autoTutorial && inTutorialWorld && hasWorld() && automation_ != nullptr &&
-        !automation_->hasTaskNamed("auto-tutorial")) {
-        log(core::LogLevel::Info,
-            "bot %u: auto tutorial queued (server flagged the session, world '%s' loaded)", id_,
-            world_.name().c_str());
-        static_cast<void>(automation_->enqueue(std::make_shared<TutorialTask>(), 1));
+    if (autoTutorial && hasWorld() && !tutorialQueued_.load() && automation_ != nullptr) {
+        if (!ftueActive_.load() && tutorialRefused_.load()) {
+            if (TutorialTask::matchesTutorialWorld(lower(growId()), lower(world_.name()),
+                                                   tutorialWarped_.load())) {
+                ftueActive_.store(true);
+            }
+        }
+        if (ftueActive_.load() && automation_->enqueue(std::make_shared<TutorialTask>(), 1).isOk()) {
+            tutorialQueued_.store(true);
+            log(core::LogLevel::Info, "bot %u: auto tutorial queued in world '%s'", id_,
+                world_.name().c_str());
+        }
     }
     if (automation_) {
         if (factoryResumePending_.load() && isOnline(state_.load()) &&
@@ -4389,6 +4550,8 @@ void Bot::tick(uint64_t now) {
             }
         }
     }
+    // Punch, place and collect share the tile pacer. Give active work first use.
+    tickAutoCollect(now);
 }
 
 void Bot::setFleet(FleetHandle fleet) { fleet_ = std::move(fleet); }
@@ -4505,8 +4668,8 @@ BotSnapshot Bot::snapshot() const {
                 out.maladyRemainingMs = maladyEndsAtMs_ - now;
             }
         }
+        out.hasMalady = activeMalady_ == nullptr ? malady_.load() : !out.maladyName.empty();
     }
-    out.hasMalady = malady_.load() || !out.maladyName.empty();
     if (config_.hasProxy()) {
         out.proxy = config_.proxyHost + ':' + std::to_string(config_.proxyPort);
     }

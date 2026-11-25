@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -186,9 +187,18 @@ public:
 
 private:
     enum class Phase { Farm, Storage };
+    enum class SpliceStage { FirstSent, SecondSent };
+    struct SpliceTarget {
+        int32_t x;
+        int32_t y;
+        SpliceStage stage;
+        uint64_t deadline;
+    };
     void enter(Bot& bot, Phase phase);
     TaskState fail(Bot& bot, std::string_view reason);
     TaskState farm(Bot& bot, uint64_t now);
+    TaskState collectSpliceSeeds(Bot& bot, uint64_t now);
+    TaskState splice(Bot& bot, uint64_t now);
 
     PlantHarvestPlan plan_;
     size_t farmIndex_ = 0;
@@ -198,6 +208,11 @@ private:
     uint64_t worldGeneration_ = 0;
     uint64_t phaseAt_ = 0;
     uint16_t crop_ = 0;
+    uint16_t storageSeed_ = 0;
+    std::optional<SpliceTarget> spliceTarget_;
+    uint64_t collectAgainAt_ = 0;
+    size_t spliceCount_ = 0;
+    uint32_t splicePairLimit_ = 0;
     std::unique_ptr<FarmingTask> farmer_;
     std::unique_ptr<AutomationTask> collector_;
 };

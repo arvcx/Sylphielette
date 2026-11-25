@@ -21,6 +21,7 @@ namespace zephyr::bot {
 namespace {
 
 constexpr const char* kSubsystem = "bot.manager";
+constexpr char kDirectWithoutHostsSetting[] = "bots.ignore_hosts_for_direct";
 
 bool isUnexpectedDisconnect(DisconnectReason reason) {
     return reason == DisconnectReason::NetworkError || reason == DisconnectReason::ServerClosed ||
@@ -362,6 +363,20 @@ core::Result<BotPtr> BotManager::prepareProxy(uint32_t botId, bool reconnecting)
     BotConfig config = bot->configSnapshot();
     if (!reconnecting && bot->connection().connected()) return bot;
 
+    const bool directWithoutHosts = config_ != nullptr && config_->getBool(kDirectWithoutHostsSetting);
+    const bool explicitProxy = config.hasProxy() && !config.proxyFromPool;
+    if (directWithoutHosts && config.proxyFromPool) {
+        proxyPool_.release(botId);
+        bot->clearProxyAssignment();
+    }
+    const bool ignoreHostsFile = directWithoutHosts && !explicitProxy;
+    if (bot->connection().settings().ignoreHostsFile != ignoreHostsFile) {
+        auto settings = bot->connection().settings();
+        settings.ignoreHostsFile = ignoreHostsFile;
+        bot->connection().applySettings(settings);
+    }
+    if (ignoreHostsFile) return bot;
+
     const auto entries = proxyPool_.entries();
     const auto configureDiscovery = [&] {
         // HTTP discovery may fall back to another proxy when the primary one
@@ -558,7 +573,8 @@ core::Status BotManager::preflightStartAll(bool includePaused) const {
     // message here costs nothing; starting them costs the accounts.
     //
     // With a pool, start() assigns a proxy or reports why it could not.
-    if (!proxyPool_.empty()) return Status::ok();
+    const bool poolAvailable = !proxyPool_.empty();
+    const bool directWithoutHosts = config_ != nullptr && config_->getBool(kDirectWithoutHostsSetting);
 
     // `includePaused` is the caller's own set. `startAll` skips a paused bot and
     // passes false; the UI's Start all starts every bot and passes true, because
@@ -573,7 +589,8 @@ core::Status BotManager::preflightStartAll(bool includePaused) const {
             bot->state() == BotState::InWorld) {
             continue;
         }
-        if (!config.hasProxy() || config.proxyFromPool) {
+        const bool explicitProxy = config.hasProxy() && !config.proxyFromPool;
+        if (!explicitProxy && (!poolAvailable || directWithoutHosts)) {
             ++direct;
         }
     }
@@ -853,13 +870,122 @@ ManagerStats BotManager::stats() const {
 }
 
 
+BotSettingsPreset BotSettingsPreset::fromConfig(const BotConfig& config) {
+    return {Collect{config.autoFarm, config.collectRangeTiles}, config.autoTutorial,
+            config.autoEnterPortal, config.autoAcceptLockAccess,
+            Pacing{config.pacing, config.pnbPunchMs, config.pnbPlaceMs}};
+}
+
+bool BotSettingsPreset::empty() const {
+    return !collect && !tutorial && !enterPortals && !acceptLockAccess && !pacing;
+}
+
+void BotSettingsPreset::applyTo(BotConfig& config) const {
+    if (collect) {
+        config.autoFarm = collect->settings;
+        config.collectRangeTiles = collect->radius;
+    }
+    if (tutorial) config.autoTutorial = *tutorial;
+    if (enterPortals) config.autoEnterPortal = *enterPortals;
+    if (acceptLockAccess) config.autoAcceptLockAccess = *acceptLockAccess;
+    if (pacing) {
+        config.pacing = pacing->actions;
+        config.pnbPunchMs = pacing->punchMs;
+        config.pnbPlaceMs = pacing->placeMs;
+    }
+}
+
+core::JsonValue BotSettingsPreset::toJson() const {
+    auto root = core::JsonValue::object();
+    root.set("version", int64_t{1});
+    if (collect) {
+        auto data = core::JsonValue::object();
+        data.set("enabled", collect->settings.autoCollect);
+        data.set("radius", static_cast<int64_t>(collect->radius));
+        data.set("ignore_gems", collect->settings.ignoreGems);
+        data.set("ignore_essences", collect->settings.ignoreEssences);
+        auto items = core::JsonValue::array();
+        for (uint16_t item : collect->settings.itemBlacklist) items.push(static_cast<int64_t>(item));
+        data.set("blacklist", std::move(items));
+        root.set("auto_collect", std::move(data));
+    }
+    if (tutorial) root.set("auto_tutorial", *tutorial);
+    if (enterPortals) root.set("auto_enter_portals", *enterPortals);
+    if (acceptLockAccess) root.set("auto_accept_lock_access", *acceptLockAccess);
+    if (pacing) {
+        auto data = ActionPacer::toJson(pacing->actions);
+        data.set("pnb_punch_ms", static_cast<int64_t>(pacing->punchMs));
+        data.set("pnb_place_ms", static_cast<int64_t>(pacing->placeMs));
+        root.set("pacing", std::move(data));
+    }
+    return root;
+}
+
+core::Result<BotSettingsPreset> BotSettingsPreset::fromJson(const core::JsonValue& root) {
+    using Json = core::JsonValue;
+    const auto invalid = [](const std::string& field) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "Invalid bot settings field: " + field);
+    };
+    const auto within = [](const Json& value, int64_t low, int64_t high) {
+        return value.type() == Json::Type::Int && value.asInt() >= low && value.asInt() <= high;
+    };
+    if (!root.isObject() || !within(root["version"], 1, 1)) return invalid("version");
+    BotSettingsPreset preset;
+    for (const auto& [key, data] : root.asObject()) {
+        if (key == "version") continue;
+        if (key == "auto_collect") {
+            if (!data.isObject() || data.asObject().size() != 5 ||
+                !within(data["radius"], 1, BotConfig::kMaxCollectRangeTiles) ||
+                !data["enabled"].isBool() || !data["ignore_gems"].isBool() ||
+                !data["ignore_essences"].isBool() || !data["blacklist"].isArray() ||
+                data["blacklist"].asArray().size() > 65536) return invalid(key);
+            Collect collect{{data["enabled"].asBool(), data["ignore_gems"].asBool(),
+                             data["ignore_essences"].asBool(), {}},
+                            static_cast<int32_t>(data["radius"].asInt())};
+            for (const auto& id : data["blacklist"].asArray()) {
+                if (!within(id, 0, 65535)) return invalid("auto_collect.blacklist");
+                collect.settings.itemBlacklist.push_back(static_cast<uint16_t>(id.asInt()));
+            }
+            preset.collect = std::move(collect);
+        } else if (key == "pacing") {
+            if (!data.isObject() || data.asObject().size() != 8 ||
+                !within(data["walk_ms"], 0, 3000) || !within(data["tile_ms"], 0, 2000) ||
+                !within(data["chat_ms"], 0, 5000) || !within(data["inventory_ms"], 0, 2000) ||
+                !within(data["warp_ms"], 0, 30000) || !within(data["jitter_ms"], 0, 2000) ||
+                !within(data["pnb_punch_ms"], 10, 60000) ||
+                !within(data["pnb_place_ms"], 10, 60000)) return invalid(key);
+            preset.pacing = Pacing{ActionPacer::settingsFromJson(data),
+                static_cast<uint32_t>(data["pnb_punch_ms"].asInt()),
+                static_cast<uint32_t>(data["pnb_place_ms"].asInt())};
+        } else if (data.isBool() && key == "auto_tutorial") {
+            preset.tutorial = data.asBool();
+        } else if (data.isBool() && key == "auto_enter_portals") {
+            preset.enterPortals = data.asBool();
+        } else if (data.isBool() && key == "auto_accept_lock_access") {
+            preset.acceptLockAccess = data.asBool();
+        } else {
+            return invalid(key);
+        }
+    }
+    if (preset.empty()) return invalid("no settings selected");
+    return preset;
+}
+
+static core::Status saveBotProfiles(const std::vector<BotConfig>& profiles);
+
 core::Status BotManager::save() const {
+    const std::lock_guard saveLock(saveMutex_);
+    std::vector<BotConfig> profiles;
+    {
+        const std::lock_guard lock(mutex_);
+        profiles.reserve(bots_.size());
+        for (const auto& bot : bots_) profiles.push_back(bot->configSnapshot());
+    }
     // Existing bots.json entries: their token lives in SecureStorage, not in
     // the file, so normalize there on save — a messy record written before
     // auto-normalize existed is rewritten canonical on the next save.
     if (secureStorage_ != nullptr) {
-        for (Bot* bot : all()) {
-            const BotConfig& cfg = bot->config();
+        for (const auto& cfg : profiles) {
             if (cfg.ltokenKey.empty()) continue;
             const auto loaded = secureStorage_->load(cfg.ltokenKey);
             if (loaded.hasError() || !looksLikeProviderToken(loaded.value())) continue;
@@ -873,9 +999,39 @@ core::Status BotManager::save() const {
             }
         }
     }
+    return saveBotProfiles(profiles);
+}
+
+core::Status BotManager::applySettingsPreset(const BotSettingsPreset& preset,
+                                            const std::vector<uint32_t>& targets) {
+    const auto validated = BotSettingsPreset::fromJson(preset.toJson());
+    if (validated.hasError()) return validated.error();
+    if (targets.empty()) return Error(ErrorCode::INVALID_ARGUMENT, "Select at least one bot");
+    const std::lock_guard saveLock(saveMutex_);
+    const std::lock_guard lock(mutex_);
+    std::vector<BotConfig> profiles;
+    std::vector<Bot*> selected;
+    profiles.reserve(bots_.size());
+    for (const auto& bot : bots_) {
+        auto& config = profiles.emplace_back(bot->configSnapshot());
+        if (std::ranges::find(targets, bot->id()) != targets.end()) {
+            preset.applyTo(config);
+            selected.push_back(bot.get());
+        }
+    }
+    if (selected.size() != targets.size()) {
+        return Error(ErrorCode::BOT_NOT_FOUND, "A selected bot is no longer available");
+    }
+
+    const auto saved = saveBotProfiles(profiles);
+    if (!saved.isOk()) return saved;
+    for (auto* bot : selected) bot->applySettingsPreset(preset);
+    return Status::ok();
+}
+
+static core::Status saveBotProfiles(const std::vector<BotConfig>& profiles) {
     core::JsonArray entries;
-    for (Bot* bot : all()) {
-        const BotConfig& config = bot->config();
+    for (const auto& config : profiles) {
         core::JsonValue entry = core::JsonValue::object();
         entry.set("name", config.name);
         entry.set("username", config.username);
@@ -1028,6 +1184,8 @@ core::Status BotManager::save() const {
         plantHarvestJson.set("farms", std::move(farmWorlds));
         plantHarvestJson.set("storage", plantHarvest.storage);
         plantHarvestJson.set("seed", static_cast<int64_t>(plantHarvest.seed));
+        plantHarvestJson.set("splice", plantHarvest.splice);
+        plantHarvestJson.set("splice_seed", static_cast<int64_t>(plantHarvest.spliceSeed));
         entry.set("plant_harvest", std::move(plantHarvestJson));
         const auto& malady = config.malady;
         core::JsonValue maladyJson = core::JsonValue::object();
@@ -1063,6 +1221,8 @@ core::Status BotManager::save() const {
         entry.set("client_rid", config.clientRid);
         entry.set("client_mac", config.clientMac);
         entry.set("client_wk", config.clientWk);
+        entry.set("client_protocol", static_cast<int64_t>(config.clientProtocol));
+        entry.set("client_platform", static_cast<int64_t>(config.clientPlatform));
         entries.push_back(std::move(entry));
     }
     core::JsonValue root = core::JsonValue::object();
@@ -1107,6 +1267,14 @@ core::Status BotManager::load() {
         config.clientRid = entry.getString("client_rid", "");
         config.clientMac = entry.getString("client_mac", "");
         config.clientWk = entry.getString("client_wk", "");
+        const auto clientProtocol = entry.getInt("client_protocol", 0);
+        if (clientProtocol > 0 && clientProtocol <= std::numeric_limits<int32_t>::max()) {
+            config.clientProtocol = static_cast<uint32_t>(clientProtocol);
+        }
+        const auto clientPlatform = entry.getInt("client_platform", 0);
+        if (clientPlatform >= 0 && clientPlatform <= static_cast<int64_t>(ClientPlatform::MacOs)) {
+            config.clientPlatform = static_cast<ClientPlatform>(clientPlatform);
+        }
         if (config.clientRid.empty() || config.clientMac.empty() || config.clientWk.empty()) {
             identitiesMissing = true;
         }
@@ -1212,6 +1380,9 @@ core::Status BotManager::load() {
             plan.storage = plantHarvestJson.getString("storage", "");
             plan.seed = static_cast<uint16_t>(std::clamp<int64_t>(
                 plantHarvestJson.getInt("seed", 0), 0, 65535));
+            plan.splice = plantHarvestJson.getBool("splice", false);
+            plan.spliceSeed = static_cast<uint16_t>(std::clamp<int64_t>(
+                plantHarvestJson.getInt("splice_seed", 0), 0, 65535));
         }
         const auto factoryJson = entry["factory"];
         if (factoryJson.isObject()) {

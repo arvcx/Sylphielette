@@ -387,6 +387,7 @@ Result<HttpResponse> HttpClient::perform(const HttpRequest& request) {
         SocketOptions socketOptions;
         socketOptions.connectTimeoutMs = attempt.timeoutMs;
         socketOptions.readTimeoutMs = attempt.timeoutMs;
+        socketOptions.ignoreHostsFile = ignoreHostsFile_ && !proxy_.has_value();
         Result<std::unique_ptr<Socket>> opened = openTransport(target, socketOptions);
         if (opened.hasError()) {
             return opened.error();

@@ -162,7 +162,7 @@ void EventBus::publishDeferred(EventPtr event) {
     }
 }
 
-size_t EventBus::drain() {
+size_t EventBus::drain(std::chrono::milliseconds budget) {
     std::deque<EventPtr> batch;
     {
         std::lock_guard lock(mutex_);
@@ -179,7 +179,10 @@ size_t EventBus::drain() {
     }
 
     size_t delivered = 0;
+    const auto started = std::chrono::steady_clock::now();
     for (const auto& event : batch) {
+        if (delivered != 0 && budget != std::chrono::milliseconds::max() &&
+            std::chrono::steady_clock::now() - started >= budget) break;
         if (event->sequence == 0) {
             event->sequence = sequence_.fetch_add(1) + 1;
         }
@@ -206,6 +209,14 @@ size_t EventBus::drain() {
             }
         }
         ++delivered;
+    }
+    if (delivered < batch.size()) {
+        std::lock_guard lock(mutex_);
+        while (batch.size() > delivered && deferred_.size() < kMaxDeferred) {
+            deferred_.push_front(std::move(batch.back()));
+            batch.pop_back();
+        }
+        dropped_.fetch_add(batch.size() - delivered);
     }
     return delivered;
 }

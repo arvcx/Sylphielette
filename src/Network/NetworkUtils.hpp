@@ -47,7 +47,8 @@ void shutdownNetworking();
 /// Parses "host:port", "1.2.3.4:80" or "[::1]:80". A missing port yields 0.
 Result<Endpoint> parseEndpoint(std::string_view text, uint16_t defaultPort = 0);
 
-Result<std::vector<ResolvedAddress>> resolve(std::string_view host, uint16_t port);
+Result<std::vector<ResolvedAddress>> resolve(std::string_view host, uint16_t port,
+                                            bool ignoreHostsFile = false);
 
 /// Starts a non blocking resolve. Poll completion with resolvePoll().
 struct ResolveOperation;

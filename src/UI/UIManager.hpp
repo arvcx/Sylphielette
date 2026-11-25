@@ -149,6 +149,8 @@ private:
     /// Starts an update check if the manifest is configured and no check is
     /// already running.
     void requestUpdateCheck();
+    void drawRecommendedUpdate();
+    std::string promptedRelease_;
 
     // -----------------------------------------------------------------------
     // Window chrome

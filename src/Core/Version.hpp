@@ -3,15 +3,25 @@
 // Zephyr version metadata. Kept in a single header so the engine, the UI and
 // the packaging scripts all agree on the same values.
 
-#include <cstdint>
-
+#ifndef ZEPHYR_VERSION_MAJOR
 #define ZEPHYR_VERSION_MAJOR 1
+#endif
+#ifndef ZEPHYR_VERSION_MINOR
 #define ZEPHYR_VERSION_MINOR 0
+#endif
+#ifndef ZEPHYR_VERSION_PATCH
 #define ZEPHYR_VERSION_PATCH 3
-#define ZEPHYR_VERSION_STRING "1.0.3"
+#endif
+#define ZEPHYR_STRINGIFY_IMPL(value) #value
+#define ZEPHYR_STRINGIFY(value) ZEPHYR_STRINGIFY_IMPL(value)
+#define ZEPHYR_VERSION_STRING ZEPHYR_STRINGIFY(ZEPHYR_VERSION_MAJOR) "." \
+    ZEPHYR_STRINGIFY(ZEPHYR_VERSION_MINOR) "." ZEPHYR_STRINGIFY(ZEPHYR_VERSION_PATCH)
 #define ZEPHYR_CHANNEL "development"
 #define ZEPHYR_DISPLAY_NAME "Zephyr"
 #define ZEPHYR_USER_AGENT "Zephyr/" ZEPHYR_VERSION_STRING
+
+#ifndef RC_INVOKED
+#include <cstdint>
 
 namespace zephyr::core {
 
@@ -22,3 +32,4 @@ inline constexpr const char* kHubLabel = "bit.ly/LuminousHub";
 inline constexpr const char* kHubUrl = "https://bit.ly/LuminousHub";
 
 } // namespace zephyr::core
+#endif

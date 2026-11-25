@@ -2,6 +2,7 @@
 
 // Bot manager panel: creation form, list table and bulk actions.
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -11,10 +12,15 @@
 #include <vector>
 
 #include "Network/Socks5UdpRelay.hpp"
+#include "Bot/BotSettingsPreset.hpp"
 #include "UI/Login/BrowserSignIn.hpp"
 #include "UI/Login/GoogleSignIn.hpp"
 #include "UI/Login/WebView2Runtime.hpp"
 #include "UI/PanelContext.hpp"
+
+namespace zephyr::bot {
+struct BotConfig;
+}
 
 namespace zephyr::ui {
 
@@ -28,6 +34,7 @@ private:
     void drawWorkspace(PanelContext& context, BotDetailPanel* detail);
     void drawCreateForm(PanelContext& context);
     void drawBulkTokens(PanelContext& context);
+    void drawSettingsPreview(PanelContext& context);
 
     /// Asks the task pool whether the configured proxy can carry ENet, and
     /// records the answer for the frame that follows.
@@ -40,17 +47,24 @@ private:
     /// the WebView2 sign-in pane with it. The URL is live server data, which is
     /// why the fetch and the pane start are two steps.
     void startGoogleSignIn(core::AppContext& app);
+    void resetGoogleSignIn();
 
     /// Creates a bot from the form's current state and clears it on success.
     /// Shared by the Create button and the automatic Google flow, so the two
     /// cannot drift. Returns the create status; a failure is toasted here.
     core::Status performCreate(core::AppContext& app, PanelContext& context);
+    bool readClientOverrides(bot::BotConfig& config);
 
     std::string name_;
     std::string username_;
     std::string password_;
     std::string world_ = "FARM";
     std::string serverOverride_;
+    std::string clientProtocol_;
+    std::string clientMac_;
+    std::string clientRid_;
+    std::string clientWk_;
+    int clientPlatform_ = 0;
 
     /// Which sign-in the form is offering. Legacy is the Grow ID + password web
     /// handshake; Google drives the embedded browser; Token pastes an ltoken a
@@ -80,7 +94,6 @@ private:
     bool proxyProbeOk_ = false;
     std::string proxyProbeDetail_;
 
-    bool showOptions_ = false;
     bool rememberCredentials_ = true;
     bool showPassword_ = false;
     std::string filter_;
@@ -109,17 +122,8 @@ private:
     SignInBackend* ensureSignIn();
 
     std::string signInStatus_;
-    /// Key the captured token was stored under, so a bot created right after a
-    /// sign-in picks it up. Empty when no token is waiting.
-    std::string pendingLtokenKey_;
-    /// Username the pending token belongs to, so it is not attached to a
-    /// different bot by a race between the form and the worker.
-    std::string pendingLtokenUser_;
-    /// Set once the captured token has been written to SecureStorage, so the
-    /// browser's result is not written again on the frames that follow. The
-    /// result object itself stays "Success" until the next sign-in; this flag is
-    /// what makes the store happen once.
-    bool googleTokenStored_ = false;
+    std::string pendingGoogleToken_;
+    bool googleAttemptActive_ = false;
     /// The GrowID a Google sign-in is creating.
     ///
     /// Before the pane opens, this is the name it will submit when the account
@@ -128,9 +132,6 @@ private:
     /// actually submitted, so the bot is named the account's real GrowID instead
     /// of the Google email. Empty when the account already had one.
     std::string googleAccountName_;
-    /// Set once the automatic Google create has run for the current sign-in, so
-    /// it happens once rather than every frame the result stays "Success".
-    bool googleAutoCreated_ = false;
     /// The failure detail already toasted. A failed sign-in stays failed until the
     /// next one starts, so without this the toast repeated every frame.
     std::string googleReportedFailure_;
@@ -139,6 +140,7 @@ private:
     mutable std::mutex googleUrlMutex_;
     std::string pendingGoogleUrl_;
     bool googleUrlPending_ = false;
+    uint64_t googleUrlRequest_ = 0;
     /// Forces the Google URL fetch to go direct, ignoring the Add-bot proxy
     /// field and the pool. The escape hatch for an IP that the proxies cannot fix
     /// and a proxy that the form cannot reach.
@@ -155,6 +157,10 @@ private:
         std::string current;
     };
     std::unordered_set<uint32_t> batchSelection_;
+    bot::BotSettingsPreset settingsPreset_;
+    std::vector<uint32_t> settingsTargets_;
+    std::string settingsSource_;
+    std::array<bool, 5> settingsGroups_{};
     std::shared_ptr<ReconnectBatchProgress> reconnectBatch_ =
         std::make_shared<ReconnectBatchProgress>();
 

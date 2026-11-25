@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -169,20 +170,22 @@ bot::Bot* resolveBot(lua_State* lua, int index) {
         return nullptr;
     }
     if (lua_isnoneornil(lua, index)) {
+        if (context->bots != nullptr && context->botId != 0) {
+            return context->bots->find(context->botId);
+        }
         return context->bot;
     }
     if (index > 0) {
         int id = 0;
         if (readObject(lua, index, kMetatable, id)) {
+            if (context->bots != nullptr) return context->bots->find(static_cast<uint32_t>(id));
             if (context->bot != nullptr && context->bot->id() == static_cast<uint32_t>(id)) {
                 return context->bot;
             }
-            if (context->bots != nullptr) {
-                return context->bots->find(static_cast<uint32_t>(id));
-            }
         }
     }
-    return context->bot;
+    return context->bots != nullptr && context->botId != 0
+        ? context->bots->find(context->botId) : context->bot;
 }
 
 int pushStatus(lua_State* lua, const core::Status& status) {
@@ -195,6 +198,74 @@ int pushStatus(lua_State* lua, const core::Status& status) {
 int pushError(lua_State* lua, ErrorCode code, const char* message) {
     return pushStatus(lua, Error(code, message));
 }
+
+int botSnapshot(lua_State* lua) {
+    const auto* bot = resolveBot(lua, 1);
+    if (bot == nullptr) {
+        lua_pushnil(lua);
+        lua_pushliteral(lua, "no bot available");
+        return 2;
+    }
+    const auto snapshot = bot->snapshot();
+    lua_createtable(lua, 0, 7);
+    lua_pushinteger(lua, snapshot.id);
+    lua_setfield(lua, -2, "id");
+    lua_pushstring(lua, bot::toString(snapshot.state));
+    lua_setfield(lua, -2, "state");
+    lua_pushboolean(lua, bot::isOnline(snapshot.state));
+    lua_setfield(lua, -2, "online");
+    lua_pushlstring(lua, snapshot.worldName.data(), snapshot.worldName.size());
+    lua_setfield(lua, -2, "world");
+    lua_pushinteger(lua, snapshot.x);
+    lua_setfield(lua, -2, "x");
+    lua_pushinteger(lua, snapshot.y);
+    lua_setfield(lua, -2, "y");
+    lua_pushboolean(lua, bot->inventoryReceived());
+    lua_setfield(lua, -2, "inventory_ready");
+    return 1;
+}
+
+int waitForBotState(lua_State* lua, int, lua_KContext inventory) {
+    const auto* bot = resolveBot(lua, 1);
+    if (bot == nullptr) return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot available");
+    bool ready = false;
+    if (inventory != 0) {
+        ready = bot->inventoryReceived();
+    } else if (bot->hasWorld()) {
+        size_t size = 0;
+        const char* name = lua_tolstring(lua, 2, &size);
+        const std::string current = bot->snapshot().worldName;
+        ready = size == 0 || std::ranges::equal(current, std::string_view(name, size),
+            [](unsigned char a, unsigned char b) { return std::toupper(a) == std::toupper(b); });
+    }
+    if (ready) {
+        lua_pushboolean(lua, 1);
+        return 1;
+    }
+    if (steadyNowMs() >= static_cast<uint64_t>(lua_tointeger(lua, 3))) {
+        return pushError(lua, ErrorCode::LUA_TIMEOUT,
+                         inventory != 0 ? "inventory did not arrive" : "world did not load");
+    }
+    if (!lua_isyieldable(lua)) {
+        return pushError(lua, ErrorCode::LUA_RUNTIME_ERROR, "wait requires the script body");
+    }
+    lua_pushinteger(lua, 50);
+    return lua_yieldk(lua, 1, inventory, waitForBotState);
+}
+
+int startBotWait(lua_State* lua, bool inventory) {
+    const lua_Integer timeout = luaL_optinteger(lua, inventory ? 2 : 3, 10000);
+    if (timeout < 0 || timeout > 30000) {
+        return pushError(lua, ErrorCode::INVALID_ARGUMENT, "timeout must be 0-30000 ms");
+    }
+    if (!inventory) luaL_checkstring(lua, 2);
+    lua_settop(lua, 2);
+    lua_pushinteger(lua, static_cast<lua_Integer>(steadyNowMs()) + timeout);
+    return waitForBotState(lua, 0, inventory ? 1 : 0);
+}
+
+int botWaitForWorld(lua_State* lua) { return startBotWait(lua, false); }
+int botWaitForInventory(lua_State* lua) { return startBotWait(lua, true); }
 
 int botConnect(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
@@ -1627,6 +1698,9 @@ const luaL_Reg kBotMethods[] = {
     {"isInArea", botIsInArea},
     {"getPath", botGetPath},
     {"findPath", botFindPath},
+    {"snapshot", botSnapshot},
+    {"waitForWorld", botWaitForWorld},
+    {"waitForInventory", botWaitForInventory},
     {"findWorldPath", botFindWorldPath},
     {"getWorld", botGetWorld},
     {"getInventory", botGetInventory},

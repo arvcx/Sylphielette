@@ -15,6 +15,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <windns.h>
+#pragma comment(lib, "dnsapi.lib")
 using socklen_type = int;
 #define LUM_CLOSE_SOCKET closesocket
 #define LUM_SOCKET_ERROR SOCKET_ERROR
@@ -44,6 +46,31 @@ std::string trim(std::string_view text) {
         --end;
     }
     return std::string(text.substr(begin, end - begin));
+}
+
+std::vector<ResolvedAddress> queryDnsAddresses(const std::string& host, uint16_t port) {
+    std::vector<ResolvedAddress> addresses;
+    // A wire query also excludes cached answers loaded from the hosts file.
+    constexpr DWORD options = DNS_QUERY_NO_HOSTS_FILE | DNS_QUERY_WIRE_ONLY |
+                              DNS_QUERY_TREAT_AS_FQDN;
+    for (const WORD type : {WORD{DNS_TYPE_A}, WORD{DNS_TYPE_AAAA}}) {
+        PDNS_RECORD raw = nullptr;
+        const DNS_STATUS status = DnsQuery_UTF8(host.c_str(), type, options, nullptr, &raw, nullptr);
+        const auto release = [](PDNS_RECORD records) { DnsRecordListFree(records, DnsFreeRecordList); };
+        const std::unique_ptr<DNS_RECORD, decltype(release)> records(raw, release);
+        if (status != ERROR_SUCCESS) continue;
+        for (auto entry = records.get(); entry != nullptr; entry = entry->pNext) {
+            if (entry->wType != type) continue;
+            char buffer[INET6_ADDRSTRLEN] = {};
+            const bool ipv4 = type == DNS_TYPE_A;
+            const void* address = ipv4 ? static_cast<const void*>(&entry->Data.A.IpAddress)
+                                       : static_cast<const void*>(&entry->Data.AAAA.Ip6Address);
+            if (::inet_ntop(ipv4 ? AF_INET : AF_INET6, address, buffer, sizeof(buffer))) {
+                addresses.push_back({buffer, port, ipv4 ? "ipv4" : "ipv6"});
+            }
+        }
+    }
+    return addresses;
 }
 
 } // namespace
@@ -115,7 +142,8 @@ Result<Endpoint> parseEndpoint(std::string_view text, uint16_t defaultPort) {
     return endpoint;
 }
 
-Result<std::vector<ResolvedAddress>> resolve(std::string_view host, uint16_t port) {
+Result<std::vector<ResolvedAddress>> resolve(std::string_view host, uint16_t port,
+                                            bool ignoreHostsFile) {
     Status init = initializeNetworking();
     if (!init.isOk()) {
         return init.error();
@@ -130,6 +158,16 @@ Result<std::vector<ResolvedAddress>> resolve(std::string_view host, uint16_t por
     hints.ai_protocol = IPPROTO_TCP;
 
     const std::string hostText(host);
+    if (ignoreHostsFile) {
+        in_addr ipv4{};
+        if (::inet_pton(AF_INET, hostText.c_str(), &ipv4) == 1) {
+            return std::vector<ResolvedAddress>{{hostText, port, "ipv4"}};
+        }
+        in6_addr ipv6{};
+        if (::inet_pton(AF_INET6, hostText.c_str(), &ipv6) == 1) {
+            return std::vector<ResolvedAddress>{{hostText, port, "ipv6"}};
+        }
+    }
     addrinfo* results = nullptr;
     // getaddrinfo is a blocking libc call with no timeout of its own, and
     // neither SO_RCVTIMEO nor a socket timeout covers it. On a machine whose
@@ -144,12 +182,18 @@ Result<std::vector<ResolvedAddress>> resolve(std::string_view host, uint16_t por
     // it exits on its own as soon as the resolver gives up.
     struct Resolution {
         addrinfo* results = nullptr;
+        std::vector<ResolvedAddress> dnsAddresses;
         int status = 0;
         std::atomic<bool> done{false};
+        ~Resolution() { if (results != nullptr) ::freeaddrinfo(results); }
     };
     auto resolution = std::make_shared<Resolution>();
-    std::thread resolver([resolution, hostText, hints] {
-        resolution->status = ::getaddrinfo(hostText.c_str(), nullptr, &hints, &resolution->results);
+    std::thread resolver([resolution, hostText, hints, port, ignoreHostsFile] {
+        if (ignoreHostsFile) {
+            resolution->dnsAddresses = queryDnsAddresses(hostText, port);
+        } else {
+            resolution->status = ::getaddrinfo(hostText.c_str(), nullptr, &hints, &resolution->results);
+        }
         resolution->done.store(true, std::memory_order_release);
     });
     resolver.detach();
@@ -167,6 +211,13 @@ Result<std::vector<ResolvedAddress>> resolve(std::string_view host, uint16_t por
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
+    if (ignoreHostsFile) {
+        if (resolution->dnsAddresses.empty()) {
+            return Error(ErrorCode::RESOLVE_FAILED, "DNS returned no addresses without the hosts file")
+                .with("host", hostText);
+        }
+        return std::move(resolution->dnsAddresses);
+    }
     const int status = resolution->status;
     if (status != 0 || resolution->results == nullptr) {
         return Error(ErrorCode::RESOLVE_FAILED, std::string("cannot resolve host: ") + LUM_GAI_STRERROR(status))
@@ -193,7 +244,6 @@ Result<std::vector<ResolvedAddress>> resolve(std::string_view host, uint16_t por
         address.address = buffer;
         addresses.push_back(address);
     }
-    ::freeaddrinfo(results);
 
     if (addresses.empty()) {
         return Error(ErrorCode::RESOLVE_FAILED, "host resolved without usable addresses")

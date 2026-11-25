@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "UI/PanelContext.hpp"
 
@@ -40,6 +41,8 @@ private:
     /// A bot id awaiting a confirmation for Remove, or 0. Same two-press rule as
     /// the Bots page: removing a bot also drops its stored credential.
     uint32_t armedRemove_ = 0;
+    std::vector<uint32_t> pendingRemoval_;
+    bool confirmRemoval_ = false;
 
     std::string filter_;
     bool onlyOnline_ = false;

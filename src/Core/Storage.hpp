@@ -6,6 +6,7 @@
 // engine stays platform independent.
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -45,6 +46,7 @@ public:
 
     Status readFile(const std::string& path, std::string& out) const;
     Status writeFileAtomic(const std::string& path, std::string_view contents) const;
+    Status writeNativeFileAtomic(const std::filesystem::path& path, std::string_view contents) const;
     Status writeJson(const std::string& path, const JsonValue& value) const;
     Result<JsonValue> readJson(const std::string& path) const;
 

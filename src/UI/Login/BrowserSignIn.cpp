@@ -190,7 +190,10 @@ struct BrowserSignIn::Impl {
         const JsonValue& root = parsed.value();
         std::string state = root.getString("state");
         if (state == "Success") {
-            setResult(GoogleSignInState::Success, root.getString("ltoken"), {});
+            const std::lock_guard lock(resultMutex);
+            result.state = GoogleSignInState::Success;
+            result.ltoken = root.getString("ltoken");
+            result.accountName = root.getString("accountName");
         } else {
             setResult(GoogleSignInState::Failed, {}, root.getString("detail"));
         }

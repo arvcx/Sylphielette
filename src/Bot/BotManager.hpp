@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "Bot/Bot.hpp"
+#include "Bot/BotSettingsPreset.hpp"
 #include "Bot/FleetState.hpp"
 #include "Bot/ProxyPool.hpp"
 #include "Core/Config.hpp"
@@ -172,6 +173,8 @@ public:
     /// Persists bot definitions to the storage tree.
     core::Status save() const;
     core::Status load();
+    core::Status applySettingsPreset(const BotSettingsPreset& preset,
+                                     const std::vector<uint32_t>& targets);
 
 private:
     core::Result<uint32_t> create(const BotConfig& config, std::string_view ltoken);
@@ -203,6 +206,7 @@ private:
     FleetHandle fleet_ = std::make_shared<FleetState>();
 
     mutable std::mutex mutex_;
+    mutable std::mutex saveMutex_;
     std::vector<BotPtr> bots_;
     std::atomic<uint32_t> nextId_{1};
     std::thread ticker_;

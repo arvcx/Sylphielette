@@ -61,6 +61,7 @@ public:
     /// back to a direct connection (F-24).
     void setProxy(net::Socks5Options options) { proxy_ = std::move(options); }
     void clearProxy() { proxy_.reset(); }
+    void setIgnoreHostsFile(bool enabled) { ignoreHostsFile_ = enabled; }
     [[nodiscard]] bool hasProxy() const noexcept { return proxy_.has_value(); }
 
     // Only credential-free server discovery may use a different egress.
@@ -202,6 +203,7 @@ private:
     std::string country_ = "us";
     ProgressFn progress_;
     std::optional<net::Socks5Options> proxy_;
+    bool ignoreHostsFile_ = false;
     DiscoveryRoutes discoveryFallbacks_;
     std::function<void(std::string)> discoveryRouteSink_;
     bool discoveryFailover_ = false;

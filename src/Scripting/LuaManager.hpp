@@ -78,7 +78,8 @@ public:
     Status saveScript(const std::string& name, const std::string& source);
 
     /// Runs (or restarts) a script, optionally bound to a bot.
-    Status run(const std::string& name, uint32_t botId = 0);
+    Status run(const std::string& name, uint32_t botId = 0,
+               std::optional<std::string_view> source = std::nullopt);
     Status stop(const std::string& name);
     Status stopAll();
     Status interrupt(const std::string& name, std::string reason);
@@ -143,6 +144,7 @@ private:
     std::atomic<uint64_t> ticks_{0};
     std::atomic<uint64_t> hotReloads_{0};
     bool hotReload_ = false;
+    size_t nextScript_ = 0;
     /// Source file mtime per script, so a change is noticed exactly once.
     std::map<std::string, uint64_t> scriptMtimes_;
     /// Reloads running scripts whose file changed. Called from tick().

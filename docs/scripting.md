@@ -105,10 +105,16 @@ slices:
   body: inside a `listen()` callback or a global handler there is no coroutine to
   yield, so the delay is **skipped** and a warning is logged. Do not sleep in a
   callback.
-- Each resume runs at most `scripts.instruction_budget` Lua instructions (default
-  `2000000`; `0` disables the hook) before yielding, so a tight loop cannot starve
-  the UI or the network.
-- A script that keeps exceeding its budget is reported as `LUA_TIMEOUT`.
+- With the instruction hook enabled, the script body can yield between frame
+  slices. Calls to `sleep` and the wait APIs reset the instruction budget for
+  the next run of Lua code. A tight loop still fails when it exhausts
+  `scripts.instruction_budget` (default `2000000`; `0` disables the hook).
+- Event and timer callbacks have their own instruction budgets. Keep them short
+  and let the script body handle work that waits. Stop clears pending timers,
+  event listeners, and any suspended body.
+- Executor **Run** executes the text currently in the editor. **Save** writes
+  it to disk. When hot reload is active, a file edit with a syntax error leaves
+  the current version running and reports the error in Executor.
 
 `after()`/`every()` timers fire from the same frame loop, so they are also not a
 second thread.
@@ -276,6 +282,40 @@ has arrived (or already stood there), `false, message` otherwise. The call
 yields the script while the walk runs, so the window keeps drawing. It is
 Lucifer's movement primitive; `bot:getPath(x, y)` is the read-only form and
 returns the route as an array of `{x, y}` steps, or `nil`.
+
+`bot:snapshot()` returns `id`, `state`, `online`, `world`, `x`, `y`, and
+`inventory_ready`, or `nil, message` if the bot is gone. The state uses the
+same names as `bot:state()`. World is empty when no map is loaded.
+
+`bot:waitForWorld(name, timeoutMs)` and `bot:waitForInventory(timeoutMs)`
+return `true` when ready or `false, message` on timeout or missing bot.
+Use an empty world name to accept any world. The timeout defaults to 10000 ms,
+accepts 0–30000 ms, and 0 checks immediately. Call waits from the script body
+so Executor can resume them across frames.
+
+```lua
+local bot = getBot()
+if not bot then return end
+
+listen("world_leave", function(event)
+    print("Left world:", event.name)
+end)
+
+local ready, why = bot:waitForWorld("", 10000)
+if not ready then print(why); return end
+local before = bot:snapshot()
+ready, why = bot:waitForInventory()
+if not ready then print(why); return end
+
+local current = bot:snapshot()
+if not current or current.world ~= before.world then return end
+print("Dirt in inventory:", getItemCount(2))
+local x, y = current.x, current.y
+if isWalkable(x + 1, y) then
+    local arrived, errorMessage = bot:findPath(x + 1, y)
+    if not arrived then print(errorMessage) end
+end
+```
 
 `bot.auto_reconnect = true|false` writes the bot's own reconnect flag and the
 live connection's copy, and persists in `bots.json` like the other settings.

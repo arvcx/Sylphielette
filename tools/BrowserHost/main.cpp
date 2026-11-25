@@ -39,6 +39,7 @@
 #include "Network/HttpClient.hpp"
 #include "Network/NetworkUtils.hpp"
 #include "Network/TcpSocket.hpp"
+#include "UI/Login/TemporaryBrowserProfile.hpp"
 
 using namespace zephyr::core;
 using namespace zephyr::net;
@@ -98,13 +99,7 @@ struct ChromeProcess {
 };
 
 bool spawnChrome(const fs::path& chrome, std::string_view startUrl, uint16_t port,
-                 fs::path& userDataDir, ChromeProcess& cp) {
-    userDataDir = fs::temp_directory_path() / ("zephyr_chrome_" +
-        std::to_string(std::hash<std::string>{}(std::string(startUrl))));
-    std::error_code ec;
-    fs::remove_all(userDataDir, ec);
-    fs::create_directories(userDataDir, ec);
-
+                 const fs::path& userDataDir, ChromeProcess& cp) {
     std::wstring args = L"--remote-debugging-address=127.0.0.1 --remote-debugging-port=" +
         std::to_wstring(port) + L" --user-data-dir=\"" + userDataDir.wstring() +
         L"\" --no-first-run --no-default-browser-check --disable-translate " +
@@ -463,7 +458,7 @@ std::string narrowString(const std::wstring& w) { return narrow(w); }
 int wmain(int argc, wchar_t* argv[]) {
     std::string startUrl, email, newAccountName;
     for (int i = 1; i < argc; ++i) {
-        std::string_view a = narrowString(argv[i]);
+        const std::string a = narrowString(argv[i]);
         if (a == "--url" && i + 1 < argc) startUrl = narrowString(argv[++i]);
         else if (a == "--email" && i + 1 < argc) email = narrowString(argv[++i]);
         else if (a == "--name" && i + 1 < argc) newAccountName = narrowString(argv[++i]);
@@ -476,13 +471,13 @@ int wmain(int argc, wchar_t* argv[]) {
     }
 
     ChromeProcess cp;
-    fs::path userDataDir;
+    const zephyr::ui::TemporaryBrowserProfile profile;
     uint16_t port = 0;
     {
         Result<uint16_t> p = findFreePort("127.0.0.1");
         port = p.hasValue() ? p.value() : 9222;
     }
-    if (!spawnChrome(chrome, startUrl, port, userDataDir, cp)) {
+    if (profile.path().empty() || !spawnChrome(chrome, startUrl, port, profile.path(), cp)) {
         std::cout << "{\"state\":\"Failed\",\"detail\":\"the browser could not be started\"}\n";
         return 2;
     }

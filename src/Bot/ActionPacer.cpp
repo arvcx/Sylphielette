@@ -43,7 +43,8 @@ void ActionPacer::seedFromEntropy() noexcept {
     rng_ = seed != 0 ? seed : 0x9E3779B97F4A7C15ULL;
 }
 
-void ActionPacer::setSeedForTesting(uint64_t seed) noexcept {
+void ActionPacer::setSeedForTesting(uint64_t seed) {
+    const std::lock_guard lock(mutex_);
     rng_ = seed != 0 ? seed : 0x9E3779B97F4A7C15ULL;
 }
 
@@ -67,6 +68,7 @@ uint32_t ActionPacer::baseMs(ActionKind kind) const noexcept {
 }
 
 bool ActionPacer::allow(ActionKind kind, uint64_t now) {
+    const std::lock_guard lock(mutex_);
     const size_t index = static_cast<size_t>(kind);
     if (now < readyAt_[index]) {
         ++refused_;
@@ -83,6 +85,7 @@ bool ActionPacer::allow(ActionKind kind, uint64_t now) {
 }
 
 void ActionPacer::reset(uint64_t now) {
+    const std::lock_guard lock(mutex_);
     readyAt_.fill(0);
     lastDelayMs_ = 0;
     (void)now;

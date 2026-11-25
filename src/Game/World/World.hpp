@@ -341,7 +341,7 @@ public:
     bool applyTileDamage(int32_t x, int32_t y, int32_t damage, bool clearOnDepletion = true);
 
     /// Applies a confirmed server break, removing the foreground first.
-    [[nodiscard]] bool applyTileBreak(int32_t x, int32_t y);
+    [[nodiscard]] bool applyTileBreak(int32_t x, int32_t y, bool treeOnly = false);
 
     /// Remaining health of whatever stands on the tile: from the damage seen so
     /// far, or the item's `blockHealth`. 0 when that is unknown (no item

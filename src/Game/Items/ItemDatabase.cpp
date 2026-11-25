@@ -382,7 +382,7 @@ void ItemDatabase::loadBuiltIn() {
         {50, "Rock", ItemCategory::Block, itemType::kForegroundBlock},
         {51, "Rock Seed", ItemCategory::Seed, itemType::kSeed},
         {56, "Builders Lock", ItemCategory::Lock, itemType::kLock},
-        {63, "Small Lock", ItemCategory::Lock, itemType::kLock},
+        {63, "Boombox Seed", ItemCategory::Seed, itemType::kSeed},
         {76, "Locked Door", ItemCategory::Lock, itemType::kDoor},
         {99, "Chest", ItemCategory::Chest, itemType::kForegroundBlock},
         {111, "Fancy Sign", ItemCategory::Sign, itemType::kForegroundBlock},
@@ -390,8 +390,13 @@ void ItemDatabase::loadBuiltIn() {
         {144, "Basic Skin", ItemCategory::Clothing, itemType::kClothing},
         {167, "Tin Shirt", ItemCategory::Clothing, itemType::kClothing},
         {179, "Tin Pants", ItemCategory::Clothing, itemType::kClothing},
+        {202, "Small Lock", ItemCategory::Lock, itemType::kLock},
+        {204, "Big Lock", ItemCategory::Lock, itemType::kLock},
+        {206, "Huge Lock", ItemCategory::Lock, itemType::kLock},
         {211, "Wooden Window", ItemCategory::Block, itemType::kForegroundBlock},
+        {226, "Signal Jammer", ItemCategory::Furniture, 0x0C},
         {232, "Wooden Floor", ItemCategory::Block, itemType::kBackgroundBlock},
+        {242, "World Lock", ItemCategory::Lock, itemType::kLock},
         {252, "Wooden Background", ItemCategory::Block, itemType::kBackgroundBlock},
         {275, "Iron Anvil", ItemCategory::Furniture, itemType::kForegroundBlock},
         {290, "Treasure Chest", ItemCategory::Chest, itemType::kForegroundBlock},
@@ -401,6 +406,7 @@ void ItemDatabase::loadBuiltIn() {
         {756, "Geode", ItemCategory::Geo, itemType::kForegroundBlock},
         {912, "Bronze Lock", ItemCategory::Lock, itemType::kLock},
         {1018, "Diamond Lock", ItemCategory::Lock, itemType::kLock},
+        {9640, "My First World Lock", ItemCategory::Lock, itemType::kLock},
     };
 
     std::vector<ItemDefinition> parsed;

@@ -10,6 +10,7 @@
 // service and its result slot by value so a close mid request cannot dangle.
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -57,7 +58,8 @@ public:
     void applyRefusal(const std::string& reason, const std::string& message);
 
     [[nodiscard]] bool running() const noexcept {
-        return running_.load(std::memory_order_acquire);
+        return running_.load(std::memory_order_acquire) ||
+               (state_ != nullptr && state_->phase == LoginPhase::AwaitingDiscord);
     }
     /// One-shot: true on the single frame a sign in succeeded.
     bool takeJustSignedIn() { return justSignedIn_.exchange(false, std::memory_order_acq_rel); }
@@ -75,6 +77,7 @@ private:
         std::atomic<bool> finished{false};
     };
 
+    void beginSignIn(bool pollApproval);
     void applyResult(const net::LicenseState& result);
     void setError(LoginErrorKind kind, std::string title, std::string detail, bool network);
     /// Replaces the activation host wherever it appears in a message with a
@@ -87,6 +90,7 @@ private:
     LoginState* state_ = nullptr;
     std::string serverUrl_;
     std::shared_ptr<Slot> slot_;
+    std::chrono::steady_clock::time_point nextApprovalPoll_{};
     std::atomic<bool> running_{false};
     std::atomic<bool> justSignedIn_{false};
 };

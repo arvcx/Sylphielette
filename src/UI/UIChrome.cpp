@@ -134,7 +134,7 @@ bool motionButton(const char* id, const char* glyph, const char* text, bool enab
     const float rounding = style.FrameRounding;
 
     ImVec4 fill = mix(p.surfaceOverlay, p.surfaceHover, shade);
-    ImVec4 ink = enabled ? mix(p.textMuted, p.textPrimary, shade) : mix(p.textDim, p.textMuted, shade);
+    ImVec4 ink = enabled ? mix(p.textSecondary, p.textPrimary, shade) : rgba(p.textMuted);
     if (variant == ButtonVariant::Primary) {
         fill = mix(p.accent, p.accentHover, shade);
         if (dip > 0.01f) {
@@ -143,7 +143,7 @@ bool motionButton(const char* id, const char* glyph, const char* text, bool enab
         ink = rgba(p.accentInk);
         if (!enabled) {
             fill = mix(p.surfaceOverlay, p.surfaceHover, 0.4f);
-            ink = rgba(p.textDim);
+            ink = rgba(p.textMuted);
         }
     } else if (variant == ButtonVariant::Destructive) {
         fill = ImVec4(p.error.x, p.error.y, p.error.z, 0.16f + 0.12f * shade);
@@ -157,17 +157,12 @@ bool motionButton(const char* id, const char* glyph, const char* text, bool enab
         ink = enabled ? mix(p.textMuted, p.textPrimary, shade) : rgba(p.textDim);
     }
     draw->AddRectFilled(min, max, ImGui::ColorConvertFloat4ToU32(fill), rounding);
-    // Keyboard focus is visible on every variant. Quiet (the ghost) gets a
-    // fainter ring instead of none: a low-priority button a keyboard user
-    // cannot locate is an accessibility gap, not a quieter button.
     if (focused) {
-        const float ringAlpha = variant == ButtonVariant::Quiet ? 0.4f : 0.8f;
-        draw->AddRect(min, max, ImGui::ColorConvertFloat4ToU32(rgba(p.accent, ringAlpha)), rounding, 0,
-                      1.0f);
-    }
-    if (variant == ButtonVariant::Primary && enabled) {
-        draw->AddRect(min, max, ImGui::ColorConvertFloat4ToU32(rgba(p.accent, 0.9f)), rounding, 0,
-                      1.0f);
+        const ImVec4 ring = variant == ButtonVariant::Primary ? p.accentInk : p.accent;
+        const float inset = space(1) * 0.5f;
+        draw->AddRect(ImVec2(min.x + inset, min.y + inset), ImVec2(max.x - inset, max.y - inset),
+                      ImGui::ColorConvertFloat4ToU32(rgba(ring)), std::max(0.0f, rounding - inset),
+                      0, std::max(1.0f, inset * 0.75f));
     }
 
     const ImVec4 colour = ink;
@@ -207,7 +202,7 @@ void pageHeader(Page page) {
     const Palette p = palette();
 
     {
-        TextStyleScope scope(TextStyle::Display);
+        TextStyleScope scope(TextStyle::H1);
         ImGui::PushStyleColor(ImGuiCol_Text, rgba(p.textPrimary));
         ImGui::TextUnformatted(descriptor.label);
         ImGui::PopStyleColor();
@@ -219,6 +214,7 @@ void pageHeader(Page page) {
 
 bool beginHost() {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowViewport(viewport->ID);
     ImGui::SetNextWindowPos(viewport->Pos);
     ImGui::SetNextWindowSize(viewport->Size);
     // NoDecoration drops the title bar; NoMove/NoResize/NoCollapse pin the host
@@ -236,17 +232,17 @@ void endHost() { ImGui::End(); }
 bool navigationTab(const char* label, const ImVec2& size, bool active) {
     const Palette p = palette();
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-    ImGui::PushStyleColor(ImGuiCol_Button, active ? rgba(p.surfaceActive) : ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_Button, active ? p.surfaceActive : rgba(p.background, 0.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, rgba(p.surfaceHover));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, rgba(p.surfaceActive));
-    ImGui::PushStyleColor(ImGuiCol_Text, active ? rgba(p.textPrimary) : rgba(p.textMuted));
+    ImGui::PushStyleColor(ImGuiCol_Text, active ? p.textPrimary : p.textSecondary);
     const bool clicked = ImGui::Button(label, size);
     ImGui::PopStyleColor(4);
     ImGui::PopStyleVar();
     if (active) {
         const ImVec2 min = ImGui::GetItemRectMin();
         const ImVec2 max = ImGui::GetItemRectMax();
-        const float inset = std::min(space(2), (max.x - min.x) * 0.25f);
+        const float inset = (max.x - min.x - std::min(space(5), (max.x - min.x) * 0.5f)) * 0.5f;
         const float line = std::max(1.0f, space(1) * 0.4f);
         ImGui::GetWindowDrawList()->AddRectFilled(
             ImVec2(min.x + inset, max.y - line),
@@ -280,38 +276,51 @@ Page drawTopNavigation(Page current, Page lastTool) {
 
     const float available = ImGui::GetContentRegionAvail().x;
     const float gap = ImGui::GetStyle().ItemSpacing.x;
-    std::array<float, tabCount> widths{};
-    float total = gap * static_cast<float>(tabCount - 1);
-    float widest = 0.0f;
+    const float equalWidth = (available - gap * (tabCount - 1)) / tabCount;
+    std::array<float, tabCount> naturalWidths{};
+    float naturalTotal = gap * (tabCount - 1);
+    float labelWidth = 0.0f;
+    float iconLabelWidth = 0.0f;
     for (std::size_t i = 0; i < tabCount; ++i) {
-        widths[i] = ImGui::CalcTextSize(icon::label(entries[i].glyph, entries[i].label)).x + space(4);
-        total += widths[i];
-        widest = std::max(widest, widths[i]);
-    }
-    const std::size_t perRow = available >= total ? tabCount
-                               : available >= 4 * widest + 3 * gap ? 4 : 2;
-    const float columns = static_cast<float>(perRow);
-    const float equalWidth = (available - (columns - 1.0f) * gap) / columns;
-    const float height = ImGui::GetFrameHeight() + space(1);
-    for (std::size_t i = 0; i < tabCount; ++i) {
-        if (i % perRow != 0) ImGui::SameLine();
-        const float width = perRow == tabCount ? widths[i] + (available - total) / columns
-                                              : equalWidth;
         const auto& entry = entries[i];
-        if (navigationTab(icon::label(entry.glyph, entry.label), ImVec2(width, height), entry.active)) {
+        labelWidth = std::max(labelWidth, ImGui::CalcTextSize(entry.label).x);
+        const float measured = ImGui::CalcTextSize(icon::label(entry.glyph, entry.label)).x;
+        iconLabelWidth = std::max(iconLabelWidth, measured);
+        naturalWidths[i] = measured + space(5);
+        naturalTotal += naturalWidths[i];
+    }
+    const bool spaced = available >= naturalTotal + space(4);
+    const bool showBoth = spaced || equalWidth >= iconLabelWidth + space(2);
+    const bool showLabel = spaced || equalWidth >= labelWidth + space(2);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                        ImVec2(spaced ? space(2) : space(1), ImGui::GetStyle().FramePadding.y));
+    const float height = std::max(ImGui::GetFrameHeight(), space(8));
+    for (std::size_t i = 0; i < tabCount; ++i) {
+        if (i != 0) ImGui::SameLine();
+        const float width = spaced ? naturalWidths[i] : equalWidth;
+        if (spaced && i == tabCount - 1) {
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - width);
+        }
+        const auto& entry = entries[i];
+        const char* visible = showBoth ? icon::label(entry.glyph, entry.label)
+                                      : showLabel ? entry.label : entry.glyph;
+        const std::string label = std::string(visible) + "###" + entry.label;
+        if (navigationTab(label.c_str(), ImVec2(width, height), entry.active)) {
             selected = entry.target;
         }
+        if (!showLabel) ImGui::SetItemTooltip("%s", entry.label);
     }
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(2);
     ImGui::PopID();
     return selected;
 }
 
 bool beginContentRegion() {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(space(2), space(2)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(space(3), space(2)));
     const bool visible = ImGui::BeginChild("##content", ImVec2(0.0f, 0.0f),
                              ImGuiChildFlags_AlwaysUseWindowPadding,
-                             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+                             ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar |
+                                 ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleVar();
     return visible;
 }
@@ -368,7 +377,6 @@ bool beginPanelPage(const char* id, const ImVec2& size) {
 }
 
 bool beginPanelPage(const char* id, const ImVec2& size, ImGuiWindowFlags flags) {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(space(2), space(2)));
     ImGui::PushID(id);
     return ImGui::BeginChild("##page", size, ImGuiChildFlags_None,
                              flags | ImGuiWindowFlags_NoBackground);
@@ -377,7 +385,6 @@ bool beginPanelPage(const char* id, const ImVec2& size, ImGuiWindowFlags flags) 
 void endPanelPage() {
     ImGui::EndChild();
     ImGui::PopID();
-    ImGui::PopStyleVar();
 }
 
 int sectionTabs(const char* id, int current, const char* const labels[], int count, bool fillWidth) {
@@ -390,9 +397,7 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
     const float padX = space(3);
     const float gap = space(1);
     const float rowHeight = ImGui::GetFontSize() + space(2);
-    const float underline = std::max(2.0f, 2.0f * (activeTheme().dpiScale > 0.0f
-                                                       ? activeTheme().dpiScale
-                                                       : 1.0f));
+    const float underline = std::max(1.0f, space(1) * 0.4f);
     float total = 0.0f;
     for (int i = 0; i < count; ++i) {
         total += ImGui::CalcTextSize(labels[i]).x + padX * 2.0f + gap;
@@ -436,35 +441,9 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
     };
     const std::string key = std::string(id) + ".tab";
 
-    // The selected position is computed from the labels *before* drawing, so the
-    // animation is keyed to this row's id. It used to be three function-static
-    // floats shared by every sectionTabs caller: the Bots section strip's box
-    // then animated to coordinates that belonged to the Bot detail tab row,
-    // which is the grey rounded box that appeared to float over the tabs.
-    float selectedX = fullLeft;
-    float selectedWidth = 0.0f;
-    for (int i = 0; i < count; ++i) {
-        const float width = tabWidth(i);
-        if (i == safe) {
-            selectedWidth = width;
-        } else if (i < safe) {
-            selectedX += width + tabGap;
-        }
-    }
-
-    // A dim rule under the whole strip for the baseline the accent bar rides on.
     draw->AddRectFilled(ImVec2(fullLeft, origin.y + rowHeight),
                         ImVec2(fullRight, origin.y + rowHeight + underline),
-                        ImGui::ColorConvertFloat4ToU32(rgba(p.border)));
-    {
-        const float x = anim::value(key + ".x", selectedX, 18.0f);
-        const float w = anim::value(key + ".w", selectedWidth, 18.0f);
-        draw->AddRectFilled(ImVec2(x, origin.y), ImVec2(x + w, origin.y + rowHeight),
-                            ImGui::ColorConvertFloat4ToU32(rgba(p.surfaceOverlay, 0.72f)), rounding);
-        draw->AddRectFilled(ImVec2(x, origin.y + rowHeight),
-                            ImVec2(x + w, origin.y + rowHeight + underline),
-                            ImGui::ColorConvertFloat4ToU32(rgba(p.accent)), 0.0f);
-    }
+                        ImGui::ColorConvertFloat4ToU32(p.border));
 
     int pressed = -1;
     float x = fullLeft;
@@ -482,6 +461,11 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
         const float shade =
             anim::value(key + "." + std::to_string(i) + ".h",
                         hovered && !selected ? 1.0f : 0.0f, 16.0f);
+        if (selected) {
+            draw->AddRectFilled(ImVec2(x, origin.y + rowHeight),
+                                ImVec2(x + width, origin.y + rowHeight + underline),
+                                ImGui::ColorConvertFloat4ToU32(rgba(p.accent)));
+        }
         if (shade > 0.01f) {
             draw->AddRectFilled(ImVec2(x, origin.y), ImVec2(x + width, origin.y + rowHeight),
                                 ImGui::ColorConvertFloat4ToU32(
@@ -493,7 +477,7 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
                           ImGui::ColorConvertFloat4ToU32(rgba(p.accent, 0.8f)), rounding, 0, 1.0f);
         }
         ImFont* font = rowFont(selected);
-        const ImVec4 colour = selected ? rgba(p.textPrimary) : mix(p.textMuted, p.textPrimary, shade * 0.6f);
+        const ImVec4 colour = selected ? p.textPrimary : mix(p.textSecondary, p.textPrimary, shade * 0.6f);
         // Every label shares one baseline, centred in the same row height.
         const float fontSize = ImGui::GetFontSize();
         const float textWidth = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, labels[i]).x;

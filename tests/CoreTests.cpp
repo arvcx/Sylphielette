@@ -3,6 +3,7 @@
 #include "Bot/LoginGate.hpp"
 #include "Core/Config.hpp"
 #include "Core/CrashHandler.hpp"
+#include "Core/DiscordPresence.hpp"
 #include "Core/Encoding.hpp"
 #include "Core/Error.hpp"
 #include "Core/EventBus.hpp"
@@ -81,6 +82,130 @@ private:
 };
 
 } // namespace
+
+LUM_TEST(DiscordPresence, publishesTwoButtonsWithAssetsAndElapsedTime) {
+    PresenceActivity activity;
+    activity.details = "Managing 2 bots";
+    activity.largeImageKey = "zephyr";
+    activity.buttons = {{{"Zephyr Discord", "https://discord.gg/example"},
+                         {"Zephyr Website", "https://example.com/hub"}}};
+    activity.partyCurrent = 2;
+    activity.partyMax = 4;
+
+    const auto parsed = JsonValue::parse(discord::buildActivityPayload(&activity, 42, 1700000000));
+    LUM_CHECK(parsed.hasValue());
+    if (!parsed.hasValue()) return;
+    const auto& args = parsed.value()["args"];
+    const auto& presence = args["activity"];
+    LUM_CHECK_EQ(args.getInt("pid", 0), 42);
+    LUM_CHECK_EQ(presence.getInt("type", -1), 0);
+    LUM_CHECK_EQ(presence["timestamps"].getInt("start", 0), 1700000000);
+    LUM_CHECK_EQ(presence["assets"].getString("large_image", ""), std::string("zephyr"));
+    const auto& partySize = presence["party"]["size"].asArray();
+    LUM_CHECK_EQ(partySize.size(), size_t{2});
+    if (partySize.size() == 2) {
+        LUM_CHECK_EQ(partySize[0].asInt(), 2);
+        LUM_CHECK_EQ(partySize[1].asInt(), 4);
+    }
+    const auto& buttons = presence["buttons"].asArray();
+    LUM_CHECK_EQ(buttons.size(), size_t{2});
+    if (buttons.size() == 2) {
+        LUM_CHECK_EQ(buttons[0].getString("label", ""), std::string("Zephyr Discord"));
+        LUM_CHECK_EQ(buttons[1].getString("url", ""), std::string("https://example.com/hub"));
+    }
+}
+
+#ifdef _WIN32
+LUM_TEST(DiscordPresence, answersIdlePingAndRestoresActivityAfterReconnect) {
+    using namespace std::chrono_literals;
+    const std::wstring prefix = L"\\\\.\\pipe\\zephyr-test-discord-" +
+                                std::to_wstring(::GetCurrentProcessId()) + L"-";
+    struct ServerPipe {
+        explicit ServerPipe(const std::wstring& name)
+            : handle(::CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX,
+                                       PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT,
+                                       1, 4096, 4096, 0, nullptr)) {}
+        ~ServerPipe() { if (handle != INVALID_HANDLE_VALUE) ::CloseHandle(handle); }
+
+        bool read(uint32_t expected, std::string& payload) const {
+            const auto deadline = std::chrono::steady_clock::now() + 8s;
+            const auto readExact = [&](char* output, DWORD size) {
+                while (size > 0 && std::chrono::steady_clock::now() < deadline) {
+                    DWORD count = 0;
+                    if (::ReadFile(handle, output, size, &count, nullptr) && count > 0) {
+                        output += count;
+                        size -= count;
+                    } else {
+                        std::this_thread::sleep_for(10ms);
+                    }
+                }
+                return size == 0;
+            };
+            uint32_t header[2] = {};
+            if (!readExact(reinterpret_cast<char*>(header), sizeof(header)) ||
+                header[0] != expected || header[1] > 4096) return false;
+            payload.resize(header[1]);
+            return readExact(payload.data(), header[1]);
+        }
+
+        bool write(uint32_t opcode, const std::string& payload) const {
+            const uint32_t header[] = {opcode, static_cast<uint32_t>(payload.size())};
+            std::string frame(reinterpret_cast<const char*>(header), sizeof(header));
+            frame += payload;
+            DWORD count = 0;
+            return ::WriteFile(handle, frame.data(), static_cast<DWORD>(frame.size()), &count,
+                               nullptr) && count == frame.size();
+        }
+        HANDLE handle;
+    };
+    const ServerPipe rejected(prefix + L"0");
+    const ServerPipe accepted(prefix + L"1");
+    LUM_CHECK(rejected.handle != INVALID_HANDLE_VALUE && accepted.handle != INVALID_HANDLE_VALUE);
+    if (rejected.handle == INVALID_HANDLE_VALUE || accepted.handle == INVALID_HANDLE_VALUE) return;
+
+    DiscordPresence presence(prefix);
+    presence.start("12345");
+    PresenceActivity activity;
+    activity.details = "Persistent activity";
+    presence.setActivity(activity);
+
+    std::string payload;
+    const bool rejectedFirst = rejected.read(0, payload) &&
+                               rejected.write(2, R"({"code":4000,"message":"test rejection"})");
+    LUM_CHECK(rejectedFirst);
+    if (!rejectedFirst) return;
+
+    const auto publish = [&] {
+        if (!accepted.read(0, payload) ||
+            !accepted.write(1, R"({"cmd":"DISPATCH","evt":"READY"})") ||
+            !accepted.read(1, payload)) return false;
+        const auto json = JsonValue::parse(payload);
+        if (!json.hasValue()) return false;
+        const auto nonce = json.value().getString("nonce", "");
+        if (nonce.empty() || json.value()["args"]["activity"].getString("details", "") !=
+                                 activity.details) return false;
+        auto reply = JsonValue::object();
+        reply.set("cmd", "SET_ACTIVITY");
+        reply.set("nonce", nonce);
+        return accepted.write(1, reply.dump(0));
+    };
+    const bool firstPublished = publish();
+    LUM_CHECK(firstPublished);
+    if (!firstPublished) return;
+
+    const bool answered = accepted.write(3, "idle ping") && accepted.read(4, payload);
+    LUM_CHECK(answered);
+    if (!answered) return;
+    LUM_CHECK_EQ(payload, std::string("idle ping"));
+    LUM_CHECK(presence.connected());
+    LUM_CHECK(::DisconnectNamedPipe(accepted.handle) != FALSE);
+    // The next client can connect once the server end starts listening again.
+    const bool listening = ::ConnectNamedPipe(accepted.handle, nullptr) ||
+                           ::GetLastError() == ERROR_PIPE_LISTENING;
+    LUM_CHECK(listening);
+    if (listening) LUM_CHECK(publish());
+}
+#endif
 
 LUM_TEST(Json, parseAndDump) {
     Result<JsonValue> parsed =
@@ -1528,6 +1653,28 @@ LUM_TEST(Config, everySchemaKeyIsReadByTheCode) {    // A configuration key that
                 if (accessor || helper) {
                     read = true;
                     break;
+                }
+                // A named key can be defined in a header and read in a .cpp.
+                constexpr std::string_view declaration = "constexpr char ";
+                const auto constant = window.find(declaration);
+                const auto end = window.find("[] = ");
+                if (constant != std::string::npos && end != std::string::npos &&
+                    constant + declaration.size() < end && end + 5 == window.size()) {
+                    const auto name = window.substr(constant + declaration.size(),
+                                                    end - constant - declaration.size());
+                    for (const auto& caller : sources) {
+                        for (const char* getter : {"getInt(", "getBool(", "getDouble(",
+                                                   "getString(", "getValue(", "configBool("}) {
+                            const auto call = getter + name;
+                            if (caller.find(call + ",") != std::string::npos ||
+                                caller.find(call + ")") != std::string::npos) {
+                                read = true;
+                                break;
+                            }
+                        }
+                        if (read) break;
+                    }
+                    if (read) break;
                 }
                 at += key.size();
             }

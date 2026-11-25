@@ -136,7 +136,8 @@ Status EnetSocket::connect(const Endpoint& endpoint, const SocketOptions& option
     ENetAddress address{};
     address.port = endpoint.port;
     if (::inet_pton(AF_INET, endpoint.host.c_str(), &address.host) != 1) {
-        Result<std::vector<ResolvedAddress>> resolved = resolve(endpoint.host, endpoint.port);
+        Result<std::vector<ResolvedAddress>> resolved = resolve(endpoint.host, endpoint.port,
+                                                                 options.ignoreHostsFile);
         if (resolved.hasError()) {
             lastError_ = resolved.error().toString();
             close();

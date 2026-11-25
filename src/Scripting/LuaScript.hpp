@@ -6,7 +6,9 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 
 #include "Core/Error.hpp"
 #include "Scripting/LuaEvents.hpp"
@@ -48,7 +50,8 @@ public:
     LuaScript& operator=(const LuaScript&) = delete;
 
     /// Creates the state, installs the bindings and evaluates the chunk.
-    Status load(ScriptContext context);
+    Status load(ScriptContext context, std::optional<std::string_view> source = std::nullopt);
+    Status validateSource(std::string_view source);
     /// Reloads from the stored source.
     Status reload(ScriptContext context);
     /// Evaluates the chunk again on the existing state.
@@ -96,7 +99,7 @@ private:
     /// script on the main thread, and a lua_State cannot be entered by both.
     /// Declared before the runtime and the dispatcher so it outlives them: the
     /// lock has to still be alive while the state is closed.
-    std::recursive_mutex execLock_;
+    mutable std::recursive_mutex execLock_;
     std::unique_ptr<LuaRuntime> runtime_;
     std::unique_ptr<LuaEventDispatcher> events_;
     ScriptContext context_{};

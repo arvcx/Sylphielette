@@ -8,13 +8,8 @@
 // sits there after a successful Google sign-in with an empty field, so one is
 // filled in when the form has not been given a name already.
 //
-// The shape is deliberately a player's, not a tool's: two ordinary words in
-// Pascal case plus a one or two digit suffix ("MellowRaven42", "CozyPanda7").
-// That is not decoration. "token_bot3" is what this repository names an unnamed
-// token bot, and a name like that is a label a moderator reads as automated.
-// Nothing here is a rule the server enforces -- it is a shape that looks like the
-// names real players pick, so it says nothing about the account that a human's
-// own choice would not.
+// Generated names have seven uppercase alphanumeric characters and start with
+// a letter, for example "XHAN8GS".
 
 #include <random>
 #include <string>

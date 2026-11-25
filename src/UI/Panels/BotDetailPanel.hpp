@@ -7,12 +7,22 @@
 #include "UI/UIWidgets.hpp"
 
 #include "Bot/Bot.hpp"
+#include "Bot/Automation/WorldSetupTask.hpp"
 
 #include <array>
 #include <optional>
 #include <unordered_map>
 
 namespace zephyr::ui {
+
+struct WorldAutomationTeam {
+    struct Participant {
+        uint32_t botId;
+        std::weak_ptr<bot::AutomationTask> task;
+    };
+    std::vector<uint32_t> helpers;
+    std::vector<Participant> participants;
+};
 
 class BotDetailPanel {
 public:
@@ -28,11 +38,12 @@ private:
     /// connect, leave, warp, the movement pad, and the two real preferences. It
     /// is the page a user watches a fleet from, so everything on it is either a
     /// live value or a button that does something.
-    void drawOverview(zephyr::bot::Bot& bot, PanelContext& context);
+    void drawOverview(zephyr::bot::Bot& bot, const zephyr::bot::BotSnapshot& snapshot,
+                      PanelContext& context);
     /// State and traffic: what the bot is doing and what it is costing. Split out
     /// of the overview so that page is a place to *do* something to the bot
     /// rather than a second copy of its numbers.
-    void drawSession(zephyr::bot::Bot& bot, PanelContext& context);
+    void drawConnectionDetails(zephyr::bot::Bot& bot, PanelContext& context);
     void drawWorld(zephyr::bot::Bot& bot, PanelContext& context);
     void drawWorldControls(zephyr::bot::Bot& bot, PanelContext& context);
     void drawAutomationStats(zephyr::bot::Bot& bot);
@@ -60,7 +71,7 @@ private:
     /// Start/Stop for the place-and-break task. `cardWidth` is 0 for a
     /// full-width card, or half a two-column row in the Farm tab.
     void drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context, float cardWidth = 0.0f);
-    /// The per-bot proxy editor on the Session tab. Applies through
+    /// The per-bot proxy editor under Main > Connection details. Applies through
     /// `BotManager::setProxy`, so the panel and any other caller cannot disagree
     /// about what a legal proxy is.
     void applyProxyEdit(zephyr::bot::Bot& bot, PanelContext& context);
@@ -74,6 +85,8 @@ private:
         int activeSlot = 0;
     };
     std::unordered_map<uint32_t, WorldHotbar> worldHotbars_;
+    uint32_t worldPreviewBotId_ = 0;
+    uint64_t worldPreviewGeneration_ = 0;
     WorldCanvasState controlsCanvas_;
     WorldPage controlsWrench_;
     uint32_t worldControlBotId_ = 0;
@@ -127,7 +140,7 @@ private:
     std::string chatOwnerStatus_;
     StatusKind chatOwnerStatusKind_ = StatusKind::Neutral;
 
-    /// The proxy edit on the Session tab. The fields are seeded from the selected
+    /// The proxy edit under Main > Connection details. The fields are seeded from the selected
     /// bot's config once — on every frame they would overwrite whatever the user
     /// is typing — so `proxySyncedFor_` records which bot they describe.
     uint32_t proxySyncedFor_ = 0;
@@ -205,14 +218,21 @@ private:
     /// The Place-and-break card on the Farm tab. The mask and the block id are
     /// the bot's own config; only the last Start/Stop outcome is session state.
     std::string pnbStatus_;
-    std::string dirtFarmStatus_;
     std::unordered_map<uint32_t, std::array<char, 2048>> dirtFarmWebhookUrls_;
     struct DirtFarmWorldOptions {
         int length = 6;
         bool noNumbers = false;
-        std::string storageWorld;
+        bot::WorldSetupPlan setup;
+        WorldAutomationTeam team;
+        std::string status;
+        std::optional<uint64_t> failuresAtEnable;
     };
     std::unordered_map<uint32_t, DirtFarmWorldOptions> dirtFarmWorldOptions_;
+    struct ClearWorldOptions {
+        bot::WorldSetupPlan setup;
+        WorldAutomationTeam team;
+    };
+    std::unordered_map<uint32_t, ClearWorldOptions> clearWorldSetup_;
     StatusKind pnbStatusKind_ = StatusKind::Neutral;
     /// The persistent action strip's warp target, seeded once per bot from its
     /// configured world (the same rule as every other editor on this page).

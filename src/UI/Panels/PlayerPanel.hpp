@@ -1,6 +1,6 @@
 #pragma once
 
-// Player panel: every player seen by every bot.
+// Fleet-wide player roster, grouped by world.
 
 #include "UI/PanelContext.hpp"
 

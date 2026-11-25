@@ -139,7 +139,8 @@ Status TcpSocket::connect(const Endpoint& endpoint, const SocketOptions& options
     connectTimeoutMs_ = options.connectTimeoutMs == 0 ? 10000 : options.connectTimeoutMs;
     lastError_.clear();
 
-    Result<std::vector<ResolvedAddress>> addresses = resolve(endpoint.host, endpoint.port);
+    Result<std::vector<ResolvedAddress>> addresses = resolve(endpoint.host, endpoint.port,
+                                                              options.ignoreHostsFile);
     if (addresses.hasError()) {
         fail(addresses.error());
         return addresses.error();
@@ -350,7 +351,8 @@ Status TcpSocket::connectBlocking(const Endpoint& endpoint, const SocketOptions&
     connectTimeoutMs_ = options.connectTimeoutMs == 0 ? 10000 : options.connectTimeoutMs;
     lastError_.clear();
 
-    Result<std::vector<ResolvedAddress>> addresses = resolve(endpoint.host, endpoint.port);
+    Result<std::vector<ResolvedAddress>> addresses = resolve(endpoint.host, endpoint.port,
+                                                              options.ignoreHostsFile);
     if (addresses.hasError()) {
         fail(addresses.error());
         return addresses.error();

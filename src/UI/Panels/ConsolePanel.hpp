@@ -1,12 +1,11 @@
 #pragma once
 
-// Console panel: global log with search, severity filter, source filter,
+// Console panel: global log with search, bot and source filters,
 // auto-scroll, pause, clear and export.
 
 #include "UI/PanelContext.hpp"
 #include "Core/Logger.hpp"
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -15,16 +14,20 @@
 
 #include <imgui.h>
 
-#include "UI/PanelContext.hpp"
-#include "Core/Logger.hpp"
-
 namespace zephyr::ui {
 
 class ConsolePanel {
 public:
+    ConsolePanel();
     ~ConsolePanel();
 
     void draw(PanelContext& context);
+    /// Returns true when the user asks to return the console to its page.
+    bool drawFloating(PanelContext& context);
+    [[nodiscard]] bool floating() const noexcept { return floating_; }
+    void openFloating() noexcept { floating_ = focusFloating_ = true; }
+    void focusFloating() noexcept { focusFloating_ = true; }
+    void closeFloating() noexcept { floating_ = focusFloating_ = false; }
 
     /// Shows only one bot's records, and parks the view at the newest line
     /// (PRD C-2, C-4). This is what the Bots page's "Open console" action calls;
@@ -36,31 +39,23 @@ public:
     [[nodiscard]] uint32_t botFilter() const noexcept { return botFilter_; }
 
 private:
+    void drawContents(PanelContext& context);
     /// The log sink fires on whichever thread logged, so every access to the
     /// buffer is guarded and the frame works on a snapshot.
     void append(const core::LogRecord& record);
 
     /// Stable per-bot colour, derived from the id alone (PRD C-3).
     [[nodiscard]] static ImVec4 botColor(uint32_t botId);
-    /// Copies the lines the view is currently showing. Shares the filter with the
-    /// view deliberately: an export that included hidden lines would be worse than
-    /// no export, because it looks authoritative.
-    void copyVisible();
-
     /// Removes one record by its append-time identity, from the live ring and
     /// the frozen (paused) copy both.
     void removeRecord(uint64_t seq);
 
     std::string filter_;
-    int subTab_ = 0;
-    int severity_ = 0;
     std::string source_;
     bool autoScroll_ = true;
     bool paused_ = false;
-    /// Timestamp column (PRD C-7). On by default: a log line without a clock
-    /// cannot be correlated with anything the user saw happen, and reading one
-    /// off the log file is not an answer they can act on.
-    bool timestamps_ = true;
+    bool floating_ = false;
+    bool focusFloating_ = false;
     /// How many records the ring keeps. Read from the config once and applied on
     /// the next append, so the toolbar can change it without a restart.
     size_t maxRecords_ = 5000;
@@ -71,7 +66,6 @@ private:
     uint64_t visibleVersion_ = static_cast<uint64_t>(-1);
     std::string visibleFilter_;
     std::string visibleSource_;
-    int visibleSeverity_ = -1;
     uint32_t visibleBot_ = 0;
     /// Which bot to show, 0 for every bot (PRD C-2). Set from the Bots page's
     /// "Open console" action as well as from the toolbar, so a user can arrive
@@ -101,13 +95,12 @@ private:
     /// the only per-frame allocation; ImGuiListClipper then draws only the rows on
     /// screen (PRD C-10).
     std::vector<size_t> visible_;
-    uint64_t listenerId_ = 0;
-    bool attached_ = false;
     bool settingsSeeded_ = false;
-    /// Shared with the log-sink callback so a record arriving after this panel
-    /// was destroyed is dropped instead of touching a dead object. The logger
-    /// flushes at static destruction, after the UI is gone.
-    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+    struct SinkGuard {
+        std::mutex mutex;
+        bool alive = true;
+    };
+    std::shared_ptr<SinkGuard> sinkGuard_ = std::make_shared<SinkGuard>();
 };
 
 } // namespace zephyr::ui

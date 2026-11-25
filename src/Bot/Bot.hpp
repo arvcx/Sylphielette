@@ -42,6 +42,8 @@
 
 namespace zephyr::bot {
 
+struct BotSettingsPreset;
+
 using core::Error;
 using core::ErrorCode;
 using core::Result;
@@ -53,6 +55,12 @@ class ChatSpamTask;
 class FleetState;
 class FleetModule;
 using FleetHandle = std::shared_ptr<FleetState>;
+
+struct TutorialProgress {
+    std::string title;
+    uint8_t count = 0;
+    uint8_t goal = 0;
+};
 
 struct BotConfig {
     std::string name;
@@ -124,6 +132,8 @@ struct BotConfig {
     std::string clientRid;
     std::string clientMac;
     std::string clientWk;
+    uint32_t clientProtocol = 0;
+    ClientPlatform clientPlatform = ClientPlatform::Auto;
 
     /// Pacing applied to this bot's server actions (PRD2 F-34). Per bot so a
     /// user can slow one bot down without touching the rest of the fleet.
@@ -446,6 +456,7 @@ struct BotLogRecord {
     core::LogLevel level = core::LogLevel::Info;
     std::string message;
     std::chrono::system_clock::time_point time{};
+    bool worldMessage = false;
 };
 
 class Bot {
@@ -492,9 +503,8 @@ public:
     [[nodiscard]] const game::Player* localPlayer() const { return players_.local(); }
     [[nodiscard]] int32_t localPlayerNetId() const { return players_.localNetId(); }
 
-    /// Coins and gems as last reported by the server's OnSetBux. Zero until it
-    /// reports, so a caller cannot tell "broke" from "not told yet" without
-    /// checking whether a bux call has arrived; `hasBalance()` answers that.
+    /// Last reported coins (OnSetBux) and gems (Track or OnSetBux).
+    /// Use hasBalance() to tell a reported zero gem balance from a missing balance.
     [[nodiscard]] uint64_t coins() const noexcept { return coins_.load(); }
     [[nodiscard]] uint64_t gems() const noexcept { return gems_.load(); }
     [[nodiscard]] bool hasBalance() const noexcept { return balanceKnown_.load(); }
@@ -510,7 +520,11 @@ public:
     /// `inventory().usedSlots() == 0`: "the server reported an empty bag" and
     /// "the bag never arrived" are different facts, and only one is worth
     /// telling the user to wait for.
-    [[nodiscard]] bool inventoryReceived() const noexcept { return inventoryReceived_.load(); }
+    [[nodiscard]] bool inventoryReceived() const noexcept { return serverInventoryCapacity() != 0; }
+    /// Backpack capacity reported by the current session. Zero until the bag arrives.
+    [[nodiscard]] uint32_t serverInventoryCapacity() const noexcept {
+        return serverInventoryCapacity_.load();
+    }
 
     [[nodiscard]] BotConnection& connection() { return connection_; }
     [[nodiscard]] const BotConnection& connection() const { return connection_; }
@@ -533,7 +547,12 @@ public:
         return config_.autoFarm;
     }
     [[nodiscard]] bool hasBackgroundCollector() const { return autoCollectActive_.load(); }
+    void setWorldSetupSupplyFilter(bool enabled) { worldSetupSupplyFilter_.store(enabled); }
+    void setDirtFarmDonating(bool donating) { dirtFarmDonating_.store(donating); }
+    [[nodiscard]] bool worldSetupSupplyFilter() const { return worldSetupSupplyFilter_.load(); }
+    void setWorldSearchActive(bool active) { worldSearchActive_.store(active); }
     void setAutoFarmSettings(const BotConfig::AutoFarmSettings& settings);
+    void applySettingsPreset(const BotSettingsPreset& preset);
     /// Auto-fishing's bait and water tile. The same narrow setter, for the same
     /// reason: a bait change must not re-run `applyConfiguration()`.
     void setAutoFishSettings(const BotConfig::AutoFishSettings& settings);
@@ -758,14 +777,16 @@ public:
     [[nodiscard]] std::string growId() const;
 
     // -- tutorial -----------------------------------------------------------
-    /// Whether the server flagged this session as a tutorial (FTUESetBeginingState).
+    /// Whether a server tutorial signal or a confirmed fallback world began the tutorial.
     [[nodiscard]] bool isFtueSession() const noexcept { return ftueActive_.load(); }
     /// Drains the tutorial-completion titles the server has sent since the last
     /// call. Each title is the exact task name from the "completed the task: X"
     /// console line, colour codes stripped.
     [[nodiscard]] std::vector<std::string> consumeTutorialCompletions();
+    [[nodiscard]] std::optional<TutorialProgress> consumeTutorialProgress();
     /// Returns true once and resets: the server pushed the Seed Diary RML UI.
     [[nodiscard]] bool consumeSeedDiaryShown();
+    [[nodiscard]] bool consumeTutorialWelcomePopup();
     /// Sends a one-shot tutorial verb (e.g. `action|complete_seeddiary_tutorial`)
     /// through the Tile pacer gate, as GENERIC_TEXT.
     core::Status sendTutorialVerb(std::string_view verb);
@@ -819,6 +840,7 @@ public:
     /// Rotation tasks use the same guarded, paced warp without cancelling the
     /// automation queue that is currently executing the task.
     core::Status warpForAutomation(std::string_view worldName);
+    void stopRetryingAutomationWarp(std::string_view worldName);
 
     /// Everything warp would refuse, and nothing else. Sends no packets, takes
     /// no pacing slot and cancels nothing, so it is safe to call from a draw
@@ -984,7 +1006,7 @@ private:
     static constexpr uint32_t kGateUpdatePacket = 1u << 3;
     static constexpr uint32_t kGateTrackPacket = 1u << 4;
 
-    /// Coins and gems as last reported by OnSetBux.
+    /// Account balances reported by the server.
     std::atomic<uint64_t> coins_{0};
     std::atomic<uint64_t> gems_{0};
     /// Distinguishes a real zero balance from one the server has not sent yet.
@@ -1065,9 +1087,12 @@ private:
     /// Latched only on a sent warp (a paced refusal retries next tick), so a
     /// session cannot drift into a warp loop against a world that just refused.
     std::atomic<bool> tutorialWarped_{false};
+    std::atomic<bool> tutorialQueued_{false};
     mutable std::mutex tutorialMutex_;
     std::vector<std::string> tutorialCompletions_;
+    std::optional<TutorialProgress> tutorialProgress_;
     bool seedDiaryShown_ = false;
+    bool tutorialWelcomePopup_ = false;
     std::atomic<uint64_t> startedAtMs_{0};
     /// Wall-clock time of each login attempt still inside the one-hour window,
     /// oldest first. Mutable because the accessor is what prunes it: a bot that
@@ -1180,14 +1205,20 @@ private:
     game::Inventory inventory_;
     /// Set by the first SendInventoryState of a session, cleared on stop. The
     /// packet is sent once per login, so this is "did the server tell us".
-    std::atomic<bool> inventoryReceived_{false};
+    std::atomic<uint32_t> serverInventoryCapacity_{0};
     std::atomic<bool> factoryResumePending_{false};
     /// True while the AutoCollect switch (not the Collect button) started the
     /// "auto-collect" task, so the tick hook cancels exactly the task it owns.
     std::atomic<bool> autoCollectActive_{false};
+    std::atomic<bool> worldSetupSupplyFilter_{false};
+    std::atomic<bool> dirtFarmDonating_{false};
+    std::atomic<bool> worldSearchActive_{false};
     uint64_t autoCollectWorld_ = 0;
     std::unique_ptr<AutoCollectTask> autoCollector_;
+    bool tickOwnerFollow(uint64_t now);
     void tickAutoCollect(uint64_t now);
+    core::Status stopSession(DisconnectReason reason, bool keepAutomation);
+    bool suspendAutomationForReconnect();
     ActionPacer pacer_;
     mutable std::mutex chatSpamMutex_;
     std::unique_ptr<ChatSpamTask> chatSpam_;

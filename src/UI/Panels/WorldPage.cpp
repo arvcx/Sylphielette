@@ -12,6 +12,7 @@
 #include <imgui.h>
 
 #include "Bot/BotManager.hpp"
+#include "Bot/BotActions.hpp"
 #include "Core/Application.hpp"
 #include "Game/Text/ColorCodes.hpp"
 #include "Game/World/WeatherType.hpp"
@@ -86,28 +87,64 @@ void WorldPage::draw(PanelContext& context) {
             if (app.bots == nullptr || app.bots->count() == 0) {
                 emptyState("No bots", "Add a bot on the Bots page to see its world here.");
             } else {
-                emptyState("No bot selected", "Pick a bot to see the world it is standing in.");
+                emptyState("No bot selected");
             }
             drawAssetStatus(context);
         } else {
-            if (bot->hasWorld() &&
-                actionButton(icon::SignOut, "Leave world", true,
-                             "Leave the current world and stay connected")) {
-                const auto left = bot->leaveWorld();
-                worldMenuStatus_.clear();
-                walkStatus_ = left.isOk() ? std::string{} : left.error().toString();
-                walkStatusKind_ = StatusKind::Warning;
+            if (bot->hasWorld()) {
+                if (beginToolbarRow("world_summary")) {
+                    const game::World& world = bot->world().world();
+                    const float availableWidth = ImGui::GetContentRegionAvail().x;
+                    const std::string dimensions = std::to_string(world.width()) + " × " +
+                                                   std::to_string(world.height());
+                    const std::string players = countLabel(bot->players().size(), "player");
+                    const game::Player* local = bot->localPlayer();
+                    const std::string position = local == nullptr
+                        ? std::string{}
+                        : "Bot " + std::to_string(local->x) + ", " + std::to_string(local->y);
+                    const float leaveWidth = ImGui::CalcTextSize(
+                        icon::label(icon::SignOut, "Leave world")).x + space(5);
+                    const float gap = ImGui::GetStyle().ItemSpacing.x;
+                    const float metadataWidth = ImGui::CalcTextSize(dimensions.c_str()).x +
+                                                ImGui::CalcTextSize(players.c_str()).x +
+                                                ImGui::CalcTextSize(position.c_str()).x + gap * 4.0f;
+                    const float nameWidth = std::max(1.0f,
+                        availableWidth - metadataWidth - leaveWidth);
+                    ImGui::AlignTextToFramePadding();
+                    textEllipsized(icon::label(icon::World, bot->world().name().c_str()), nameWidth);
+                    ImGui::SameLine();
+                    mutedText(dimensions);
+                    setTooltip("World size in tiles");
+                    ImGui::SameLine();
+                    mutedText(players);
+                    if (!position.empty()) {
+                        ImGui::SameLine();
+                        mutedText(position);
+                        setTooltip("The local player's tile");
+                    }
+                    ImGui::SameLine(ImGui::GetContentRegionMax().x - leaveWidth);
+                    if (actionButton(icon::SignOut, "Leave world", true,
+                                     "Leave the current world and stay connected", 0,
+                                     leaveWidth, ButtonVariant::Quiet)) {
+                        const auto left = bot->leaveWorld();
+                        worldMenuStatus_.clear();
+                        walkStatus_ = left.isOk() ? std::string{} : left.error().toString();
+                        walkStatusKind_ = StatusKind::Warning;
+                    }
+                }
+                endToolbarRow();
             }
             if (!bot->hasWorld()) {
                 if (bot->state() == bot::BotState::Connected ||
                     bot->state() == bot::BotState::EnteringWorld) {
                     worldSelectMenu(*bot, worldMenuName_, worldMenuStatus_);
                 } else {
-                    emptyState("Bot is not in a world", "The map appears after the bot enters a world.");
+                    emptyState("Bot is not in a world");
                 }
                 drawAssetStatus(context);
             } else {
                 drawToolbar(context, *bot);
+                ImGui::Separator();
                 const float available = ImGui::GetContentRegionAvail().x;
                 const float inspectorWidth =
                     std::clamp(available * kInspectorMaxFraction, kMinInspectorWidth, kInspectorWidth);
@@ -291,6 +328,7 @@ void WorldPage::openWrenchDialog(const zephyr::bot::Bot& bot, uint64_t generatio
     wrenchWorld_ = bot.world().name();
     wrenchWorldGeneration_ = generation;
     wrenchSequence_ = sequence;
+    pendingWrenchReply_.reset();
     wrenchDenialSequence_ = denialSequence;
     wrenchUntil_ = ImGui::GetTime() + 5.0;
     waitingForFollowup_ = false;
@@ -327,6 +365,7 @@ void WorldPage::drawWrenchDialog(PanelContext& context, zephyr::bot::Bot* bot) {
         wrenchUntil_ = 0.0;
         waitingForFollowup_ = false;
         wrenchDialog_ = {};
+        pendingWrenchReply_.reset();
         wrenchStatus_.clear();
         return;
     }
@@ -350,15 +389,20 @@ void WorldPage::drawWrenchDialog(PanelContext& context, zephyr::bot::Bot* bot) {
     const bool sameWorld = bot != nullptr && bot->id() == wrenchBotId_ && bot->hasWorld() &&
                            bot->worldGeneration() == wrenchWorldGeneration_ &&
                            bot->world().name() == wrenchWorld_;
-    bool canReply = false;
+    bool dialogIsCurrent = false;
     bool followupTimedOut = false;
     if (!sameWorld) {
         wrenchUntil_ = 0.0;
         waitingForFollowup_ = false;
         wrenchDialog_ = {};
+        pendingWrenchReply_.reset();
         wrenchStatus_ = "The bot left the world.";
     } else {
         const auto latest = bot->lastDialog();
+        if (pendingWrenchReply_ && latest.sequence != wrenchDialog_.sequence) {
+            pendingWrenchReply_.reset();
+            wrenchStatus_ = "The server replaced this dialog before the reply was sent.";
+        }
         const bool waiting = wrenchUntil_ > ImGui::GetTime();
         if (latest.sequence > wrenchSequence_ && (waiting || wrenchDialog_.sequence != 0)) {
             wrenchSequence_ = latest.sequence;
@@ -406,11 +450,12 @@ void WorldPage::drawWrenchDialog(PanelContext& context, zephyr::bot::Bot* bot) {
             }
             waitingForFollowup_ = false;
         }
-        canReply = wrenchDialog_.sequence != 0 && latest.sequence == wrenchDialog_.sequence &&
+        dialogIsCurrent = wrenchDialog_.sequence != 0 && latest.sequence == wrenchDialog_.sequence &&
                    !wrenchDialog_.name.empty();
     }
 
     const auto close = [&] {
+        pendingWrenchReply_.reset();
         wrenchUntil_ = 0.0;
         waitingForFollowup_ = false;
         wrenchDialog_ = {};
@@ -418,6 +463,7 @@ void WorldPage::drawWrenchDialog(PanelContext& context, zephyr::bot::Bot* bot) {
         ImGui::CloseCurrentPopup();
     };
     const bool hasDialog = wrenchDialog_.sequence != 0;
+    const bool canReply = dialogIsCurrent && !pendingWrenchReply_;
     const auto drawIcon = [&](uint16_t itemId, float size) {
         const auto* items = bot != nullptr ? bot->items() : nullptr;
         if (context.atlas != nullptr && items != nullptr && itemId != 0) {
@@ -536,19 +582,7 @@ void WorldPage::drawWrenchDialog(PanelContext& context, zephyr::bot::Bot* bot) {
                 wrenchStatus_ = "Dialog fields cannot contain line breaks or |.";
                 return;
             }
-            const auto denialBaseline = bot->lastWrenchDenial().sequence;
-            const auto sent = bot->replyToWrenchDialog(wrenchDialog_.sequence, fields);
-            if (sent.isOk()) {
-                wrenchSequence_ = wrenchDialog_.sequence;
-                wrenchDialog_.sequence = 0;
-                wrenchDenialSequence_ = denialBaseline;
-                wrenchUntil_ = ImGui::GetTime() + 5.0;
-                waitingForFollowup_ = true;
-                wrenchStatus_.clear();
-                ImGui::SetScrollY(0.0f);
-            } else {
-                wrenchStatus_ = sent.error().toString();
-            }
+            pendingWrenchReply_ = std::move(fields);
         };
         using Row = zephyr::bot::DialogRequest::Row;
         bool completed = false;
@@ -619,7 +653,7 @@ void WorldPage::drawWrenchDialog(PanelContext& context, zephyr::bot::Bot* bot) {
         ImGui::EndDisabled();
         ImGui::PopID();
         if (completed) close();
-        if (!canReply && !wrenchDialog_.name.empty()) ImGui::TextUnformatted("This dialog is no longer active.");
+        if (!dialogIsCurrent && hasDialog) ImGui::TextUnformatted("This dialog is no longer active.");
     }
     if (wrenchUntil_ > 0.0) {
         ImGui::TextUnformatted("Waiting for server dialog...");
@@ -627,6 +661,26 @@ void WorldPage::drawWrenchDialog(PanelContext& context, zephyr::bot::Bot* bot) {
     if (!wrenchStatus_.empty()) growtopiaText(wrenchStatus_, IM_COL32(255, 214, 136, 255));
     if (followupTimedOut || (!hasDialog && dialogButton("Close##wrench_dialog", true)) ||
         ImGui::IsKeyPressed(ImGuiKey_Escape, false)) close();
+    if (dialogIsCurrent && pendingWrenchReply_) {
+        const auto denialBaseline = bot->lastWrenchDenial().sequence;
+        const auto sent = bot->replyToWrenchDialog(wrenchDialog_.sequence, *pendingWrenchReply_);
+        if (bot::pacedOut(sent)) {
+            wrenchStatus_ = "Waiting for the next tile action...";
+        } else {
+            pendingWrenchReply_.reset();
+            if (sent.isOk()) {
+                wrenchSequence_ = wrenchDialog_.sequence;
+                wrenchDialog_.sequence = 0;
+                wrenchDenialSequence_ = denialBaseline;
+                wrenchUntil_ = ImGui::GetTime() + 5.0;
+                waitingForFollowup_ = true;
+                wrenchStatus_.clear();
+                ImGui::SetScrollY(0.0f);
+            } else {
+                wrenchStatus_ = sent.error().toString();
+            }
+        }
+    }
     ImGui::PopStyleColor(12);
     ImGui::PopStyleVar(3);
     ImGui::EndPopup();
@@ -638,30 +692,10 @@ void WorldPage::drawToolbar(PanelContext& context, zephyr::bot::Bot& bot) {
     const game::World& world = bot.world().world();
 
     if (beginToolbarRow("world_toolbar")) {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(icon::label(icon::World, bot.world().name().c_str()));
-        setTooltip(bot.world().name());
-
-        ImGui::SameLine();
-        mutedText(std::to_string(world.width()) + " x " + std::to_string(world.height()));
-        setTooltip("world size in tiles");
-
-        ImGui::SameLine();
-        mutedText(std::to_string(bot.players().size()) + " players");
-        setTooltip("players currently in this world");
-
-        if (const game::Player* local = bot.localPlayer(); local != nullptr) {
-            ImGui::SameLine();
-            mutedText(std::string("bot ") + std::to_string(local->x) + ", " +
-                      std::to_string(local->y));
-            setTooltip("the local player's tile");
-        }
-
         // Whether a click may break the block in the way. Off by default: the
         // bot would punch the wall in front of it, and a bot that keeps
         // punching a tile the server refuses to break is what the anti-cheat
         // reads as an attack -- it cost the owner an account.
-        ImGui::SameLine(0.0f, 14.0f);
         bool dig = bot.digThroughBlocks();
         if (toggleSwitch("world_dig_through", "Dig through blocks", dig,
                          toggleSwitchWidth("Dig through blocks"))) {
@@ -680,8 +714,8 @@ void WorldPage::drawToolbar(PanelContext& context, zephyr::bot::Bot& bot) {
             warpBotId_ = bot.id();
             warpWorld_ = bot.config().world;
         }
-        ImGui::SameLine(0.0f, 14.0f);
-        static_cast<void>(textField("world_warp_target", warpWorld_, "World to enter", 0, 150.0f));
+        ImGui::SameLine(0.0f, space(4));
+        textField("world_warp_target", warpWorld_, "World to enter", 0, space(40));
         ImGui::SameLine();
         if (actionButton(icon::World, "Warp", !warpWorld_.empty(), "Enter this world", 0, 0.0f,
                          ButtonVariant::Primary)) {

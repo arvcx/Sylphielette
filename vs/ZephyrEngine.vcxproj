@@ -25,7 +25,6 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <PreprocessorDefinitions>%(PreprocessorDefinitions);ZEPHYR_VERSION_MAJOR=0;ZEPHYR_VERSION_MINOR=1;ZEPHYR_VERSION_PATCH=0</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>

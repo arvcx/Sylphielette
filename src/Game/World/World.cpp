@@ -872,11 +872,15 @@ void World::applyTileUpdate(int32_t x, int32_t y, const Tile& value) {
     revision_.fetch_add(1, std::memory_order_relaxed);
 }
 
-bool World::applyTileBreak(int32_t x, int32_t y) {
+bool World::applyTileBreak(int32_t x, int32_t y, bool treeOnly) {
     std::unique_lock<std::shared_mutex> guard(mutex_);
     Tile* found = tile(x, y);
     if (found == nullptr || (found->foreground == 0 && found->background == 0)) {
         return false;
+    }
+    if (treeOnly) {
+        const auto* item = items_ != nullptr ? items_->find(found->foreground) : nullptr;
+        if (item == nullptr || !item->isSeedItem()) return false;
     }
     const int32_t tileIndex = index(x, y);
     if (found->foreground != 0) {

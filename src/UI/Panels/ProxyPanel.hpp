@@ -39,7 +39,7 @@ public:
     void draw(PanelContext& context, ImTextureID flags);
 
 private:
-    void drawTable(core::AppContext& app, ImTextureID flags, bool& openAddPopup);
+    void drawTable(core::AppContext& app, ImTextureID flags);
     void drawAdd(core::AppContext& app);
 
     /// Imports host:port[:user[:password]] lines, stores the passwords and saves

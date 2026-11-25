@@ -125,14 +125,44 @@ bool looksLikePlatformId(std::string_view value) {
 std::string cleanTokenValue(std::string_view raw);
 std::string detectPlatform(const std::string& mac, const std::string& wk);
 
+std::string_view takeColonPlatform(std::string_view& token) {
+    const size_t colon = token.rfind(':');
+    if (colon == std::string_view::npos || colon <= 40) return {};
+
+    const std::string_view encoded = token.substr(0, colon);
+    const std::string_view suffix = token.substr(colon + 1);
+    // Older saves padded the suffix along with the token.
+    if (suffix.empty() || suffix.size() > 3 ||
+        std::string_view("0124").find(suffix.front()) == std::string_view::npos ||
+        suffix.substr(1).find_first_not_of('=') != std::string_view::npos) {
+        return {};
+    }
+    const size_t padding = encoded.find('=');
+    if (encoded.substr(0, padding).find_first_not_of(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") != std::string_view::npos ||
+        (padding != std::string_view::npos &&
+         (encoded.size() - padding > 2 || encoded.substr(padding).find_first_not_of('=') != std::string_view::npos))) {
+        return {};
+    }
+    token = encoded;
+    return suffix.substr(0, 1);
+}
+
+void setCompactToken(std::string_view token, BotCredentials::ProviderToken& provider) {
+    const auto platform = takeColonPlatform(token);
+    if (provider.platform.empty()) {
+        provider.platform = platform.empty() ? detectPlatform(provider.mac, provider.wk)
+                                             : std::string(platform);
+    }
+    provider.token = cleanTokenValue(token);
+}
+
 /// Seller export used by the token lists this project receives:
 ///
-///   [CODE|]MAC:RID:WK:TOKEN
+///   [CODE|]MAC:RID:WK:TOKEN[:PLATFORM]
 ///
 /// The first five colons belong to the MAC. The next three separate the
-/// identity fields, and everything after the eighth colon is the token. Using
-/// fixed separator positions instead of a generic split keeps the base64 token
-/// intact and makes the shape unambiguous.
+/// identity fields. Read the remaining token and optional platform together.
 bool parseCompactColonRecord(std::string_view text, BotCredentials::ProviderToken& provider) {
     std::string_view payload = text;
     const size_t bar = text.find('|');
@@ -168,10 +198,7 @@ bool parseCompactColonRecord(std::string_view text, BotCredentials::ProviderToke
         provider.rid = trim(payload.substr(separators[5] + 1,
                                            separators[6] - separators[5] - 1));
         provider.wk = "NONE0";
-        provider.token = cleanTokenValue(payload.substr(separators[6] + 1));
-        if (provider.platform.empty()) {
-            provider.platform = detectPlatform(provider.mac, provider.wk);
-        }
+        setCompactToken(payload.substr(separators[6] + 1), provider);
         return looksLikeMac(provider.mac) && isHex32(provider.rid) &&
                looksLikeToken(provider.token);
     }
@@ -184,13 +211,7 @@ bool parseCompactColonRecord(std::string_view text, BotCredentials::ProviderToke
                                        separators[6] - separators[5] - 1));
     provider.wk = trim(payload.substr(separators[6] + 1,
                                       separators[7] - separators[6] - 1));
-    provider.token = cleanTokenValue(payload.substr(separators[7] + 1));
-    // No explicit suffix on a compact record: detect_platform decides. A real
-    // wk (the Kaep shape) detects windows (0), which preserves that identity
-    // instead of Zephyr's generic provider default (`3,1,1`).
-    if (provider.platform.empty()) {
-        provider.platform = detectPlatform(provider.mac, provider.wk);
-    }
+    setCompactToken(payload.substr(separators[7] + 1), provider);
 
     return looksLikeMac(provider.mac) && isHex32(provider.rid) && validWk(provider.wk) &&
            looksLikeToken(provider.token);
@@ -652,7 +673,7 @@ bool parseProviderToken(std::string_view text, BotCredentials& out) {
                 return false; // duplicate key is a malformed record
             }
             if (key == "token") {
-                provider.token = cleanTokenValue(value);
+                provider.token = value;
             } else if (key == "rid") {
                 provider.rid = value;
             } else if (key == "mac") {
@@ -676,6 +697,10 @@ bool parseProviderToken(std::string_view text, BotCredentials& out) {
                 provider.playerAge = value;
             }
         }
+        std::string_view raw = provider.token;
+        const auto platform = takeColonPlatform(raw);
+        if (provider.platform.empty()) provider.platform = platform;
+        provider.token = cleanTokenValue(raw);
     }
 
     if (provider.token.empty() || provider.rid.size() != 32 || provider.mac.empty() ||

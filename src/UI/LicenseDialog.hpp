@@ -15,6 +15,7 @@
 // thread dereferencing a service this object no longer owns.
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -55,7 +56,7 @@ private:
     /// Kicks off a redeem or an extend, whichever `mode` selects. Returns false
     /// when a request is already in flight, so a double click is not two
     /// exchanges.
-    enum class Mode { Redeem, Extend };
+    enum class Mode { Redeem, Extend, PollApproval };
     bool beginExchange(std::shared_ptr<net::LicenseService> service,
                        core::TaskManager& tasks, const std::string& value, Mode mode);
     /// Takes a finished result, if there is one. Called once per frame, before
@@ -65,6 +66,8 @@ private:
 
     bool open_ = false;
     bool busy_ = false;
+    bool awaitingApproval_ = false;
+    std::chrono::steady_clock::time_point nextApprovalPoll_{};
     /// Mirrors the gate's field so the code survives the popup being closed and
     /// reopened, rather than being retyped.
     std::string code_;

@@ -15,6 +15,7 @@
 
 #include <array>
 #include <cstdint>
+#include <mutex>
 #include <string_view>
 
 #include "Core/Error.hpp"
@@ -63,8 +64,14 @@ public:
 
     ActionPacer() { seedFromEntropy(); }
 
-    void setSettings(Settings settings) { settings_ = settings; }
-    [[nodiscard]] Settings settings() const noexcept { return settings_; }
+    void setSettings(Settings settings) {
+        const std::lock_guard lock(mutex_);
+        settings_ = settings;
+    }
+    [[nodiscard]] Settings settings() const {
+        const std::lock_guard lock(mutex_);
+        return settings_;
+    }
 
     [[nodiscard]] static core::JsonValue toJson(const Settings& settings);
     [[nodiscard]] static Settings settingsFromJson(const core::JsonValue& value);
@@ -72,7 +79,8 @@ public:
     /// The earliest time this kind may next be sent. A caller that wants to
     /// wait (the automation tick) reads this instead of keeping its own timer,
     /// so the delay and the jitter cannot drift apart.
-    [[nodiscard]] uint64_t readyAt(ActionKind kind) const noexcept {
+    [[nodiscard]] uint64_t readyAt(ActionKind kind) const {
+        const std::lock_guard lock(mutex_);
         return readyAt_[static_cast<size_t>(kind)];
     }
 
@@ -82,15 +90,24 @@ public:
     [[nodiscard]] bool allow(ActionKind kind, uint64_t nowMs);
 
     /// The delay that was rolled for the last allowed action, jitter included.
-    [[nodiscard]] uint32_t lastDelayMs() const noexcept { return lastDelayMs_; }
-    [[nodiscard]] uint64_t allowed() const noexcept { return allowed_; }
-    [[nodiscard]] uint64_t refused() const noexcept { return refused_; }
+    [[nodiscard]] uint32_t lastDelayMs() const {
+        const std::lock_guard lock(mutex_);
+        return lastDelayMs_;
+    }
+    [[nodiscard]] uint64_t allowed() const {
+        const std::lock_guard lock(mutex_);
+        return allowed_;
+    }
+    [[nodiscard]] uint64_t refused() const {
+        const std::lock_guard lock(mutex_);
+        return refused_;
+    }
     /// Clears the deadlines, so a reconnect is not blocked by the pacing of the
     /// session that just died.
     void reset(uint64_t nowMs);
 
     /// Deterministic tests need reproducible jitter. Production never calls it.
-    void setSeedForTesting(uint64_t seed) noexcept;
+    void setSeedForTesting(uint64_t seed);
 
 private:
     void seedFromEntropy() noexcept;
@@ -98,6 +115,7 @@ private:
     /// xorshift64: one line, no dependency, and a seeded stream is testable.
     [[nodiscard]] uint64_t nextRandom() noexcept;
 
+    mutable std::mutex mutex_;
     Settings settings_{};
     std::array<uint64_t, static_cast<size_t>(ActionKind::Count)> readyAt_{};
     uint64_t rng_ = 0x9E3779B97F4A7C15ULL;

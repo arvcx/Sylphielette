@@ -1,12 +1,14 @@
 ﻿#include "Bot/Farming/FarmingEngine.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdlib>
 
 #include "Bot/Automation/PlaceBreakTask.hpp"
 #include "Bot/Automation/Presets.hpp"
 #include "Bot/Bot.hpp"
+#include "Bot/Pathfinding/Pathfinder.hpp"
 #include "Core/Logger.hpp"
 
 namespace zephyr::bot {
@@ -474,6 +476,11 @@ std::string worldPart(std::string_view name) {
     });
     return world;
 }
+
+std::vector<PathNode> spliceStances(const game::World& world, const game::Player& player) {
+    const auto guard = world.readGuard();
+    return Pathfinder::reachable(world, player.x, player.y, world.width() * world.height());
+}
 } // namespace
 
 core::Status PlantHarvestTask::validate(const Bot& bot) const {
@@ -504,7 +511,11 @@ core::Status PlantHarvestTask::validate(const Bot& bot) const {
     }
     if (!hasFarm) return Error(ErrorCode::INVALID_ARGUMENT, "Enter at least one Farm World.");
     const auto* items = bot.items();
-    if (plan_.seed <= 1 || !isSeed(items, plan_.seed) || items->find(plan_.seed - 1) == nullptr) {
+    if (plan_.splice) {
+        if (plan_.seed == plan_.spliceSeed || !isSeed(items, plan_.seed) || !isSeed(items, plan_.spliceSeed)) {
+            return Error(ErrorCode::INVALID_ARGUMENT, "Enter two different valid Seed IDs.");
+        }
+    } else if (plan_.seed <= 1 || !isSeed(items, plan_.seed) || items->find(plan_.seed - 1) == nullptr) {
         return Error(ErrorCode::INVALID_ARGUMENT, "Enter a valid Seed ID with a matching harvest item.");
     }
     return Status::ok();
@@ -515,9 +526,10 @@ core::Status PlantHarvestTask::start(Bot& bot) {
     if (!status.isOk()) return status;
     std::erase_if(plan_.farms, [](const auto& target) { return target.empty(); });
     farmIndex_ = 0;
-    crop_ = plan_.seed - 1;
+    spliceCount_ = 0;
+    crop_ = plan_.splice ? 0 : plan_.seed - 1;
     const bool needsSeeds = bot.inventoryReceived() && !bot.inventory().has(plan_.seed);
-    enter(bot, needsSeeds ? Phase::Storage : Phase::Farm);
+    enter(bot, plan_.splice || needsSeeds ? Phase::Storage : Phase::Farm);
     return Status::ok();
 }
 
@@ -527,12 +539,16 @@ void PlantHarvestTask::enter(Bot& bot, Phase phase) {
     arrived_ = false;
     warpAt_ = 0;
     phaseAt_ = 0;
+    storageSeed_ = 0;
+    collectAgainAt_ = 0;
+    spliceTarget_.reset();
     farmer_.reset();
     collector_.reset();
 }
 
 TaskState PlantHarvestTask::fail(Bot& bot, std::string_view reason) {
     bot.log(core::LogLevel::Warn, "Plant: %.*s", static_cast<int>(reason.size()), reason.data());
+    if (plan_.splice) bot.logGame("Splice: " + std::string(reason));
     return TaskState::Failed;
 }
 
@@ -574,6 +590,10 @@ TaskState PlantHarvestTask::update(Bot& bot, uint64_t now) {
     if (!sameWorld) return fail(bot, "left the selected world");
     if (!bot.inventoryReceived() || bot.localPlayer() == nullptr) return TaskState::Waiting;
 
+    if (plan_.splice) {
+        return phase_ == Phase::Storage ? collectSpliceSeeds(bot, now) : splice(bot, now);
+    }
+
     if (phase_ == Phase::Storage && bot.inventory().has(plan_.seed)) {
         enter(bot, Phase::Farm);
         return TaskState::Waiting;
@@ -594,6 +614,136 @@ TaskState PlantHarvestTask::update(Bot& bot, uint64_t now) {
     }
     static_cast<void>(collector_->update(bot, now));
     return phase_ == Phase::Farm ? farm(bot, now) : TaskState::Waiting;
+}
+
+TaskState PlantHarvestTask::collectSpliceSeeds(Bot& bot, uint64_t now) {
+    const auto& inventory = bot.inventory();
+    const uint16_t missing = !inventory.has(plan_.seed) ? plan_.seed :
+        !inventory.has(plan_.spliceSeed) ? plan_.spliceSeed : 0;
+    if (missing == 0) {
+        splicePairLimit_ = std::min(inventory.countOf(plan_.seed), inventory.countOf(plan_.spliceSeed));
+        enter(bot, Phase::Farm);
+        return TaskState::Waiting;
+    }
+    if (storageSeed_ != missing) {
+        storageSeed_ = missing;
+        phaseAt_ = now;
+        collectAgainAt_ = 0;
+    }
+    if (inventory.isFull() || now - phaseAt_ >= 60000) {
+        return fail(bot, "could not collect Seed #" + std::to_string(missing) + " in Storage World");
+    }
+    if (bot.walking() || now < collectAgainAt_) return TaskState::Waiting;
+
+    const auto* player = bot.localPlayer();
+    const auto& world = bot.world().world();
+    auto drops = world.droppedItems();
+    std::erase_if(drops, [missing](const auto& drop) { return drop.itemId != missing; });
+    collectAgainAt_ = now + 250;
+    if (drops.empty()) return TaskState::Waiting;
+    const auto nearby = [&](int32_t x, int32_t y) {
+        return std::ranges::find_if(drops, [&](const auto& drop) {
+            return std::abs(x - drop.tileX()) <= 1 && std::abs(y - drop.tileY()) <= 1;
+        });
+    };
+    if (const auto drop = nearby(player->x, player->y); drop != drops.end()) {
+        const auto status = bot.collectObject(drop->x, drop->y, drop->uid);
+        if (!status.isOk() && !pacedOut(status)) return fail(bot, status.error().message());
+        if (status.isOk()) collectAgainAt_ = now + 1500;
+        return TaskState::Waiting;
+    }
+    for (const auto& stance : spliceStances(world, *player)) {
+        if (nearby(stance.x, stance.y) == drops.end()) continue;
+        const auto status = bot.walkPath(stance.x, stance.y);
+        return status.isOk() ? TaskState::Waiting : fail(bot, status.error().message());
+    }
+    return TaskState::Waiting;
+}
+
+TaskState PlantHarvestTask::splice(Bot& bot, uint64_t now) {
+    constexpr uint64_t kConfirmMs = 6000;
+    const auto& world = bot.world().world();
+    if (spliceTarget_) {
+        auto& target = *spliceTarget_;
+        const auto tile = [&] {
+            const auto guard = world.readGuard();
+            return world.tileAt(target.x, target.y);
+        }();
+        if (target.stage == SpliceStage::SecondSent) {
+            const bool newSeed = tile.foreground != 0 && tile.foreground != plan_.seed &&
+                tile.foreground != plan_.spliceSeed && (tile.isSeed() || isSeed(bot.items(), tile.foreground));
+            if (tile.has(game::tileFlags::kWasSpliced) || newSeed) {
+                ++spliceCount_;
+                spliceTarget_.reset();
+                return TaskState::Waiting;
+            }
+        } else if (tile.foreground == plan_.seed) {
+            const auto status = bot.place(target.x, target.y, plan_.spliceSeed, false);
+            if (!status.isOk() && !pacedOut(status)) return fail(bot, status.error().message());
+            if (status.isOk()) {
+                target.stage = SpliceStage::SecondSent;
+                target.deadline = now + kConfirmMs;
+                return TaskState::Waiting;
+            }
+        }
+        if (now >= target.deadline) {
+            return fail(bot, target.stage == SpliceStage::FirstSent ? "first seed was not confirmed" :
+                "splice was not confirmed; check whether the seed pair can be spliced");
+        }
+        return TaskState::Waiting;
+    }
+
+    if (spliceCount_ >= splicePairLimit_ ||
+        !bot.inventory().has(plan_.seed) || !bot.inventory().has(plan_.spliceSeed)) {
+        bot.logGame("Splice complete: " + std::to_string(spliceCount_) + " tile(s). A seed stack ran out.");
+        return TaskState::Completed;
+    }
+    if (bot.walking()) return TaskState::Waiting;
+
+    const auto* player = bot.localPlayer();
+    const uint32_t userId = player->userId > 0 ? static_cast<uint32_t>(player->userId) : 0;
+    constexpr std::array offsets{PathNode{-1, 0}, PathNode{1, 0}, PathNode{0, -1}, PathNode{0, 1}};
+    const auto plantableNear = [&](const PathNode& stance) -> std::optional<PathNode> {
+        for (const auto& offset : offsets) {
+            const int32_t x = stance.x + offset.x, y = stance.y + offset.y;
+            bool hasParent;
+            int32_t lock;
+            {
+                const auto guard = world.readGuard();
+                if (!world.inBounds(x, y + 1) || !world.inBounds(x, y)) continue;
+                const auto& tile = world.tileAt(x, y);
+                if (tile.foreground != 0 || tile.has(game::tileFlags::kWasSpliced) ||
+                    world.tileAt(x, y + 1).foreground == 0 ||
+                    world.canTraverse(x, y, x, y + 1)) continue;
+                hasParent = tile.hasParent();
+                lock = world.worldLockIndex();
+            }
+            if (hasParent && !world.hasLockAccess(x, y, userId)) continue;
+            if (!hasParent && lock >= 0 &&
+                !world.hasLockAccess(lock % world.width(), lock / world.width(), userId)) continue;
+            return PathNode{x, y};
+        }
+        return std::nullopt;
+    };
+    if (const auto tile = plantableNear({player->x, player->y})) {
+        const auto status = bot.place(tile->x, tile->y, plan_.seed, false);
+        if (pacedOut(status)) return TaskState::Waiting;
+        if (!status.isOk()) return fail(bot, status.error().message());
+        spliceTarget_ = SpliceTarget{tile->x, tile->y, SpliceStage::FirstSent, now + kConfirmMs};
+        return TaskState::Waiting;
+    }
+    for (const auto& stance : spliceStances(world, *player)) {
+        if (!plantableNear(stance)) continue;
+        const auto status = bot.walkPath(stance.x, stance.y);
+        return status.isOk() ? TaskState::Waiting : fail(bot, status.error().message());
+    }
+
+    if (farmIndex_ + 1 == plan_.farms.size()) {
+        return fail(bot, "no more reachable empty planting tiles in the selected Farm Worlds");
+    }
+    ++farmIndex_;
+    enter(bot, Phase::Farm);
+    return TaskState::Waiting;
 }
 
 TaskState PlantHarvestTask::farm(Bot& bot, uint64_t now) {
@@ -1084,7 +1234,9 @@ TaskState FarmRotationTask::update(Bot& bot, uint64_t now) {
     }
 
     const TaskState step = worker_->update(bot, now);
-    if (collector_ != nullptr) static_cast<void>(collector_->update(bot, now));
+    if (collector_ != nullptr && bot.config().autoFarm.autoCollect && !bot.hasBackgroundCollector()) {
+        static_cast<void>(collector_->update(bot, now));
+    }
     if (step == TaskState::Failed) return TaskState::Failed;
     const uint64_t duration = static_cast<uint64_t>(phase_ == Phase::Farm
         ? plan_.farmSeconds : plan_.homeSeconds) * 1000u;

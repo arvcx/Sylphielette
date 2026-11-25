@@ -1,4 +1,4 @@
-﻿#include "Core/DiscordPresence.hpp"
+#include "Core/DiscordPresence.hpp"
 
 #include "Core/Json.hpp"
 #include "Core/Logger.hpp"
@@ -19,27 +19,19 @@ namespace {
 
 constexpr const char* kSubsystem = "discord";
 
-/// Discord sends its own heartbeat interval in the handshake reply, but never
-/// faster than this. A hostile or broken value below it would turn a cosmetic
-/// feature into a busy loop.
-constexpr int64_t kMinHeartbeatMs = 15000;
-
-/// How long to wait before looking for Discord again after it was not there.
-/// Discord is often started *after* the app, so this has to be patient enough to
-/// pick it up without polling continuously.
-constexpr auto kReconnectInterval = std::chrono::seconds(15);
-
-/// How long a single frame read may block before we assume the pipe is dead.
-/// Without this the worker could sit in a blocking read forever if Discord hangs
-/// without closing the pipe.
-constexpr auto kFrameReadTimeout = std::chrono::seconds(10);
+#if defined(_WIN32)
+constexpr auto kReconnectInterval = std::chrono::seconds(3);
+constexpr auto kPollInterval = std::chrono::milliseconds(200);
+constexpr auto kFrameTimeout = std::chrono::seconds(5);
+constexpr int kPipeCount = 10;
+#endif
 
 /// Discord truncates and ignores overlong text, but sending the full string is
 /// wasted bytes and makes the payload look wrong in logs.
 constexpr size_t kMaxTextLength = 128;
 
 std::string makeNonce() {
-    static std::mt19937_64 engine(std::random_device{}());
+    thread_local std::mt19937_64 engine(std::random_device{}());
     static std::atomic<uint64_t> counter{0};
     const uint64_t value = engine() ^ (counter.fetch_add(1) + 1);
     static constexpr char kDigits[] = "0123456789abcdef";
@@ -77,14 +69,16 @@ public:
     /// Tries every pipe Discord is known to use. Discord normally publishes
     /// discord-ipc-0; the others are older versions, and probing all ten is what
     /// every client does because nothing advertises which one is live.
-    bool open() {
+    bool open(const std::wstring& prefix, int& nextIndex) {
         close();
-        for (int i = 0; i < 10; ++i) {
-            const std::wstring name = L"\\\\.\\pipe\\discord-ipc-" + std::to_wstring(i);
+        for (int offset = 0; offset < kPipeCount; ++offset) {
+            const int index = (nextIndex + offset) % kPipeCount;
+            const std::wstring name = prefix + std::to_wstring(index);
             HANDLE handle = ::CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                                           OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
             if (handle != INVALID_HANDLE_VALUE) {
                 handle_ = handle;
+                nextIndex = index;
                 return true;
             }
         }
@@ -100,6 +94,10 @@ public:
 
     [[nodiscard]] bool valid() const { return handle_ != INVALID_HANDLE_VALUE; }
 
+    bool peek(DWORD& available) const {
+        return ::PeekNamedPipe(handle_, nullptr, 0, nullptr, &available, nullptr) != FALSE;
+    }
+
     bool writeFrame(uint32_t opcode, const std::string& payload) {
         std::string frame;
         frame.resize(8);
@@ -107,7 +105,8 @@ public:
         std::memcpy(frame.data(), &opcode, sizeof(opcode));
         std::memcpy(frame.data() + 4, &length, sizeof(length));
         frame.append(payload);
-        return transfer(frame.data(), frame.size(), true);
+        return transfer(frame.data(), frame.size(), true,
+                        std::chrono::steady_clock::now() + kFrameTimeout);
     }
 
     /// Reads one frame. `deadline` is an absolute time budget, because two
@@ -141,8 +140,7 @@ public:
 private:
     /// One overlapped transfer, looping over short reads and writes.
     bool transfer(void* data, size_t count, bool writing,
-                  std::chrono::steady_clock::time_point deadline =
-                      std::chrono::steady_clock::time_point::max()) {
+                  std::chrono::steady_clock::time_point deadline) {
         auto* bytes = static_cast<char*>(data);
         size_t offset = 0;
         while (offset < count) {
@@ -171,9 +169,12 @@ private:
                 good = moved > 0;
             } else if (::GetLastError() == ERROR_IO_PENDING) {
                 const DWORD wait = static_cast<DWORD>(std::min<int64_t>(remainingMs, 60000));
-                if (::WaitForSingleObject(overlapped.hEvent, wait) == WAIT_OBJECT_0 &&
-                    ::GetOverlappedResult(handle_, &overlapped, &moved, FALSE)) {
-                    good = moved > 0;
+                if (::WaitForSingleObject(overlapped.hEvent, wait) == WAIT_OBJECT_0) {
+                    good = ::GetOverlappedResult(handle_, &overlapped, &moved, FALSE) && moved > 0;
+                } else {
+                    // The kernel may still reference the frame and OVERLAPPED after a timeout.
+                    ::CancelIoEx(handle_, &overlapped);
+                    ::GetOverlappedResult(handle_, &overlapped, &moved, TRUE);
                 }
             }
             ::CloseHandle(overlapped.hEvent);
@@ -197,52 +198,62 @@ constexpr uint32_t kOpPong = 4;
 
 #endif // _WIN32
 
-/// Builds the SET_ACTIVITY payload from an activity description.
-///
-/// Uses JsonValue rather than string concatenation: every one of these fields
-/// comes from a bot name or a world name, which are user-controlled strings, and
-/// hand-rolled JSON is how a quote in a world name becomes an invalid frame.
-std::string buildActivityPayload(const PresenceActivity& activity, uint32_t pid) {
-    JsonValue presence = JsonValue::object();
-    if (!activity.largeImageKey.empty()) {
-        presence.set("large_image", activity.largeImageKey);
-    }
-    if (!activity.largeImageText.empty()) {
-        presence.set("large_text", clampText(activity.largeImageText));
-    }
-    if (!activity.details.empty()) {
-        presence.set("details", clampText(activity.details));
-    }
-    if (!activity.state.empty()) {
-        presence.set("state", clampText(activity.state));
-    }
-    // Discord ignores party size unless party_id is present.
-    if (activity.partyMax > 0) {
-        presence.set("party_id", "zephyr");
-        presence.set("party_size", std::to_string(activity.partyCurrent) + "/" +
-                                       std::to_string(activity.partyMax));
-    }
-    if (!activity.buttonLabel.empty() && !activity.buttonUrl.empty()) {
-        JsonValue button = JsonValue::object();
-        button.set("label", clampText(activity.buttonLabel));
-        button.set("url", activity.buttonUrl);
-        presence.set("buttons", JsonValue::array({button}));
-    }
+} // namespace
 
+std::string discord::buildActivityPayload(const PresenceActivity* activity, uint32_t pid,
+                                          int64_t startedAt, std::string_view nonce) {
     JsonValue args = JsonValue::object();
     // pid is not cosmetic: Discord ties the presence to the process and clears
     // it when that process exits, which is our crash-safety story.
     args.set("pid", static_cast<int64_t>(pid));
-    args.set("activity", presence);
+    if (activity == nullptr) {
+        args.set("activity", nullptr);
+    } else {
+        JsonValue presence = JsonValue::object();
+        presence.set("type", int64_t{0});
+        if (!activity->details.empty()) presence.set("details", clampText(activity->details));
+        if (!activity->state.empty()) presence.set("state", clampText(activity->state));
+        if (startedAt > 0) {
+            auto timestamps = JsonValue::object();
+            timestamps.set("start", startedAt);
+            presence.set("timestamps", std::move(timestamps));
+        }
+        if (!activity->largeImageKey.empty()) {
+            auto assets = JsonValue::object();
+            assets.set("large_image", activity->largeImageKey);
+            if (!activity->largeImageText.empty()) {
+                assets.set("large_text", clampText(activity->largeImageText));
+            }
+            presence.set("assets", std::move(assets));
+        }
+        if (activity->partyCurrent > 0 && activity->partyCurrent <= activity->partyMax) {
+            auto party = JsonValue::object();
+            party.set("id", "zephyr");
+            party.set("size", JsonValue::array({static_cast<int64_t>(activity->partyCurrent),
+                                               static_cast<int64_t>(activity->partyMax)}));
+            presence.set("party", std::move(party));
+        }
+        auto buttons = JsonValue::array();
+        for (const auto& link : activity->buttons) {
+            if (link.label.empty() || link.label.size() > 32 || link.url.size() > 512 ||
+                !link.url.starts_with("https://") || link.url.size() <= 8) continue;
+            auto button = JsonValue::object();
+            button.set("label", link.label);
+            button.set("url", link.url);
+            buttons.push(std::move(button));
+        }
+        if (!buttons.asArray().empty()) presence.set("buttons", std::move(buttons));
+        args.set("activity", std::move(presence));
+    }
 
     JsonValue root = JsonValue::object();
     root.set("cmd", "SET_ACTIVITY");
     root.set("args", args);
-    root.set("nonce", makeNonce());
+    root.set("nonce", nonce.empty() ? makeNonce() : std::string(nonce));
     return root.dump(0);
 }
 
-} // namespace
+DiscordPresence::DiscordPresence(std::wstring pipePrefix) : pipePrefix_(std::move(pipePrefix)) {}
 
 DiscordPresence::~DiscordPresence() { stop(); }
 
@@ -261,7 +272,8 @@ void DiscordPresence::start(std::string appId) {
         running_ = true;
         stopRequested_ = false;
         dirty_ = false;
-        hasSent_ = false;
+        pending_.reset();
+        lastError_.clear();
     }
     worker_ = std::thread(&DiscordPresence::run, this, std::move(appId));
 }
@@ -305,13 +317,11 @@ bool DiscordPresence::enabled() const {
 void DiscordPresence::setActivity(const PresenceActivity& activity) {
     {
         std::lock_guard lock(mutex_);
-        if (!running_ || !enabled_) {
-            return;
-        }
-        if (hasSent_ && activity == pending_) {
+        if (!running_ || pending_ == activity) {
             return; // nothing changed, so send nothing
         }
         pending_ = activity;
+        if (!enabled_) return;
         dirty_ = true;
     }
     cv_.notify_all();
@@ -326,177 +336,165 @@ std::string DiscordPresence::lastError() const {
 
 void DiscordPresence::run(std::string appId) {
 #if defined(_WIN32)
+    using Clock = std::chrono::steady_clock;
     const auto pid = static_cast<uint32_t>(::GetCurrentProcessId());
+    const auto startedAt = static_cast<int64_t>(std::chrono::system_clock::to_time_t(
+        std::chrono::system_clock::now()));
     IpcPipe pipe;
-    auto heartbeat = std::chrono::milliseconds(kMinHeartbeatMs);
-    auto nextPing = std::chrono::steady_clock::now();
-    auto nextConnectAttempt = std::chrono::steady_clock::time_point::min();
+    int nextIndex = 0;
+    auto nextConnect = Clock::now();
+    auto replyDeadline = Clock::time_point::max();
+    std::string waitingNonce;
 
-    // Waits for either work to do or the moment the next frame read must start.
-    const auto waitForWork = [&]() {
-        std::unique_lock lock(mutex_);
-        cv_.wait_for(lock, std::chrono::milliseconds(500),
-                     [&] { return stopRequested_ || dirty_; });
-        return !stopRequested_;
+    const auto reportError = [&](const std::string& error) {
+        std::lock_guard lock(mutex_);
+        if (lastError_ != error && !error.empty() && error != "discord client not found") {
+            LUM_DEBUG(kSubsystem, "%s", error.c_str());
+        }
+        lastError_ = error;
+    };
+    const auto disconnect = [&](const std::string& error) {
+        pipe.close();
+        connected_.store(false);
+        waitingNonce.clear();
+        nextConnect = Clock::now() + kReconnectInterval;
+        reportError(error);
+    };
+    const auto closeReason = [](const std::string& payload) {
+        const auto json = JsonValue::parse(payload);
+        return json.hasValue() ? json.value().getString("message", "discord closed the IPC pipe")
+                               : std::string("discord closed the IPC pipe");
     };
 
     while (true) {
-        if (!waitForWork()) {
-            break;
+        {
+            std::unique_lock lock(mutex_);
+            if (pipe.valid()) {
+                cv_.wait_for(lock, kPollInterval, [&] {
+                    return stopRequested_ || (waitingNonce.empty() && dirty_);
+                });
+            } else {
+                cv_.wait_until(lock, nextConnect, [&] { return stopRequested_; });
+            }
+            if (stopRequested_) break;
         }
 
-        // Reconnect only when needed, and never in a tight loop: Discord simply
-        // is not running for most launches, and that is normal, not an error.
         if (!pipe.valid()) {
-            const auto now = std::chrono::steady_clock::now();
-            if (now < nextConnectAttempt) {
-                // Nothing can be sent while the pipe is down, so a pending
-                // activity must not wake this loop: `dirty_` is set on every
-                // frame by setActivity (the "nothing changed" early-out needs
-                // hasSent_, which only a successful send sets), so it stays
-                // true for the whole outage and waitForWork() would return
-                // immediately. That is a spin at one full core, every launch,
-                // for every user who does not run Discord. Sleep out the
-                // back-off instead; a fresh activity is picked up by the
-                // reconnected send path, which forces dirty_ at connect time.
-                std::unique_lock lock(mutex_);
-                cv_.wait_until(lock, nextConnectAttempt, [&] { return stopRequested_; });
-                continue;
-            }
-            nextConnectAttempt = now + kReconnectInterval;
-            if (!pipe.open()) {
-                std::lock_guard lock(mutex_);
-                if (lastError_ != "discord client not found") {
-                    lastError_ = "discord client not found";
-                }
-                connected_.store(false);
+            if (!pipe.open(pipePrefix_, nextIndex)) {
+                disconnect("discord client not found");
                 continue;
             }
 
             JsonValue handshake = JsonValue::object();
-            handshake.set("v", static_cast<int64_t>(1));
+            handshake.set("v", int64_t{1});
             handshake.set("client_id", appId);
             if (!pipe.writeFrame(kOpHandshake, handshake.dump(0))) {
-                pipe.close();
+                nextIndex = (nextIndex + 1) % kPipeCount;
+                disconnect("discord handshake write failed");
                 continue;
             }
 
+            bool ready = false;
+            std::string error = "discord did not send READY";
+            const auto deadline = Clock::now() + kFrameTimeout;
             uint32_t opcode = 0;
             std::string payload;
-            if (!pipe.readFrame(opcode, payload, std::chrono::steady_clock::now() + kFrameReadTimeout) ||
-                opcode != kOpFrame) {
-                // Discord answers an unregistered application id with CLOSE
-                // rather than READY, which lands here. That is a configuration
-                // problem, not a crash, so it is reported once and retried.
-                std::lock_guard lock(mutex_);
-                lastError_ = opcode == kOpClose
-                                 ? "discord refused the application id"
-                                 : "discord did not answer the handshake";
-                LUM_INFO(kSubsystem, "%s", lastError_.c_str());
-                pipe.close();
+            while (pipe.readFrame(opcode, payload, deadline)) {
+                if (opcode == kOpClose) {
+                    error = closeReason(payload);
+                    break;
+                }
+                if (opcode == kOpPing) {
+                    if (!pipe.writeFrame(kOpPong, payload)) break;
+                } else if (opcode == kOpFrame) {
+                    const auto parsed = JsonValue::parse(payload);
+                    if (parsed.hasValue() && parsed.value().getString("cmd", "") == "DISPATCH" &&
+                        parsed.value().getString("evt", "") == "READY") {
+                        ready = true;
+                        break;
+                    }
+                }
+            }
+            if (!ready) {
+                nextIndex = (nextIndex + 1) % kPipeCount;
+                disconnect(error);
                 continue;
             }
 
-            // Discord dictates the heartbeat cadence, so honour it — but never go
-            // below our floor.
-            int64_t interval = 0;
-            if (const auto parsed = JsonValue::parse(payload); parsed.hasValue()) {
-                interval = parsed.value().getInt("heartbeat_interval", 0);
-            }
-            heartbeat = std::chrono::milliseconds(std::max<int64_t>(interval, kMinHeartbeatMs));
-
-            connected_.store(true);
-            nextPing = std::chrono::steady_clock::now() + heartbeat;
             {
                 std::lock_guard lock(mutex_);
+                dirty_ = enabled_ && pending_.has_value();
                 lastError_.clear();
-                dirty_ = true; // send the activity as soon as we are up
             }
-            LUM_DEBUG(kSubsystem, "connected to discord (heartbeat %lld ms)",
-                      static_cast<long long>(interval));
+            connected_.store(true);
+            LUM_DEBUG(kSubsystem, "discord IPC ready");
         }
 
-        // Anything queued by setActivity/setEnabled.
-        PresenceActivity activity;
+        // Discord sends PING and CLOSE independently of SET_ACTIVITY. Keep
+        // reading while idle, and only time out reads for an actual frame.
+        DWORD available = 0;
+        if (!pipe.peek(available)) {
+            disconnect("discord IPC disconnected");
+            continue;
+        }
+        if (available != 0) {
+            uint32_t opcode = 0;
+            std::string payload;
+            if (!pipe.readFrame(opcode, payload, Clock::now() + kFrameTimeout)) {
+                disconnect("discord IPC frame read failed");
+                continue;
+            }
+            if (opcode == kOpClose) {
+                disconnect(closeReason(payload));
+                continue;
+            }
+            if (opcode == kOpPing && !pipe.writeFrame(kOpPong, payload)) {
+                disconnect("discord PONG write failed");
+                continue;
+            }
+            if (opcode == kOpFrame && !waitingNonce.empty()) {
+                const auto parsed = JsonValue::parse(payload);
+                if (parsed.hasValue() && parsed.value().getString("nonce", "") == waitingNonce) {
+                    waitingNonce.clear();
+                    if (parsed.value().getString("evt", "") == "ERROR") {
+                        reportError(parsed.value()["data"].getString("message",
+                                                                     "discord rejected the activity"));
+                    } else {
+                        reportError({});
+                        LUM_DEBUG(kSubsystem, "discord activity acknowledged");
+                    }
+                }
+            }
+        }
+        if (!waitingNonce.empty()) {
+            if (Clock::now() >= replyDeadline) disconnect("discord did not acknowledge activity");
+            continue;
+        }
+
+        std::optional<PresenceActivity> activity;
         bool send = false;
         {
             std::lock_guard lock(mutex_);
-            if (dirty_ && enabled_) {
-                activity = pending_;
-                send = true;
-                dirty_ = false;
-                sent_ = pending_;
-                hasSent_ = true;
-            } else if (dirty_) {
-                // Disabled: clear the presence rather than leave it frozen.
-                activity = PresenceActivity{};
-                send = true;
+            if (stopRequested_) break;
+            if (dirty_) {
+                send = !enabled_ || pending_.has_value();
+                if (enabled_) activity = pending_;
                 dirty_ = false;
             }
         }
-
-        const auto now = std::chrono::steady_clock::now();
-        bool pinged = false;
-        if (now >= nextPing) {
-            nextPing = now + heartbeat;
-            pinged = true;
-        }
-        // Nothing to say and nothing due: go back to waiting rather than spinning.
-        if (!send && !pinged) {
-            continue;
-        }
-
         if (send) {
-            // When presence was switched off, `activity` is empty on purpose:
-            // an empty activity is how Discord is told to stop showing anything.
-            const std::string payload = buildActivityPayload(activity, pid);
+            waitingNonce = makeNonce();
+            const auto payload = discord::buildActivityPayload(
+                activity ? &*activity : nullptr, pid, startedAt, waitingNonce);
             if (!pipe.writeFrame(kOpFrame, payload)) {
-                pipe.close();
+                disconnect("discord activity write failed");
                 continue;
             }
-            LUM_DEBUG(kSubsystem, "discord: activity sent");
-        }
-        if (pinged && !pipe.writeFrame(kOpPing, {})) {
-            pipe.close();
-            continue;
-        }
-
-        // After sending we must consume the reply. Leaving it in the pipe would
-        // eventually fill the buffer and block Discord's own writes, which looks
-        // like presence randomly dying much later.
-        uint32_t opcode = 0;
-        std::string payload;
-        const auto budget = std::min(nextPing + std::chrono::seconds(2),
-                                     std::chrono::steady_clock::now() + kFrameReadTimeout);
-        if (!pipe.readFrame(opcode, payload, budget)) {
-            pipe.close();
-            continue;
-        }
-        if (opcode != kOpFrame) {
-            continue;
-        }
-        const auto parsed = JsonValue::parse(payload);
-        if (!parsed.hasValue()) {
-            continue;
-        }
-        // Discord answers every command with an event. "ERROR" names a problem
-        // worth surfacing (a missing asset key, a bad field); a null evt is
-        // success.
-        const std::string event = parsed.value().getString("evt", {});
-        if (event == "ERROR") {
-            const JsonValue& data = parsed.value()["data"];
-            std::lock_guard lock(mutex_);
-            lastError_ = data.getString("message", "discord rejected the activity");
-            LUM_DEBUG(kSubsystem, "discord rejected the activity: %s", lastError_.c_str());
+            replyDeadline = Clock::now() + kFrameTimeout;
         }
     }
 
-    // Best effort: tell Discord we are done. Closing the pipe clears the
-    // presence regardless, so a failure here changes nothing.
-    if (pipe.valid()) {
-        static_cast<void>(pipe.writeFrame(kOpClose, {}));
-        pipe.close();
-    }
+    if (pipe.valid()) static_cast<void>(pipe.writeFrame(kOpClose, {}));
     connected_.store(false);
 #else
     // Non-Windows builds carry the interface so callers need no #ifdef, but

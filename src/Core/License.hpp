@@ -24,6 +24,12 @@
 
 namespace zephyr::core {
 
+struct ClientSettings {
+    std::string latestVersion;
+    std::string discordUrl;
+    std::string hubUrl;
+};
+
 struct LicenseData {
     std::string licensee;
     Edition edition = Edition::Free;
@@ -37,6 +43,7 @@ struct LicenseData {
     /// what a payload without the field decodes to, so every license issued
     /// before the field existed keeps working unchanged.
     int maxBots = 0;
+    ClientSettings clientSettings;
 
     [[nodiscard]] std::string toJson() const;
     static Result<LicenseData> fromJson(std::string_view json);
@@ -80,6 +87,7 @@ public:
     [[nodiscard]] bool isActive() const noexcept { return active_; }
     [[nodiscard]] const Error& lastError() const noexcept { return lastError_; }
     [[nodiscard]] const LicenseData& data() const noexcept { return data_; }
+    [[nodiscard]] ClientSettings clientSettings() const;
     [[nodiscard]] bool hasData() const noexcept { return hasData_; }
     [[nodiscard]] Edition edition() const noexcept;
     [[nodiscard]] const std::string& licensee() const noexcept;

@@ -292,6 +292,26 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const ImVec2 size = ImGui::GetContentRegionAvail();
     ImDrawList* drawList = ImGui::GetWindowDrawList();
+    const bool hoveredCanvas = ImGui::IsWindowHovered();
+    const ImGuiIO& io = ImGui::GetIO();
+
+    if (state.resetViewAfterIdleSeconds > 0.0) {
+        const double now = ImGui::GetTime();
+        if (state.lastViewInputAt >= 0.0 &&
+            now - state.lastViewInputAt >= state.resetViewAfterIdleSeconds) {
+            state.zoomFactor = 1.0f;
+            state.panX = 0.0f;
+            state.panY = 0.0f;
+            state.lastViewInputAt = -1.0;
+        }
+        if (hoveredCanvas && (io.MouseWheel != 0.0f || io.MouseWheelH != 0.0f ||
+                              io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f ||
+                              ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
+                              ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
+                              ImGui::IsMouseDown(ImGuiMouseButton_Middle))) {
+            state.lastViewInputAt = now;
+        }
+    }
 
     const game::World& world = bot.world().world();
 
@@ -317,6 +337,10 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
     // afterwards -- the floor is deliberately **not** reapplied after zooming,
     // or zooming out of a world that overflows the view would do nothing.
     const float baseTile = std::min(std::max(fitTile, state.minTilePixels), kMaxTilePixels);
+    // A preview must be able to return to fit even in a subpixel-per-tile canvas.
+    const float minZoomTile = state.resetViewAfterIdleSeconds > 0.0 && baseTile > 0.0f
+                                  ? std::min(state.minZoomTilePixels, baseTile)
+                                  : state.minZoomTilePixels;
     if (state.zoomFactor < kMinZoom) {
         state.zoomFactor = kMinZoom;
     } else if (state.zoomFactor > kMaxZoom) {
@@ -325,11 +349,10 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
     // Normalise to the scale actually drawn, so a world resize or a tile clamp
     // cannot leave the factor claiming a zoom the draw refused.
     if (state.allowZoom) {
-        const float applied = std::clamp(baseTile * state.zoomFactor, state.minZoomTilePixels,
-                                         kMaxTilePixels);
+        const float applied = std::clamp(baseTile * state.zoomFactor, minZoomTile, kMaxTilePixels);
         state.zoomFactor = baseTile > 0.0f ? applied / baseTile : 1.0f;
     }
-    float tile = std::clamp(baseTile * state.zoomFactor, state.minZoomTilePixels, kMaxTilePixels);
+    float tile = std::clamp(baseTile * state.zoomFactor, minZoomTile, kMaxTilePixels);
     float drawnW = worldW * tile;
     float drawnH = worldH * tile;
 
@@ -339,8 +362,7 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
     // horizontal wheel needs no modifier and never zooms. The offset is clamped
     // so the scroll stops at the world's edge instead of leaving it, and so a
     // stale offset self-corrects after a resize or a smaller world.
-    if (ImGui::IsWindowHovered()) {
-        const ImGuiIO& io = ImGui::GetIO();
+    if (hoveredCanvas) {
         const bool wheelHorizontal = io.MouseWheelH != 0.0f;
         const float zoomStep = std::pow(kZoomStep, io.MouseWheel);
         const bool zooms = state.allowZoom && !io.KeyShift && !wheelHorizontal &&
@@ -353,8 +375,7 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
                                         drawnH, size.y);
         } else {
             const float proposed = std::clamp(state.zoomFactor * zoomStep, kMinZoom, kMaxZoom);
-            const float zoomedTile = std::clamp(baseTile * proposed, state.minZoomTilePixels,
-                                                kMaxTilePixels);
+            const float zoomedTile = std::clamp(baseTile * proposed, minZoomTile, kMaxTilePixels);
             if (zoomedTile != tile) {
                 const ImVec2 anchor(io.MousePos.x - (origin.x + size.x * 0.5f),
                                     io.MousePos.y - (origin.y + size.y * 0.5f));
@@ -490,7 +511,6 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
     // Without that split a drag would pan the map and also send the bot to
     // wherever the drag happened to end.
     if (state.allowPan) {
-        const ImGuiIO& io = ImGui::GetIO();
         if (ImGui::IsItemActivated()) {
             state.dragging = false;
             state.dragDistance = 0.0f;

@@ -17,6 +17,7 @@ namespace zephyr::ui::login {
 enum class LoginPhase : uint8_t {
     Idle = 0,
     Submitting,
+    AwaitingDiscord,
     Error,
     Success,
 };

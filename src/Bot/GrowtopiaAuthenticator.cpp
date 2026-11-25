@@ -77,6 +77,7 @@ std::string sellerKlv(const std::string& rid, const std::string& version) {
 
 net::HttpClient GrowtopiaAuthenticator::makeClient() const {
     net::HttpClient client;
+    client.setIgnoreHostsFile(ignoreHostsFile_);
     if (proxy_.has_value()) {
         client.setProxy(*proxy_);
     }
@@ -156,11 +157,13 @@ core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerData(bool alte
 
     const auto publishRoute = [this](const net::Socks5Options* route) {
         if (discoveryRouteSink_) {
-            discoveryRouteSink_(route ? route->host + ":" + std::to_string(route->port) : "Direct (RDP)");
+            discoveryRouteSink_(route ? route->host + ":" + std::to_string(route->port)
+                                      : ignoreHostsFile_ ? "Direct without hosts" : "Direct (RDP)");
         }
     };
     const auto tryRoute = [&](const net::Socks5Options* route) {
         net::HttpClient routeClient;
+        routeClient.setIgnoreHostsFile(ignoreHostsFile_);
         if (route != nullptr) routeClient.setProxy(*route);
         auto result = routeClient.perform(request);
         if (result.hasValue()) publishRoute(route);
@@ -228,16 +231,18 @@ core::Result<game::ServerData> GrowtopiaAuthenticator::fetchServerDataWithFallba
     namespace chrono = std::chrono;
     static std::mutex cacheMutex;
     static std::unordered_map<std::string, std::pair<game::ServerData, chrono::steady_clock::time_point>> serverCache;
-    const std::string cacheKey = proxy_.has_value()
+    const std::string lane = proxy_.has_value()
         ? proxy_->host + ":" + std::to_string(proxy_->port) + ":" + proxy_->username
         : std::string("direct");
+    const std::string cacheKey = lane + "|" + constants_.gameVersion + "|" +
+                                 std::to_string(constants_.protocol);
     if (!discoveryFailover_ || !proxy_) {
         std::lock_guard lock(cacheMutex);
         auto it = serverCache.find(cacheKey);
         if (it != serverCache.end() &&
             chrono::steady_clock::now() - it->second.second < chrono::seconds(60) &&
             it->second.first.usable()) {
-            LUM_DEBUG(kSubsystem, "server_data cache hit for %s", cacheKey.c_str());
+            LUM_DEBUG(kSubsystem, "server_data cache hit for %s", lane.c_str());
             if (discoveryRouteSink_ && !proxy_) discoveryRouteSink_("Direct (RDP)");
             return it->second.first;
         }

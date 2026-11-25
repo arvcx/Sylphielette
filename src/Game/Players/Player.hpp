@@ -5,6 +5,8 @@
 #include <array>
 #include <cstdint>
 #include <mutex>
+#include <optional>
+#include <string_view>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -89,6 +91,16 @@ struct Player {
 /// because packets arrive on the network thread while the UI reads snapshots.
 class PlayerManager {
 public:
+    struct RosterEntry {
+        int32_t netId;
+        int32_t userId;
+        std::string name;
+        int32_t x;
+        int32_t y;
+        PlayerState state;
+        bool isLocal;
+    };
+
     PlayerManager() = default;
 
     void setLocalPlayer(int32_t netId);
@@ -109,10 +121,15 @@ public:
     [[nodiscard]] const Player* find(std::string_view name) const;
     [[nodiscard]] const Player* local() const;
     [[nodiscard]] int32_t localNetId() const;
+    struct FollowTiles {
+        int32_t localX, localY, ownerX, ownerY;
+    };
+    [[nodiscard]] std::optional<FollowTiles> followTiles(std::string_view growId) const;
 
     /// Players whose tile equals the argument.
     [[nodiscard]] std::vector<int32_t> playersAt(int32_t x, int32_t y) const;
     [[nodiscard]] std::vector<const Player*> snapshot() const;
+    [[nodiscard]] std::vector<RosterEntry> rosterSnapshot() const;
     [[nodiscard]] size_t size() const;
 
 private:
