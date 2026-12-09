@@ -16,6 +16,7 @@
 #include "Bot/ProviderToken.hpp"
 #include "Core/Logger.hpp"
 #include "Game/Net/GrowtopiaLogin.hpp"
+#include "Game/Net/ClientIdentityProfile.hpp"
 #include "Network/ENetEventWrapper.hpp"
 #include "Network/Socks5.hpp"
 #include "Protocol/GameUpdatePacket.hpp"
@@ -198,6 +199,7 @@ void BotConnection::console(const char* fmt, ...) {
 }
 
 core::Status BotConnection::connect(const BotCredentials& credentials) {
+    if (!stopRequested_.load() && identityRefresh_) identityRefresh_(false);
     core::Status status = connectOnce(credentials);
     if (status.isOk()) {
         return status;
@@ -224,10 +226,13 @@ bool BotConnection::adoptTheVersionTheServerDemands() {
     if (refusalCooldown().kind != "update_required") {
         return false;
     }
+    if (stopRequested_.load()) return false;
+    if (identityRefresh_) identityRefresh_(true);
     const std::lock_guard lock(g_versionProbeMutex);
     if (stopRequested_.load()) return false;
     auto current = game::growtopiaConstants();
-    if (current.gameVersion != sessionClient_.gameVersion) return true;
+    if (current.gameVersion != sessionClient_.gameVersion || current.protocol != sessionClient_.protocol ||
+        current.redirectProtocol != sessionClient_.redirectProtocol || current.greetingFields != sessionClient_.greetingFields) return true;
     GrowtopiaAuthenticator probe(current);
     probe.setIgnoreHostsFile(settings_.ignoreHostsFile);
     if (settings_.useSocks5) {
@@ -250,9 +255,7 @@ bool BotConnection::adoptTheVersionTheServerDemands() {
     }
     log(core::LogLevel::Warn, "bot %u: the server demands an update; switching client %s -> %s",
         botId_, current.gameVersion.c_str(), latest.value().c_str());
-    current.gameVersion = latest.value();
-    game::setGrowtopiaConstants(std::move(current));
-    return true;
+    return game::adoptDiscoveredGameVersion(latest.value());
 }
 
 core::Status BotConnection::connectOnce(const BotCredentials& credentials) {
@@ -889,7 +892,8 @@ bool BotConnection::handleSendToServer(const protocol::VariantList& data) {
 std::string BotConnection::buildLoginGreeting(std::string_view protocol, std::string_view token,
                                               std::string_view platformIds,
                                               std::string_view gameVersion,
-                                              std::string_view deviceVersion, bool mobile) {
+                                              std::string_view deviceVersion, bool mobile,
+                                              std::span<const std::pair<std::string,std::string>> fields) {
     std::string greeting;
     greeting.reserve(160);
     appendField(greeting, "protocol", protocol);
@@ -907,7 +911,8 @@ std::string BotConnection::buildLoginGreeting(std::string_view protocol, std::st
     // The retail 5.61 client carries `adc` on the desktop greeting too
     // (captured live 2026-10-30: `protocol|227 / ltoken / platformID|0,1,1 /
     // adc|1`), not only on a mobile one.
-    appendField(greeting, "adc", "1");
+    if (fields.empty()) appendField(greeting, "adc", "1");
+    else for (const auto& [key,value]:fields) appendField(greeting,key,value);
     return greeting;
 }
 
@@ -1107,7 +1112,7 @@ core::Status BotConnection::performLogin(const BotCredentials& credentials) {
                               credentials.platform == ClientPlatform::Android;
     std::string answer =
         buildLoginGreeting(std::to_string(constants.protocol), session_.token, loginPlatform,
-                           constants.gameVersion, door.deviceVersion, includeBuild);
+                           constants.gameVersion, door.deviceVersion, includeBuild, constants.greetingFields);
 
     // The client's own words for this step, printed once even though a redirect
     // makes the login text go out more than once: the account is still the same

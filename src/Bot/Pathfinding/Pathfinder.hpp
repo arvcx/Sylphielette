@@ -78,7 +78,7 @@ public:
 
     /// BFS over a bounded radius, used by the UI to highlight reachable tiles.
     static std::vector<PathNode> reachable(const game::World& world, int32_t x, int32_t y,
-                                           int32_t radius);
+                                           int32_t radius, bool allowBlockedOrigin = false);
 };
 
 } // namespace zephyr::bot

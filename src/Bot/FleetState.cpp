@@ -1,6 +1,9 @@
 #include "Bot/FleetState.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+
+#include "Game/World/World.hpp"
 
 namespace zephyr::bot {
 
@@ -143,6 +146,19 @@ std::optional<uint32_t> FleetState::owner(const std::string& key) const {
     std::shared_lock lock(mutex_);
     const auto it = claims_.find(key);
     return it == claims_.end() ? std::nullopt : std::optional<uint32_t>(it->second);
+}
+
+void FleetState::expectProtectedDrop(std::string world, uint16_t item, int32_t x, int32_t y,
+                                     std::span<const game::DroppedItem> before) {
+    protectedDrops_.expect(std::move(world),item,x,y,before);
+}
+
+bool FleetState::isProtectedDrop(const std::string& world, const game::DroppedItem& drop) {
+    return protectedDrops_.contains(world,drop);
+}
+
+void FleetState::forgetProtectedDrop(const std::string& world, uint32_t uid) {
+    protectedDrops_.forget(world,uid);
 }
 
 void FleetState::upsertWorld(const FleetWorldShare& world) {

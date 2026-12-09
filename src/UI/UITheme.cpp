@@ -191,54 +191,54 @@ ThemePalette withSharedTokens(ThemePalette p) {
 
 } // namespace
 
-// --- Dark theme (baseline / graphite) ---
+// --- Dark theme (baseline / deep navy) ---
 ThemePalette darkPalette() {
     ThemePalette p;
-    // Surfaces -- graphite ramp. The three anchors are the ones the theme
-    // specification fixes: background #0D0E11, surface #17181D, accent
-    // #D5D7DE. Everything else is a step along the same ramp.
-    p.background = hex("#0D0E11");
-    p.surface = hex("#17181D");
-    p.surfaceElevated = hex("#1E1F26");
-    p.surfaceOverlay = hex("#25262E");
-    p.surfaceHover = hex("#2E2F39");
-    p.surfaceActive = hex("#383A45");
-    p.surfaceRaised = hex("#1B1C22");
+    // The reference palette (nxrth theme.cpp): deep-navy background, a surface
+    // ramp bg1/bg2/bg3, and one medium-blue accent. This is the default preset,
+    // so it is the exact look every other preset borrows the treatment from.
+    p.background = ImVec4(0.039f, 0.055f, 0.106f, 1.00f);  // bg0
+    p.surface = ImVec4(0.063f, 0.086f, 0.157f, 1.00f);     // bg1
+    p.surfaceElevated = ImVec4(0.094f, 0.129f, 0.212f, 1.00f); // bg2
+    p.surfaceOverlay = ImVec4(0.090f, 0.096f, 0.114f, 1.00f);  // popup fill
+    p.surfaceHover = ImVec4(0.094f, 0.129f, 0.212f, 1.00f);    // bg2
+    p.surfaceActive = ImVec4(0.129f, 0.176f, 0.271f, 1.00f);   // bg3
+    p.surfaceRaised = ImVec4(0.063f, 0.086f, 0.157f, 1.00f);   // bg1
 
-    // Lines.
-    p.border = hex("#2B2C35");
-    p.borderStrong = hex("#6E707C", 0.55f);
+    // Lines: navy hairline, with the border carrying the alpha of the reference.
+    p.border = ImVec4(0.192f, 0.271f, 0.408f, 0.55f);
+    p.borderStrong = hex("#5D91AA", 0.65f);
 
-    // Accents -- silver for focus and primary actions.
-    p.accent = hex("#D5D7DE");
-    p.accentHover = hex("#E4E6EB");
-    p.accentActive = hex("#C3C5CC");
-    p.accentPressed = hex("#B1B3BB");
-    p.accentSoft = hex("#D5D7DE", 0.18f);
-    p.accentInk = hex("#101216");
+    // Blue for focus and primary actions.
+    p.accent = ImVec4(0.130f, 0.400f, 0.780f, 1.00f);
+    p.accentHover = ImVec4(0.180f, 0.480f, 0.880f, 1.00f);
+    p.accentActive = hex("#066AA3");
+    p.accentPressed = hex("#075C8B");
+    p.accentSoft = ImVec4(0.130f, 0.400f, 0.780f, 0.32f);
+    p.accentInk = hex("#FFFFFF");
 
     // Status hues -- meaning carriers, not replaced by accent.
     p.success = hex("#62CFA0");
     p.warning = hex("#E8BE74");
     p.error = hex("#FF8790");
     p.checkOk = hex("#62CFA0");
-    p.info = hex("#A8ADBA");
+    p.info = hex("#A9C5D4");
 
     // Live / connected state.
     p.live = hex("#62CFA0");
     p.liveSoft = hex("#62CFA0", 0.20f);
 
-    // Text hierarchy.
-    p.textPrimary = hex("#F2F3F5");
-    p.textSecondary = hex("#C0C3CB");
-    p.textMuted = hex("#9A9EA9");
-    p.textDim = hex("#7B7F8A");
+    // Text hierarchy: bluish white, muted blue-gray.
+    p.textPrimary = ImVec4(0.808f, 0.855f, 0.918f, 1.00f);
+    p.textSecondary = ImVec4(0.808f, 0.855f, 0.918f, 1.00f);
+    p.textMuted = ImVec4(0.482f, 0.549f, 0.647f, 1.00f);
+    p.textDim = ImVec4(0.482f, 0.549f, 0.647f, 1.00f);
 
     // Code surfaces.
-    p.editorBg = hex("#111216");
-    p.editorGutter = hex("#868B96");
-    p.editorCurrentLine = hex("#1E1F26");
-    p.editorSelection = hex("#D5D7DE", 0.20f);
+    p.editorBg = hex("#020D15");
+    p.editorGutter = hex("#7893A2");
+    p.editorCurrentLine = hex("#0B2535");
+    p.editorSelection = ImVec4(0.130f, 0.400f, 0.780f, 0.28f);
     p.editorCaret = hex("#F2F3F5");
 
     // Depth.
@@ -250,30 +250,28 @@ ThemePalette darkPalette() {
 // --- Light theme (pale, high contrast) ---
 ThemePalette lightPalette() {
     ThemePalette p;
-    // Slate canvas, with off-white cards and separate input fills. The
-    // specification's anchors: background #F5F5F7, surface #FFFFFF, accent
-    // #3B82F6.
-    p.background = hex("#F5F5F7");
+    // Same treatment as the Dark preset -- navy background, surface ramp, one
+    // blue accent -- kept light so it stays the "Light" identity: near-white
+    // background with the reference's medium-blue accent and white ink.
+    p.background = hex("#F5F7FB");
     p.surface = hex("#FFFFFF");
-    p.surfaceElevated = hex("#FFFFFF");
-    p.surfaceOverlay = hex("#EBEDF2");
-    p.surfaceHover = hex("#E2E5EC");
-    p.surfaceActive = hex("#D4D8E2");
-    p.surfaceRaised = hex("#FAFAFC");
+    p.surfaceElevated = hex("#E9EEF6");
+    p.surfaceOverlay = hex("#DDE5F0");
+    p.surfaceHover = hex("#D3DDEE");
+    p.surfaceActive = hex("#C6D4EA");
+    p.surfaceRaised = hex("#FBFCFE");
 
     // Lines.
-    p.border = hex("#D7DAE2");
+    p.border = hex("#B9C6DC");
     p.borderStrong = hex("#6B7488", 0.60f);
 
-    // Accents -- blue is the only hue allowed as a primary accent.
-    p.accent = hex("#3B82F6");
-    p.accentHover = hex("#5A95F8");
+    // Accents -- the reference's medium blue; ink is near-black on it.
+    p.accent = ImVec4(0.130f, 0.400f, 0.780f, 1.00f);
+    p.accentHover = ImVec4(0.180f, 0.480f, 0.880f, 1.00f);
     p.accentActive = hex("#2F73E6");
     p.accentPressed = hex("#2865D2");
-    p.accentSoft = hex("#3B82F6", 0.16f);
-    // Near-black, not white: white on this blue is 3.4:1 and the ink on a
-    // filled button has to clear 4.5:1.
-    p.accentInk = hex("#0B1020");
+    p.accentSoft = ImVec4(0.130f, 0.400f, 0.780f, 0.20f);
+    p.accentInk = hex("#FFFFFF");
 
     // Status hues -- kept distinct so they remain meaningful. The success is
     // the dark green rather than the mid one: a mid green on a white surface
@@ -298,7 +296,7 @@ ThemePalette lightPalette() {
     p.editorBg = hex("#1B1B1E");
     p.editorGutter = hex("#A0A0AA");
     p.editorCurrentLine = hex("#2C2C32");
-    p.editorSelection = hex("#3B82F6", 0.25f);
+    p.editorSelection = ImVec4(0.130f, 0.400f, 0.780f, 0.25f);
     p.editorCaret = hex("#F0F0F4");
 
     // Depth -- subtle on a light background.
@@ -307,31 +305,33 @@ ThemePalette lightPalette() {
     return withSharedTokens(p);
 }
 
-// --- Blue theme (dark neutral + blue accent) ---
+// --- Blue theme (deep navy surfaces + the reference's medium blue) ---
 ThemePalette bluePalette() {
     ThemePalette p;
-    // Surfaces -- dark neutral, slightly cooler than pure graphite. The
-    // specification's anchors: background #0B101A, surface #141D2B, accent
-    // #4B91FF.
-    p.background = hex("#0B101A");
-    p.surface = hex("#141D2B");
-    p.surfaceElevated = hex("#1A2536");
-    p.surfaceOverlay = hex("#212E43");
-    p.surfaceHover = hex("#2A3950");
-    p.surfaceActive = hex("#34455F");
-    p.surfaceRaised = hex("#182233");
+    // The reference ramp itself: the surfaces are the deep-navy bg0/bg1/bg2/bg3,
+    // so the identity this preset carries is the medium-blue accent on navy.
+    p.background = ImVec4(0.039f, 0.055f, 0.106f, 1.00f); // bg0
+    p.surface = ImVec4(0.063f, 0.086f, 0.157f, 1.00f);    // bg1
+    p.surfaceElevated = ImVec4(0.094f, 0.129f, 0.212f, 1.00f); // bg2
+    p.surfaceOverlay = ImVec4(0.090f, 0.096f, 0.114f, 1.00f);
+    p.surfaceHover = ImVec4(0.094f, 0.129f, 0.212f, 1.00f);
+    p.surfaceActive = ImVec4(0.129f, 0.176f, 0.271f, 1.00f); // bg3
+    p.surfaceRaised = ImVec4(0.063f, 0.086f, 0.157f, 1.00f);
 
     // Lines.
-    p.border = hex("#27364C");
+    p.border = ImVec4(0.192f, 0.271f, 0.408f, 0.55f);
     p.borderStrong = hex("#7E93B4", 0.55f);
 
-    // Accent -- blue, used sparingly on buttons/tabs.
-    p.accent = hex("#4B91FF");
-    p.accentHover = hex("#6BA3FF");
+    // Accent -- the reference's brighter tab-blue (nxrth app_ui.cpp kAccent),
+    // which keeps this preset distinct from the Dark one it shares surfaces with.
+    p.accent = ImVec4(0.160f, 0.460f, 0.850f, 1.00f);
+    p.accentHover = ImVec4(0.180f, 0.480f, 0.880f, 1.00f);
     p.accentActive = hex("#3D82EE");
     p.accentPressed = hex("#3172D8");
-    p.accentSoft = hex("#4B91FF", 0.20f);
-    p.accentInk = hex("#0A1220");
+    p.accentSoft = ImVec4(0.160f, 0.460f, 0.850f, 0.20f);
+    // White ink on the brighter blue is ~5.5:1; the near-black this used to
+    // carry is 4.15:1 on it and fails the button-label floor.
+    p.accentInk = hex("#FFFFFF");
 
     // Status hues -- kept distinct.
     p.success = hex("#62CFA0");
@@ -344,17 +344,17 @@ ThemePalette bluePalette() {
     p.live = hex("#62CFA0");
     p.liveSoft = hex("#62CFA0", 0.20f);
 
-    // Text hierarchy -- light on dark neutral.
-    p.textPrimary = hex("#EEF2F8");
-    p.textSecondary = hex("#B6C1D3");
-    p.textMuted = hex("#8D9AB0");
-    p.textDim = hex("#6E7B91");
+    // Text hierarchy -- light on deep navy.
+    p.textPrimary = ImVec4(0.808f, 0.855f, 0.918f, 1.00f);
+    p.textSecondary = ImVec4(0.808f, 0.855f, 0.918f, 1.00f);
+    p.textMuted = ImVec4(0.482f, 0.549f, 0.647f, 1.00f);
+    p.textDim = ImVec4(0.482f, 0.549f, 0.647f, 1.00f);
 
     // Code surfaces.
     p.editorBg = hex("#0D141F");
     p.editorGutter = hex("#7E8AA0");
     p.editorCurrentLine = hex("#1A2536");
-    p.editorSelection = hex("#4B91FF", 0.28f);
+    p.editorSelection = ImVec4(0.130f, 0.400f, 0.780f, 0.28f);
     p.editorCaret = hex("#E9EEF6");
 
     // Depth.
@@ -366,12 +366,12 @@ ThemePalette bluePalette() {
 // --- Red theme (dark neutral + red accent) ---
 ThemePalette redPalette() {
     ThemePalette p;
-    // Surfaces -- noir black through maroon. The specification's anchors:
-    // background #160E12, surface #21171C, accent #F06470.
+    // Reference treatment, tinted toward the hue: deep-maroon surfaces, a
+    // rose accent, the same bluish-white text.
     p.background = hex("#160E12");
     p.surface = hex("#21171C");
     p.surfaceElevated = hex("#2B1F24");
-    p.surfaceOverlay = hex("#33262B");
+    p.surfaceOverlay = hex("#261A1F");
     p.surfaceHover = hex("#3E2E33");
     p.surfaceActive = hex("#4B373C");
     p.surfaceRaised = hex("#251B1F");
@@ -400,7 +400,7 @@ ThemePalette redPalette() {
     p.live = hex("#62CFA0");
     p.liveSoft = hex("#62CFA0", 0.20f);
 
-    // Text hierarchy -- light on dark neutral.
+    // Text hierarchy -- light on the maroon surface, tinted toward the hue.
     p.textPrimary = hex("#F0E9EA");
     p.textSecondary = hex("#CDBABC");
     p.textMuted = hex("#A89094");
@@ -457,7 +457,7 @@ ThemePalette purplePalette() {
     p.live = hex("#62CFA0");
     p.liveSoft = hex("#62CFA0", 0.20f);
 
-    // Text hierarchy -- light on dark neutral.
+    // Text hierarchy -- light on the indigo surface, tinted toward the hue.
     p.textPrimary = hex("#EFEDF8");
     p.textSecondary = hex("#C6C1DC");
     p.textMuted = hex("#9E98B8");
@@ -479,8 +479,8 @@ ThemePalette purplePalette() {
 // --- Green theme (dark neutral + green accent) ---
 ThemePalette greenPalette() {
     ThemePalette p;
-    // Surfaces -- dark neutral with a green cast. The specification's
-    // anchors: background #0D1511, surface #16211B, accent #55C68A.
+    // Reference treatment, tinted toward the hue: deep-green surfaces, a green
+    // accent, the same bluish-white text.
     p.background = hex("#0D1511");
     p.surface = hex("#16211B");
     p.surfaceElevated = hex("#1C2A22");
@@ -512,7 +512,7 @@ ThemePalette greenPalette() {
     p.live = hex("#62CFA0");
     p.liveSoft = hex("#62CFA0", 0.20f);
 
-    // Text hierarchy -- light on dark neutral.
+    // Text hierarchy -- light on the green surface, tinted toward the hue.
     p.textPrimary = hex("#EDF4EF");
     p.textSecondary = hex("#BCCBC1");
     p.textMuted = hex("#94A69A");
@@ -677,8 +677,8 @@ void applyTheme(const Theme& theme) {
     }
 
     // Frames (inputs)
-    set(ImGuiCol_FrameBg, p.surfaceElevated);
-    set(ImGuiCol_FrameBgHovered, p.surfaceHover);
+    set(ImGuiCol_FrameBg, p.surface);
+    set(ImGuiCol_FrameBgHovered, p.surfaceElevated);
     set(ImGuiCol_FrameBgActive, p.surfaceActive);
 
     // Title / menu / scrollbar
@@ -699,21 +699,23 @@ void applyTheme(const Theme& theme) {
     set(ImGuiCol_SeparatorHovered, p.borderStrong);
     set(ImGuiCol_SeparatorActive, p.accent);
 
-    // Buttons and headers: flat, no gradient, hover lifts one step.
-    set(ImGuiCol_Button, p.surfaceOverlay);
-    set(ImGuiCol_ButtonHovered, p.surfaceHover);
-    set(ImGuiCol_ButtonActive, p.surfaceActive);
-    set(ImGuiCol_Header, p.surfaceOverlay);
-    set(ImGuiCol_HeaderHovered, p.surfaceHover);
-    set(ImGuiCol_HeaderActive, p.surfaceActive);
+    // --- Buttons and headers: the reference's treatment (nxrth theme.cpp).
+    // Resting fill is a mid-ramp surface, hover lifts one step, and an active
+    // press is the accent -- the one place the accent fills a control.
+    set(ImGuiCol_Button, p.surfaceHover);
+    set(ImGuiCol_ButtonHovered, p.surfaceActive);
+    set(ImGuiCol_ButtonActive, p.accent);
+    set(ImGuiCol_Header, p.accentSoft);
+    set(ImGuiCol_HeaderHovered, p.surfaceActive);
+    set(ImGuiCol_HeaderActive, p.accent);
 
     // Tabs share the button colours; the bar itself recedes into the background.
     set(ImGuiCol_Tab, p.surface);
-    set(ImGuiCol_TabHovered, p.surfaceHover);
-    set(ImGuiCol_TabSelected, p.surfaceActive);
+    set(ImGuiCol_TabHovered, p.surfaceActive);
+    set(ImGuiCol_TabSelected, p.accent);
     set(ImGuiCol_TabSelectedOverline, p.accent);
     set(ImGuiCol_TabDimmed, p.background);
-    set(ImGuiCol_TabDimmedSelected, p.surfaceHover);
+    set(ImGuiCol_TabDimmedSelected, p.accent);
 
     set(ImGuiCol_PlotLines, p.border);
     set(ImGuiCol_PlotLinesHovered, p.accent);
@@ -746,9 +748,9 @@ void applyTheme(const Theme& theme) {
     // Note there is no ImGuiCol_TextLinkHovered in this tree: only TextLink.
     set(ImGuiCol_TextLink, p.accent);
     set(ImGuiCol_UnsavedMarker, p.warning);
-    set(ImGuiCol_TabActive, p.surfaceActive);
+    set(ImGuiCol_TabActive, p.accent);
     set(ImGuiCol_TabUnfocused, p.background);
-    set(ImGuiCol_TabUnfocusedActive, p.surfaceActive);
+    set(ImGuiCol_TabUnfocusedActive, p.accentSoft);
     set(ImGuiCol_TabDimmedSelectedOverline, p.borderStrong);
     setAlpha(ImGuiCol_CheckboxSelectedBg, p.accent, 0.35f);
     setAlpha(ImGuiCol_InputTextCursor, p.accent, 0.85f);
@@ -757,20 +759,17 @@ void applyTheme(const Theme& theme) {
     set(ImGuiCol_TreeLines, p.border);
     setAlpha(ImGuiCol_NavHighlight, p.accent, 0.45f);
 
-    // Metrics
-    style.WindowRounding = theme.rounding + 1.0f;
-    style.ChildRounding = theme.rounding;
-    // One step rounder than a card. A popup/combo/context-menu is a floating
-    // element, not a structural container the way a card is, and sharing the
-    // card's exact radius was making the command palette and every dropdown
-    // read as "another card" instead of something that floats above the page.
-    style.PopupRounding = theme.rounding + 2.0f;
-    // Compact controls use tighter corners than the panels around them.
-    style.FrameRounding = std::clamp(theme.rounding - 2.0f, 0.0f, 6.0f);
-    style.ScrollbarRounding = theme.rounding + 1.0f;
-    style.GrabRounding = theme.rounding - 1.0f;
-    style.TabRounding = style.FrameRounding;
-    style.MenuItemRounding = theme.rounding - 1.0f;
+    // Metrics: the reference's rounding set (nxrth theme.cpp), scaled by the
+    // theme's own tokens. WindowRounding 0 (a full-viewport host window),
+    // Child/Frame 4, Popup/Tab 5, Scrollbar 8, Grab 4, MenuItem 4.
+    style.WindowRounding = 0.0f;
+    style.ChildRounding = 4.0f;
+    style.PopupRounding = 5.0f;
+    style.FrameRounding = 4.0f;
+    style.ScrollbarRounding = 8.0f;
+    style.GrabRounding = 4.0f;
+    style.TabRounding = 5.0f;
+    style.MenuItemRounding = 4.0f;
 
     // Compact rows tightens the vertical rhythm only. Widths are left alone so
     // a table's columns keep their content sized, and the font is untouched so
@@ -779,10 +778,12 @@ void applyTheme(const Theme& theme) {
     // never used, so the checkbox did nothing; it works now.
     // Keep compact mode dense enough for tables, but not so tight that a new
     // user has difficulty identifying the row or clicking a control.
-    const float rowScale = theme.compactRows ? 0.72f : 1.0f;
+    const float rowScale = theme.compactRows ? 0.68f : 1.0f;
     const float spacing = theme.itemSpacing * rowScale;
     const float frame = theme.framePadding * rowScale;
 
+    // --- Geometry: reference spacing (nxrth theme.cpp), scaled by the theme's
+    // own tokens so the DPI scale and compactRows still apply.
     style.WindowPadding = ImVec2(theme.windowPadding, theme.windowPadding * rowScale);
     style.FramePadding = ImVec2(frame, frame * 0.6f);
     style.ItemSpacing = ImVec2(spacing, spacing * 0.9f);
@@ -801,6 +802,7 @@ void applyTheme(const Theme& theme) {
     style.ChildBorderSize = 1.0f;
     style.PopupBorderSize = 1.0f;
     style.FrameBorderSize = 1.0f;
+    style.TabBorderSize = 0.0f;
     style.TabBarBorderSize = 1.0f;
     style.TabBarOverlineSize = 2.0f;
     style.SeparatorSize = 1.0f;

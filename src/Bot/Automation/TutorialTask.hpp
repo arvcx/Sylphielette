@@ -150,6 +150,7 @@ private:
     std::string lastNoted_;         // last log line, so a retry loop stays quiet
     std::string checkpointPath_;
     uint64_t stageStartedAtMs_ = 0;
+    uint64_t lastProgressNoteAtMs_ = 0;
 };
 
 } // namespace zephyr::bot

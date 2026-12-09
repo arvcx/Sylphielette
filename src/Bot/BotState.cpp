@@ -59,6 +59,7 @@ const char* toString(DisconnectReason reason) noexcept {
     case DisconnectReason::NetworkError: return "network error";
     case DisconnectReason::Kicked: return "kicked";
     case DisconnectReason::Replaced: return "replaced";
+    case DisconnectReason::PingLimit: return "ping limit exceeded";
     }
     return "unknown";
 }
@@ -73,6 +74,7 @@ const char* disconnectReasonName(DisconnectReason reason) noexcept {
     case DisconnectReason::NetworkError: return "NetworkError";
     case DisconnectReason::Kicked: return "Kicked";
     case DisconnectReason::Replaced: return "Replaced";
+    case DisconnectReason::PingLimit: return "PingLimit";
     }
     return "Unknown";
 }

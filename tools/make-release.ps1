@@ -44,14 +44,9 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Host "Authenticode: signed and verified."
 
-# ---- 2. Version: read from the binary's own version constant source. ------
-$versionHeader = Join-Path $root "src\Core\Version.hpp"
-$version = "0.0.0"
-if (Test-Path -LiteralPath $versionHeader) {
-    $define = Select-String -Path $versionHeader -Pattern 'ZEPHYR_VERSION_STRING\s+"([^"]+)"' |
-        Select-Object -First 1
-    if ($define) { $version = $define.Matches[0].Groups[1].Value }
-}
+# ---- 2. Version: read the metadata embedded in the executable. -----------
+$version = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion
+if ($version -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z') { throw "Missing release version in $exe" }
 
 # ---- 3. Signed manifest. ---------------------------------------------------
 $manifestOut = Join-Path $OutDir "release-manifest.json"
@@ -73,7 +68,7 @@ if ($LASTEXITCODE -ne 0) {
 # ---- 4. Inventory: one sha256 line per shipped artifact. -------------------
 $inventory = Join-Path $OutDir "RELEASE-INVENTORY.txt"
 $items = @($exe, $manifestOut)
-$lines = @("Zephyr release inventory - $version - $(Get-Date -AsUTC -Format 'yyyy-MM-ddTHH:mm:ssZ')")
+$lines = @("Zephyr release inventory - $version - $([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))")
 foreach ($item in $items) {
     $hash = (Get-FileHash -LiteralPath $item -Algorithm SHA256).Hash.ToLowerInvariant()
     $lines += "$hash  $(Split-Path -Leaf $item)  ($((Get-Item -LiteralPath $item).Length) bytes)"

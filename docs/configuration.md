@@ -60,8 +60,9 @@ here: see `appearance.theme_preset`.
 | --- | --- | --- | --- |
 | `ui_scale` | number | `1.0` | Widget scale multiplier |
 | `font_scale` | number | `1.0` | Font scale multiplier |
-| `rounding` | number | `8.0` | Corner rounding in pixels |
+| `rounding` | number | `4.0` | Corner rounding in pixels |
 | `compact_rows` | bool | `true` | Tighter row height |
+| `hide_jammer_bot_names` | bool | `false` | Display `HIDDEN` for bot names in worlds with an active Signal Jammer |
 | `theme_preset` | int | `0` | Which of the six themes: 0 Dark, 1 Light, 2 Blue, 3 Red, 4 Purple, 5 Green |
 | `animate` | bool | `true` | Interface animations |
 
@@ -132,8 +133,9 @@ what the app does.
 
 The per-bot settings live in the bot's own profile (`bots/bots.json`), not
 here: whether a bot reconnects, how long it waits, whether it leaves the world
-for a moderator, its pacing and its proxy are all per bot. A global switch
-over them would silently undo what the user chose for one bot.
+for a moderator, its maximum ping (`max_ping_ms`), pacing and proxy are all per
+bot. A global switch over them would silently undo what the user chose for one
+bot.
 
 ## scripts
 
@@ -162,7 +164,6 @@ Memory is capped in code (`LuaRuntime.hpp`), not by a configuration key.
 | `console_sink` | bool | `true` | Mirror records to the terminal |
 | `ui_capacity` | int | `5000` | Records kept in the Console page ring buffer (floored at 100) |
 | `ui_autoscroll` | bool | `true` | The Console page follows the newest record |
-| `ui_timestamps` | bool | `true` | The Console page shows the time of each record |
 
 A release build floors the level at `info`, whatever the file says: the debug
 stream carries licence and handshake internals.
@@ -242,3 +243,39 @@ raise what was paid for.
 A `max_bots` that is not an integer is rejected outright rather than being read
 as `0`. Reading it as `0` would turn a typo in the minting tool into an
 unlimited license, which is the one direction a mistake must not go.
+# Farm and automatic reconnect
+
+On the Farm automation card, **Punch / Break only** punches eligible blocks on
+the selected tiles without placing a new block. A running place-and-break task
+waits when its chosen block runs out and resumes when it returns to inventory;
+Stop still cancels it. These settings are saved per bot.
+
+In the Auto Reconnect settings, the optional destination accepts `WORLD|DOOR`.
+Only automatic reconnect attempts use this destination. Leave it blank to remain
+at the world selection menu. A manual Start or Reconnect does not auto-join it.
+
+### Proxy pool and direct connections
+
+Proxies added in the Proxy page are assigned automatically on the bot's next
+Start or Reconnect. Adding an entry does not replace an already connected
+session. A custom per-bot proxy takes precedence over automatic assignment.
+The `bots.ignore_hosts_for_direct` (Direct without hosts) option only affects
+connections when no proxy pool or custom proxy is configured; it does not
+bypass the proxy pool. When the pool has no usable capacity, startup returns an
+error instead of silently choosing a direct connection.
+
+### Startup verification
+
+Saved automatic assignments with an empty/missing pool refuse login until the
+pool is restored or the route is explicitly changed. Startup checks run on
+Start/Reconnect; they are not a periodic background game-session probe. Normal
+Check proxies / Test performs quick SOCKS5 authentication and UDP association;
+Maintenance > Full game test (all) retains the complete diagnostic. See
+[automatic startup checks](PROXY_STARTUP.md) for caching and failover details.
+
+### Temporarily disabled built-in activities (December 2, 2026)
+
+Auto Crime, Auto Surgery and Ghost Hunt are held out of the public client.
+Their saved configuration remains readable but does not enable execution.
+The UI and task manager share a fixed availability policy, with no user/Lua
+setting to override it. See [public release readiness](PUBLIC_RELEASE_READINESS.md).

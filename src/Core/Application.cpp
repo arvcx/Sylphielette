@@ -1,8 +1,11 @@
 #include "Core/Application.hpp"
+#include "Core/ClientIdentityUpdater.hpp"
+#include "Core/Update.hpp"
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
 #include <sstream>
 #include <thread>
 
@@ -24,8 +27,11 @@
 #include "Bot/BotEvents.hpp"
 #include "Bot/BotManager.hpp"
 #include "Bot/BotState.hpp"
+#include "Bot/BanwaveConnectionManager.hpp"
+#include "Bot/TelemetryCollector.hpp"
 #include "Core/CrashHandler.hpp"
 #include "Core/DiscordConstants.hpp"
+#include "Core/License.hpp"
 #include "Core/LicenseEndpoint.hpp"
 #include "Core/Logger.hpp"
 #include "Core/SecurityIntegrity.hpp"
@@ -166,6 +172,7 @@ void Application::wireConfigListeners() {
 }
 
 Status Application::startup(const StartupOptions& options) {
+    const auto startupStarted = std::chrono::steady_clock::now();
     if (started_) {
         return Error(ErrorCode::ALREADY_RUNNING, "application is already started");
     }
@@ -279,6 +286,12 @@ Status Application::startup(const StartupOptions& options) {
     if (overrides.isObject()) {
         game::GrowtopiaConstants identity;
         auto applied = game::applyIdentityOverrides(identity, overrides);
+        if(context_.config.getBool("client.auto_update",true)) {
+            const game::GrowtopiaConstants baseline;
+            identity.protocol=std::max(identity.protocol,baseline.protocol);
+            identity.redirectProtocol=std::max(identity.redirectProtocol,baseline.redirectProtocol);
+            if(core::compareVersions(identity.gameVersion,baseline.gameVersion)<0) identity.gameVersion=baseline.gameVersion;
+        }
         game::setGrowtopiaConstants(std::move(identity));
         if (applied.hasValue() && !applied.value().empty()) {
             std::string keys;
@@ -324,6 +337,8 @@ Status Application::startup(const StartupOptions& options) {
     // 7. Managers.
     context_.tasks.start();
     context_.createManagers();
+    if(options.startBots && context_.clientIdentity && context_.config.getBool("client.auto_update",true))
+        static_cast<void>(context_.tasks.submit([service=context_.clientIdentity]{static_cast<void>(service->refresh());}));
     wireConfigListeners();
 
     if (context_.scripts != nullptr) {
@@ -382,7 +397,8 @@ Status Application::startup(const StartupOptions& options) {
     started_ = true;
     startDiscordPresence();
     LUM_INFO(kSubsystem, "startup complete in %llu ms",
-             static_cast<unsigned long long>(context_.runtime.uptimeMs()));
+             static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::steady_clock::now() - startupStarted).count()));
     return Status::ok();
 }
 
@@ -428,6 +444,11 @@ void Application::tick(double deltaSeconds) {
     // 3. The license heartbeat. Scheduled here, run on the task pool: it performs
     //    HTTP and must never sit on the frame thread.
     maybeHeartbeatLicense();
+
+    // 3c. Global Banwave Monitor. Telemetry leaves on the task pool; the frame
+    //     only decides whether a flush/poll is due and feeds the connection
+    //     manager the latest cached status.
+    updateBanwaveMonitor();
 
     // 3a. Integrity re-check, on a coarse cadence. A one-shot startup check is
     //     beaten by attaching a debugger afterwards, so the cheap signals are
@@ -645,6 +666,87 @@ void Application::maybeHeartbeatLicense() {
     if (!scheduled.isOk()) {
         heartbeatInFlight_.store(false);
         nextHeartbeatMs_ = now + net::LicenseService::kHeartbeatSeconds * 1000u;
+    }
+}
+
+namespace {
+
+/// A random, anonymous per-install id. It is not derived from any device
+/// signal: the backend only needs to count unique clients, and an identifier
+/// that is stable across a reinstall is a fingerprint the PRD forbids.
+std::string makeMonitorClientId() {
+    std::random_device rd;
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(32);
+    for (int i = 0; i < 32; ++i) {
+        out.push_back(kHex[rd() & 0x0F]);
+    }
+    return out;
+}
+
+} // namespace
+
+void Application::updateBanwaveMonitor() {
+    bot::TelemetryCollector& telemetry = bot::TelemetryCollector::instance();
+
+    bot::MonitorConfig config;
+    config.enabled = context_.config.getBool("monitor.enabled", false);
+    config.autoDisconnect = context_.config.getBool("monitor.auto_disconnect", false);
+    config.autoReconnect = context_.config.getBool("monitor.auto_reconnect", false);
+    config.minThreshold = context_.config.getDouble("monitor.min_threshold", 0.0);
+    config.maxThreshold = context_.config.getDouble("monitor.max_threshold", 0.6);
+    config.recoveryCooldownSeconds = static_cast<int>(
+        context_.config.getInt("monitor.recovery_cooldown", 60));
+    config.clientId = context_.config.getString("monitor.client_id", "");
+
+    const uint64_t now = context_.runtime.uptimeMs();
+    if (monitorServer_.empty()) {
+        monitorServer_ = context_.secrets.available()
+                             ? core::licenseServerUrl(context_.secrets)
+                             : core::defaultLicenseServer();
+    }
+    if (config.enabled) {
+        if (config.clientId.empty()) {
+            config.clientId = makeMonitorClientId();
+            context_.config.setString("monitor.client_id", config.clientId);
+            static_cast<void>(context_.config.save(context_.configPath()));
+        }
+        // The secrets file and the machine fingerprint are not per-frame work:
+        // refresh them on a coarse cadence, which is also what picks up a code
+        // redeemed or a server overridden while the app runs.
+        if (now >= nextMonitorRefreshMs_) {
+            nextMonitorRefreshMs_ = now + 30000;
+            monitorMachineId_ = core::LicenseManager::machineId();
+            monitorServer_ = context_.secrets.available()
+                                 ? core::licenseServerUrl(context_.secrets)
+                                 : core::defaultLicenseServer();
+            if (context_.license.isActive()) {
+                const auto loaded =
+                    context_.secrets.load(net::LicenseService::kCodeStorageKey);
+                if (loaded.hasValue()) {
+                    monitorCode_ = loaded.value();
+                }
+            }
+        }
+    }
+    telemetry.configure(config, monitorCode_, monitorMachineId_, monitorServer_);
+
+    // Per-bot connection state, read from the manager's snapshot so no bot lock
+    // is held here. A suspended account is reported as such, and the connection
+    // manager never reconnects one.
+    if (context_.bots != nullptr) {
+        for (const bot::BotSnapshot& snap : context_.bots->snapshots()) {
+            telemetry.noteBotState(snap.id, bot::stateName(snap.state),
+                                   snap.loginHoldKind == "banned");
+        }
+    }
+
+    telemetry.tick(context_.tasks);
+
+    if (context_.bots != nullptr) {
+        bot::BanwaveConnectionManager::instance().tick(*context_.bots, config,
+                                                       telemetry.status(), now);
     }
 }
 

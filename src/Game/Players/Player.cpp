@@ -72,6 +72,10 @@ bool PlayerManager::updatePosition(int32_t netId, int32_t x, int32_t y, int32_t 
                           direction, movingFrame, state);
 }
 
+// The sprite anchor is not the tile origin: see playerTileX/Y in Player.hpp for
+// the retail client's conversion (gtproxy docs/07-tuzaklar.md, verified
+// against a real log: 1093,738 -> 34,23). The +10/+15 sprite offsets are what
+// keep every tile readout and automation target on the game's own tile.
 bool PlayerManager::updatePosition(int32_t netId, float worldX, float worldY, int32_t direction,
                                    int32_t movingFrame, PlayerState state) {
     std::lock_guard lock(mutex_);
@@ -81,8 +85,8 @@ bool PlayerManager::updatePosition(int32_t netId, float worldX, float worldY, in
     }
     it->second.worldX = worldX;
     it->second.worldY = worldY;
-    it->second.x = static_cast<int32_t>(std::floor(worldX / 32.0f));
-    it->second.y = static_cast<int32_t>(std::floor(worldY / 32.0f));
+    it->second.x = playerTileX(worldX);
+    it->second.y = playerTileY(worldY);
     it->second.direction = direction;
     it->second.movingFrame = movingFrame;
     it->second.state = state;
@@ -90,13 +94,23 @@ bool PlayerManager::updatePosition(int32_t netId, float worldX, float worldY, in
 }
 
 void PlayerManager::updateAppearance(int32_t netId,
-                                     const std::array<uint32_t, clothingSlot::kCount>& ids) {
+                                     const std::array<uint32_t, clothingSlot::kCount>& ids,
+                                     std::optional<uint32_t> skinColor) {
     std::lock_guard lock(mutex_);
     const auto it = players_.find(netId);
     if (it == players_.end()) {
         return;
     }
     it->second.clothing = ids;
+    for(size_t slot=0;slot<it->second.equipment.size();++slot)
+        it->second.equipment[slot]=static_cast<uint16_t>(ids[slot]);
+    if(skinColor) it->second.skinColor=*skinColor;
+}
+
+std::optional<std::array<uint32_t, clothingSlot::kCount>> PlayerManager::clothingSnapshot(int32_t netId) const {
+    const std::lock_guard lock(mutex_);
+    const auto it=players_.find(netId);
+    return it==players_.end()?std::nullopt:std::optional{it->second.clothing};
 }
 
 void PlayerManager::updateEquipment(int32_t netId, size_t slot, uint16_t itemId) {
@@ -135,6 +149,30 @@ const Player* PlayerManager::find(std::string_view name) const {
 }
 
 const Player* PlayerManager::local() const { return find(localNetId()); }
+
+std::optional<Player> PlayerManager::playerSnapshot(int32_t netId) const {
+    const std::lock_guard lock(mutex_);
+    const auto found=players_.find(netId);
+    if(found==players_.end()) return std::nullopt;
+    return found->second;
+}
+
+std::optional<Player> PlayerManager::playerSnapshot(std::string_view name) const {
+    const std::lock_guard lock(mutex_);
+    for(const auto& [id,player]:players_) {
+        static_cast<void>(id);
+        if(player.name==name) return player;
+    }
+    return std::nullopt;
+}
+
+std::vector<Player> PlayerManager::playerSnapshots() const {
+    const std::lock_guard lock(mutex_);
+    std::vector<Player> result; result.reserve(players_.size());
+    for(const auto& [id,player]:players_) {static_cast<void>(id);result.push_back(player);}
+    return result;
+}
+
 
 int32_t PlayerManager::localNetId() const {
     std::lock_guard lock(mutex_);

@@ -2,6 +2,7 @@
 
 #include "Bot/Bot.hpp"
 #include "Bot/BotActions.hpp"
+#include "Bot/Automation/AutomationManager.hpp"
 #include "Bot/World/BotWorld.hpp"
 #include "Game/World/World.hpp"
 
@@ -17,6 +18,7 @@ void CollectModule::tick(Bot& bot, FleetState& fleet) {
     if (!bot.hasWorld()) {
         return;
     }
+    if (bot.automationOwnsCollection()) return;
     const game::Player* self = bot.localPlayer();
     if (self == nullptr) {
         return;
@@ -30,7 +32,7 @@ void CollectModule::tick(Bot& bot, FleetState& fleet) {
     // isolation: a claim is taken before walking, so two bots never target the
     // same object.
     for (const game::DroppedItem& drop : drops) {
-        if (drop.itemId == 0) {
+        if (drop.itemId == 0 || bot.isProtectedDrop(drop)) {
             continue;
         }
         const int32_t dx = drop.tileX() - self->x;

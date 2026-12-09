@@ -42,6 +42,8 @@ struct ProxyCheckOutcome {
 
 /// Blocking probe. Run it on a worker in response to a manual test.
 ProxyCheckOutcome checkProxy(const ProxyEntry& entry, const std::string& password);
+/// Fast authenticated UDP ASSOCIATE only; does not prove game/HTTP reachability.
+ProxyCheckOutcome checkProxyFast(const ProxyEntry& entry, const std::string& password);
 
 /// Default fan-out for bulk checks. I/O-bound, so this is a socket count, not
 /// a CPU count: each entry blocks on network for most of its lifetime.
@@ -65,6 +67,6 @@ std::vector<ProxyCheckOutcome> checkAllParallel(
     const std::vector<ProxyEntry>& entries,
     const std::vector<std::string>& passwords,
     size_t maxConcurrency = kDefaultMaxConcurrent,
-    const CheckOutcomeCallback& onDone = {});
+    const CheckOutcomeCallback& onDone = {}, bool fast = false);
 
 } // namespace zephyr::bot

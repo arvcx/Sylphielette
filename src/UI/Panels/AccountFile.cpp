@@ -44,17 +44,41 @@ bool isComment(std::string_view line) {
     return line.size() >= 2 && line[0] == '/' && line[1] == '/';
 }
 
-bool isBulkToken(std::string_view value) {
+bool parseBulkToken(std::string_view value, FileAccount& account) {
     if (bot::looksLikeProviderToken(value)) {
         bot::BotCredentials credentials;
-        return bot::parseProviderToken(value, credentials);
+        if (!bot::parseProviderToken(value, credentials)) return false;
+        account.name = credentials.provider.name;
+        account.ltoken = bot::canonicalProviderRecord(credentials.provider);
+        return true;
     }
     const auto bar = value.find('|');
-    if (bar == std::string_view::npos) return looksLikeLtoken(value);
-    return looksLikeLtoken(value.substr(0, bar)) &&
-           value.find("||") == std::string_view::npos && value.back() != '|' &&
-           std::count(value.begin(), value.end(), '|') == 3 &&
-           looksLikeLtoken(value);
+    if (bar == std::string_view::npos) {
+        // `EMAIL:TOKEN` (masconon's colon_email_token) is a labelled bare token,
+        // not a provider record: there is no device identity, so it stays on the
+        // ltoken path. The label must carry an '@' exactly as that format
+        // requires, otherwise `GrowID:PASSWORD` would be read as a token.
+        const auto colon = value.find(':');
+        if (colon != std::string_view::npos &&
+            value.substr(0, colon).find('@') != std::string_view::npos) {
+            const auto secret = value.substr(colon + 1);
+            if (secret.find_first_of(":;") == std::string_view::npos && looksLikeLtoken(secret)) {
+                account.name = value.substr(0, colon);
+                account.ltoken = secret;
+                return true;
+            }
+        }
+        if (value.find_first_of(":;") == std::string_view::npos && looksLikeLtoken(value)) {
+            account.ltoken = value;
+            return true;
+        }
+        return false;
+    }
+    const bool valid = looksLikeLtoken(value.substr(0, bar)) &&
+                       value.find("||") == std::string_view::npos && value.back() != '|' &&
+                       std::count(value.begin(), value.end(), '|') == 3 && looksLikeLtoken(value);
+    if (valid) account.ltoken = value;
+    return valid;
 }
 
 AccountFile parseLines(std::string_view text, bool tokensOnly) {
@@ -77,6 +101,7 @@ AccountFile parseLines(std::string_view text, bool tokensOnly) {
             line.remove_suffix(1);
         }
         line = trim(line);
+        if (lineNumber == 1 && line.starts_with("\xEF\xBB\xBF")) line = trim(line.substr(3));
         if (line.empty() || isComment(line)) {
             continue;
         }
@@ -87,20 +112,16 @@ AccountFile parseLines(std::string_view text, bool tokensOnly) {
             const auto name = trim(line.substr(0, bar));
             const auto token = bar == std::string_view::npos ? std::string_view{}
                                                            : trim(line.substr(bar + 1));
-            const bool hasName = !name.empty() && name.size() <= 40 &&
+            const bool hasName = !name.empty() && name.size() <= 254 &&
                                  name.find_first_of(":;\t") == std::string_view::npos &&
-                                 !looksLikeLtoken(name);
+                                 (name.find('@') != std::string_view::npos || !looksLikeLtoken(name));
             const auto firstField = token.substr(0, token.find('|'));
             // Keyed provider parsing can ignore an unkeyed prefix. Preserve
             // that prefix as the explicit name if the remainder is valid.
-            if (hasName && firstField.find(':') != std::string_view::npos && isBulkToken(token)) {
+            if (hasName && firstField.find(':') != std::string_view::npos && parseBulkToken(token, account)) {
                 account.name = name;
-                account.ltoken = token;
-            } else if (isBulkToken(line)) {
-                account.ltoken = line;
-            } else if (hasName && isBulkToken(token)) {
+            } else if (!parseBulkToken(line, account) && hasName && parseBulkToken(token, account)) {
                 account.name = name;
-                account.ltoken = token;
             }
             if (account.isToken()) out.accounts.push_back(std::move(account));
             else out.rejectedLines.push_back(lineNumber);

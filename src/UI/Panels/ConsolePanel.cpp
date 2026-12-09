@@ -4,6 +4,7 @@
 #include "UI/UIChrome.hpp"
 #include "UI/UIWidgets.hpp"
 #include "UI/PanelSettings.hpp"
+#include "UI/Panels/BotStatusText.hpp"
 
 #include <algorithm>
 #include <cfloat>
@@ -11,6 +12,7 @@
 #include <memory>
 #include <fstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <imgui.h>
@@ -46,6 +48,7 @@ void ConsolePanel::focusBot(uint32_t botId, std::string name) {
     // top of a 5000 line buffer is how a user concludes there is no output.
     atBottom_ = true;
     autoScroll_ = true;
+    jumpPending_ = true;
 }
 
 void ConsolePanel::append(const core::LogRecord& record) {
@@ -96,7 +99,7 @@ bool ConsolePanel::drawFloating(PanelContext& context) {
     }
 
     bool returnToPage = false;
-    if (ImGui::Begin("Console###floating_console", &floating_, ImGuiWindowFlags_NoCollapse |
+    if (ImGui::Begin("Zephyr Console###floating_console", &floating_, ImGuiWindowFlags_NoCollapse |
                      ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse) && floating_) {
         returnToPage = ImGui::Button("Return to Tools");
@@ -144,6 +147,15 @@ void ConsolePanel::drawContents(PanelContext& context) {
         bufferedRecords = buffer_.size();
     }
     const std::vector<core::LogRecord>& snapshot = snapshot_;
+    std::unordered_set<uint32_t> hiddenBots;
+    if (context.hideJammerBotNames) {
+        for (const auto& bot : app.bots->snapshots()) {
+            if (bot.hiddenBySignalJammer) hiddenBots.insert(bot.id);
+        }
+    }
+    const auto botLabel = [&](uint32_t id, const std::string& name) {
+        return "#" + std::to_string(id) + " " + (hiddenBots.contains(id) ? kHiddenBotName : name);
+    };
 
     // One predicate for every consumer — the view, Copy and Export all agree on
     // what "the lines you can see" means. It is defined before the toolbar
@@ -152,9 +164,13 @@ void ConsolePanel::drawContents(PanelContext& context) {
         if (botFilter_ != 0 && record.botId != botFilter_) {
             return false;
         }
-        if (!source_.empty() && record.subsystem != source_) {
-            return false;
-        }
+        const std::string_view subsystem = record.subsystem;
+        const bool scripting = subsystem == "script" || subsystem.starts_with("script.") ||
+                               subsystem.starts_with("scripting.");
+        const Source recordSource = scripting ? Source::Script
+                                    : subsystem == "game" ? Source::Growtopia
+                                                          : Source::Application;
+        if (source_ != Source::All && source_ != recordSource) return false;
         // Matched against the text as drawn, not the raw record: the codes are
         // not on screen, so a phrase the user can read must find its line even
         // when a code sits inside it.
@@ -170,7 +186,7 @@ void ConsolePanel::drawContents(PanelContext& context) {
         for (const auto& record : snapshot) {
             if (!passesRecord(record)) continue;
             if (record.botId != 0) {
-                result += "[#" + std::to_string(record.botId) + " " + record.botName + "] ";
+                result += "[" + botLabel(record.botId, record.botName) + "] ";
             }
             if (!record.subsystem.empty()) result += record.subsystem + ' ';
             result += game::colorStripped(record.message) + '\n';
@@ -196,35 +212,31 @@ void ConsolePanel::drawContents(PanelContext& context) {
         }
         setTooltip("Max lines kept in memory (minimum 100). Older lines are dropped once it is full.");
     };
+    const auto drawSourceSelector = [&] {
+        ImGui::SetNextItemWidth(140.0f);
+        const char* labels[] = {"All sources", "Script", "Growtopia", "Application"};
+        if (ImGui::BeginCombo("##console_source", labels[static_cast<int>(source_)])) {
+            for (int i = 0; i < IM_ARRAYSIZE(labels); ++i) {
+                const auto option = static_cast<Source>(i);
+                if (ImGui::Selectable(labels[i], source_ == option)) source_ = option;
+            }
+            ImGui::EndCombo();
+        }
+    };
     if (beginToolbarRow("console_filters")) {
         ImGui::SetNextItemWidth(112.0f);
-        if (botFilter_ == 0) {
-            if (ImGui::BeginCombo("##bot_filter", "All bots")) {
-                for (const zephyr::bot::BotSnapshot& candidate : app.bots->snapshots()) {
-                    const std::string label =
-                        "#" + std::to_string(candidate.id) + " " + candidate.name;
-                    if (ImGui::Selectable(label.c_str(), false)) {
-                        focusBot(candidate.id, candidate.name);
-                    }
+        const std::string label = botFilter_ == 0
+            ? "All bots"
+            : botLabel(botFilter_, botFilterName_.empty() ? "(deleted)" : botFilterName_);
+        if (ImGui::BeginCombo("##bot_filter", label.c_str())) {
+            if (ImGui::Selectable("All bots", botFilter_ == 0)) focusBot(0, {});
+            for (const auto& candidate : app.bots->snapshots()) {
+                const std::string option = botLabel(candidate.id, candidate.name);
+                if (ImGui::Selectable(option.c_str(), candidate.id == botFilter_)) {
+                    focusBot(candidate.id, candidate.name);
                 }
-                ImGui::EndCombo();
             }
-        } else {
-            const std::string label = "#" + std::to_string(botFilter_) + " " +
-                                      (botFilterName_.empty() ? "(deleted)" : botFilterName_);
-            if (ImGui::BeginCombo("##bot_filter", label.c_str())) {
-                if (ImGui::Selectable("All bots", false)) {
-                    focusBot(0, {});
-                }
-                for (const zephyr::bot::BotSnapshot& candidate : app.bots->snapshots()) {
-                    const std::string option =
-                        "#" + std::to_string(candidate.id) + " " + candidate.name;
-                    if (ImGui::Selectable(option.c_str(), candidate.id == botFilter_)) {
-                        focusBot(candidate.id, candidate.name);
-                    }
-                }
-                ImGui::EndCombo();
-            }
+            ImGui::EndCombo();
         }
         if (ImGui::IsItemHovered()) {
             setTooltip("Show only one bot's lines. From the Bots table, 'Open console' "
@@ -273,9 +285,6 @@ void ConsolePanel::drawContents(PanelContext& context) {
             ImGui::SetClipboardText(visibleText().c_str());
             notify("Copied the visible lines", StatusKind::Success);
         }
-        if (ImGui::IsItemHovered()) {
-            setTooltip("Copy the lines currently shown (after the filters above)");
-        }
         ImGui::SameLine();
         if (ImGui::Button("Export")) {
             const std::string path = app.storage.path("logs/console-export.txt");
@@ -292,9 +301,10 @@ void ConsolePanel::drawContents(PanelContext& context) {
                          ButtonVariant::Quiet)) {
             ImGui::OpenPopup("##console_view");
         }
-        if (ImGui::BeginPopup("##console_view")) {
+        if (ImGui::BeginPopup("##console_view", ImGuiWindowFlags_NoMove)) {
             if (toggleSwitch("console_autoscroll_top", "Auto scroll", autoScroll_,
                              toggleSwitchWidth("Auto scroll"))) {
+                if (autoScroll_) jumpPending_ = true;
                 persistBool(app, "logging.ui_autoscroll", autoScroll_);
             }
             drawLineLimit();
@@ -302,7 +312,7 @@ void ConsolePanel::drawContents(PanelContext& context) {
         }
         if (!wrapFilters) {
             ImGui::SameLine();
-            textField("console_source", source_, "Source", 0, 140.0f);
+            drawSourceSelector();
             ImGui::SameLine();
             searchInput("console_filter", filter_, "Search messages");
         }
@@ -310,7 +320,7 @@ void ConsolePanel::drawContents(PanelContext& context) {
     endToolbarRow();
     if (wrapFilters) {
         if (beginToolbarRow("console_search")) {
-            textField("console_source", source_, "Source", 0, 140.0f);
+            drawSourceSelector();
             ImGui::SameLine();
             searchInput("console_filter", filter_, "Search messages");
         }
@@ -355,13 +365,13 @@ void ConsolePanel::drawContents(PanelContext& context) {
     // PRD C-6: the control that un-parks the view. Auto-scroll switching itself
     // off when the user scrolls up is the behaviour; this is how they turn it back
     // on without hunting for a checkbox.
-    if (!atBottom_) {
+    if (!autoScroll_ || !atBottom_) {
         ImGui::SameLine();
         if (actionButton("", "Jump to latest", true,
                          "New lines are arriving below. Click to follow them again.",
-                         0, 0.0f, ButtonVariant::Quiet)) {
-            atBottom_ = true;
+                          0, 0.0f, ButtonVariant::Quiet)) {
             autoScroll_ = true;
+            jumpPending_ = true;
         }
     }
     ImGui::Separator();
@@ -371,7 +381,8 @@ void ConsolePanel::drawContents(PanelContext& context) {
                           ImVec4(p.editorBg.x, p.editorBg.y, p.editorBg.z, 1.0f));
     const bool consoleLogOpen =
         total > 0 && ImGui::BeginChild("##consolelog", ImVec2(0.0f, 0.0f),
-                                       ImGuiChildFlags_Borders);
+                                       ImGuiChildFlags_Borders,
+                                       ImGuiWindowFlags_AlwaysVerticalScrollbar);
     if (consoleLogOpen) {
         const bool useMono = monoFont() != nullptr;
         if (useMono) pushMono();
@@ -411,7 +422,7 @@ void ConsolePanel::drawContents(PanelContext& context) {
                 // Start each row with an item before SameLine. Otherwise an optional
                 // prefix can reposition the first item onto the previous record.
                 if (record.botId != 0) {
-                    const std::string tag = "[#" + std::to_string(record.botId) + " " + record.botName + "]";
+                    const std::string tag = "[" + botLabel(record.botId, record.botName) + "]";
                     const std::string shown = ellipsize(tag, ImGui::GetFontSize() * 10.0f);
                     ImGui::TextColored(botColor(record.botId), "%s", shown.c_str());
                     if (shown != tag && ImGui::IsItemHovered()) setTooltip(tag);
@@ -443,20 +454,17 @@ void ConsolePanel::drawContents(PanelContext& context) {
         }
         if (useMono) popFont();
 
-        // C-6: track whether the view is parked at the bottom. Read *after* the
-        // clipper so it reflects where this frame's content actually ended.
         const bool atBottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 4.0f;
-        if (atBottom) {
-            atBottom_ = true;
-        } else if (atBottom_ != atBottom) {
-            atBottom_ = false;
-            // Scrolling up is read as "I am reading something", so following the
-            // tail would rip the line out from under the pointer.
-            autoScroll_ = false;
+        const bool jump = jumpPending_ || (autoScroll_ && ImGui::IsWindowAppearing());
+        if (!jump && atBottom_ && !atBottom) autoScroll_ = false;
+        if (jump || (autoScroll_ && atBottom)) {
+            // The clipper advances the cursor past all rows, including those
+            // outside the viewport. ImGui clamps this target to the new end
+            // when it measures the child again next frame.
+            ImGui::SetScrollY(ImGui::GetCursorPosY());
         }
-        if (autoScroll_ && atBottom_) {
-            ImGui::SetScrollHereY(1.0f);
-        }
+        atBottom_ = jump || atBottom;
+        jumpPending_ = false;
     }
     if (total > 0) {
         ImGui::EndChild();

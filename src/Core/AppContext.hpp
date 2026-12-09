@@ -37,6 +37,7 @@ class LuaManager;
 }
 
 namespace zephyr::core {
+class ClientIdentityUpdater;
 
 struct AppContext {
     // Owned core services.
@@ -53,6 +54,7 @@ struct AppContext {
     // Declared after the services it borrows so the member order matches the
     // initialisation order.
     UpdateChecker updates{&tasks, &http, &events};
+    std::shared_ptr<ClientIdentityUpdater> clientIdentity;
 
     // Managers, created during Application::startup.
     // `bots` is shared rather than uniquely owned so a queued bot action (a

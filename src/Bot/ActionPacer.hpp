@@ -40,6 +40,7 @@ enum class ActionKind : uint8_t {
     Chat,
     Inventory,
     Warp,
+    Dialog,
     Count,
 };
 

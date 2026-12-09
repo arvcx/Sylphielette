@@ -71,6 +71,7 @@ struct ReleaseInfo {
     std::string notes;
     int64_t publishedAt = 0;
     std::vector<ReleaseAsset> assets;
+    JsonValue clientIdentity; // Optional signed compatibility-profile payload.
     /// Whether the manifest carried a signature block at all. A legacy
     /// self-hosted manifest without one is still parsed; it is never treated
     /// as trusted.

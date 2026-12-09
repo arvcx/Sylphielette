@@ -32,6 +32,11 @@ constexpr float kMinZoom = 0.7f;
 constexpr float kMaxZoom = 3.0f;
 constexpr float kZoomStep = 0.1f;
 
+ImFont* editorFont() {
+    ImFont* font = monoFont();
+    return font != nullptr ? font : ImGui::GetFont();
+}
+
 /// The editor's base monospace size, before the zoom factor.
 float monoBaseSize() {
     ImFont* font = monoFont();
@@ -801,7 +806,7 @@ void ScriptEditor::drawSurface(const ImVec2& size, float textX, float advance, f
     ImDrawList* drawList = ImGui::GetWindowDrawList();
     const ImVec2 pos = ImGui::GetCursorScreenPos();
 
-    ImFont* font = monoFont();
+    ImFont* font = editorFont();
     const ImU32 plainColor = ImGui::GetColorU32(ImVec4(p.textPrimary.x, p.textPrimary.y,
                                                         p.textPrimary.z, 1.0f));
     const ImU32 gutterColor =
@@ -1024,7 +1029,8 @@ bool ScriptEditor::draw(const std::string& title, const Callbacks& callbacks, bo
 
     const Palette p = palette();
     const float fontSize = monoBaseSize() * zoom_;
-    const float advance = advanceFor(monoFont(), fontSize);
+    ImFont* font = editorFont();
+    const float advance = advanceFor(font, fontSize);
     const float height = lineHeightFor(fontSize);
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg,
@@ -1040,7 +1046,13 @@ bool ScriptEditor::draw(const std::string& title, const Callbacks& callbacks, bo
         // test, because both read the cursor position.
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + kTopPadding);
         const ImVec2 area = ImGui::GetContentRegionAvail();
-        const ImVec2 size(area.x, std::max(1.0f, area.y - kTopPadding));
+        const ImVec2 contentPos = ImGui::GetCursorScreenPos();
+        const float viewHeight = std::max(1.0f, area.y - kTopPadding);
+        const float maxScroll = maxScrollLines(viewHeight, height);
+        const bool showScrollbar = maxScroll > 0.0f;
+        constexpr float scrollbarWidth = 16.0f;
+        const ImVec2 size(std::max(1.0f, area.x - (showScrollbar ? scrollbarWidth : 0.0f)),
+                          viewHeight);
         const int lineCount = static_cast<int>(lineStarts_.size());
         const std::string counter = std::to_string(std::max(lineCount, 1));
         const float gutterWidth = ImGui::CalcTextSize(counter.c_str()).x + kGutterPadding * 2.0f;
@@ -1092,7 +1104,7 @@ bool ScriptEditor::draw(const std::string& title, const Callbacks& callbacks, bo
         // flush against it.
         {
             const float caretX = surfaceX +
-                                 monoFont()
+                                 font
                                          ->CalcTextSizeA(fontSize, FLT_MAX, 0.0f,
                                                          source_.data() + lineStart(cursorLine_),
                                                          source_.data() + cursor_)
@@ -1124,6 +1136,57 @@ bool ScriptEditor::draw(const std::string& title, const Callbacks& callbacks, bo
             caretFollow_ = cursor_;
             lastVisibleLines_ = visibleLines;
             refollow_ = false;
+        }
+
+        if (showScrollbar) {
+            const ImVec2 trackMin(contentPos.x + area.x - scrollbarWidth, contentPos.y);
+            const float trackHeight = size.y;
+            const float thumbHeight = std::min(
+                trackHeight, std::max(24.0f, trackHeight *
+                                                  (static_cast<float>(lineCount) - maxScroll) /
+                                                  static_cast<float>(lineCount)));
+            const float maxThumbTop = std::max(0.0f, trackHeight - thumbHeight);
+            const float thumbTop = trackMin.y + (maxScroll > 0.0f
+                                                     ? scrollLines_ / maxScroll * maxThumbTop
+                                                     : 0.0f);
+            const float trackCenter = trackMin.x + scrollbarWidth * 0.5f;
+            ImDrawList* drawList = ImGui::GetWindowDrawList();
+            ImGui::SameLine(0.0f, 0.0f);
+            ImGui::InvisibleButton("##vertical_scrollbar", ImVec2(scrollbarWidth, trackHeight));
+            const bool hovered = ImGui::IsItemHovered();
+            const bool active = ImGui::IsItemActive();
+            if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (ImGui::IsItemActivated()) {
+                const float mouseY = ImGui::GetMousePos().y;
+                scrollbarDragOffset_ = mouseY >= thumbTop && mouseY <= thumbTop + thumbHeight
+                                           ? mouseY - thumbTop
+                                           : thumbHeight * 0.5f;
+            }
+            if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                const float mouseY = ImGui::GetMousePos().y;
+                const float top = std::clamp(mouseY - scrollbarDragOffset_ - trackMin.y,
+                                             0.0f, maxThumbTop);
+                scrollLines_ = maxThumbTop > 0.0f
+                                   ? std::floor(top / maxThumbTop * maxScroll)
+                                   : 0.0f;
+                refollow_ = false;
+            } else if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                scrollbarDragOffset_ = -1.0f;
+            }
+            const float updatedTop = trackMin.y + (maxScroll > 0.0f
+                                                       ? scrollLines_ / maxScroll * maxThumbTop
+                                                       : 0.0f);
+            const ImGuiCol thumbColor = active ? ImGuiCol_ScrollbarGrabActive
+                                               : hovered ? ImGuiCol_ScrollbarGrabHovered
+                                                         : ImGuiCol_ScrollbarGrab;
+            drawList->AddLine(ImVec2(trackCenter, trackMin.y),
+                              ImVec2(trackCenter, trackMin.y + trackHeight),
+                              ImGui::GetColorU32(
+                                  ImVec4(p.border.x, p.border.y, p.border.z, 1.0f)),
+                              8.0f);
+            drawList->AddRectFilled(ImVec2(trackCenter - 5.0f, updatedTop),
+                                    ImVec2(trackCenter + 5.0f, updatedTop + thumbHeight),
+                                    ImGui::GetColorU32(thumbColor), 4.0f);
         }
 
         if (focusRequested_) {

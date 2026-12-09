@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -30,8 +31,8 @@ private:
     std::shared_ptr<DirtFarmSharing> sharing_;
     std::mutex mutex_;
     std::optional<int32_t> firstRow_;
-    const DirtFarmTask* shaftOwner_ = nullptr;
-    bool shaftReady_ = false;
+    std::array<const DirtFarmTask*, 2> shaftOwner_{};
+    std::array<bool, 2> shaftReady_{};
 };
 
 class DirtFarmTask final : public AutomationTask {

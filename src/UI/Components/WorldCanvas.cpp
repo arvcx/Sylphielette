@@ -1,7 +1,9 @@
 #include "UI/Components/WorldCanvas.hpp"
+#include "UI/Panels/BotStatusText.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <unordered_map>
 
@@ -29,21 +31,6 @@ ImU32 toU32(const ImVec4& color, float alpha) {
 /// conversion rather than borrowing the theme's.
 ImU32 rgbToU32(const float rgb[3], float alpha) {
     return ImGui::ColorConvertFloat4ToU32(ImVec4(rgb[0], rgb[1], rgb[2], alpha));
-}
-
-ImU32 packedTint(uint32_t packed) {
-    const game::BgraColor colour = game::BgraColor::fromPacked(packed);
-    return IM_COL32(colour.r, colour.g, colour.b, 255);
-}
-
-/// FNV-1a over a byte span, for the stable player-marker hash.
-uint32_t hashBytes(std::string_view text, uint32_t seed) {
-    uint32_t h = seed;
-    for (const char ch : text) {
-        h ^= static_cast<uint8_t>(ch);
-        h *= 16777619u;
-    }
-    return h;
 }
 
 /// HSV (h in [0,1)) to packed ImGui colour, at the given saturation/value.
@@ -105,23 +92,6 @@ uint32_t WorldCanvas::blockColor(uint16_t itemId, uint8_t actionType) {
     const float step = static_cast<float>(((itemId * 2654435761u) >> 29) & 0x7u) / 7.0f;
     const float value = std::clamp(val * (0.82f + 0.32f * step), 0.0f, 1.0f);
     return hsv(hue, sat, value);
-}
-
-uint32_t WorldCanvas::playerColor(const std::string& name, uint32_t netId, bool local) {
-    if (local) {
-        // The local bot always reads as the accent colour, so "where am I" is
-        // never a search.
-        const Palette p = palette();
-        return ImGui::ColorConvertFloat4ToU32(
-            ImVec4(p.accent.x, p.accent.y, p.accent.z, 0.95f));
-    }
-    // Hash the name so a given character keeps the same colour across a rename
-    // of a *different* character and across frames; fall back to the net id when
-    // a name has not arrived yet. Golden-ratio hue spread keeps two nearby
-    // hashes far apart on the wheel.
-    const uint32_t h = name.empty() ? (netId * 2654435761u) : hashBytes(name, 2166136261u);
-    const float hue = std::fmod(static_cast<float>(h) * 0.61803398875f, 1.0f);
-    return hsv(hue, 0.70f, 0.95f);
 }
 
 float WorldCanvas::scrolledOffset(float offset, float delta, float drawn, float view) {
@@ -264,7 +234,7 @@ void WorldCanvas::addPlaceholder(ImDrawList* drawList, uint16_t itemId, const Im
 }
 
 void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasTextures& atlas,
-                       size_t budget, bool performanceMode) {
+                       size_t budget, bool performanceMode, bool hideJammerBotNames) {
     state.clickedWrenchNetId = 0;
     // Read this on every draw: a Settings click changes all live canvases now.
     state.performanceMode = performanceMode;
@@ -276,6 +246,9 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
         drawEmpty("the selected bot is not in a world");
         return;
     }
+    const auto snapshot = bot.snapshot();
+    const std::string_view localName = snapshot.hiddenBySignalJammer
+        ? std::string_view(botDisplayName(snapshot, hideJammerBotNames)) : std::string_view{};
 
     // Game look: the client's own backdrop is pure black behind empty tiles,
     // with no panel chrome around the map. The child background and border are
@@ -462,7 +435,7 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
         }
     }
 
-    drawEntities(bot, state, atlas, worldOrigin, tile, firstX, firstY, lastX, lastY);
+    drawEntities(bot, state, atlas, worldOrigin, tile, firstX, firstY, lastX, lastY, localName);
 
     if (platform.DrawCallback_SetSamplerLinear != nullptr) {
         drawList->AddCallback(platform.DrawCallback_SetSamplerLinear);
@@ -472,6 +445,18 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
         const ImVec2 a(originX + static_cast<float>(state.selectedX) * tile,
                        originY + static_cast<float>(state.selectedY) * tile);
         drawList->AddRect(a, ImVec2(a.x + tile, a.y + tile), toU32(palette().accent, 1.0f), 0, 0, 1.5f);
+    }
+
+    for (const auto& marker : state.tileMarkers) {
+        if (marker.x < firstX || marker.x > lastX || marker.y < firstY || marker.y > lastY) continue;
+        const ImVec2 min(originX + marker.x * tile, originY + marker.y * tile);
+        const ImVec2 max(min.x + tile, min.y + tile);
+        drawList->AddRect(min, max, marker.color, 0, 0, 1.5f);
+        if (marker.progress > 0.0f)
+            drawList->AddRectFilled(ImVec2(min.x, max.y - 2.0f),
+                                    ImVec2(min.x + tile * marker.progress, max.y), marker.color);
+        if (!marker.label.empty() && tile >= ImGui::CalcTextSize(marker.label.c_str()).x + 4.0f)
+            drawList->AddText(ImVec2(min.x + 2.0f, min.y + 1.0f), marker.color, marker.label.c_str());
     }
 
     // The canvas itself never acts: it reports a hovered tile every frame and a
@@ -750,7 +735,8 @@ void WorldCanvas::drawTileGrid(zephyr::bot::Bot& bot, const WorldCanvasState& st
 
 void WorldCanvas::drawEntities(zephyr::bot::Bot& bot, WorldCanvasState& state,
                                AtlasTextures& atlas, const ImVec2& origin, float tile, int32_t firstX,
-                               int32_t firstY, int32_t lastX, int32_t lastY) const {
+                               int32_t firstY, int32_t lastX, int32_t lastY,
+                               std::string_view localName) const {
     ImDrawList* drawList = ImGui::GetWindowDrawList();
     // The bounds are widened to float explicitly: a tile index is an int, and
     // the implicit conversion is a -Wconversion warning, which CI treats as an
@@ -797,14 +783,19 @@ void WorldCanvas::drawEntities(zephyr::bot::Bot& bot, WorldCanvasState& state,
 
     // Non player characters.
     if (bot.hasWorld()) {
-        for (const game::Npc& npc : bot.world().world().npcs()) {
-            const int32_t nx = static_cast<int32_t>(npc.x / 32.0f);
-            const int32_t ny = static_cast<int32_t>(npc.y / 32.0f);
-            if (!inView(static_cast<float>(nx), static_cast<float>(ny))) {
+        const auto npcs=bot.world().world().npcs();
+        const auto now=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        for (const game::Npc& npc : npcs) {
+            // Use the same movement snapshot as hunting; keep sub-tile pixels until rendering.
+            const auto position=npc.positionAt(now);
+            if(!position) continue;
+            const float nx=position->first/32.0f,ny=position->second/32.0f;
+            if (!inView(nx,ny)) {
                 continue;
             }
-            const ImVec2 centre(origin.x + (static_cast<float>(nx) + 0.5f) * tile,
-                                origin.y + (static_cast<float>(ny) + 0.5f) * tile);
+            const ImVec2 centre(origin.x + (nx + 0.5f) * tile,
+                                origin.y + (ny + 0.5f) * tile);
             drawList->AddCircleFilled(centre, tile * 0.3f, toU32(palette().warning, 0.9f), 12);
             if (tile >= 14.0f) {
                 char label[24];
@@ -836,22 +827,62 @@ void WorldCanvas::drawEntities(zephyr::bot::Bot& bot, WorldCanvasState& state,
         }
     }
 
-    // Players, the local one last so it sits on top.
-    if (state.showPlayers) {
-        std::vector<const game::Player*> players = bot.players().snapshot();
-        std::stable_partition(players.begin(), players.end(),
-                              [](const game::Player* p) { return !p->isLocal; });
-        for (const game::Player* player : players) {
-            if (!inView(static_cast<float>(player->x), static_cast<float>(player->y))) {
-                continue;
+    // Player names only: the characters themselves are not drawn (the layered
+    // avatar compositing was the canvas's most expensive and least verified
+    // path). A label at the player's tile is what tells a user where a bot or
+    // a guest stands, and its colour says what the world lock makes them:
+    // owner green, granted access light green, the selected bot accent.
+    if (state.showPlayerNames && bot.hasWorld()) {
+        const game::World& nameWorld = bot.world().world();
+        int32_t lockX = -1;
+        int32_t lockY = -1;
+        if (nameWorld.worldLockIndex() >= 0) {
+            lockX = nameWorld.worldLockIndex() % nameWorld.width();
+            lockY = nameWorld.worldLockIndex() / nameWorld.width();
+        }
+        for (const game::Player* player : bot.players().snapshot()) {
+            if (player == nullptr) continue;
+            // Below ~10 px a tile cannot carry readable text: the full-world
+            // fit would draw a wall of overlapping smudges. The local bot's
+            // name stays, so "where am I" survives every zoom.
+            if (tile < 10.0f && !player->isLocal) continue;
+            const float px = player->worldX / 32.0f;
+            const float py = (player->worldY + game::kPlayerFeetOffsetPixels) / 32.0f;
+            if (!inView(px, py)) continue;
+            const std::string_view raw = player->isLocal && !localName.empty()
+                ? localName : std::string_view(player->name);
+            if (raw.empty()) continue;
+            bool isOwner = false;
+            if (lockX >= 0 && player->userId > 0) {
+                const auto guard = nameWorld.readGuard();
+                const game::Tile* lock = nameWorld.tile(lockX, lockY);
+                isOwner = lock != nullptr && lock->isLock() &&
+                          lock->objectData == static_cast<uint32_t>(player->userId);
             }
-            const bool showWrench = player->netId > 0 && wrenchMode;
-            if (drawCharacter(*player, atlas, origin, tile, state.flatBlocks || state.performanceMode,
-                              showWrench, bot.items(), wrench)) {
-                state.clickedWrenchNetId = player->netId;
-            }
+            // Outside the guard: hasLockAccess takes its own shared lock.
+            const bool hasAccess = !isOwner && lockX >= 0 && player->userId > 0 &&
+                                   nameWorld.hasLockAccess(lockX, lockY,
+                                                           static_cast<uint32_t>(player->userId));
+            const std::string label = game::colorStripped(raw);
+            const ImVec2 textSize = ImGui::CalcTextSize(label.c_str());
+            const ImVec2 anchor(origin.x + (px + 0.5f) * tile, origin.y + py * tile);
+            const ImVec2 textPos(anchor.x - textSize.x * 0.5f,
+                                 anchor.y - tile - textSize.y - 2.0f);
+            const ImU32 color = playerNameColor(isOwner, hasAccess, player->isLocal);
+            drawList->AddText(ImVec2(textPos.x + 1.0f, textPos.y + 1.0f),
+                              IM_COL32(0, 0, 0, 220), label.c_str());
+            drawList->AddText(textPos, color, label.c_str());
         }
     }
+}
+
+ImU32 WorldCanvas::playerNameColor(bool isOwner, bool hasAccess, bool isLocal) {
+    if (isLocal) return toU32(palette().accent, 1.0f);
+    // The game's own convention: the world's owner reads green, a player the
+    // lock grants access to reads a lighter green, everyone else is plain.
+    if (isOwner) return IM_COL32(86, 200, 102, 255);
+    if (hasAccess) return IM_COL32(160, 234, 160, 255);
+    return toU32(palette().textPrimary, 1.0f);
 }
 
 void WorldCanvas::drawWrenchIcon(ImDrawList* draw, const AtlasRef& wrench,
@@ -865,91 +896,6 @@ void WorldCanvas::drawWrenchIcon(ImDrawList* draw, const AtlasRef& wrench,
                   IM_COL32(210, 224, 232, 255), icon::Wrench);
 }
 
-bool WorldCanvas::drawCharacter(const game::Player& player, AtlasTextures& atlas,
-                                const ImVec2& origin, float tile, bool flatBlocks, bool showWrench,
-                                const game::ItemDatabase* items, const AtlasRef& wrench) const {
-    ImDrawList* draw = ImGui::GetWindowDrawList();
-    const float size = std::max(tile, kMinCharacterPixels);
-    const ImVec2 anchor(origin.x + (player.worldX / 32.0f + 0.5f) * tile,
-                        origin.y + (player.worldY + game::kPlayerFeetOffsetPixels) / 32.0f * tile);
-    const ImU32 nameColor = playerColor(player.name, player.netId, player.isLocal);
-    if (flatBlocks) {
-        draw->AddCircleFilled(ImVec2(anchor.x, anchor.y - tile * 0.5f),
-                              std::max(2.0f, size * 0.30f), nameColor, 12);
-    } else {
-        const bool left = player.direction == 1;
-        const ImVec2 topLeft(anchor.x - size * 0.5f, anchor.y - size * (28.0f / 32.0f));
-        auto status = AtlasTextures::EntryState::Missing;
-        const auto head = atlas.acquireSprite("player_head.rttex", {0, 0, 32}, status);
-        const auto face = atlas.acquireSprite("player_face.rttex", {0, 0, 32}, status);
-        const ImU32 skin = packedTint(player.skinColor);
-        const ImU32 hair = packedTint(player.hairColor);
-        const auto clothing = [&](size_t slot) {
-            if (items != nullptr && player.clothing[slot] != 0) {
-                return atlas.acquireSprite(*items, player.clothing[slot], status);
-            }
-            return AtlasRef{};
-        };
-        auto wear = [&](size_t slot) {
-            const ImU32 tint = slot == game::clothingSlot::kHand || slot == game::clothingSlot::kShirt
-            ? skin : slot == game::clothingSlot::kHair ? hair : IM_COL32_WHITE;
-            addSprite(draw, clothing(slot), topLeft, size, tint, left);
-        };
-        // Existing full-cell layers; the retail animation rig is unknown.
-        wear(game::clothingSlot::kBack);
-        wear(game::clothingSlot::kAnces);
-        addSprite(draw, head, topLeft, size, skin, left);
-        wear(game::clothingSlot::kFeet);
-        wear(game::clothingSlot::kPants);
-        wear(game::clothingSlot::kShirt);
-        wear(game::clothingSlot::kHand);
-        addSprite(draw, face, topLeft, size, IM_COL32_WHITE, left);
-        wear(game::clothingSlot::kFace);
-        // The wire mapping is documented century-slot order; the catalogue
-        // stores the hair sprite in kMask (7). Until a capture resolves that
-        // naming mismatch, tint the known hair texture rather than all slot 7.
-        const auto* hairItem = items != nullptr ? items->find(player.clothing[game::clothingSlot::kMask])
-                                                 : nullptr;
-        addSprite(draw, clothing(game::clothingSlot::kMask), topLeft, size,
-                  hairItem != nullptr && hairItem->textureFile.starts_with("player_hair")
-                      ? hair : IM_COL32_WHITE, left);
-        wear(game::clothingSlot::kHair);
-        wear(game::clothingSlot::kNecklace);
-        if (!head.ready()) {
-            draw->AddCircleFilled(ImVec2(anchor.x, anchor.y - tile * 0.5f),
-                                  std::max(2.0f, size * 0.30f), player.skinColor != 0 ? skin : nameColor, 12);
-        }
-    }
-    if (!player.name.empty() && (showWrench || player.isLocal || tile >= 10.0f)) {
-        const std::string name = game::colorStripped(player.name);
-        const float nameWidth = ImGui::CalcTextSize(name.c_str()).x;
-        const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
-        const float wrenchSize = ImGui::GetFontSize();
-        const float wrenchWidth = showWrench ? gap + wrenchSize : 0.0f;
-        const ImVec2 pos(anchor.x - (nameWidth + wrenchWidth) * 0.5f,
-                         anchor.y - size - ImGui::GetFontSize() - 2.0f);
-        draw->AddText(ImVec2(pos.x + 1.0f, pos.y + 1.0f), IM_COL32(0, 0, 0, 220), name.c_str());
-        draw->AddText(pos, nameColor, name.c_str());
-        if (showWrench) {
-            // Register the button before the canvas so it owns the click
-            // wherever its hit area overlaps a tile.
-            const ImVec2 cursor = ImGui::GetCursorScreenPos();
-            const ImVec2 iconPos(pos.x + nameWidth + gap, pos.y);
-            ImGui::SetCursorScreenPos(iconPos);
-            ImGui::PushID(player.netId);
-            const bool clicked = ImGui::InvisibleButton("##player_wrench", ImVec2(wrenchSize, wrenchSize));
-            ImGui::PopID();
-            drawWrenchIcon(draw, wrench, iconPos, wrenchSize);
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                ImGui::SetTooltip("Open player wrench menu");
-            }
-            ImGui::SetCursorScreenPos(cursor);
-            return clicked;
-        }
-    }
-    return false;
-}
 std::string WorldCanvas::tooltipFor(const zephyr::bot::Bot& bot, int32_t x, int32_t y) const {
     const game::World& world = bot.world().world();
     const game::Tile* tile = world.tile(x, y);

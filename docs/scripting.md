@@ -400,10 +400,24 @@ World object: fields `name`, `x`/`width`, `y`/`height`, `tile_count`, `version`,
 `.version()`, `.tileCount()`.
 
 **Tile fields:** `fg`/`foreground`, `bg`/`background`, `flags`, `parent` (a tile
-*index*), `object` (the extra-data kind), `foreground_name`.
+*index*), `object` (the extra-data kind), `foreground_name`, `seed_age` (the
+seed extra's decoded growth age in seconds; zero when no seed extra exists).
 **Tile methods:** `hasExtra()`, `getExtra()` (`{ kind = n }` or `nil`),
 `canHarvest()` (true when the extra kind is seed data), `hasFlag(flag)`,
-`getParent()` (the raw index).
+`getParent()` (the raw index), `isReadyToHarvest()` (true only for a seed tile
+with seed extra data whose seedling flag is clear, or whose decoded age reaches
+its positive `grow_time` from `items.dat`). A clear seedling flag is sufficient
+even when `grow_time` is unknown; a still-flagged seed needs a known grow time
+and sufficient age. Age comes from the current world snapshot, not a live server
+countdown.
+
+```lua
+local world = getWorld()
+local tile = world and world:getTile(10, 20)
+if tile and tile:isReadyToHarvest() then
+    print("Tree at (10, 20) is ready to harvest")
+end
+```
 
 **Dropped object fields:** `id`, `count`, `flags`, `oid` (uid), `x`, `y` — world
 pixels, not tiles.
@@ -512,10 +526,10 @@ Verbs the engine cannot back report honestly rather than pretending:
   per script, so use a separate script.
 - `bot:stopScript()` does nothing; a script stops itself by returning.
 - `bot:getLogin()` reports an empty `mac`/`rid`.
-- `bot:setMac`, `bot:setRid`, `bot:updateBot`, `bot:setCountry` return `true` and
-  change nothing; `bot:setSkin(1..6)` is validated then accepted for the next
-  reconnect, because the skin reaches the server through the login identity, not
-  a packet.
+- `bot:setMac`, `bot:setRid`, `bot:updateBot`, `bot:setCountry` and
+  `bot:setSkin(1..6)` return `false, message` with `NOT_IMPLEMENTED` because the
+  engine does not apply those changes. Earlier versions silently returned true;
+  scripts must check the result. Invalid skin numbers remain argument failures.
 - `runThread` invokes the callback inline; there is no second thread.
 - `world.hasAdventure()` is always false and `world:getAdventures()` is empty.
 - `bot.level` is always `nil`.
@@ -539,3 +553,27 @@ A script error is reported to the console and the log, and the script is stopped
 rather than left in a broken state. The error codes are `LUA_RUNTIME_ERROR`,
 `LUA_SCRIPT_NOT_FOUND`, `LUA_SCRIPT_EXISTS`, `LUA_SYNTAX_ERROR`, `LUA_TIMEOUT`,
 `LUA_SANDBOX_VIOLATION`, `LUA_MODULE_ERROR` and `LUA_SCRIPT_NOT_RUNNING`.
+
+
+### December 2 release hardening
+
+The runtime's per-script memory cap now accounts live Lua allocations separately
+from the configured limit, credits frees and updates only after a successful
+reallocation. Raising the cap with `setRuntimeConfig` affects the existing
+runtime; zero remains unlimited. A cap too small for standard-library setup
+reports an unavailable runtime rather than invoking an unprotected Lua panic.
+Runtime configuration changes share the script execution lock.
+
+Repeated chunk execution now restores the caller's Lua stack on success and
+failure. Both execution modes load text source and report syntax errors using
+Lua's loader status. Starting a new run after an interrupt restores the normal
+instruction hook, so a stopped-and-restarted script keeps its instruction limit.
+These guarantees are covered by local regression tests; live account actions
+and remote HTTP behavior require separate integration validation.
+
+
+Tile-returning APIs (`getTile`, `getTiles`, `getTilesSafe`, including world method
+forms) copy tiles while holding the world read lock, then release it before
+creating Lua tables. Player-returning Bot/World APIs use owning PlayerManager
+snapshots. Returned tables are snapshots; fetch again for a new world/player
+state. No owning lock is held across Lua allocation/error paths.

@@ -88,6 +88,11 @@ size_t Inventory::freeSlots() const { return kTotalSlots - usedSlots(); }
 
 bool Inventory::isFull() const { return freeSlots() == 0; }
 
+uint32_t Inventory::version() const {
+    std::lock_guard lock(mutex_);
+    return version_;
+}
+
 std::vector<Inventory::Entry> Inventory::entries() const {
     std::lock_guard lock(mutex_);
     std::vector<Entry> out;

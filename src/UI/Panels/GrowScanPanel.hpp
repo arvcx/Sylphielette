@@ -25,7 +25,9 @@ namespace zephyr::ui {
 
 class GrowScanPanel {
 public:
-    void draw(PanelContext& context);
+    /// `embedded` draws the body into the caller's window instead of opening a
+    /// page child, so the bot detail page can host it as a sub-tab.
+    void draw(PanelContext& context, bool embedded = false);
 
 private:
     /// Rescans when the bot/world changed, Refresh was pressed, or the

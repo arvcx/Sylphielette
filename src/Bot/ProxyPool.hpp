@@ -35,6 +35,7 @@ namespace zephyr::bot {
 using core::Result;
 
 class Bot;
+struct ProxyCheckOutcome;
 
 /// One proxy in the pool. The password is deliberately not here.
 struct ProxyEntry {
@@ -47,6 +48,7 @@ struct ProxyEntry {
     /// the game must not be handed to a bot that needs the game.
     bool udpCapable = false;
     bool probed = false;
+    bool quickChecked = false;
     uint32_t latencyMs = 0;
     uint32_t consecutiveFailures = 0;
 
@@ -162,6 +164,7 @@ public:
     void noteProbe(const std::string& host, uint16_t port, bool udpCapable, uint32_t latencyMs);
     /// Records a failure, so an entry that has been failing stops being offered.
     void noteFailure(const std::string& host, uint16_t port);
+    void recordQuickCheck(const ProxyCheckOutcome& outcome);
 
     /// Records a full health-check outcome: TCP handshake, UDP ASSOCIATE and
     /// round-trip latency, plus the wall-clock time. A check that reached the

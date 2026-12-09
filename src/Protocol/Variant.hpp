@@ -110,6 +110,7 @@ public:
     [[nodiscard]] bool asBool(bool fallback = false) const;
     [[nodiscard]] std::string asString(std::string fallback = {}) const;
     [[nodiscard]] const Vec2* vec2() const noexcept { return std::get_if<Vec2>(&value_); }
+    [[nodiscard]] const Vec3* vec3() const noexcept { return std::get_if<Vec3>(&value_); }
     [[nodiscard]] const VariantList& asList() const;
     [[nodiscard]] VariantList& asList();
     [[nodiscard]] VariantList* listPtr();

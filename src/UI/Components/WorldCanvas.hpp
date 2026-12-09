@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -41,11 +42,6 @@ inline constexpr float kZoomStep = 1.2f;
 /// always had; above it the release publishes no click, so panning the map can
 /// never also send the bot somewhere.
 inline constexpr float kDragThresholdPixels = 4.0f;
-/// Smallest a character is drawn, in screen pixels, centred on its own tile. A
-/// 100x60 world fitted into a panel is 4-8 px per tile, which is smaller than a
-/// name and all but invisible for a body; the floor keeps a player findable
-/// without changing the tile scale around them.
-inline constexpr float kMinCharacterPixels = 12.0f;
 
 struct WorldCanvasState {
     /// Smallest tile at the fit scale, in screen pixels. The tile size is derived
@@ -94,9 +90,13 @@ struct WorldCanvasState {
     bool gameLook = false;
     bool showGrid = true;
     bool showDrops = true;
+    /// Name labels for the players in the world. Characters are not drawn, so
+    /// these are the only way to tell where a bot or a player stands; the
+    /// label colour says who owns the place (owner green, granted access light
+    /// green, everyone else neutral, the selected bot accent).
+    bool showPlayerNames = true;
     /// Dropped sprites may be smaller than terrain without shifting their centre.
     float dropScale = 1.0f;
-    bool showPlayers = true;
     /// Show wrench targets while the Controls hotbar has the tool selected.
     bool showWrenches = false;
     bool showWalkable = false;
@@ -112,6 +112,14 @@ struct WorldCanvasState {
     /// Runtime-only: set by draw() from the application's Performance setting.
     /// Kept separate so turning the setting off never erases the local toggle.
     bool performanceMode = false;
+    struct TileMarker {
+        int32_t x;
+        int32_t y;
+        uint32_t color;
+        std::string label;
+        float progress = 0.0f;
+    };
+    std::vector<TileMarker> tileMarkers;
     int32_t selectedX = -1;
     int32_t selectedY = -1;
     int32_t hoverX = -1;
@@ -155,7 +163,7 @@ public:
     /// Draws the canvas for one bot. `atlas` supplies the sprite textures;
     /// `budget` is how many queued atlases may be decoded this frame.
     void draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasTextures& atlas,
-              size_t budget = 2, bool performanceMode = false);
+              size_t budget = 2, bool performanceMode = false, bool hideJammerBotNames = false);
 
     /// Draws an empty placeholder with a real explanation.
     void drawEmpty(const std::string& hint);
@@ -169,11 +177,11 @@ public:
     /// the legend and a test all agree on it. 0xAABBGGRR, ready for ImGui.
     [[nodiscard]] static uint32_t blockColor(uint16_t itemId, uint8_t actionType);
 
-    /// A stable colour for a remote player marker, derived from the player's
-    /// name (and net id as a fallback), so each bot/avatar keeps one colour for
-    /// the whole session and two players rarely collide. The local player is
-    /// always `localColor`.
-    [[nodiscard]] static uint32_t playerColor(const std::string& name, uint32_t netId, bool local);
+    /// The colour of a player's name label: the world lock's owner reads green,
+    /// a player the lock grants access to light green, everyone else plain, and
+    /// the selected bot in the accent. Pure, so the ordering is pinned without
+    /// a world.
+    [[nodiscard]] static ImU32 playerNameColor(bool isOwner, bool hasAccess, bool isLocal);
 
     /// Where a wheel scroll puts the view: `offset` moved by `delta` in screen
     /// pixels, clamped so the world's edge stops at the view's edge instead of
@@ -206,11 +214,7 @@ private:
                       int32_t lastY) const;
     void drawEntities(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasTextures& atlas,
                       const ImVec2& origin, float tile, int32_t firstX, int32_t firstY, int32_t lastX,
-                      int32_t lastY) const;
-    /// Draws the body and worn clothing, or a marker in flat-block mode.
-    bool drawCharacter(const game::Player& player, AtlasTextures& atlas, const ImVec2& origin,
-                       float tile, bool flatBlocks, bool showWrench,
-                       const game::ItemDatabase* items, const AtlasRef& wrench) const;
+                      int32_t lastY, std::string_view localName) const;
     static void drawWrenchIcon(ImDrawList* draw, const AtlasRef& wrench, const ImVec2& topLeft, float size);
 
     /// Adds one sprite from an atlas to the draw list. The ref is a crop of its

@@ -172,6 +172,7 @@ TaskState AutoGeigerTask::prepare(Bot& bot, uint64_t now) {
     if (!inventory.has(kChargedCounter) && !inventory.has(kDepletedCounter)) {
         return pickup(bot, now);
     }
+    pickupDeadline_ = 0;
     if (const auto arrived = travel(bot, settings_.huntWorld, now); arrived != TaskState::Running) {
         return arrived;
     }
@@ -228,34 +229,12 @@ TaskState AutoGeigerTask::pickup(Bot& bot, uint64_t now) {
     if (const auto arrived = travel(bot, settings_.pickupWorld, now); arrived != TaskState::Running) {
         return arrived;
     }
-    const auto* player = bot.localPlayer();
-    if (player == nullptr) return TaskState::Waiting;
-    const auto objects = bot.world().world().droppedItems();
-    const game::DroppedItem* nearest = nullptr;
-    int64_t best = std::numeric_limits<int64_t>::max();
-    for (const auto& drop : objects) {
-        if (drop.itemId != kChargedCounter && drop.itemId != kDepletedCounter) continue;
-        const auto distance = distanceSquared(drop.tileX() - player->x, drop.tileY() - player->y);
-        if (distance < best) {
-            best = distance;
-            nearest = &drop;
-        }
-    }
-    if (nearest == nullptr) {
-        actionAt_ = now + 3000;
-        return TaskState::Waiting;
-    }
-    if (best > 2) {
-        const auto walked = bot.walkTo(nearest->tileX(), nearest->tileY());
-        if (!walked.isOk() && !pacedOut(walked) &&
-            walked.error().code() != ErrorCode::BOT_PATH_INVALIDATED) {
-            return fail(bot, "Cannot walk to the counter in the pickup world.");
-        }
-        actionAt_ = now + 250;
-    } else {
-        static_cast<void>(bot.collectObject(nearest->x, nearest->y, nearest->uid));
-        actionAt_ = now + 1200;
-    }
+    if (pickupDeadline_ == 0) pickupDeadline_ = now + 30000;
+    if (now >= pickupDeadline_) return fail(bot, "Counter pickup timed out; check world access, dropped counters and inventory capacity.");
+    const uint16_t counters[]={kChargedCounter,kDepletedCounter};
+    const auto result=pickupMaterials(bot,counters);
+    if(result.hasError()) return fail(bot,"Could not retrieve a counter from the pickup world.");
+    actionAt_=now+(result.value()==MaterialPickup::Requested?1200:250);
     return TaskState::Waiting;
 }
 
@@ -381,13 +360,14 @@ TaskState AutoGeigerTask::deposit(Bot& bot, uint64_t now) {
     }
     const uint32_t count = bot.inventory().countOf(reward->id);
     if (beforeDrop_) {
-        if (count >= *beforeDrop_) {
-            bot.log(core::LogLevel::Warn, "AutoGeiger: deposit unconfirmed for item %u; keeping the rest.",
-                    static_cast<unsigned>(reward->id));
-            phase_ = Phase::Recharge;
+        if (dropAmount_ <= *beforeDrop_ && count <= *beforeDrop_ - dropAmount_) {
+            reward->amount = 0;
+            beforeDrop_.reset();
+            dropAmount_ = 0;
+            return TaskState::Waiting;
         }
-        reward->amount = 0;
-        beforeDrop_.reset();
+        if (now >= dropDeadline_) return fail(bot, "Geiger reward deposit was not fully confirmed; keeping the remaining items.");
+        actionAt_ = now + 100;
         return TaskState::Waiting;
     }
     const uint32_t gained = count > reward->baseline ? count - reward->baseline : 0;
@@ -395,11 +375,14 @@ TaskState AutoGeigerTask::deposit(Bot& bot, uint64_t now) {
         reward->amount = 0;
         return TaskState::Waiting;
     }
-    const auto result = bot.drop(reward->id, std::min(gained, reward->amount));
+    const auto amount = std::min(gained, reward->amount);
+    const auto result = bot.dropProtected(reward->id, amount);
     if (pacedOut(result)) return TaskState::Waiting;
     if (!result.isOk()) return fail(bot, "Could not deposit the Geiger reward.");
     beforeDrop_ = count;
-    actionAt_ = now + 2500;
+    dropAmount_ = amount;
+    dropDeadline_ = now + 10000;
+    actionAt_ = now + 100;
     return TaskState::Waiting;
 }
 
@@ -433,6 +416,14 @@ TaskState AutoGeigerTask::update(Bot& bot, uint64_t now) {
 
 void AutoGeigerTask::stop(Bot& bot) {
     stopped_.store(true);
+    if (beforeDrop_) {
+        const auto reward=std::ranges::find_if(rewards_,[](const Reward& value){return value.amount>0;});
+        if (reward!=rewards_.end()) bot.cancelProtectedDrop(reward->id);
+    }
+    bot.stopRetryingAutomationWarp(settings_.huntWorld);
+    bot.stopRetryingAutomationWarp(settings_.pickupWorld);
+    bot.stopRetryingAutomationWarp(settings_.lootWorld);
+    bot.stopWalk();
     bot.setActivity(ActivityState::Idle);
 }
 

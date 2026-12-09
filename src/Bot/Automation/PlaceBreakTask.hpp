@@ -70,8 +70,15 @@ public:
 
     /// The decision for one cell, given what the tile holds, whether the bag
     /// still carries the block and how much punch budget is left.
+    ///
+    /// The two mode flags map to the card's two switches: `punchOnly` is
+    /// "Enable Punch" without "Enable Place" (break what is on the selected
+    /// tiles, never fill), `placeOnly` is "Enable Place" without "Enable Punch"
+    /// (fill empty tiles, never break). Both false is the classic place and
+    /// break, both true is refused by start().
     [[nodiscard]] static CellAction actionFor(uint16_t foreground, uint16_t blockItem,
-                                              bool haveBlock, int32_t punchesLeft);
+                                              bool haveBlock, int32_t punchesLeft,
+                                              bool punchOnly = false, bool placeOnly = false);
 
     [[nodiscard]] uint16_t blockItem() const noexcept { return blockItem_; }
     [[nodiscard]] uint32_t mask() const noexcept { return mask_; }
@@ -127,6 +134,8 @@ private:
         /// A placement was sent; do not send another until the server shows the
         /// block on the tile or this deadline passes.
         uint64_t pendingUntilMs = 0;
+        /// Slow retry deadline after repeated placements without confirmation.
+        uint64_t placeRetryAtMs = 0;
         /// The hits on this tile.
         HitWindow hits;
     };
@@ -154,10 +163,16 @@ private:
     int32_t lastTileY_ = 0;
     uint64_t delayStartedAtMs_ = 0;
     CellAction delayedAction_ = CellAction::Skip;
+    /// Set while the loop waits for the block to be restocked. The wait log
+    /// fires once per wait, not once per tick.
+    bool waitingForStock_ = false;
+    /// The restock wait has been logged for the current wait. Cleared when the
+    /// bag restocks so a later dry spell logs again.
+    bool stockWaitLogged_ = false;
     int32_t anchorX_ = -1;
     int32_t anchorY_ = -1;
-    // Break-above-first budget: foreign block sitting on the tile directly
-    // above the bot (dx==0, dy==-1) is punched before any place/punch cycle.
+    // Break-above-first budget: foreign block sitting directly above the bot is
+    // punched first only when that tile is selected.
     // -1 = not yet captured for the current foreground. Capped so a
     // high-health foreign block (a lock) cannot hog every tick; once the
     // budget is spent the loop carries on with PnB (the give-up is logged

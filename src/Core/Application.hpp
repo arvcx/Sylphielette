@@ -95,6 +95,15 @@ private:
     /// rather than the bots themselves, so no bot lock is held across IPC work.
     void updateDiscordPresence();
 
+    /// Drives the Global Banwave Monitor: refreshes the collector's credentials
+    /// on a coarse cadence, feeds it the per-bot connection state, submits a
+    /// telemetry flush/status poll to the task pool, and lets the connection
+    /// manager apply the protective disconnect/reconnect policy.
+    ///
+    /// Cheap per frame: the HTTP work happens on the pool, and the credential
+    /// reads (which touch the secrets file) are gated behind a timer.
+    void updateBanwaveMonitor();
+
 public:
 
     /// Aggregate status for the dashboard and the status bar.
@@ -118,6 +127,14 @@ private:
     /// True while a heartbeat is in flight, so a slow server cannot produce a
     /// queue of overlapping requests.
     std::atomic<bool> heartbeatInFlight_{false};
+
+    /// Next refresh of the monitor's credentials/server, on the uptime clock.
+    uint64_t nextMonitorRefreshMs_ = 0;
+    /// Cached monitor credentials, refreshed on the cadence above. The secrets
+    /// file is read here rather than every frame.
+    std::string monitorCode_;
+    std::string monitorMachineId_;
+    std::string monitorServer_;
     /// Null until configured, and stays null when no application id is set.
     std::unique_ptr<DiscordPresence> presence_;
 

@@ -3,6 +3,7 @@
 #include "Bot/Bot.hpp"
 #include "Game/Inventory/Inventory.hpp"
 #include "Scripting/ScriptContext.hpp"
+#include "Scripting/LuaArguments.hpp"
 
 extern "C" {
 #include <lauxlib.h>
@@ -40,7 +41,7 @@ int getInventory(lua_State* lua) {
 
 int getItem(lua_State* lua) {
     bot::Bot* bot = inventoryBot(lua);
-    const auto itemId = static_cast<uint16_t>(luaL_checkinteger(lua, 1));
+    const auto itemId = checkedInteger<uint16_t>(lua, 1);
     if (bot == nullptr) {
         lua_pushnil(lua);
         return 1;
@@ -71,7 +72,7 @@ int getItem(lua_State* lua) {
 
 int getItemCount(lua_State* lua) {
     bot::Bot* bot = inventoryBot(lua);
-    const auto itemId = static_cast<uint16_t>(luaL_checkinteger(lua, 1));
+    const auto itemId = checkedInteger<uint16_t>(lua, 1);
     lua_pushinteger(lua, bot == nullptr ? 0 : static_cast<lua_Integer>(bot->inventory().countOf(itemId)));
     return 1;
 }
@@ -120,7 +121,7 @@ int selectItem(lua_State* lua) {
         lua_pushboolean(lua, 0);
         return 1;
     }
-    bot->inventory().setSelectedItem(static_cast<uint16_t>(luaL_checkinteger(lua, 1)));
+    bot->inventory().setSelectedItem(checkedInteger<uint16_t>(lua, 1));
     return 0;
 }
 
@@ -204,7 +205,7 @@ int getInfo(lua_State* lua) {
     }
     const game::ItemDefinition* item = nullptr;
     if (lua_isnumber(lua, 1)) {
-        item = items->find(static_cast<uint32_t>(lua_tointeger(lua, 1)));
+        item = items->find(checkedInteger<uint32_t>(lua, 1));
     } else if (lua_isstring(lua, 1)) {
         // A numeric string is an id, not a name: `getInfo("242")` and
         // `getInfo(242)` have to agree, or a script that reads an id out of a

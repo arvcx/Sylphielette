@@ -1,4 +1,6 @@
 #include "Game/Net/GrowtopiaLogin.hpp"
+#include "Game/Net/ClientIdentityProfile.hpp"
+#include "Core/Update.hpp"
 
 #include <algorithm>
 #include <array>
@@ -121,6 +123,20 @@ GrowtopiaConstants growtopiaConstants() {
 void setGrowtopiaConstants(GrowtopiaConstants constants) {
     const std::lock_guard lock(identityMutex);
     identityStorage() = std::move(constants);
+}
+
+core::Status adoptClientIdentityProfile(const ClientIdentityProfile& profile) {
+    const std::lock_guard lock(identityMutex);
+    return applyClientIdentityProfile(identityStorage(),profile);
+}
+bool adoptDiscoveredGameVersion(std::string_view version) {
+    if(version.empty() || version.size()>32 || !std::ranges::all_of(version,[](unsigned char c){return (c>='0'&&c<='9')||c=='.';})) return false;
+    const auto parsed=parseLatestGameVersion("{\"version\":\""+std::string(version)+"\"}");
+    if(parsed.hasError()) return false;
+    const std::lock_guard lock(identityMutex);
+    auto& current=identityStorage();
+    if(core::compareVersions(parsed.value(),current.gameVersion)<=0) return false;
+    current.gameVersion=parsed.value();return true;
 }
 
 namespace {

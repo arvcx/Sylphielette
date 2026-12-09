@@ -221,6 +221,7 @@ class FactoryTask final : public AutomationTask {
 public:
     explicit FactoryTask(FactoryPlan plan) : plan_(std::move(plan)) {}
     [[nodiscard]] const char* name() const override { return "factory"; }
+    [[nodiscard]] core::Status validate(const Bot& bot) const;
     core::Status start(Bot& bot) override;
     TaskState update(Bot& bot, uint64_t now) override;
     void stop(Bot& bot) override;
@@ -253,6 +254,9 @@ private:
     uint32_t beforeDrop_ = 0;
     uint32_t requestedDrop_ = 0;
     bool breaking_ = false;
+    std::string activeTarget_;
+    uint64_t worldGeneration_ = 0;
+    bool arrived_ = false;
 };
 
 class FarmRotationTask final : public AutomationTask {
@@ -278,6 +282,9 @@ private:
     uint64_t phaseAtMs_ = 0;
     uint64_t restUntilMs_ = 0;
     uint64_t warpRequestedAtMs_ = 0;
+    uint64_t worldGeneration_ = 0;
+    uint64_t dropRequestedAtMs_ = 0;
+    bool arrived_ = false;
     bool warpFailed_ = false;
     bool dropRequested_ = false;
     uint32_t seedsBeforeDrop_ = 0;

@@ -11,15 +11,30 @@ namespace zephyr::bot {
 namespace {
 constexpr const char* kSubsystem = "bot.automation";
 constexpr size_t kMaxHistory = 40;
+void stopTask(const TaskPtr& task, Bot& owner) noexcept {
+    try { task->stop(owner); }
+    catch (const std::exception& error) { LUM_ERROR(kSubsystem,"task cleanup threw: %s",error.what()); }
+    catch (...) { LUM_ERROR(kSubsystem,"task cleanup threw an unknown exception"); }
+}
 }
 
 AutomationManager::~AutomationManager() { cancelAll(); }
+
+std::string_view AutomationManager::disabledReason(std::string_view name) noexcept {
+    if(name=="auto-ghost") return "Ghost Hunt is temporarily disabled pending verification.";
+    if(name=="auto-crime") return "Auto Crime is temporarily disabled pending verification.";
+    if(name=="auto-surgery") return "Auto Surgery is temporarily disabled pending verification.";
+    return {};
+}
 
 core::Status AutomationManager::enqueue(TaskPtr task, uint32_t maxAttempts) {
     if (!task) {
         return Error(ErrorCode::INVALID_ARGUMENT, "cannot queue a null task");
     }
     const std::string name = task->name() != nullptr ? std::string(task->name()) : std::string();
+    if(name.empty()) return Error(ErrorCode::INVALID_ARGUMENT,"an automation task must have a name");
+    if(const auto reason=disabledReason(name);!reason.empty())
+        return Error(ErrorCode::NOT_IMPLEMENTED,std::string(reason));
     {
         std::lock_guard lock(mutex_);
         if (queue_.size() >= 32) {
@@ -49,7 +64,7 @@ void AutomationManager::cancelAll() {
     }
     for (auto& entry : pending) {
         if (entry.task && entry.state == TaskState::Running) {
-            entry.task->stop(*owner_);
+            stopTask(entry.task,*owner_);
         }
         entry.state = TaskState::Cancelled;
         ++cancelled_;
@@ -76,7 +91,7 @@ bool AutomationManager::suspendForReconnect(std::string_view currentWorld) {
         record(std::string("waiting to reconnect and resume ") + suspended->name() +
                " in " + resumeWorld_);
     }
-    suspended->stop(*owner_);
+    stopTask(suspended,*owner_);
     return true;
 }
 
@@ -132,7 +147,7 @@ core::Status AutomationManager::cancelMatchingTask(std::string_view name, const 
         queue_.erase(found);
     }
     if (running && owner_ != nullptr) {
-        running->stop(*owner_);
+        stopTask(running,*owner_);
     }
     ++cancelled_;
     {
@@ -148,8 +163,15 @@ void AutomationManager::tick(uint64_t now) {
         return;
     }
 
+    TaskPtr disabled;
+    {
+        std::lock_guard lock(mutex_);
+        if(!queue_.empty() && !disabledReason(queue_.front().task->name()).empty()) disabled=queue_.front().task;
+    }
+    if(disabled) { static_cast<void>(cancelTask(disabled)); return; }
+
     TaskPtr running;
-    TaskState state = TaskState::Pending;
+    bool needsStart = false;
     {
         std::lock_guard lock(mutex_);
         if (queue_.empty()) {
@@ -187,19 +209,10 @@ void AutomationManager::tick(uint64_t now) {
             resumeJoinSent_ = false;
         }
         if (entry.state == TaskState::Pending) {
-            const core::Status started = entry.task->start(*owner_);
-            if (!started.isOk()) {
-                LUM_WARN(kSubsystem, "task '%s' refused to start: %s", entry.task->name(),
-                         started.error().toString().c_str());
-                record(std::string("could not start ") + entry.task->name() + ": " +
-                       started.error().toString());
-                ++failed_;
-                queue_.pop_front();
-                return;
-            }
-            entry.state = TaskState::Running;
-            entry.startedAtMs = now;
-            ++started_;
+            // Claim the entry before releasing the queue lock; cancellation can still remove it.
+            needsStart=true;
+            entry.state=TaskState::Running;
+            entry.startedAtMs=now;
         }
         if (entry.state != TaskState::Running) {
             return; // cancelled or waiting
@@ -207,7 +220,26 @@ void AutomationManager::tick(uint64_t now) {
         running = entry.task;
     }
 
-    static_cast<void>(state);
+    if(running && needsStart) {
+        core::Status started=Status::ok();
+        try { started=running->start(*owner_); }
+        catch(const std::exception& error) { started=Error(ErrorCode::BOT_ACTION_FAILED,error.what()); }
+        catch(...) { started=Error(ErrorCode::BOT_ACTION_FAILED,"task startup threw an unknown exception"); }
+        bool active=false;
+        {
+            std::lock_guard lock(mutex_);
+            const auto found=std::ranges::find_if(queue_,[&](const auto& entry){return entry.task==running;});
+            if(found!=queue_.end()) {
+                if(!started.isOk()) {
+                    record(std::string("could not start ")+running->name()+": "+started.error().toString());
+                    ++failed_;
+                    if(found==queue_.begin()) {resumeWorld_.clear();resumeJoinSent_=false;}
+                    queue_.erase(found);
+                } else if(found->state==TaskState::Running) {active=true;++started_;}
+            }
+        }
+        if(!active) {stopTask(running,*owner_);return;}
+    }
 
     if (running) {
         TaskState next = TaskState::Running;
@@ -222,6 +254,7 @@ void AutomationManager::tick(uint64_t now) {
         }
 
         TaskPtr finished;
+        core::EventPtr terminalEvent;
         {
             std::lock_guard lock(mutex_);
             // The lock was released across update(), and cancelAll() swaps the queue
@@ -274,8 +307,8 @@ void AutomationManager::tick(uint64_t now) {
                 }
                 if (isTerminal(entry.state)) {
                     if (owner_->eventBus() != nullptr) {
-                        owner_->eventBus()->publish(std::make_shared<core::TaskEvent>(
-                            owner_->id(), running->name(), toString(entry.state)));
+                        terminalEvent=std::make_shared<core::TaskEvent>(
+                            owner_->id(), running->name(), toString(entry.state));
                     }
                     finished = running;
                     queue_.erase(found);
@@ -289,8 +322,9 @@ void AutomationManager::tick(uint64_t now) {
         // because stop() reaches into the Bot, and a future task that stops by
         // cancelling a sibling would deadlock here.
         if (finished) {
-            finished->stop(*owner_);
+            stopTask(finished,*owner_);
         }
+        if(terminalEvent && owner_->eventBus()!=nullptr) owner_->eventBus()->publish(std::move(terminalEvent));
     }
 }
 

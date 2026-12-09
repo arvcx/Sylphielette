@@ -43,6 +43,7 @@ LuaScript::~LuaScript() {
 
 void LuaScript::setRuntimeConfig(const ScriptRuntimeConfig& config) {
     std::lock_guard lock(mutex_);
+    std::lock_guard<std::recursive_mutex> exec(execLock_);
     config_ = config;
     if (runtime_ != nullptr) {
         runtime_->setConfig(config);

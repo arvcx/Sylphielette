@@ -87,7 +87,7 @@ std::vector<DropGroup> groupDrops(const zephyr::game::WorldScanResult& scan) {
 
 } // namespace
 
-void GrowScanPanel::draw(PanelContext& context) {
+void GrowScanPanel::draw(PanelContext& context, bool embedded) {
     core::AppContext& app = *context.app;
     zephyr::bot::Bot* bot = nullptr;
     if (app.bots != nullptr && context.selectedBotId != 0) {
@@ -102,7 +102,7 @@ void GrowScanPanel::draw(PanelContext& context) {
         settingsSeeded_ = true;
     }
 
-    if (beginPanelPage("growscan_page")) {
+    if (embedded || beginPanelPage("growscan_page")) {
         const auto showEmpty = [&context](const char* title, Page page, const char* label) {
             emptyState(title, {}, icon::ViewError, label, [&context, page] {
                 context.requestPage = static_cast<int>(page);
@@ -136,7 +136,9 @@ void GrowScanPanel::draw(PanelContext& context) {
             }
         }
     }
-    endPanelPage();
+    if (!embedded) {
+        endPanelPage();
+    }
 }
 
 void GrowScanPanel::refreshIfDue(zephyr::bot::Bot& bot) {
@@ -264,6 +266,11 @@ void GrowScanPanel::rebuildView(int sortColumn, bool ascending) {
 }
 
 void GrowScanPanel::drawBlocks() {
+    // One owner of the scroll. The table used to fill exactly the remaining
+    // space and carry ScrollY itself; nested inside the detail page's own
+    // scrolling child the wheel then had two windows to argue over, and the
+    // rows could not be reached. The child below scrolls and the table grows to
+    // its rows, the same pattern the log list uses.
     DataTable table("##growscan_blocks",
                     {{"ID", 54.0f, false, true, true, false},
                      {"Item", 0.0f, true, true, false, false},
@@ -271,7 +278,7 @@ void GrowScanPanel::drawBlocks() {
                      {"Count", 64.0f, false, true, true, false},
                      {"Share", 60.0f, false, true, true, false}},
                     ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
-                        ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollY);
+                        ImGuiTableFlags_SizingFixedFit);
 
     // Read the sort before begin(): the header click that changed it happened on
     // the previous frame, and the view has to be rebuilt in that order.
@@ -286,7 +293,9 @@ void GrowScanPanel::drawBlocks() {
         emptyState("No matching blocks");
         return;
     }
-    if (table.begin(ImVec2(0.0f, ImGui::GetContentRegionAvail().y))) {
+    const float height = std::max(120.0f, ImGui::GetContentRegionAvail().y);
+    ImGui::BeginChild("##growscan_blocks_scroll", ImVec2(0.0f, height), ImGuiChildFlags_None);
+    if (table.begin(ImVec2(0.0f, 0.0f))) {
         for (const game::ScanBlock* row : view_) {
             if (!table.nextRow()) continue;
             const std::string id = std::to_string(row->id);
@@ -305,6 +314,7 @@ void GrowScanPanel::drawBlocks() {
         }
     }
     table.end();
+    ImGui::EndChild();
 }
 
 void GrowScanPanel::drawFloating(zephyr::bot::Bot& bot) {
@@ -341,8 +351,10 @@ void GrowScanPanel::drawFloating(zephyr::bot::Bot& bot) {
                      {"Nearest", 84.0f, false, true, false, false},
                      {"Distance", 76.0f, false, true, true, false}},
                     ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
-                        ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollY);
-    if (table.begin(ImVec2(0.0f, ImGui::GetContentRegionAvail().y))) {
+                        ImGuiTableFlags_SizingFixedFit);
+    const float dropHeight = std::max(120.0f, ImGui::GetContentRegionAvail().y);
+    ImGui::BeginChild("##growscan_drops_scroll", ImVec2(0.0f, dropHeight), ImGuiChildFlags_None);
+    if (table.begin(ImVec2(0.0f, 0.0f))) {
         for (const DropGroup& group : groups) {
             ImGui::PushID(static_cast<int>(group.id));
             if (table.nextRow()) {
@@ -368,6 +380,7 @@ void GrowScanPanel::drawFloating(zephyr::bot::Bot& bot) {
         }
     }
     table.end();
+    ImGui::EndChild();
 }
 
 } // namespace zephyr::ui

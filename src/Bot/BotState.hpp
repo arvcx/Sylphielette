@@ -52,6 +52,7 @@ enum class DisconnectReason : uint8_t {
     NetworkError,
     Kicked,
     Replaced,
+    PingLimit,
 };
 
 const char* toString(DisconnectReason reason) noexcept;

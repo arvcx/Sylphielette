@@ -15,7 +15,10 @@
 // nothing.
 
 #include <cstdint>
+#include <chrono>
 #include <deque>
+#include <mutex>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -180,7 +183,8 @@ private:
 /// fishing session is needed to prove the particle really is the bite.
 class AutoFishTask final : public AutomationTask {
 public:
-    explicit AutoFishTask(BotConfig::AutoFishSettings settings) : settings_(settings) {}
+    explicit AutoFishTask(BotConfig::AutoFishSettings settings, bool sortCatch = true)
+        : settings_(std::move(settings)), sortCatch_(sortCatch) {}
 
     const char* name() const override { return "auto-fish"; }
     core::Status start(Bot& bot) override;
@@ -201,10 +205,24 @@ public:
                        int32_t tileY);
 
 private:
-    enum class Phase { Cast, WaitForBite, Reel };
+    enum class Phase { Cast, WaitForBite, Reel, Catch, Drop, ToStorage, Deposit, Return };
+    TaskState travel(Bot& bot, uint64_t now, const std::string& target, Phase next);
+    TaskState dropCatch(Bot& bot, uint64_t now, Phase next);
+    TaskState fail(Bot& bot, const std::string& reason);
 
     BotConfig::AutoFishSettings settings_;
+    bool sortCatch_;
     Phase phase_ = Phase::Cast;
+    std::string fishingWorld_;
+    std::string pendingWarp_;
+    uint64_t deadline_ = 0;
+    std::unordered_map<uint16_t, uint32_t> beforeCatch_;
+    uint16_t caughtItem_ = 0;
+    uint32_t caughtCount_ = 0;
+    uint32_t beforeDrop_ = 0;
+    bool dropPending_ = false;
+    bool stopped_ = false;
+    mutable std::mutex runMutex_;
     /// A particle that arrived at or before this was already acted on, or was
     /// the previous cast's bite. Without it every tick after a bite reels again.
     uint64_t seenParticleAtMs_ = 0;
@@ -212,6 +230,10 @@ private:
     /// again instead of waited on forever.
     uint64_t castAtMs_ = 0;
     uint64_t nextActionAtMs_ = 0;
+    /// The rod was not in the hand when start() ran and the Inventory pacer
+    /// refused the equip. It is retried before the first cast: casting with
+    /// the wrong hand item is a throw the server answers with nothing.
+    bool rodEquipPending_ = false;
     uint32_t casts_ = 0;
     uint32_t reels_ = 0;
     uint32_t failed_ = 0;
@@ -222,9 +244,14 @@ inline constexpr const char* kMaladyTargets[] = {
     "Broken Heart", "Ecto-Bones", "Lupus", "Fatty Liver", "Chaos Infection", "Moldy Guts"
 };
 inline constexpr int kAvailableMaladyTargets = 5;
+inline constexpr uint64_t kMaladyChatMinIntervalMs = 1001;
+inline constexpr uint64_t kMaladyChatMaxIntervalMs = 3000;
 
 class MaladyTask final : public AutomationTask {
 public:
+    static core::Result<BotConfig::MaladySettings> activitySettings(const Bot& bot, int target);
+    static core::Result<PathResult> roamingRoute(const Bot& bot, std::mt19937& random);
+    static uint64_t chatDelay(std::mt19937& random);
     explicit MaladyTask(BotConfig::MaladySettings settings) : settings_(std::move(settings)) {}
     [[nodiscard]] const char* name() const override { return "auto-malady"; }
     [[nodiscard]] bool restartable() const override { return false; }
@@ -238,7 +265,14 @@ private:
     std::unique_ptr<AutoFishTask> fishing_;
     uint64_t startedAt_ = 0;
     uint64_t nextActionAt_ = 0;
-    bool secondPoint_ = false;
+    std::mt19937 random_;
+    std::vector<PathNode> roamingPath_;
+    size_t roamingStep_ = 1;
+    /// Index of the last word said, -1 before the first. The draw never
+    /// repeats it: two identical lines in a row are what a spam filter looks
+    /// for, and the list is long enough that skipping one costs nothing.
+    int32_t lastWordIndex_ = -1;
+    std::chrono::system_clock::time_point chatNoticesAfter_{};
 };
 
 class PresetLibrary {

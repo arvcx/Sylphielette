@@ -65,7 +65,9 @@ private:
     bool gameLook_ = true;
     bool showGrid_ = true;
     bool showDrops_ = true;
-    bool showPlayers_ = true;
+    /// Player name labels (owner green, access light green). On by default:
+    /// characters are not drawn, so this is the only way to see who is where.
+    bool showNames_ = true;
     bool showWalkable_ = false;
     /// User toggle for flat-block rendering: no rttex atlas is decoded or
     /// uploaded, so a low-spec box or an RDP session can still read the whole

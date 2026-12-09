@@ -329,7 +329,7 @@ bool confirmAction(const char* id, bool& open, const std::string& title,
     bool confirmed = false;
     if (ImGui::BeginPopupModal(popupId.c_str(), nullptr,
                                ImGuiWindowFlags_AlwaysAutoResize |
-                                   ImGuiWindowFlags_NoSavedSettings)) {
+                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
         sectionLabel(title, {}, SectionLevel::Card);
         ImGui::PushTextWrapPos(ImGui::GetFontSize() * 26.0f);
         ImGui::TextUnformatted(body.c_str());
@@ -511,6 +511,21 @@ bool textField(const std::string& id, std::string& value, const std::string& pla
 bool passwordField(const std::string& id, std::string& value, const std::string& placeholder,
                    float width) {
     return textField(id, value, placeholder, ImGuiInputTextFlags_Password, width);
+}
+
+bool worldNameField(const std::string& id, std::string& value, const std::string& placeholder,
+                    ImGuiInputTextFlags flags, float width) {
+    const bool edited = textField(id, value, placeholder, flags, width);
+    if (edited && !value.empty()) {
+        // World names are upper case in the game, so what the user sees is what
+        // the bot warps to. Uppercasing after the edit (not an ImGui char
+        // filter) keeps the caret behaviour stock; the corrected text is what
+        // the next frame draws. Digits and a `|DOOR` suffix pass through.
+        std::ranges::transform(value, value.begin(), [](unsigned char c) {
+            return static_cast<char>(std::toupper(c));
+        });
+    }
+    return edited;
 }
 
 bool textArea(const std::string& id, std::string& value, const ImVec2& size,
@@ -709,6 +724,11 @@ void worldSelectMenu(bot::Bot& bot, std::string& worldName, std::string& status)
                                                     input, sizeof(input),
                                                     ImGuiInputTextFlags_EnterReturnsTrue);
         worldName = input;
+        // The game's world names are upper case; the field shows what will be
+        // sent instead of silently upcasing inside warp().
+        std::ranges::transform(worldName, worldName.begin(), [](unsigned char c) {
+            return static_cast<char>(std::toupper(c));
+        });
         ImGui::SameLine();
         ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(35, 90, 119, 255));
         ImGui::BeginDisabled(worldName.find_first_not_of(" \t") == std::string::npos);
@@ -922,15 +942,16 @@ bool growtopiaText(const std::string& text, ImU32 base, float maxWidth) {
     return cut;
 }
 
-bool beginCard(const std::string& id, const std::string& title, float width) {
+bool beginCard(const std::string& id, const std::string& title, float width,
+               std::optional<float> height) {
     const ThemePalette& p = zephyr::ui::activeTheme().palette;
     ImGui::PushID(id.c_str());
     ImGui::PushStyleColor(ImGuiCol_ChildBg,
-                          ImVec4(p.surfaceRaised.x, p.surfaceRaised.y, p.surfaceRaised.z, 1.0f));
+                          ImVec4(p.surface.x, p.surface.y, p.surface.z, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_Border,
                           ImVec4(p.border.x, p.border.y, p.border.z, 0.72f));
     const ImVec2 padding = ImGui::GetStyle().WindowPadding;
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padding.x + space(1), padding.y));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, padding);
 
     // A content-sized child window, not a group with a rect hand-drawn behind it.
     //
@@ -956,13 +977,40 @@ bool beginCard(const std::string& id, const std::string& title, float width) {
     // AlwaysAutoResize alongside AutoResizeY is deliberate: without it the child
     // keeps last frame's height and a row that just appeared is clipped for a
     // frame, which inside a scrolling parent reads as a flicker.
-    const bool open =
-        ImGui::BeginChild("##card", ImVec2(width, 0.0f),
-                          ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY |
-                              ImGuiChildFlags_AlwaysAutoResize |
-                              ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGuiChildFlags childFlags = ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding;
+    ImGuiWindowFlags windowFlags = ImGuiWindowFlags_None;
+    if (height) {
+        windowFlags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+    } else {
+        childFlags |= ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize;
+    }
+    const bool open = ImGui::BeginChild(height ? id.c_str() : "##card", ImVec2(width, height.value_or(0.0f)),
+                                        childFlags, windowFlags);
     if (open && !title.empty()) {
-        sectionHeader(title);
+        // Reference strip (nxrth PanelBegin): a kTitleBg-equivalent fill across
+        // the top, an accent-dim underline, and the title centred on it.
+        const ImVec2 windowPos = ImGui::GetWindowPos();
+        const float headerHeight = ImGui::GetTextLineHeight() + space(3);
+        ImGui::GetWindowDrawList()->AddRectFilled(
+            windowPos, ImVec2(windowPos.x + ImGui::GetWindowWidth(), windowPos.y + headerHeight),
+            ImGui::GetColorU32(ImVec4(0.055f, 0.078f, 0.145f, 1.0f)));
+        ImGui::GetWindowDrawList()->AddLine(
+            ImVec2(windowPos.x, windowPos.y + headerHeight - 1.0f),
+            ImVec2(windowPos.x + ImGui::GetWindowWidth(), windowPos.y + headerHeight - 1.0f),
+            ImGui::GetColorU32(p.accentSoft));
+        ImGui::PushStyleColor(ImGuiCol_Text, p.textPrimary);
+        {
+            TextStyleScope heading(TextStyle::H2);
+            const float textWidth = ImGui::CalcTextSize(title.c_str()).x;
+            const float textHeight = ImGui::GetTextLineHeight();
+            const float x = windowPos.x + (ImGui::GetWindowWidth() - textWidth) * 0.5f;
+            const float y = windowPos.y + (headerHeight - textHeight) * 0.5f;
+            ImGui::SetCursorScreenPos(ImVec2(x, y));
+            ImGui::TextUnformatted(title.c_str());
+        }
+        ImGui::PopStyleColor();
+        ImGui::SetCursorScreenPos(ImVec2(windowPos.x + padding.x,
+                                         windowPos.y + headerHeight + space(2)));
     }
     return open;
 }
@@ -1086,17 +1134,17 @@ bool toggleSwitch(const std::string& id, const std::string& label, bool& value, 
                           cursor.y + (rowHeight - trackHeight) * 0.5f);
     const ImVec2 trackMax(trackMin.x + trackWidth, trackMin.y + trackHeight);
 
+    // Reference pill (nxrth ToggleSwitch): accent track when on, a lifted
+    // neutral track on hover, off otherwise; knob white when on.
     const ImVec4 trackOff(p.surfaceOverlay.x, p.surfaceOverlay.y, p.surfaceOverlay.z, 1.0f);
+    const ImVec4 trackHover(p.surfaceElevated.x, p.surfaceElevated.y, p.surfaceElevated.z, 1.0f);
     const ImVec4 trackOn(p.accent.x, p.accent.y, p.accent.z, 1.0f);
-    ImVec4 track = mixColor(trackOff, trackOn, eased);
-    if (hovered) {
-        track = mixColor(track, ImVec4(p.textPrimary.x, p.textPrimary.y, p.textPrimary.z, 1.0f), 0.10f);
-    }
+    ImVec4 track = value ? trackOn : (hovered ? trackHover : trackOff);
     track.w *= alpha;
     draw->AddRectFilled(trackMin, trackMax, ImGui::ColorConvertFloat4ToU32(track), trackRadius);
 
     const ImVec4 knobOff(p.textDim.x, p.textDim.y, p.textDim.z, 1.0f);
-    const ImVec4 knobOn(p.background.x, p.background.y, p.background.z, 1.0f);
+    const ImVec4 knobOn(0.910f, 0.929f, 0.965f, 1.0f);
     const float knobX = trackMin.x + trackRadius + (trackWidth - trackHeight) * eased;
     ImVec4 knob = mixColor(knobOff, knobOn, eased);
     knob.w *= alpha;
@@ -1252,13 +1300,14 @@ bool reachGrid(const std::string& id, const std::vector<GridCell>& cells, int co
             draw->AddRectFilled(min, max, ImGui::ColorConvertFloat4ToU32(fill), rounding);
             draw->AddRect(min, max, ImGui::ColorConvertFloat4ToU32(border), rounding);
         }
-        if (cell.anchor) {
-            const ImVec2 glyph = ImGui::CalcTextSize(icon::Bots);
+        const char* cellGlyph = cell.anchor ? icon::Bots : cell.glyph;
+        if (cellGlyph != nullptr) {
+            const ImVec2 glyph = ImGui::CalcTextSize(cellGlyph);
             ImVec4 glyphColor = cell.lit ? onFill : onEmpty;
             glyphColor.w *= alpha;
             draw->AddText(
                 ImVec2(min.x + (cellSize - glyph.x) * 0.5f, min.y + (cellSize - glyph.y) * 0.5f),
-                ImGui::ColorConvertFloat4ToU32(glyphColor), icon::Bots);
+                ImGui::ColorConvertFloat4ToU32(glyphColor), cellGlyph);
         }
         ImGui::PopID();
     }

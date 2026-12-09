@@ -95,7 +95,11 @@ public:
     /// Triggers the instruction budget error, aborting the running chunk.
     void interrupt(std::string reason);
     [[nodiscard]] bool interrupted() const noexcept { return interrupted_.load(); }
-    void clearInterrupt() noexcept { interrupted_.store(false); }
+    void clearInterrupt() noexcept {
+        interrupted_.store(false);
+        applyHook(state_);
+        applyHook(cooperative_);
+    }
 
     /// Pushes a value from JSON-ish C++ structures (used by the bindings).
     void pushString(std::string_view value);
@@ -129,9 +133,10 @@ private:
     void releaseCooperative();
 
     lua_State* state_ = nullptr;
-    // Live-byte counter handed to luaRealloc. Owned, because the allocator
-    // receives it as an opaque void* and cannot free it.
-    size_t* memoryLimit_ = nullptr;
+    struct MemoryBudget { size_t used = 0; size_t limit = 0; };
+    // Lua's allocator uses separate live-byte accounting and a fixed configured cap.
+    MemoryBudget memoryBudget_;
+    static void* reallocate(void* userdata, void* pointer, size_t oldSize, size_t newSize);
     lua_State* cooperative_ = nullptr;
     bool suspended_ = false;
     bool yieldedForSlice_ = false;

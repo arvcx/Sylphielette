@@ -15,8 +15,16 @@ namespace zephyr::ui {
 class ScriptPanel {
 public:
     void draw(PanelContext& context);
+    /// Draws the panel as a standalone floating window. Returns true when the
+    /// user asks to bring it back to the Executor page.
+    bool drawFloating(PanelContext& context);
+    [[nodiscard]] bool floating() const noexcept { return floating_; }
+    void openFloating() noexcept { floating_ = focusFloating_ = true; }
+    void focusFloating() noexcept { focusFloating_ = true; }
+    void closeFloating() noexcept { floating_ = focusFloating_ = false; }
 
 private:
+    void drawContents(PanelContext& context);
     void drawActions(PanelContext& context);
     void drawList(PanelContext& context);
     void drawEditor(PanelContext& context);
@@ -53,6 +61,12 @@ private:
     /// rather than switching files; the list otherwise costs a fixed 270px that
     /// made the editor feel cramped.
     bool showList_ = true;
+
+    /// Whether the panel is drawn as its own floating window so the user can
+    /// keep the Executor open while navigating elsewhere, the way the Console
+    /// already does. focusFloating_ requests a focus the next frame.
+    bool floating_ = false;
+    bool focusFloating_ = false;
 };
 
 } // namespace zephyr::ui

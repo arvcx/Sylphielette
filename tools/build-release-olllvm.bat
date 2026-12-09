@@ -25,6 +25,8 @@ rem    ARVC_PFX_PASSWORD     the certificate password; without it the build
 rem                           stops after the tests and nothing is signed
 rem    ARVC_RELEASE_KEY      the release private key PEM (manifest signing)
 rem    XOLLVM_DIR            the xollvm install (default C:\xollvm)
+rem    ZEPHYR_BLA_CLI        optional path to bla-agents 3.7.0 dist\cli.js
+rem    ZEPHYR_BLA_OUTPUT     new output path for the unsigned BLA candidate
 rem ===========================================================================
 
 setlocal EnableExtensions
@@ -86,10 +88,13 @@ set "SUITES=GameTests UITests ProtocolTests SmokeTests CoreTests LicenseTests"
 if not exist "build-vs\logs" mkdir "build-vs\logs"
 for %%S in (%SUITES%) do (
     echo     %%S...
-    rem The harness prints "N passed, M failed" and exits 1 either way, so
-    rem the verdict is the line, not the exit code.
     "%BUILDDIR%\%%S.exe" > "build-vs\logs\%%S.log" 2>&1
-    findstr /C:", 0 failed" "build-vs\logs\%%S.log" >nul
+    if errorlevel 1 (
+        echo [x] %%S exited with an error. The run stops here.
+        type "build-vs\logs\%%S.log"
+        goto :failed
+    )
+    findstr /R /X /C:"[1-9][0-9]* passed, 0 failed" "build-vs\logs\%%S.log" >nul
     if errorlevel 1 (
         echo [x] %%S did not pass. The run stops here: a binary that has not
         echo     passed the suites is not shipped.
@@ -98,6 +103,21 @@ for %%S in (%SUITES%) do (
     )
 )
 echo     all six suites passed.
+
+rem BLA changes the executable after the suites ran. Never sign it here:
+rem the exact candidate still needs an independent runtime test.
+if defined ZEPHYR_BLA_CLI (
+    if not defined ZEPHYR_BLA_OUTPUT (
+        echo [x] Set ZEPHYR_BLA_OUTPUT to a new candidate path.
+        goto :failed
+    )
+    powershell -NoProfile -ExecutionPolicy Bypass -File "tools\bla-candidate.ps1" -BlaCli "%ZEPHYR_BLA_CLI%" -InputExe "%EXE%" -Output "%ZEPHYR_BLA_OUTPUT%"
+    if errorlevel 1 goto :failed
+    echo BLA candidate created. Runtime test the candidate before signing.
+    popd
+    if /I not "%~1"=="--no-pause" pause
+    exit /b 0
+)
 
 rem --------------------------------------------------------------------------
 rem 3. Sign and stage the manifest. Both keys come from the environment; the

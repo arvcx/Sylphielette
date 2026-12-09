@@ -19,6 +19,7 @@
 #include "Bot/BotSettingsPreset.hpp"
 #include "Bot/FleetState.hpp"
 #include "Bot/ProxyPool.hpp"
+#include "Bot/ProxyStartupCheck.hpp"
 #include "Core/Config.hpp"
 #include "Core/Error.hpp"
 #include "Core/EventBus.hpp"
@@ -49,7 +50,8 @@ struct ManagerStats {
 
 class BotManager {
 public:
-    BotManager(core::EventBus* bus, core::Config* config, const game::ItemDatabase* items);
+    BotManager(core::EventBus* bus, core::Config* config, const game::ItemDatabase* items,
+               ProxyStartupCheck::Probe proxyProbe = {});
     ~BotManager();
 
     BotManager(const BotManager&) = delete;
@@ -78,6 +80,7 @@ public:
 
     [[nodiscard]] Bot* find(uint32_t botId) const;
     [[nodiscard]] Bot* find(std::string_view name) const;
+    [[nodiscard]] std::string botName(uint32_t botId) const;
     /// Default name for a token bot created without one: "token_bot", then
     /// "token_bot2", ... skipping names already taken (see BotManager.cpp).
     [[nodiscard]] std::string uniqueTokenBotName() const;
@@ -85,6 +88,8 @@ public:
     [[nodiscard]] size_t count() const;
 
     core::Status start(uint32_t botId);
+    /// Share a completed manual diagnostic with the process-local login gate.
+    void recordProxyCheck(const net::Socks5Options& options, const ProxyCheckOutcome& result);
     core::Status stop(uint32_t botId);
     core::Status stopAll();
     core::Status startAll();
@@ -99,7 +104,7 @@ public:
     /// the set that will actually log in, or a fleet of paused bots passes the
     /// guard and then logs in from one address.
     [[nodiscard]] core::Status preflightStartAll(bool includePaused = false) const;
-    core::Status reconnect(uint32_t botId);
+    core::Status reconnect(uint32_t botId, bool automatic = false);
 
     /// Sets or clears the SOCKS5 proxy of an existing bot, live.
     ///
@@ -169,14 +174,29 @@ public:
     void setLicense(const core::LicenseManager* license) { license_ = license; }
     void setSecureStorage(core::SecureStorage* storage);
     void setTaskManager(core::TaskManager* tasks) { tasks_ = tasks; }
+    void setIdentityRefresh(std::function<void(bool)> refresh) { identityRefresh_=std::move(refresh); }
 
     /// Persists bot definitions to the storage tree.
     core::Status save() const;
     core::Status load();
     core::Status applySettingsPreset(const BotSettingsPreset& preset,
                                      const std::vector<uint32_t>& targets);
+    /// Changes only Auto Collect on every saved/live bot. Persistence succeeds
+    /// before the live settings are changed.
+    enum class SharedSwitch { AutoCollect, IgnoreGems, IgnoreEssences, AutoReconnect };
+    core::Status setSwitchForAll(SharedSwitch setting, bool enabled);
+    core::Status setAutoCollectForAll(bool enabled) {
+        return setSwitchForAll(SharedSwitch::AutoCollect, enabled);
+    }
 
 private:
+    friend struct BotManagerTestAccess;
+    core::Status checkProxyForLogin(const BotPtr& bot);
+    /// Decrypts each token bot's stored credential once, so the duplicate-token
+    /// check in create() does not pay that cost once per import line. The caller
+    /// holds `mutex_`.
+    void ensureTokenIdentities();
+
     core::Result<uint32_t> create(const BotConfig& config, std::string_view ltoken);
     void attach(Bot& bot);
     core::Result<BotPtr> prepareProxy(uint32_t botId, bool reconnecting = false);
@@ -200,6 +220,8 @@ private:
     std::unordered_map<uint32_t, ReconnectAttempt> reconnectAttempts_;
 
     ProxyPool proxyPool_;
+    ProxyStartupCheck startupChecks_;
+    std::function<void(bool)> identityRefresh_;
 
     /// The shared fleet registry every bot is handed, so they can see each other.
     /// One instance for the whole manager, created eagerly.
@@ -208,6 +230,13 @@ private:
     mutable std::mutex mutex_;
     mutable std::mutex saveMutex_;
     std::vector<BotPtr> bots_;
+    /// Bot id -> the identity of the token it was created with (`tokenIdentity`,
+    /// so a bare ltoken and a full record for one account share a key). Erased by
+    /// id rather than by identity, so a refreshed ltoken cannot leave an entry
+    /// behind that rejects a re-import of the old one. Filled lazily by
+    /// ensureTokenIdentities() and on every create() that carries a token.
+    std::unordered_map<uint32_t, std::string> tokenIdentityByBot_;
+    bool tokenIdentitiesLoaded_ = false;
     std::atomic<uint32_t> nextId_{1};
     std::thread ticker_;
     std::atomic<bool> ticking_{false};

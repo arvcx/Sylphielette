@@ -18,6 +18,7 @@
 #include "Scripting/LuaManager.hpp"
 #include "UI/Components/DataTable.hpp"
 #include "UI/Components/ScriptEditor.hpp"
+#include "UI/Panels/BotStatusText.hpp"
 #include "UI/UIIcons.hpp"
 #include "UI/UINotify.hpp"
 #include "UI/UITheme.hpp"
@@ -248,41 +249,29 @@ bool ScriptPanel::isRunning(PanelContext& context) const {
 }
 
 void ScriptPanel::draw(PanelContext& context) {
-    core::AppContext& app = *context.app;
-
-    // Reserve the action bar so the editor never runs under it.
-    const float barHeight = actionBarHeight() + ImGui::GetStyle().ItemSpacing.y;
+    // Reserve the action bar so the editor never runs under it. While the panel
+    // floats, the page keeps only the return affordance, so the bar is not
+    // reserved there.
+    const float barHeight = floating_ ? 0.0f
+                                      : actionBarHeight() + ImGui::GetStyle().ItemSpacing.y;
     const bool pageVisible = beginPanelPage("executor", ImVec2(0.0f, -barHeight));
 
-    if (pageVisible) {
-        if (app.scripts == nullptr) {
-            emptyState("scripting is not available");
-        } else {
-            ensureSelectedScript(context, app);
-            if (!showList_) {
-                drawEditor(context);
-            } else {
-                const bool splitVisible = ImGui::BeginTable(
-                    "##scriptsplit", 2, ImGuiTableFlags_SizingStretchProp,
-                    ImVec2(0.0f, ImGui::GetContentRegionAvail().y));
-                if (splitVisible) {
-                    const float listWidth = std::clamp(ImGui::GetContentRegionAvail().x * 0.27f,
-                                                       space(51), space(66));
-                    ImGui::TableSetupColumn("##list", ImGuiTableColumnFlags_WidthFixed, listWidth);
-                    ImGui::TableSetupColumn("##editor", ImGuiTableColumnFlags_WidthStretch);
-                    ImGui::TableNextColumn();
-                    drawList(context);
-                    ImGui::TableNextColumn();
-                    drawEditor(context);
-                    // Only when BeginTable() returned true; see DataTable::begin().
-                    ImGui::EndTable();
-                }
-            }
-        }
+    if (pageVisible && floating_) {
+        // The page stays the anchor for the navigation; the panel itself is in
+        // its own window. These two buttons are how it is brought back.
+        if (actionButton(icon::WindowRestore, "Focus floating executor")) focusFloating();
+        ImGui::SameLine();
+        if (actionButton("", "Return here")) closeFloating();
+    } else if (pageVisible) {
+        drawContents(context);
     }
     endPanelPage();
 
-    drawActions(context);
+    // The action bar is the page's toolbar row. While floating, its copy is
+    // drawn inside the floating window instead, so it is not drawn twice.
+    if (!floating_) {
+        drawActions(context);
+    }
     if (!status_.empty()) {
         std::string lowered = status_;
         std::transform(lowered.begin(), lowered.end(), lowered.begin(),
@@ -295,6 +284,73 @@ void ScriptPanel::draw(PanelContext& context) {
                             lowered.find("denied") != std::string::npos;
         notify(std::exchange(status_, {}), failed ? StatusKind::Error : StatusKind::Neutral);
     }
+}
+
+void ScriptPanel::drawContents(PanelContext& context) {
+    core::AppContext& app = *context.app;
+    if (app.scripts == nullptr) {
+        emptyState("scripting is not available");
+        return;
+    }
+    ensureSelectedScript(context, app);
+    if (!showList_) {
+        drawEditor(context);
+        return;
+    }
+    const bool splitVisible = ImGui::BeginTable(
+        "##scriptsplit", 2, ImGuiTableFlags_SizingStretchProp,
+        ImVec2(0.0f, ImGui::GetContentRegionAvail().y));
+    if (splitVisible) {
+        const float listWidth = std::clamp(ImGui::GetContentRegionAvail().x * 0.27f,
+                                           space(51), space(66));
+        ImGui::TableSetupColumn("##list", ImGuiTableColumnFlags_WidthFixed, listWidth);
+        ImGui::TableSetupColumn("##editor", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableNextColumn();
+        drawList(context);
+        ImGui::TableNextColumn();
+        drawEditor(context);
+        // Only when BeginTable() returned true; see DataTable::begin().
+        ImGui::EndTable();
+    }
+}
+
+bool ScriptPanel::drawFloating(PanelContext& context) {
+    if (!floating_) {
+        return false;
+    }
+    const auto* main = ImGui::GetMainViewport();
+    const ImVec2 center(main->WorkPos.x + main->WorkSize.x * 0.5f,
+                        main->WorkPos.y + main->WorkSize.y * 0.5f);
+    ImGui::SetNextWindowPos(center, ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(920.0f, 560.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(520.0f, 320.0f), ImVec2(FLT_MAX, FLT_MAX));
+    ImGuiWindowClass windowClass;
+    windowClass.ViewportFlagsOverrideSet = ImGuiViewportFlags_NoAutoMerge;
+    ImGui::SetNextWindowClass(&windowClass);
+    if (focusFloating_) {
+        ImGui::SetNextWindowFocus();
+        focusFloating_ = false;
+    }
+
+    bool returnToPage = false;
+    // The action bar sits at the bottom of the window, so the body is drawn into
+    // a child that reserves its height, exactly as the page does.
+    const float barHeight = actionBarHeight() + ImGui::GetStyle().ItemSpacing.y;
+    if (ImGui::Begin("Zephyr Executor###floating_executor", &floating_, ImGuiWindowFlags_NoCollapse |
+                     ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse) && floating_) {
+        returnToPage = ImGui::Button("Return to Tools");
+        if (!returnToPage) {
+            ImGui::Separator();
+            ImGui::BeginChild("##floating_executor_body", ImVec2(0.0f, -barHeight));
+            drawContents(context);
+            ImGui::EndChild();
+            drawActions(context);
+        }
+    }
+    ImGui::End();
+    if (returnToPage) closeFloating();
+    return returnToPage;
 }
 
 void ScriptPanel::createScript(PanelContext& context) {
@@ -374,7 +430,7 @@ void ScriptPanel::drawActions(PanelContext& context) {
                          ButtonVariant::Quiet)) {
             ImGui::OpenPopup("##executor_options");
         }
-        if (ImGui::BeginPopup("##executor_options")) {
+        if (ImGui::BeginPopup("##executor_options", ImGuiWindowFlags_NoMove)) {
             if (script != nullptr) {
                 textEllipsized(name, space(56));
                 drawBotBinding(context, space(38));
@@ -393,6 +449,17 @@ void ScriptPanel::drawActions(PanelContext& context) {
                 app.scripts->setHotReload(!app.scripts->hotReload());
             }
             ImGui::EndPopup();
+        }
+        ImGui::SameLine();
+        if (floating_) {
+            if (actionButton(icon::WindowRestore, "Restore", true,
+                             "Return the Executor to its page", 0, 0.0f, ButtonVariant::Quiet)) {
+                closeFloating();
+            }
+        } else if (actionButton(icon::WindowRestore, "Float Executor", true,
+                                "Open the Executor in a floating window", 0, 0.0f,
+                                ButtonVariant::Quiet)) {
+            openFloating();
         }
     }
     endActionBarRow();
@@ -525,26 +592,19 @@ void ScriptPanel::drawList(PanelContext& context) {
     const float fieldWidth =
         std::max(80.0f, ImGui::GetContentRegionAvail().x - kCreateWidth - style.ItemSpacing.x);
     textField("new_script_name", newScriptName_, "New script name", 0, fieldWidth);
-    setTooltip("the name for the script Create makes");
     ImGui::SameLine();
     ImGui::BeginDisabled(!canCreate);
     if (ImGui::Button("Create", ImVec2(kCreateWidth, 0.0f))) {
         createScript(context);
     }
     ImGui::EndDisabled();
-    // A disabled item is not hovered by default; this is the one that has to be.
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
-                             ImGuiHoveredFlags_DelayShort)) {
-        std::string createHint;
-        if (newScriptName_.empty()) {
-            createHint = "type a name for the new script";
-        } else if (nameCheck.isOk()) {
-            createHint = "create the script named in this field";
-        } else {
-            createHint = nameCheck.error().message();
-        }
+    if (!canCreate && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
+                                          ImGuiHoveredFlags_DelayShort)) {
+        const std::string_view createHint = newScriptName_.empty()
+            ? "Enter a script name."
+            : nameCheck.error().message();
         ImGui::BeginTooltip();
-        ImGui::TextUnformatted(createHint.c_str());
+        ImGui::TextUnformatted(createHint.data(), createHint.data() + createHint.size());
         ImGui::EndTooltip();
     }
 }
@@ -638,9 +698,13 @@ void ScriptPanel::drawBotBinding(PanelContext& context, float comboWidth) {
     std::vector<std::string> names;
     std::vector<uint32_t> ids;
     if (app.bots != nullptr) {
-        for (zephyr::bot::Bot* bot : app.bots->all()) {
-            names.push_back(bot->name());
-            ids.push_back(bot->id());
+        for (const auto& bot : app.bots->snapshots()) {
+            std::string label = botDisplayName(bot, context.hideJammerBotNames);
+            if (context.hideJammerBotNames && bot.hiddenBySignalJammer) {
+                label += " #" + std::to_string(bot.id);
+            }
+            names.push_back(std::move(label));
+            ids.push_back(bot.id);
         }
     }
     std::string boundName = "None";
@@ -660,9 +724,11 @@ void ScriptPanel::drawBotBinding(PanelContext& context, float comboWidth) {
             static_cast<void>(app.scripts->bindBot(context.selectedScript, 0));
         }
         for (size_t i = 0; i < names.size(); ++i) {
+            ImGui::PushID(static_cast<int>(ids[i]));
             if (ImGui::Selectable(names[i].c_str(), ids[i] == script->botId())) {
                 static_cast<void>(app.scripts->bindBot(context.selectedScript, ids[i]));
             }
+            ImGui::PopID();
         }
         ImGui::EndCombo();
     }

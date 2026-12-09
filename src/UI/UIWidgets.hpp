@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -89,6 +90,14 @@ bool textField(const std::string& id, std::string& value,
 bool passwordField(const std::string& id, std::string& value,
                    const std::string& placeholder = "Password", float width = -1.0f);
 
+/// As textField, for a world name: everything typed is uppercased so the field
+/// shows the name the game will actually use ("akuzephyr" reads back as
+/// "AKUZEPHYR"). Also right for `WORLD|DOOR` storage fields — digits and the
+/// separator are untouched.
+bool worldNameField(const std::string& id, std::string& value,
+                    const std::string& placeholder = {},
+                    ImGuiInputTextFlags flags = 0, float width = -1.0f);
+
 /// Multi line text input bound to a std::string. Same sync, same reason.
 bool textArea(const std::string& id, std::string& value, const ImVec2& size,
               ImGuiInputTextFlags flags = 0);
@@ -156,7 +165,8 @@ bool growtopiaText(const std::string& text, ImU32 base, float maxWidth = 0.0f);
 /// wide as the room there is". A card is a whole item, so `SameLine()` between
 /// two of them is a row of cards and a half-width `width` is what makes a two
 /// column grid. See the note on beginCard in UIWidgets.cpp.
-bool beginCard(const std::string& id, const std::string& title = {}, float width = 0.0f);
+bool beginCard(const std::string& id, const std::string& title = {}, float width = 0.0f,
+               std::optional<float> height = std::nullopt);
 void endCard();
 
 /// A labelled on/off switch: the label on the left, the switch on the right,
@@ -212,6 +222,7 @@ struct GridCell {
     int value = 0;
     /// Hover tooltip.
     std::string tooltip;
+    const char* glyph = nullptr;
 };
 
 /// A clickable square grid: the place-and-break position picker (a 3x3 square

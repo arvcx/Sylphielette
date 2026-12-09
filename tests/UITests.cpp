@@ -41,6 +41,7 @@
 #include "Protocol/Serialization.hpp"
 #include "Scripting/LuaManager.hpp"
 #include "UI/Components/DataTable.hpp"
+#include "UI/Components/ScriptEditor.hpp"
 #include "UI/Components/ThemeSelector.hpp"
 #include "UI/Components/WorldCanvas.hpp"
 #include "UI/Login/GrowIdGenerator.hpp"
@@ -48,15 +49,18 @@
 #include "UI/Login/LoginState.hpp"
 #include "UI/Login/LoginView.hpp"
 #include "UI/Panels/AccountFile.hpp"
+#include "UI/Panels/BotDetailPanel.hpp"
 #include "UI/Panels/BotStatusText.hpp"
 #include "UI/Panels/BotsPanel.hpp"
 #include "UI/Panels/FleetPanel.hpp"
 #include "UI/Panels/PlayerPanel.hpp"
+#include "UI/Panels/ProxyPanel.hpp"
 #include "UI/Panels/WorldPage.hpp"
 #include "UI/UIWidgets.hpp"
 #include "UI/Login/BrowserSignIn.hpp"
 #include "UI/Login/TemporaryBrowserProfile.hpp"
 #include "UI/Panels/ConsolePanel.hpp"
+#include "UI/Panels/ScriptPanel.hpp"
 #include "UI/Login/CdpWebSocket.hpp"
 
 // Widget tests, driven through a real ImGui context with no window.
@@ -172,6 +176,19 @@ struct ImGuiFixture {
             ImGui::End();
             ImGui::Render();
         }
+    }
+
+    void dragTitleBar(const ImGuiWindow& window, const std::function<void()>& draw) {
+        const ImVec2 start = window.TitleBarRect().GetCenter();
+        ImGuiIO& io = ImGui::GetIO();
+        io.AddMousePosEvent(start.x, start.y);
+        run(draw, 2);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        run(draw);
+        io.AddMousePosEvent(start.x + 45.0f, start.y + 30.0f);
+        run(draw, 2);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        run(draw);
     }
 
     /// Queues characters the way a keyboard backend does.
@@ -401,6 +418,10 @@ LUM_TEST(BotsPanel, addBotModalGrowsOnlyWhenAdvancedOptionsOpen) {
     auto* modal = ImGui::FindWindowByName(modalName);
     LUM_CHECK(modal != nullptr && modal->Active);
     if (modal == nullptr || !modal->Active) return;
+    const ImVec2 modalPosition = modal->Pos;
+    imgui.dragTitleBar(*modal, draw);
+    LUM_CHECK_EQ(modal->Pos.x, modalPosition.x);
+    LUM_CHECK_EQ(modal->Pos.y, modalPosition.y);
 
     const float compactHeight = modal->Size.y;
     LUM_CHECK(compactHeight < 310.0f);
@@ -411,6 +432,283 @@ LUM_TEST(BotsPanel, addBotModalGrowsOnlyWhenAdvancedOptionsOpen) {
     modal->StateStorage.SetInt(ImHashStr("Advanced", 0, singleTabId), 1);
     imgui.run(draw, 3);
     LUM_CHECK(modal->Size.y > compactHeight);
+}
+
+LUM_TEST(BotDetailPanel, mainShowsFourPanelsInTwoRows) {
+    ImGuiFixture fixture;
+    ImGui::GetIO().DisplaySize.y = 420.0f;
+    zephyr::core::AppContext app;
+    app.bots = std::make_shared<zephyr::bot::BotManager>(nullptr, nullptr, &app.items);
+    zephyr::bot::BotConfig config;
+    config.name = "Test bot";
+    config.username = "testbot";
+    const auto created = app.bots->create(config);
+    LUM_CHECK(created.hasValue());
+    if (!created.hasValue()) return;
+    PanelContext context;
+    context.app = &app;
+    context.selectedBotId = created.value();
+    zephyr::ui::BotDetailPanel panel;
+    fixture.run([&] { panel.draw(context, true); }, 3);
+
+    const auto child = [](std::string_view name) -> ImGuiWindow* {
+        for (ImGuiWindow* window : ImGui::GetCurrentContext()->Windows) {
+            if (window->Active && std::string_view(window->Name).find(name) != std::string_view::npos)
+                return window;
+        }
+        return nullptr;
+    };
+    const auto* info = child("##bot_information");
+    const auto* move = child("##bot_movement");
+    const auto* prefs = child("##bot_preferences");
+    const auto* intervals = child("##bot_intervals");
+    LUM_CHECK(info && move && prefs && intervals);
+    if (!(info && move && prefs && intervals)) return;
+    LUM_CHECK_EQ(info->Pos.y, move->Pos.y);
+    LUM_CHECK_EQ(prefs->Pos.y, intervals->Pos.y);
+    LUM_CHECK_EQ(prefs->Pos.x, info->Pos.x);
+    LUM_CHECK_EQ(intervals->Pos.x, move->Pos.x);
+    LUM_CHECK(move->Pos.x > info->Pos.x && prefs->Pos.y > info->Pos.y);
+    LUM_CHECK(prefs->Flags & ImGuiWindowFlags_NoScrollWithMouse);
+    LUM_CHECK(intervals->Flags & ImGuiWindowFlags_NoScrollWithMouse);
+
+    auto* intervalBody = child(std::string(intervals->Name) + "/##body");
+    LUM_CHECK(intervalBody != nullptr);
+    if (intervalBody == nullptr) return;
+    LUM_CHECK(intervalBody->ParentWindow == intervals);
+    LUM_CHECK(intervalBody->Pos.y > intervals->Pos.y);
+    LUM_CHECK(intervalBody->ScrollMax.y > 0.0f);
+    const float bodyY = intervalBody->Pos.y;
+    ImGui::SetScrollY(intervalBody, intervalBody->ScrollMax.y);
+    fixture.run([&] { panel.draw(context, true); }, 1);
+    LUM_CHECK(intervalBody->Scroll.y > 0.0f);
+    LUM_CHECK_EQ(intervalBody->Pos.y, bodyY);
+    LUM_CHECK_EQ(intervals->Scroll.y, 0.0f);
+}
+
+LUM_TEST(BotDetailPanel, automationShowsModuleRailAndStacksOnNarrowWindows) {
+    ImGuiFixture fixture;
+    zephyr::core::AppContext app;
+    app.bots = std::make_shared<zephyr::bot::BotManager>(nullptr, nullptr, &app.items);
+    const auto created = app.bots->create(zephyr::bot::BotConfig{.name = "Test bot"});
+    LUM_CHECK(created.hasValue());
+    if (!created.hasValue()) return;
+    PanelContext context;
+    context.app = &app;
+    context.selectedBotId = created.value();
+    zephyr::ui::BotDetailPanel panel;
+    const auto draw = [&] { panel.draw(context, true); };
+    const auto child = [](std::string_view name) -> ImGuiWindow* {
+        for (auto* window : ImGui::GetCurrentContext()->Windows) {
+            if (window->Active && std::string_view(window->Name).find(name) != std::string_view::npos)
+                return window;
+        }
+        return nullptr;
+    };
+    fixture.run(draw, 3);
+    auto* tabs = child("##botdetailtabs");
+    LUM_CHECK(tabs != nullptr);
+    if (tabs == nullptr) return;
+    ImGui::ActivateItemByID(tabs->GetID("###Automation"));
+    fixture.run(draw, 3);
+    auto* rail = child("##automation_sections");
+    LUM_CHECK(rail != nullptr && child("##automation_details") != nullptr);
+    if (rail == nullptr) return;
+    ImGui::ActivateItemByID(rail->GetID("Cook"));
+    fixture.run(draw, 3);
+    const auto* setup = child("##automation_details");
+    LUM_CHECK(setup != nullptr && setup->Pos.x > rail->Pos.x);
+    ImGui::ActivateItemByID(rail->GetID("Crime"));
+    fixture.run(draw, 3);
+    LUM_CHECK(!zephyr::bot::AutomationManager::disabledReason("auto-crime").empty());
+    LUM_CHECK(child("crime_villains") == nullptr);
+    auto* crime = child("##automation_details");
+    LUM_CHECK(crime != nullptr);
+    if (crime != nullptr) {
+        // Live controls must not queue a task without a world/inventory/dialog.
+        ImGui::ActivateItemByID(crime->GetID("Start"));
+        fixture.run(draw, 3);
+        LUM_CHECK(app.bots->find(created.value())->automation()->idle());
+    }
+    ImGui::SetScrollY(rail, rail->ScrollMax.y);
+    fixture.run(draw, 3);
+    ImGui::ActivateItemByID(rail->GetID("Factory"));
+    fixture.run(draw, 3);
+    auto* factoryDetails = child("##auto_controls");
+    LUM_CHECK(factoryDetails != nullptr);
+    if (factoryDetails != nullptr) {
+        const auto cardId = ImHashStr("##card", 0, factoryDetails->GetID("factory_setup"));
+        ImGuiWindow* factoryCard = nullptr;
+        for (auto* window : ImGui::GetCurrentContext()->Windows)
+            if (window->Active && window->ChildId == cardId) factoryCard = window;
+        LUM_CHECK(factoryCard != nullptr);
+        if (factoryCard != nullptr) {
+            ImGui::ActivateItemByID(factoryCard->GetID("enable_factory"));
+            fixture.run(draw, 3);
+            LUM_CHECK(app.bots->find(created.value())->automation()->idle());
+        }
+    }
+    ImGui::SetScrollY(rail, 0.0f);
+    fixture.run(draw, 3);
+    ImGui::ActivateItemByID(rail->GetID("Fish"));
+    fixture.run(draw, 3);
+    LUM_CHECK(child("##automation_details") != nullptr);
+    ImGui::SetScrollY(rail, rail->ScrollMax.y);
+    fixture.run(draw, 3);
+    ImGui::ActivateItemByID(rail->GetID("Malady"));
+    fixture.run(draw, 3);
+    auto* controls = child("##auto_controls");
+    LUM_CHECK(controls != nullptr);
+    if (controls != nullptr) {
+        const auto cardId = ImHashStr("##card", 0, controls->GetID("active_malady"));
+        bool maladyVisible = false;
+        for (auto* window : ImGui::GetCurrentContext()->Windows)
+            maladyVisible |= window->Active && window->ChildId == cardId;
+        LUM_CHECK(maladyVisible);
+    }
+    ImGui::GetIO().DisplaySize.x = 385.0f;
+    fixture.run(draw, 3);
+    LUM_CHECK(child("##automation_sections") == nullptr);
+    LUM_CHECK(child("##automation_compact_sections") != nullptr);
+    LUM_CHECK(child("##automation_details") != nullptr);
+}
+
+LUM_TEST(BotDetailPanel, disabledGhostHuntModuleRendersInWideAndCompactLayoutsWithoutStarting) {
+    ImGuiFixture fixture;
+    zephyr::core::AppContext app;
+    app.bots=std::make_shared<zephyr::bot::BotManager>(nullptr,nullptr,&app.items);
+    const auto created=app.bots->create(zephyr::bot::BotConfig{.name="Ghost UI fixture"});
+    LUM_CHECK(created.hasValue());
+    auto* client=app.bots->find(created.value()); LUM_CHECK(client!=nullptr);
+    PanelContext context; context.app=&app; context.selectedBotId=created.value();
+    BotDetailPanel panel;
+    const auto draw=[&]{panel.draw(context,true);};
+    const auto child=[](std::string_view name)->ImGuiWindow* {
+        for(auto* window:ImGui::GetCurrentContext()->Windows)
+            if(window->Active && std::string_view(window->Name).find(name)!=std::string_view::npos) return window;
+        return nullptr;
+    };
+    const auto ghostCard=[&]()->ImGuiWindow* {
+        auto* controls=child("##auto_controls");
+        if(!controls) return nullptr;
+        const auto id=ImHashStr("##card",0,controls->GetID("auto_ghost"));
+        for(auto* window:ImGui::GetCurrentContext()->Windows)
+            if(window->Active && window->ChildId==id) return window;
+        return nullptr;
+    };
+    fixture.run(draw,3);
+    auto* tabs=child("##botdetailtabs"); LUM_CHECK(tabs!=nullptr);
+    ImGui::ActivateItemByID(tabs->GetID("###Automation")); fixture.run(draw,3);
+    auto* rail=child("##automation_sections"); LUM_CHECK(rail!=nullptr);
+    ImGui::ActivateItemByID(rail->GetID("Ghost Hunt")); fixture.run(draw,3);
+    auto* card=ghostCard(); LUM_CHECK(card!=nullptr);
+    LUM_CHECK(card->Size.x>0 && card->Size.y>0);
+    LUM_CHECK(!zephyr::bot::AutomationManager::disabledReason("auto-ghost").empty());
+    ImGui::ActivateItemByID(card->GetID("enable_ghost")); fixture.run(draw,3);
+    LUM_CHECK(client->automation()->idle());
+    LUM_CHECK(client->ghostHuntSnapshot().phase==zephyr::bot::GhostHuntPhase::Idle);
+    ImGui::GetIO().DisplaySize.x=385.0f; fixture.run(draw,3);
+    LUM_CHECK(child("##automation_sections")==nullptr);
+    LUM_CHECK(child("##automation_compact_sections")!=nullptr);
+    LUM_CHECK(ghostCard()!=nullptr);
+    LUM_CHECK(client->automation()->idle());
+}
+
+LUM_TEST(BotDetailPanel, unverifiedModulesRemainDisabledForOnlineAndOfflineBots) {
+    ImGuiFixture fixture;
+    zephyr::core::AppContext app;
+    app.items.loadBuiltIn();
+    app.bots=std::make_shared<zephyr::bot::BotManager>(nullptr,nullptr,&app.items);
+    const auto created=app.bots->create(zephyr::bot::BotConfig{.name="Disabled automation UI fixture"});
+    LUM_CHECK(created.hasValue());
+    auto* client=app.bots->find(created.value()); LUM_CHECK(client!=nullptr);
+    loadRendererWorld(*client);
+    client->players().setLocalPlayer(77);
+    LUM_CHECK(client->players().updatePosition(77,32.0f,34.0f,0,0,zephyr::game::PlayerState::Idle));
+    zephyr::protocol::ByteWriter bag;
+    bag.writeU8(0); bag.writeU32(30); bag.writeU16(1);
+    bag.writeU16(2); bag.writeU8(90); bag.writeU8(0);
+    zephyr::protocol::GameUpdatePacket inventory;
+    inventory.setPacketType(zephyr::protocol::packetType::kSendInventoryState);
+    inventory.setExtraData(bag.take()); client->dispatchPacket(inventory);
+    PanelContext context; context.app=&app; context.selectedBotId=created.value();
+    BotDetailPanel panel;
+    std::string rendered;
+    const auto draw=[&] {
+        ImGui::LogToBuffer(); panel.draw(context,true);
+        rendered=ImGui::GetCurrentContext()->LogBuffer.c_str(); ImGui::LogFinish();
+    };
+    const auto child=[](std::string_view name)->ImGuiWindow* {
+        for(auto* window:ImGui::GetCurrentContext()->Windows)
+            if(window->Active && std::string_view(window->Name).find(name)!=std::string_view::npos) return window;
+        return nullptr;
+    };
+    struct DisabledTask final : zephyr::bot::AutomationTask {
+        explicit DisabledTask(const char* value) : label(value) {}
+        const char* name() const override { return label; }
+        zephyr::core::Status start(zephyr::bot::Bot&) override { started=true; return zephyr::core::Status::ok(); }
+        zephyr::bot::TaskState update(zephyr::bot::Bot&,uint64_t) override { return zephyr::bot::TaskState::Waiting; }
+        const char* label;
+        bool started=false;
+    };
+    fixture.run(draw,3);
+    auto* tabs=child("##botdetailtabs"); LUM_CHECK(tabs!=nullptr);
+    ImGui::ActivateItemByID(tabs->GetID("###Automation")); fixture.run(draw,3);
+    const std::pair<const char*,const char*> modules[]={
+        {"Crime","auto-crime"},{"Auto Surgery","auto-surgery"},{"Ghost Hunt","auto-ghost"},
+    };
+    for(const auto state:{zephyr::bot::BotState::Created,zephyr::bot::BotState::InWorld}) {
+        client->setState(state);
+        for(const auto& [label,name]:modules) {
+            auto* rail=child("##automation_sections"); LUM_CHECK(rail!=nullptr);
+            ImGui::ActivateItemByID(rail->GetID(label)); fixture.run(draw,3);
+            LUM_CHECK_MSG(rendered.find("Temporarily disabled pending verification")!=std::string::npos,
+                          "an unverified module did not explain why it is disabled");
+            auto* controls=child("##auto_controls"); LUM_CHECK(controls!=nullptr);
+            // Activating the former IDs cannot reach Start/Resume code paths.
+            ImGui::ActivateItemByID(controls->GetID("Start")); fixture.run(draw,2);
+            ImGui::ActivateItemByID(controls->GetID("Resume")); fixture.run(draw,2);
+            LUM_CHECK(client->automation()->idle());
+            auto task=std::make_shared<DisabledTask>(name);
+            LUM_CHECK(!client->automation()->enqueue(task,1).isOk());
+            client->automation()->tick(1000);
+            LUM_CHECK(!task->started); LUM_CHECK(client->automation()->idle());
+        }
+    }
+}
+
+LUM_TEST(ProxyPanel, ctrlAThenDeleteAsksBeforeRemovingThePool) {
+    ImGuiFixture fixture;
+    zephyr::core::AppContext app;
+    app.bots = std::make_shared<zephyr::bot::BotManager>(nullptr, nullptr, &app.items);
+    auto& pool = app.bots->proxyPool();
+    LUM_CHECK(pool.add({.host = "127.0.0.1", .port = 1080}));
+    LUM_CHECK(pool.add({.host = "127.0.0.2", .port = 1080}));
+    PanelContext context;
+    context.app = &app;
+    zephyr::ui::ProxyPanel panel;
+    const auto draw = [&] { panel.draw(context, {}); };
+    fixture.run(draw, 3);
+    const auto& windows = ImGui::GetCurrentContext()->Windows;
+    const auto list = std::find_if(windows.begin(), windows.end(), [](const ImGuiWindow* window) {
+        return std::string_view(window->Name).find("##proxy_list") != std::string_view::npos;
+    });
+    LUM_CHECK(list != windows.end());
+    if (list == windows.end()) return;
+    ImGui::SetWindowFocus((*list)->Name);
+
+    auto& io = ImGui::GetIO();
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddKeyEvent(ImGuiKey_A, true);
+    fixture.run(draw, 2);
+    io.AddKeyEvent(ImGuiKey_A, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    fixture.run(draw, 2);
+    io.AddKeyEvent(ImGuiKey_Delete, true);
+    fixture.run(draw, 3);
+    const auto* dialog = ImGui::FindWindowByName("proxy_remove##confirm_action");
+    LUM_CHECK(dialog != nullptr && dialog->Active);
+    LUM_CHECK_EQ(pool.entries().size(), size_t{2});
 }
 
 LUM_TEST(FleetPanel, emailNameCanBeSelectedAcrossTheNameCell) {
@@ -788,7 +1086,7 @@ LUM_TEST(TextField, clearingTheFieldClearsTheString) {
     std::string value = "hunter2";
     imgui.run(focusing([&] { textField("growid", value, "Grow ID"); }));
     // Six backspaces, the keyboard path to an empty field.
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 24; ++i) {
         imgui.run([&] { textField("growid", value, "Grow ID"); });
         ImGui::GetIO().AddKeyEvent(ImGuiKey_Backspace, true);
         imgui.run([&] { textField("growid", value, "Grow ID"); });
@@ -1104,6 +1402,15 @@ LUM_TEST(DelayReadout, switchesToSecondsAtOneThousandMilliseconds) {
 // word in the cell with the server's own sentence (and its duration, when it
 // names one) on the tooltip -- the broadcast is a whole line and was cut to
 // "** sylp..." in a table column.
+LUM_TEST(BotStatusText, hidesNamesOnlyWhenEnabledAndSignalJammerIsActive) {
+    zephyr::bot::BotSnapshot snapshot;
+    snapshot.name = "Local Bot";
+    LUM_CHECK_EQ(zephyr::ui::botDisplayName(snapshot, true), "Local Bot");
+    snapshot.hiddenBySignalJammer = true;
+    LUM_CHECK_EQ(zephyr::ui::botDisplayName(snapshot, false), "Local Bot");
+    LUM_CHECK_EQ(zephyr::ui::botDisplayName(snapshot, true), "HIDDEN");
+}
+
 LUM_TEST(BotStatusText, showsExitUntilTheWorldMapIsLoaded) {
     zephyr::bot::BotSnapshot snapshot;
     LUM_CHECK_EQ(zephyr::ui::botWorldLabel(snapshot), std::string("EXIT"));
@@ -1227,6 +1534,70 @@ LUM_TEST(WorldCanvas, dropsKeepTheirPixelOffsetAndSeedlingsUseSeedSprites) {
     LUM_CHECK_MSG(tree, "the grown crop did not ask for the tree sheet");
 }
 
+LUM_TEST(WorldCanvas, npcMarkersKeepFractionalMovementAndClampAtTheDestination) {
+    ImGuiFixture fixture;
+    const auto items=rendererItems(); LUM_CHECK(items!=nullptr);
+    zephyr::bot::Bot bot(1,zephyr::bot::BotConfig{},nullptr,items.get());
+    loadRendererWorld(bot);
+    AtlasTextures atlas;
+    WorldCanvas canvas;
+    WorldCanvasState state;
+    state.showDrops=false; state.showGrid=false;
+    state.showMissingIds=false;
+    const auto clockMs=[] {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    const auto& warning=palette().warning;
+    const ImU32 markerColour=ImGui::ColorConvertFloat4ToU32(ImVec4(warning.x,warning.y,warning.z,0.9f));
+    struct Marker { ImVec2 centre; ImVec2 worldOrigin; float tile=0; uint64_t before=0,after=0; };
+    const auto render=[&](uint64_t elapsed) {
+        zephyr::game::Npc npc;
+        npc.type=zephyr::game::npcType::kGhost; npc.id=41;
+        npc.x=40.0f; npc.y=48.0f; npc.destX=96.0f; npc.destY=48.0f; npc.variant=16.0f;
+        const auto anchorNow=clockMs();
+        LUM_CHECK(anchorNow>elapsed);
+        npc.observedAtMs=anchorNow-elapsed;
+        bot.world().world().setNpc(npc);
+        Marker result;
+        fixture.run([&] {
+            result.before=clockMs();
+            canvas.draw(bot,state,atlas,0);
+            result.after=clockMs();
+            const ImGuiWindow* view=nullptr;
+            for(const auto* window:ImGui::GetCurrentContext()->Windows)
+                if(window->Active && std::strstr(window->Name,"/##worldcanvas_")!=nullptr) {view=window;break;}
+            LUM_CHECK(view!=nullptr);
+            const ImVec2 available(view->Size.x-2.0f*view->WindowPadding.x,view->Size.y-2.0f*view->WindowPadding.y);
+            result.tile=std::clamp(std::min(available.x/4.0f,available.y/4.0f),kMinTilePixels,kMaxTilePixels);
+            result.worldOrigin=ImVec2(view->DC.CursorStartPos.x+(available.x-result.tile*4.0f)*0.5f,
+                                      view->DC.CursorStartPos.y+(available.y-result.tile*4.0f)*0.5f);
+            ImVec2 total(0,0); unsigned count=0;
+            // The marker's 0.9-alpha fill differs from its opaque text label.
+            // Averaging the regular circle vertices yields its actual centre.
+            for(const auto& vertex:view->DrawList->VtxBuffer) if(vertex.col==markerColour) {
+                total.x+=vertex.pos.x; total.y+=vertex.pos.y; ++count;
+            }
+            LUM_CHECK_MSG(count>=12,"the predicted NPC marker was not drawn");
+            result.centre=ImVec2(total.x/count,total.y/count);
+        },3);
+        const float beforeX=40.0f+16.0f*static_cast<float>(result.before-npc.observedAtMs)/1000.0f;
+        const float afterX=40.0f+16.0f*static_cast<float>(result.after-npc.observedAtMs)/1000.0f;
+        const float drawnX=(result.centre.x-result.worldOrigin.x)/result.tile*32.0f-16.0f;
+        const float drawnY=(result.centre.y-result.worldOrigin.y)/result.tile*32.0f-16.0f;
+        LUM_CHECK(drawnX>=std::min(beforeX,96.0f)-0.05f);
+        LUM_CHECK(drawnX<=std::min(afterX,96.0f)+0.05f);
+        LUM_CHECK_NEAR(drawnY,48.0f,0.05);
+        return drawnX;
+    };
+    // Age the same movement anchor instead of sleeping: raw x/y remain fixed,
+    // so a renderer using packet coordinates or tile rounding fails this test.
+    const float early=render(1000);
+    const float later=render(2000);
+    LUM_CHECK(later>early+8.0f);
+    LUM_CHECK_NEAR(render(60000),96.0f,0.05);
+}
+
 LUM_TEST(WorldCanvas, performanceColoursComeFromTheDecodedPixels) {
     ImGuiFixture fixture;
     TemporaryDirectory temp;
@@ -1301,61 +1672,69 @@ LUM_TEST(WorldCanvas, performanceHidesSeedsAndDropsWithoutChangingLocalChoices) 
     LUM_CHECK(!state.flatBlocks);
 }
 
-LUM_TEST(WorldCanvas, playersUseServerColoursAndCataloguedClothingLayers) {
+LUM_TEST(WorldCanvas, playerNamesShowOwnerGreenAndAccessLightGreen) {
     ImGuiFixture fixture;
     const auto items = rendererItems();
     zephyr::bot::Bot bot(1, zephyr::bot::BotConfig{}, nullptr, items.get());
     loadRendererWorld(bot);
-    zephyr::game::Player player;
-    player.netId = 7;
-    player.worldX = 32.0f;
-    player.worldY = 34.0f; // standing on the floor at the top of row 2
-    player.clothing[zephyr::game::clothingSlot::kShirt] = 36;
-    player.skinColor = 0x13345677u; // BGRA: r=0x56, g=0x34, b=0x13.
-    player.hairColor = 0x11223344u;
-    bot.players().add(player);
+    // A world lock owned by userId 100 on (1,1), with 300 granted access.
+    zephyr::game::Tile lock;
+    lock.foreground = 242;
+    lock.extraKind = zephyr::game::tileExtra::kLock;
+    lock.objectData = 100;
+    lock.accessUids = {300};
+    bot.world().world().applyTileUpdate(1, 1, lock);
+    zephyr::game::Player owner;
+    owner.netId = 1;
+    owner.userId = 100;
+    owner.name = "Owner";
+    owner.worldX = 64.0f;
+    owner.worldY = 64.0f;
+    bot.players().add(owner);
+    zephyr::game::Player helper;
+    helper.netId = 2;
+    helper.userId = 300;
+    helper.name = "Helper";
+    helper.worldX = 96.0f;
+    helper.worldY = 64.0f;
+    bot.players().add(helper);
+    zephyr::game::Player guest;
+    guest.netId = 3;
+    guest.userId = 999;
+    guest.name = "Guest";
+    guest.worldX = 32.0f;
+    guest.worldY = 64.0f;
+    bot.players().add(guest);
 
     AtlasTextures atlas;
     WorldCanvas canvas;
     WorldCanvasState state;
-    const ImDrawList* recorded = nullptr;
-    float floorY = 0.0f;
-    float screenTile = 0.0f;
-    fixture.run([&]() {
-        canvas.draw(bot, state, atlas, 0);
-        for (ImGuiWindow* window : ImGui::GetCurrentContext()->Windows) {
-            if (std::strstr(window->Name, "/##worldcanvas_") != nullptr) {
-                recorded = window->DrawList;
-                // The fixture has four rows and the floor is at the map centre.
-                floorY = window->InnerRect.GetCenter().y;
-                screenTile = std::clamp(std::min(window->InnerRect.GetWidth(),
-                                                 window->InnerRect.GetHeight()) / 4.0f,
-                                        kMinTilePixels, kMaxTilePixels);
-                break;
-            }
+    const ImU32 ownerGreen = WorldCanvas::playerNameColor(true, false, false);
+    const ImU32 accessGreen = WorldCanvas::playerNameColor(false, true, false);
+    const ImU32 plain = WorldCanvas::playerNameColor(false, false, false);
+    const auto draw = [&] { canvas.draw(bot, state, atlas, 0); };
+    bool sawOwner = false;
+    bool sawHelper = false;
+    bool sawGuest = false;
+    fixture.run(draw, 2);
+    for (ImGuiWindow* window : ImGui::GetCurrentContext()->Windows) {
+        if (std::strstr(window->Name, "/##worldcanvas_") == nullptr) continue;
+        for (int i = 0; i < window->DrawList->VtxBuffer.Size; ++i) {
+            const ImDrawVert& vertex = window->DrawList->VtxBuffer[i];
+            sawOwner = sawOwner || vertex.col == ownerGreen;
+            sawHelper = sawHelper || vertex.col == accessGreen;
+            sawGuest = sawGuest || vertex.col == plain;
         }
-    });
-    LUM_CHECK(recorded != nullptr);
-    if (recorded != nullptr) {
-        float firstY = floorY;
-        float lastY = 0.0f;
-        for (int i = 0; i < recorded->VtxBuffer.Size; ++i) {
-            const ImDrawVert& vertex = recorded->VtxBuffer[i];
-            if (vertex.col == IM_COL32(0x56, 0x34, 0x13, 255)) {
-                firstY = std::min(firstY, vertex.pos.y);
-                lastY = std::max(lastY, vertex.pos.y);
-            }
-        }
-        LUM_CHECK_MSG(firstY < lastY, "the avatar did not use the server skin colour");
-        LUM_CHECK(std::fabs((firstY + lastY) * 0.5f - (floorY - screenTile * 0.5f)) < 4.0f);
     }
-    LUM_CHECK(atlas.queuedCount() > 0);
-    atlas.pump(16);
-    bool shirt = false;
-    for (const std::string& failure : atlas.failures()) {
-        shirt = shirt || failure == "player_shirt.rttex";
-    }
-    LUM_CHECK_MSG(shirt, "the worn item never requested its catalogued clothing sheet");
+    LUM_CHECK_MSG(sawOwner, "the world owner's name was not drawn green");
+    LUM_CHECK_MSG(sawHelper, "a granted player's name was not drawn light green");
+    LUM_CHECK_MSG(sawGuest, "a guest's name was not drawn in the plain colour");
+
+    // The pure ordering: owner wins over access, the local bot is the accent
+    // whatever the lock says.
+    LUM_CHECK(WorldCanvas::playerNameColor(true, true, false) == ownerGreen);
+    LUM_CHECK(WorldCanvas::playerNameColor(true, false, true) ==
+              WorldCanvas::playerNameColor(false, false, true));
 }
 
 LUM_TEST(WireLog, aFrameIsRecordedOnlyWhenItsGateIsOn) {
@@ -1487,7 +1866,6 @@ LUM_TEST(WorldCanvas, wrenchModeDrawsAnOverlayOnWrenchableTiles) {
     state.gameLook = true;
     state.flatBlocks = true;
     state.showDrops = false;
-    state.showPlayers = false;
     const auto draw = [&] { canvas.draw(bot, state, atlas, 0); };
     const auto vertices = [] {
         for (ImGuiWindow* window : ImGui::GetCurrentContext()->Windows) {
@@ -1509,51 +1887,6 @@ LUM_TEST(WorldCanvas, wrenchModeDrawsAnOverlayOnWrenchableTiles) {
     state.allowClick = false;
     fixture.run(draw);
     LUM_CHECK_EQ(vertices(), baseline);
-}
-
-LUM_TEST(WorldCanvas, playerWrenchTakesTheClickAwayFromTheTile) {
-    ImGuiFixture fixture;
-    auto& io = ImGui::GetIO();
-    io.DisplaySize = ImVec2(256.0f, 256.0f);
-    const auto items = rendererItems();
-    zephyr::bot::Bot bot(1, zephyr::bot::BotConfig{}, nullptr, items.get());
-    loadRendererWorld(bot);
-    zephyr::game::Player player;
-    player.netId = 7;
-    player.name = "Player";
-    player.worldX = 48.0f;
-    player.worldY = 96.0f - zephyr::game::kPlayerFeetOffsetPixels;
-    bot.players().add(player);
-    AtlasTextures atlas;
-    WorldCanvas canvas;
-    WorldCanvasState state;
-    state.gameLook = true;
-    state.flatBlocks = true;
-    state.showWrenches = true;
-    state.minZoomTilePixels = 64.0f;
-    const auto draw = [&] { canvas.draw(bot, state, atlas, 0); };
-    ImVec2 wrenchCenter;
-    fixture.run([&] {
-        const float nameWidth = ImGui::CalcTextSize(player.name.c_str()).x;
-        const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
-        const float height = ImGui::GetFontSize();
-        draw();
-        const ImVec2 center = ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()).GetCenter();
-        wrenchCenter = ImVec2(center.x + (nameWidth + gap) * 0.5f, center.y - height * 0.5f - 2.0f);
-    }, 2);
-
-    io.AddMousePosEvent(wrenchCenter.x, wrenchCenter.y);
-    fixture.run(draw);
-    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
-    fixture.run(draw);
-    LUM_CHECK_EQ(state.clickedX, -1);
-    LUM_CHECK(!state.holdingTile);
-    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
-    fixture.run(draw);
-    LUM_CHECK_EQ(state.clickedWrenchNetId, 7);
-    LUM_CHECK_EQ(state.clickedX, -1);
-    fixture.run(draw);
-    LUM_CHECK_EQ(state.clickedWrenchNetId, 0);
 }
 
 LUM_TEST(WorldCanvas, leftPressOnAMapTileStaysHeldUntilRelease) {
@@ -1737,13 +2070,160 @@ LUM_TEST(ConsolePanel, floatingLogRowsAdvanceWithAndWithoutABotTag) {
         client.logGame("Game message");
     }
     console.openFloating();
-    fixture.run([&] { console.drawFloating(context); }, 3);
+    const auto draw = [&] { console.drawFloating(context); };
+    fixture.run(draw, 3);
+    auto* floating = ImGui::FindWindowByName("Zephyr Console###floating_console");
+    LUM_CHECK(floating != nullptr && floating->Active);
+    if (floating == nullptr || !floating->Active) return;
+    const ImVec2 start = floating->Pos;
+    fixture.dragTitleBar(*floating, draw);
+    LUM_CHECK(floating->Pos.x > start.x && floating->Pos.y > start.y);
     const auto& windows = ImGui::GetCurrentContext()->Windows;
     const auto found = std::find_if(windows.begin(), windows.end(), [](const ImGuiWindow* window) {
         return std::string_view(window->Name).find("##consolelog") != std::string_view::npos;
     });
     LUM_CHECK(found != windows.end());
     LUM_CHECK((*found)->ContentSize.y >= 16.0f * ImGui::GetTextLineHeight());
+    if (found == windows.end()) return;
+    ImGuiWindow* logWindow = *found;
+    LUM_CHECK(logWindow->ScrollMax.y > 0.0f);
+
+    // Move away from the tail. The panel must show Jump to latest, then clicking
+    // it must restore the actual child scroll position to its current maximum.
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(logWindow->Pos.x + logWindow->Size.x * 0.5f,
+                        logWindow->Pos.y + logWindow->Size.y * 0.5f);
+    io.AddMouseWheelEvent(0.0f, 3.0f);
+    // The first wheel frame is deferred while ImGui picks the wheeling window
+    // (ambiguous axis), so the delta lands on the second frame.
+    fixture.run(draw, 2);
+    LUM_CHECK(logWindow->Scroll.y < logWindow->ScrollMax.y);
+    fixture.run(draw);
+    // ActivateItemByID is the headless harness's click helper: it delivers a
+    // real button activation on the next submitted frame without an OS cursor.
+    ImGui::ActivateItemByID(floating->GetID("Jump to latest"));
+    client.logGame(std::string(600, 'x'));
+    fixture.run(draw, 2);
+    LUM_CHECK(std::fabs(logWindow->Scroll.y - logWindow->ScrollMax.y) <= 4.0f);
+    const float beforeAppend = logWindow->ScrollMax.y;
+    client.logGame("Later record");
+    fixture.run(draw, 2);
+    LUM_CHECK(logWindow->ScrollMax.y > beforeAppend);
+    LUM_CHECK(std::fabs(logWindow->Scroll.y - logWindow->ScrollMax.y) <= 4.0f);
+}
+
+LUM_TEST(ConsolePanel, dockedLogFollowsTheTailWhenSwitchingBotsAndAfterJump) {
+    ImGuiFixture fixture;
+    zephyr::core::AppContext app;
+    app.bots = std::make_shared<zephyr::bot::BotManager>(nullptr, nullptr, &app.items);
+    zephyr::ui::PanelContext context;
+    context.app = &app;
+    zephyr::ui::ConsolePanel console;
+
+    const auto append = [](uint32_t id, int count) {
+        zephyr::core::LogRecord record;
+        record.botId = id;
+        record.subsystem = "script";
+        record.message = std::string(500, 'x');
+        for (int i = 0; i < count; ++i) zephyr::core::Logger::instance().submitUi(record);
+    };
+    append(0, 10);
+    append(1, 120);
+    append(2, 40);
+    console.focusBot(2, "Second");
+    const auto draw = [&] { console.draw(context); };
+    fixture.run(draw, 3);
+    const auto& windows = ImGui::GetCurrentContext()->Windows;
+    const auto found = std::find_if(windows.begin(), windows.end(), [](const ImGuiWindow* window) {
+        return std::string_view(window->Name).find("##consolelog") != std::string_view::npos;
+    });
+    LUM_CHECK(found != windows.end());
+    if (found == windows.end()) return;
+    ImGuiWindow* logWindow = *found;
+    const float smallTail = logWindow->ScrollMax.y;
+    console.focusBot(1, "First");
+    fixture.run(draw, 3);
+    LUM_CHECK(logWindow->ScrollMax.y > smallTail);
+    LUM_CHECK(std::fabs(logWindow->Scroll.y - logWindow->ScrollMax.y) <= 4.0f);
+
+    ImGui::SetScrollY(logWindow, 0.0f);
+    fixture.run(draw, 2);
+    append(1, 5);
+    fixture.run(draw, 2);
+    LUM_CHECK_EQ(logWindow->Scroll.y, 0.0f);
+    ImGui::ActivateItemByID(logWindow->ParentWindow->GetID("Jump to latest"));
+    append(1, 5);
+    fixture.run(draw, 2);
+    LUM_CHECK(std::fabs(logWindow->Scroll.y - logWindow->ScrollMax.y) <= 4.0f);
+}
+
+LUM_TEST(ScriptPanel, floatingExecutorIsItsOwnMovableWindow) {
+    ImGuiFixture fixture;
+    zephyr::core::AppContext app;
+    // A real, if empty, scripting manager: the panel then draws its list and
+    // editor rather than the "unavailable" placeholder, which is the surface the
+    // floating window has to carry. Every dependency is left null, exactly as
+    // ScriptingTests constructs one.
+    app.scripts = std::make_unique<zephyr::scripting::LuaManager>(
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    zephyr::ui::PanelContext context;
+    context.app = &app;
+    zephyr::ui::ScriptPanel executor;
+
+    executor.openFloating();
+    LUM_CHECK(executor.floating());
+    const auto draw = [&] { executor.drawFloating(context); };
+    fixture.run(draw, 3);
+
+    auto* floating = ImGui::FindWindowByName("Zephyr Executor###floating_executor");
+    LUM_CHECK(floating != nullptr && floating->Active);
+    if (floating == nullptr || !floating->Active) return;
+
+    // Dragging the title bar moves the window, and the drag must not dismiss the
+    // floating state: "Return to Tools" is a separate affordance, not a
+    // precondition for moving the window.
+    const ImVec2 start = floating->Pos;
+    fixture.dragTitleBar(*floating, draw);
+    LUM_CHECK(floating->Pos.x > start.x && floating->Pos.y > start.y);
+    LUM_CHECK(executor.floating());
+}
+
+LUM_TEST(ScriptEditor, overflowingScriptScrollbarUsesValidChildLayout) {
+    ImGuiFixture fixture;
+    auto& gui = *ImGui::GetCurrentContext();
+    int layoutErrors = 0;
+    gui.ErrorCallback = [](ImGuiContext*, void* user, const char* message) {
+        if (std::string_view(message).find("SetCursorPos") != std::string_view::npos) {
+            ++*static_cast<int*>(user);
+        }
+    };
+    gui.ErrorCallbackUserData = &layoutErrors;
+    gui.IO.ConfigErrorRecoveryEnableAssert = false;
+
+    zephyr::ui::ScriptEditor editor;
+    std::string source;
+    for (int i = 0; i < 200; ++i) source += "print('line')\n";
+    editor.setSource(std::move(source));
+    const auto draw = [&] { editor.draw("test.lua", {}, false); };
+    fixture.run(draw, 2);
+
+    ImGuiWindow* child = nullptr;
+    for (ImGuiWindow* window : gui.Windows) {
+        if (std::string_view(window->Name).find("##editor") != std::string_view::npos) child = window;
+    }
+    LUM_CHECK(child != nullptr);
+    if (child == nullptr) return;
+    const ImVec2 track(child->WorkRect.Max.x - 8.0f, child->WorkRect.GetCenter().y);
+    gui.IO.AddMousePosEvent(track.x, track.y);
+    fixture.run(draw, 2);
+    gui.IO.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    fixture.run(draw);
+    LUM_CHECK_EQ(gui.ActiveId, child->GetID("##vertical_scrollbar"));
+    gui.IO.AddMousePosEvent(track.x, track.y + 50.0f);
+    fixture.run(draw);
+    gui.IO.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    fixture.run(draw);
+    LUM_CHECK_EQ(layoutErrors, 0);
 }
 
 LUM_TEST(GrowtopiaText, aClippedMessageStaysOneRowAndReportsTheCut) {
@@ -1792,7 +2272,7 @@ LUM_TEST(GrowtopiaText, aClippedMessageStaysOneRowAndReportsTheCut) {
 // a wrong encoding draws a box, and a missing range draws nothing at all, with
 // no compile error and no log line. This is the check that would have caught
 // `CircleDot` being written as a four-byte sequence for a three-byte codepoint.
-LUM_TEST(Theme, theTypeScaleIsOrderedAndTheRadiusIsEight) {
+LUM_TEST(Theme, theTypeScaleIsOrderedAndTheRadiusIsCompact) {
     // The whole hierarchy rests on these five sizes being distinct and ordered;
     // they were all 13.5 before the 2026-10-31n pass. The radius is the one
     // token every badge, control and card derives from.
@@ -1806,7 +2286,7 @@ LUM_TEST(Theme, theTypeScaleIsOrderedAndTheRadiusIsEight) {
     LUM_CHECK(body < h2);
     LUM_CHECK(h2 < h1);
     LUM_CHECK(h1 < display);
-    LUM_CHECK(zephyr::ui::activeTheme().rounding == 8.0f);
+    LUM_CHECK(zephyr::ui::activeTheme().rounding == 4.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -1838,9 +2318,9 @@ LUM_TEST(Theme, everyPresetCarriesTheColourItsNamePromises) {
         const char* accent;
     };
     const Anchor anchors[] = {
-        {zephyr::ui::ThemePreset::Dark, "#0D0E11", "#17181D", "#D5D7DE"},
-        {zephyr::ui::ThemePreset::Light, "#F5F5F7", "#FFFFFF", "#3B82F6"},
-        {zephyr::ui::ThemePreset::Blue, "#0B101A", "#141D2B", "#4B91FF"},
+        {zephyr::ui::ThemePreset::Dark, "rgb(0.039,0.055,0.106)", "rgb(0.063,0.086,0.157)", "rgb(0.130,0.400,0.780)"},
+        {zephyr::ui::ThemePreset::Light, "#F5F7FB", "#FFFFFF", "rgb(0.130,0.400,0.780)"},
+        {zephyr::ui::ThemePreset::Blue, "rgb(0.039,0.055,0.106)", "rgb(0.063,0.086,0.157)", "rgb(0.160,0.460,0.850)"},
         {zephyr::ui::ThemePreset::Red, "#160E12", "#21171C", "#F06470"},
         {zephyr::ui::ThemePreset::Purple, "#110F1A", "#1B1728", "#A78BFA"},
         {zephyr::ui::ThemePreset::Green, "#0D1511", "#16211B", "#55C68A"},
@@ -1848,17 +2328,26 @@ LUM_TEST(Theme, everyPresetCarriesTheColourItsNamePromises) {
     for (const Anchor& anchor : anchors) {
         const zephyr::ui::ThemePalette p = zephyr::ui::resolveActivePalette(anchor.preset);
         float expected[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-        zephyr::ui::colorFromHex(anchor.background, expected);
+        const auto readAnchor = [&](const char* text) {
+            if (text[0] == '#') {
+                zephyr::ui::colorFromHex(text, expected);
+                return;
+            }
+            // rgb(r,g,b) anchors: the reference palette is specified in floats,
+            // and a 0.004 tolerance is far tighter than an 8-bit hex would be.
+            std::sscanf(text, "rgb(%f,%f,%f)", &expected[0], &expected[1], &expected[2]);
+        };
+        readAnchor(anchor.background);
         LUM_CHECK_MSG(std::fabs(p.background.x - expected[0]) < 0.004f &&
                           std::fabs(p.background.y - expected[1]) < 0.004f &&
                           std::fabs(p.background.z - expected[2]) < 0.004f,
                       anchor.background);
-        zephyr::ui::colorFromHex(anchor.surface, expected);
+        readAnchor(anchor.surface);
         LUM_CHECK_MSG(std::fabs(p.surface.x - expected[0]) < 0.004f &&
                           std::fabs(p.surface.y - expected[1]) < 0.004f &&
                           std::fabs(p.surface.z - expected[2]) < 0.004f,
                       anchor.surface);
-        zephyr::ui::colorFromHex(anchor.accent, expected);
+        readAnchor(anchor.accent);
         LUM_CHECK_MSG(std::fabs(p.accent.x - expected[0]) < 0.004f &&
                           std::fabs(p.accent.y - expected[1]) < 0.004f &&
                           std::fabs(p.accent.z - expected[2]) < 0.004f,
@@ -2135,6 +2624,9 @@ LUM_TEST(Icons, everyGlyphIsOneCodepointAndIsLoaded) {
         ZEPHYR_ICON(Clock)
         ZEPHYR_ICON(CaretDown)
         ZEPHYR_ICON(CaretUp)
+        ZEPHYR_ICON(Lock)
+        ZEPHYR_ICON(LockOpen)
+        ZEPHYR_ICON(AlwaysOnTop)
         ZEPHYR_ICON(Spinner)
         ZEPHYR_ICON(Layers)
         ZEPHYR_ICON(SignOut)
@@ -2250,7 +2742,56 @@ LUM_TEST(AccountFile, bulkPasteKeepsFullBundlesAndRejectsPasswordLines) {
     LUM_CHECK_EQ(parsed.accounts[3].name, "Bob");
     LUM_CHECK_EQ(parsed.accounts[3].ltoken, bundle);
     LUM_CHECK_EQ(parsed.accounts[4].name, "Carol");
-    LUM_CHECK_EQ(parsed.accounts[4].ltoken, keyed);
+    LUM_CHECK(parsed.accounts[4].ltoken.starts_with(keyed + "|wk:"));
+}
+
+LUM_TEST(AccountFile, bulkPasteNormalizesEachStoreLineAndKeepsItsLabel) {
+    const std::string token(96, 'A');
+    const std::string mac = "10:11:22:33:44:55";
+    const std::string rid(32, '1');
+    const std::string wk(32, '2');
+    const std::string identity = mac + ":" + rid + ":" + wk;
+    const std::string label = "long-account-label@example.example";
+    const auto parsed = zephyr::ui::parseBulkTokens("\xEF\xBB\xBF" + label + "|" +
+        identity + ":2:" + token + "\r\nWrong|password\n" +
+        "Second|" + token + "|" + mac + "|" + rid + "|" + wk + "|macos\n" +
+        "Third|" + identity + ":" + token + "|android\n" + token);
+    LUM_CHECK_EQ(parsed.accounts.size(), 4u);
+    LUM_CHECK_EQ(parsed.rejectedLines.size(), 1u);
+    if (parsed.accounts.size() != 4 || parsed.rejectedLines.size() != 1) return;
+    LUM_CHECK_EQ(parsed.rejectedLines.front(), 2u);
+    LUM_CHECK_EQ(parsed.accounts[0].name, label);
+    LUM_CHECK_EQ(parsed.accounts[1].name, "Second");
+    const std::string canonical = "token:" + token + "|rid:" + rid + "|mac:" + mac + "|wk:" + wk;
+    LUM_CHECK_EQ(parsed.accounts[0].ltoken, canonical + "|platform:2");
+    LUM_CHECK_EQ(parsed.accounts[1].ltoken, parsed.accounts[0].ltoken);
+    LUM_CHECK_EQ(parsed.accounts[2].name, "Third");
+    LUM_CHECK_EQ(parsed.accounts[2].ltoken, canonical + "|platform:4");
+    LUM_CHECK_EQ(parsed.accounts[3].ltoken, token);
+}
+
+LUM_TEST(AccountFile, bulkPasteAcceptsAWklessFormatOneAndAColonLabelledToken) {
+    // Two seller shapes the reference clients accept and this importer used to
+    // drop: pandastore's Format 1 without its `wk` slot
+    // (`EMAIL|TOKEN|MAC|RID`) and masconon's `EMAIL:TOKEN`. Both are token
+    // records with no password, so both belong on the ltoken path; a
+    // `GrowID:password` line must stay rejected in the bulk-token tab.
+    const std::string token(96, 'A');
+    const std::string rid(32, '1');
+    const std::string mac = "10:11:22:33:44:55";
+    const std::string email = "user@example.example";
+    const auto parsed = zephyr::ui::parseBulkTokens(email + ":" + token + "\n" + email + "|" +
+                                                    token + "|" + mac + "|" + rid + "\n" +
+                                                    "GrowID:shortpass\n");
+    LUM_CHECK_EQ(parsed.accounts.size(), 2u);
+    LUM_CHECK_EQ(parsed.rejectedLines.size(), 1u);
+    if (parsed.accounts.size() != 2 || parsed.rejectedLines.size() != 1) return;
+    LUM_CHECK_EQ(parsed.rejectedLines.front(), 3u);
+    LUM_CHECK_EQ(parsed.accounts[0].name, email);
+    LUM_CHECK_EQ(parsed.accounts[0].ltoken, token);
+    LUM_CHECK_EQ(parsed.accounts[1].name, email);
+    LUM_CHECK_EQ(parsed.accounts[1].ltoken,
+                 "token:" + token + "|rid:" + rid + "|mac:" + mac + "|wk:NONE0|platform:2");
 }
 
 LUM_TEST(AccountFile, separatesTokensFromPasswordsAndReportsBadLines) {

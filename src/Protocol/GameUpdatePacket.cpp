@@ -338,6 +338,32 @@ std::vector<GameUpdatePacket> GameUpdatePacket::tileAction(float playerX, float 
     return packets;
 }
 
+std::vector<GameUpdatePacket> GameUpdatePacket::fishAction(float playerX, float playerY,
+                                                           int32_t tileX, int32_t tileY,
+                                                           int32_t baitItemId, bool reel) {
+    // Cast and reel both use the same 3-packet place sequence (gtools click_packet):
+    //   1. TileChangeRequest (value=bait, int_x/y=tile)
+    //   2. State kTileChange|kPlace|kStanding (value=bait, int_x/y=tile)
+    //   3. State kStanding (value=0, int_x=int_y=-1)  -- reset
+    // Reel adds a 4th packet: another State kStanding (value=0, int_x=int_y=-1)
+    // that the server uses to remove the bobber (gtools send_reel_packet extra).
+    std::vector<GameUpdatePacket> packets = tileAction(playerX, playerY, tileX, tileY, baitItemId, false);
+    if (reel) {
+        const int32_t baseX = static_cast<int32_t>(std::floor(playerX / 32.0f));
+        const bool facingLeft = baseX > tileX;
+        GameUpdatePacket extra;
+        extra.setPacketType(packetType::kState);
+        extra.setVectorX(playerX);
+        extra.setVectorY(playerY);
+        extra.setIntX(-1);
+        extra.setIntY(-1);
+        extra.setValue(0);
+        extra.setFlags(updateFlags::kStanding | (facingLeft ? updateFlags::kFacingLeft : updateFlags::kNone));
+        packets.push_back(extra);
+    }
+    return packets;
+}
+
 GameUpdatePacket GameUpdatePacket::objectActivate(float objectX, float objectY,
                                                 uint32_t objectUid) {
     GameUpdatePacket packet;

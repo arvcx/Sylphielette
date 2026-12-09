@@ -542,6 +542,28 @@ LUM_TEST(GameUpdate, placeAndPunchFieldsMatchTheLuciferPnbCapture) {
     LUM_CHECK_EQ(punch[1].value(), 0u);
 }
 
+LUM_TEST(GameUpdate, fishActionGeneratesThreePacketsForCastAndFourForReel) {
+    // Cast: same 3 packets as placement (gtools click_packet).
+    const auto cast = GameUpdatePacket::fishAction(550.0f, 738.0f, 16, 23, 1000, false);
+    LUM_CHECK_EQ(cast.size(), size_t{3});
+    LUM_CHECK_EQ(cast[0].packetType(), packetType::kTileChangeRequest);
+    LUM_CHECK_EQ(cast[0].value(), 1000u);
+    LUM_CHECK_EQ(cast[1].packetType(), packetType::kState);
+    LUM_CHECK_EQ(cast[1].value(), 1000u);
+    LUM_CHECK_EQ(cast[2].packetType(), packetType::kState);
+    LUM_CHECK_EQ(cast[2].intX(), -1);
+    LUM_CHECK_EQ(cast[2].intY(), -1);
+
+    // Reel: 4 packets (click_packet + extra STANDING state with -1,-1).
+    const auto reel = GameUpdatePacket::fishAction(550.0f, 738.0f, 16, 23, 1000, true);
+    LUM_CHECK_EQ(reel.size(), size_t{4});
+    LUM_CHECK_EQ(reel[3].packetType(), packetType::kState);
+    LUM_CHECK_EQ(reel[3].intX(), -1);
+    LUM_CHECK_EQ(reel[3].intY(), -1);
+    LUM_CHECK_EQ(reel[3].value(), 0u);
+    LUM_CHECK(reel[3].has(updateFlags::kStanding));
+}
+
 LUM_TEST(GameUpdate, tileActionIsTwoPacketsInOrder) {
     const std::vector<GameUpdatePacket> packets =
         GameUpdatePacket::tileAction(320.0f, 640.0f, 10, 20, 18, true);
@@ -818,3 +840,5 @@ LUM_TEST(GameUpdate, pingReplyMatchesCapturedChallengeAndReach) {
 }
 
 LUM_TEST_MAIN()
+
+#include "WindowsTrustTests.inc"

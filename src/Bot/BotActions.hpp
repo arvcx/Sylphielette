@@ -10,6 +10,7 @@
 #include <string>
 
 #include <cstdint>
+#include <span>
 #include <string>
 
 #include "Core/Error.hpp"
@@ -25,6 +26,10 @@ using core::Status;
 // Bot.hpp, which includes this header. Keeping the include one way avoids a
 // include cycle that otherwise explodes the preprocessor nesting depth.
 class Bot;
+
+enum class MaterialPickup { Waiting, Moving, Requested };
+/// One paced step or one exact-UID pickup, restricted to required materials.
+Result<MaterialPickup> pickupMaterials(Bot& bot, std::span<const uint16_t> required);
 
 enum class ActionType : uint8_t {
     Move = 0,      ///< one step towards a tile

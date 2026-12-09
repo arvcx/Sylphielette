@@ -80,6 +80,8 @@ public:
 
     /// Appends a task. The queue drains on tick().
     core::Status enqueue(TaskPtr task, uint32_t maxAttempts = 3);
+    /// Nonempty while a built-in activity is held out of the public client.
+    [[nodiscard]] static std::string_view disabledReason(std::string_view name) noexcept;
 
     /// Clears the queue and stops the running task.
     void cancelAll();

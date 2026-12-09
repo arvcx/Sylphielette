@@ -138,11 +138,13 @@ struct Theme {
     // makes a tool feel like a form, because every row eats a third of its
     // height in padding. The numbers here fit a table-driven tool: enough
     // separation to scan, not enough to scroll past a dozen rows.
-    float rounding = 8.0f;
+    float rounding = 4.0f;
+    // Reference spacing (nxrth theme.cpp): WindowPadding 12, FramePadding 10x6,
+    // ItemSpacing 9x8, ScrollbarSize 12. Compact rows scale these down.
     float itemSpacing = 9.0f;
-    float framePadding = 9.0f;
-    float windowPadding = 8.0f;
-    float scrollbarSize = 9.0f;
+    float framePadding = 10.0f;
+    float windowPadding = 12.0f;
+    float scrollbarSize = 12.0f;
     float fontScale = 1.0f;
     float dpiScale = 1.0f;
     bool compactRows = true;

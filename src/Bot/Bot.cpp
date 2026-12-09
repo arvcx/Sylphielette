@@ -1,6 +1,7 @@
 ﻿#include "Bot/Bot.hpp"
 
 #include "Bot/BotSettingsPreset.hpp"
+#include "Bot/ProxyHealth.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -10,6 +11,7 @@
 #include <cstddef>
 #include <optional>
 #include <regex>
+#include <string>
 #include <utility>
 
 #include "Bot/Automation/AutomationManager.hpp"
@@ -24,8 +26,10 @@
 #include "Bot/FleetState.hpp"
 #include "Bot/Farming/FarmingEngine.hpp"
 #include "Bot/ProviderToken.hpp"
+#include "Bot/TelemetryCollector.hpp"
 #include "Core/Logger.hpp"
 #include "Core/Storage.hpp"
+#include "Game/Items/CookingRecipes.hpp"
 #include "Game/Text/ColorCodes.hpp"
 #include "Game/Net/GrowtopiaLogin.hpp"
 #include "Game/World/WorldScan.hpp"
@@ -58,6 +62,15 @@ uint64_t wallNowMs() {
 std::string lower(std::string text) {
     for (char& ch : text) {
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return text;
+}
+
+/// The game's world names are uppercase; a lowercase join is not found and the
+/// request hangs until timeout. Every warp path goes through `upperWorld`.
+std::string upperWorld(std::string text) {
+    for (char& ch : text) {
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
     }
     return text;
 }
@@ -255,6 +268,7 @@ void Bot::clearMalady() {
 
 Bot::Bot(uint32_t id, BotConfig config, core::EventBus* bus, const game::ItemDatabase* items)
     : id_(id), config_(std::move(config)), bus_(bus), items_(items), connection_(this, id) {
+    maxPingMs_.store(config_.maxPingMs);
     name_ = config_.name.empty() ? (config_.username.empty() ? ("bot-" + std::to_string(id))
                                                              : config_.username)
                                  : config_.name;
@@ -363,17 +377,31 @@ void Bot::applyPacketGates(const BotConfig::PacketLogSettings& settings) {
 }
 
 void Bot::updateConfig(BotConfig config) {
+    bool wasAutoTutorial = false;
+    bool nowAutoTutorial = false;
+    uint32_t maxPingMs = 0;
     {
         std::lock_guard lock(mutex_);
+        wasAutoTutorial = config_.autoTutorial;
         if (!config.name.empty()) {
             name_ = config.name;
         }
         config.name = name_;
         config_ = std::move(config);
+        nowAutoTutorial = config_.autoTutorial;
+        maxPingMs = config_.maxPingMs;
     }
+    maxPingMs_.store(maxPingMs);
     // A config edit can fix a permanent refusal, such as a wrong password.
     // A timed refusal still applies to the bot, including after a proxy change.
     startStopped_.store(false);
+    if (!wasAutoTutorial && nowAutoTutorial && automation_ != nullptr &&
+        !automation_->hasTaskNamed("auto-tutorial")) {
+        // Turning the switch back on is an explicit request to try again; the
+        // one-shot latch from a timed-out attempt must not swallow it.
+        tutorialQueued_.store(false);
+        tutorialNextRetryAtMs_.store(0);
+    }
     applyConfiguration();
 }
 
@@ -428,6 +456,11 @@ void Bot::setAutoFarmSettings(const BotConfig::AutoFarmSettings& settings) {
     config_.autoFarm = settings;
 }
 
+void Bot::setCollectionSwitch(bool BotConfig::AutoFarmSettings::*setting, bool enabled) {
+    const std::lock_guard lock(mutex_);
+    config_.autoFarm.*setting = enabled;
+}
+
 void Bot::applySettingsPreset(const BotSettingsPreset& preset) {
     const std::lock_guard lock(mutex_);
     preset.applyTo(config_);
@@ -442,6 +475,19 @@ void Bot::setAutoFishSettings(const BotConfig::AutoFishSettings& settings) {
 void Bot::setAutoGeigerSettings(const BotConfig::AutoGeigerSettings& settings) {
     const std::lock_guard lock(mutex_);
     config_.autoGeiger = settings;
+}
+
+void Bot::setAutoGhostSettings(const BotConfig::AutoGhostSettings& settings) {
+    const std::lock_guard lock(mutex_);
+    config_.autoGhost = settings;
+}
+void Bot::setGhostHuntSnapshot(GhostHuntSnapshot snapshot) {
+    const std::lock_guard lock(mutex_);
+    ghostHunt_ = std::move(snapshot);
+}
+GhostHuntSnapshot Bot::ghostHuntSnapshot() const {
+    const std::lock_guard lock(mutex_);
+    return ghostHunt_;
 }
 
 void Bot::setAutoReconnect(bool enabled) {
@@ -848,7 +894,7 @@ core::Status Bot::resolveCredentials(BotCredentials& out) const {
     return Status::ok();
 }
 
-core::Status Bot::start() {
+core::Status Bot::start(std::string_view reconnectWorld, const LoginPreflight& preflight) {
     log(core::LogLevel::Info, "bot %u (%s) start() called", id_, name_.c_str());
     // Refused *before* anything is reset: a login attempt still finishing (its
     // Stop was requested but its worker is inside a web step, up to the 20 s
@@ -881,6 +927,12 @@ core::Status Bot::start() {
         // asked for must not be picked up again by this one.
         const std::lock_guard lock(warpMutex_);
         pendingWarpWorld_.clear();
+        if (!reconnectWorld.empty() && reconnectWorld.size() <= 32 &&
+            std::all_of(reconnectWorld.begin(), reconnectWorld.end(), [](unsigned char c) {
+                return c >= 0x20 && c <= 0x7e;
+            })) {
+            pendingWarpWorld_ = reconnectWorld;
+        }
     }
     // A fresh session: the previous one may have been ended by the server, and
     // neither the recorded refusal nor a token request belongs to this login.
@@ -901,6 +953,7 @@ core::Status Bot::start() {
     tutorialRefused_.store(false);
     tutorialWarped_.store(false);
     tutorialQueued_.store(false);
+    tutorialNextRetryAtMs_.store(0);
     {
         const std::lock_guard lock(tutorialMutex_);
         tutorialCompletions_.clear();
@@ -976,9 +1029,27 @@ core::Status Bot::start() {
     // (where it is what cancels the attempt) and into performLogin(). Clearing it
     // inside connectOnce instead is what let a queued login proceed after Stop.
     connection_.clearStopRequest();
+    if (preflight) {
+        status = preflight();
+    } else {
+        const auto route=configSnapshot();
+        if(route.hasProxy()) {
+            ProxyEntry proxy;proxy.host=route.proxyHost;proxy.port=route.proxyPort;proxy.user=route.proxyUser;
+            const auto checked=checkProxyFast(proxy,route.proxyPassword);
+            if(!checked.tcpOk || !checked.udpOk)
+                status=Error(ErrorCode::PROXY_UNREACHABLE,"Proxy startup check failed: "+checked.detail);
+        }
+    }
+    if (!status.isOk()) {
+        { std::lock_guard lock(mutex_); lastError_ = status.error().toString(); }
+        if (status.error().code() != ErrorCode::BOT_DISCONNECTED) setState(BotState::Error);
+        return status;
+    }
+    if (connection_.stopRequested()) return Error(ErrorCode::BOT_DISCONNECTED, "Login stopped during proxy check");
     // One entry per Start, including the reconnect a token refresh does: this is
     // the count the server keeps.
     recordLoginAttempt();
+    balanceKnown_.store(false);
     serverInventoryCapacity_.store(0);
     inventory_.clear();
     status = connection_.connect(credentials);
@@ -1110,8 +1181,17 @@ core::Status Bot::start() {
     // A refreshed ltoken supersedes the stored one: the server renewed it during
     // connect, so the session token is the live one and the stored one is stale.
     // Persisting it stops the next start from refreshing from an already-rotated
-    // token. Only for token-login bots; a password bot stores nothing here.
-    if (!config_.ltokenKey.empty() && secureStorage_ != nullptr) {
+    // token. Only for a bot whose credential *is* an ltoken.
+    //
+    // A provider record is deliberately excluded. It is a refresh token plus the
+    // device identity (rid/mac/wk/platform), and the token checktoken hands back
+    // is an ephemeral session credential, not a replacement for it. Writing that
+    // session token over the record destroyed the identity: the next start had
+    // no rid/mac to refresh with, so the account came back as an unknown device
+    // (or the stored refresh token was simply gone). `credentials.ltoken` for a
+    // provider bot is `provider.token`, so the inequality below was true on
+    // every single provider login.
+    if (!config_.ltokenKey.empty() && secureStorage_ != nullptr && !credentials.isProvider()) {
         const std::string liveToken = connection_.session().token;
         if (!liveToken.empty() && liveToken != credentials.ltoken) {
             const core::Status saved = secureStorage_->store(config_.ltokenKey, liveToken);
@@ -1174,7 +1254,7 @@ core::Status Bot::stopSession(DisconnectReason reason, bool keepAutomation) {
     return Status::ok();
 }
 
-core::Status Bot::reconnect() {
+core::Status Bot::reconnect(bool automatic, const LoginPreflight& preflight) {
     const BotState previous = state_.load();
     const bool resumeFactory = factoryResumePending_.load() ||
         (automation_ && automation_->hasTaskNamed("factory"));
@@ -1185,12 +1265,14 @@ core::Status Bot::reconnect() {
     // that has no reason to still apply.
     pacer_.reset(nowMs());
     setState(previous == BotState::Error ? BotState::Created : previous);
-    return start();
+    return start(automatic ? configSnapshot().autoReconnectWorld : std::string{}, preflight);
 }
 
 bool Bot::suspendAutomationForReconnect() {
+    const std::string& resumeWorld = autoBuyPackRun_.phase != AutoBuyPackRun::Phase::Idle
+        ? autoBuyPackRun_.origin : world_.name();
     return automation_ && configSnapshot().autoReconnect &&
-           automation_->suspendForReconnect(world_.name());
+           automation_->suspendForReconnect(resumeWorld);
 }
 
 // ---------------------------------------------------------------------------
@@ -1572,7 +1654,7 @@ bool Bot::tileInReach(float worldX, float worldY, int32_t fromX, int32_t fromY, 
 }
 
 core::Status Bot::sendTileAction(int32_t fromX, int32_t fromY, int32_t tileX, int32_t tileY,
-                                 int32_t itemId, bool punch) {
+                                 int32_t itemId, bool punch, bool ovenIngredient) {
     const core::Status paced = gate(ActionKind::Tile);
     if (!paced.isOk()) {
         return paced;
@@ -1597,9 +1679,51 @@ core::Status Bot::sendTileAction(int32_t fromX, int32_t fromY, int32_t tileX, in
 
     const float worldX = player->worldX;
     const float worldY = player->worldY;
+    if (ovenIngredient) {
+        return connection_.sendUpdate(
+            protocol::GameUpdatePacket::tileChangeRequest(worldX, worldY, tileX, tileY, itemId));
+    }
 
     const std::vector<protocol::GameUpdatePacket> packets =
         protocol::GameUpdatePacket::tileAction(worldX, worldY, tileX, tileY, itemId, punch);
+    for (const protocol::GameUpdatePacket& packet : packets) {
+        const core::Status status = connection_.sendUpdate(packet);
+        if (!status.isOk()) {
+            return status;
+        }
+    }
+    return core::Status::ok();
+}
+
+core::Status Bot::addOvenIngredient(int32_t x, int32_t y, uint16_t item) {
+    if (!hasWorld() || state() != BotState::InWorld || items_ == nullptr)
+        return Error(ErrorCode::BOT_NO_WORLD, "Join the oven world before cooking.");
+    if (!inventory_.has(item)) return Error(ErrorCode::ITEM_NOT_FOUND, "Ingredient is missing.");
+    const game::Player* player = localPlayer();
+    if (player == nullptr) return Error(ErrorCode::PLAYER_NOT_FOUND, "No local player.");
+    {
+        const auto& world = world_.world();
+        const auto lock = world.readGuard();
+        const auto* tile = world.tile(x, y);
+        if (tile == nullptr || !game::cooking::isSupportedOven(*tile, *items_))
+            return Error(ErrorCode::INVALID_ARGUMENT, "Target is not a supported oven.");
+    }
+    return sendTileAction(player->x, player->y, x, y, item, false, true);
+}
+
+core::Status Bot::sendFishAction(int32_t tileX, int32_t tileY, int32_t baitItemId, bool reel) {
+    const core::Status paced = gate(ActionKind::Tile);
+    if (!paced.isOk()) {
+        return paced;
+    }
+    const game::Player* player = players_.local();
+    if (player == nullptr) {
+        return Error(ErrorCode::PLAYER_NOT_FOUND, "bot has no local player");
+    }
+    const float worldX = player->worldX;
+    const float worldY = player->worldY;
+    const std::vector<protocol::GameUpdatePacket> packets =
+        protocol::GameUpdatePacket::fishAction(worldX, worldY, tileX, tileY, baitItemId, reel);
     for (const protocol::GameUpdatePacket& packet : packets) {
         const core::Status status = connection_.sendUpdate(packet);
         if (!status.isOk()) {
@@ -1689,6 +1813,33 @@ core::Status Bot::refreshItemData() {
 core::Status Bot::drop(uint16_t itemId, uint32_t count) {
     return requestItemDialog(false, itemId, count);
 }
+core::Status Bot::dropFromInventory(uint16_t itemId, uint32_t limit) {
+    if(limit<1 || limit>200) return Error(ErrorCode::INVALID_ARGUMENT,"Inventory drop amount must be 1..200.");
+    const auto available=inventory_.countOf(itemId);
+    if(available==0) return Error(ErrorCode::ITEM_NOT_FOUND,"The selected inventory item is no longer in the bag.");
+    return requestItemDialog(false,itemId,std::min(limit,available),false,true);
+}
+
+core::Status Bot::dropProtected(uint16_t itemId, uint32_t count) {
+    return requestItemDialog(false, itemId, count, true);
+}
+
+bool Bot::isProtectedDrop(const game::DroppedItem& drop) const {
+    return ownDrops_.contains(world_.name(),drop) ||
+        (fleet_ != nullptr && fleet_->isProtectedDrop(world_.name(), drop));
+}
+bool Bot::automationOwnsCollection() const {
+    const auto task=automation_?automation_->currentTaskName():std::string{};
+    return worldSetupSupplyFilter_.load() || task=="auto-cook" || task=="auto-fish" ||
+        task=="auto-geiger" || task=="auto-ghost" || task=="plant-harvest" ||
+        task=="factory" || task=="farm rotation";
+}
+
+void Bot::cancelProtectedDrop(uint16_t itemId) {
+    const std::lock_guard lock(itemDialogMutex_);
+    if (pendingItemDialog_.protectedDrop && pendingItemDialog_.itemId == itemId)
+        pendingItemDialog_ = {};
+}
 
 core::Status Bot::collectObject(float objectX, float objectY, uint32_t uid) {
     if (uid == 0) {
@@ -1696,6 +1847,12 @@ core::Status Bot::collectObject(float objectX, float objectY, uint32_t uid) {
     }
     if (!hasWorld()) {
         return Error(ErrorCode::BOT_NO_WORLD, "bot has no world loaded");
+    }
+    {
+        const auto object = world_.world().droppedItem(uid);
+        if (object && isProtectedDrop(*object)) {
+            return Error(ErrorCode::INVALID_ARGUMENT, "this drop is reserved by automation");
+        }
     }
     // Collection rides the tile clock: it is a tile request in the eyes of the
     // server, and sharing a clock with place/punch is what stops a farm from
@@ -1829,6 +1986,11 @@ core::Status Bot::sendTutorialVerb(std::string_view verb) {
     }
     // Keep the capture's text bytes, including a newline only when present.
     return connection_.sendText(protocol::netid::Text, std::string(verb));
+}
+
+void Bot::noteTutorialStalled(uint64_t nowMs) {
+    tutorialQueued_.store(false);
+    tutorialNextRetryAtMs_.store(nowMs + kTutorialRetryDelayMs);
 }
 
 Bot::ChatMoveCommand Bot::parseChatMoveCommand(std::string_view message) {
@@ -1982,14 +2144,14 @@ core::Status Bot::dialogReturn(std::string_view name, std::string_view fields) {
     return connection_.sendText(protocol::netid::GameMessage, dialogReturnText(name, fields));
 }
 
-core::Status Bot::replyToWrenchDialog(uint64_t sequence, std::string_view fields) {
+core::Status Bot::replyToWrenchDialog(uint64_t sequence, std::string_view fields, ActionKind pacing) {
     const std::lock_guard lock(dialogMutex_);
     const auto& name = lastDialog_.name;
     if (!hasWorld() || sequence != lastDialog_.sequence || name.empty() ||
         name.find_first_of("|\r\n") != std::string::npos) {
         return Error(ErrorCode::INVALID_ARGUMENT, "The server dialog is no longer active");
     }
-    const auto paced = gate(ActionKind::Tile);
+    const auto paced = gate(pacing);
     if (!paced.isOk()) return paced;
     return connection_.sendText(protocol::netid::Text, dialogReturnText(name, fields));
 }
@@ -2005,6 +2167,15 @@ std::string Bot::activeMalady() const {
 DialogRequest Bot::lastDialog() const {
     const std::lock_guard lock(dialogMutex_);
     return lastDialog_;
+}
+
+Bot::ServerActivity Bot::serverActivitySince(uint64_t sequence) const {
+    const std::lock_guard lock(dialogMutex_);
+    ServerActivity out;
+    out.sequence = serverActivitySequence_;
+    out.gap = !serverActivity_.empty() && sequence < serverActivity_.front().first - 1;
+    for (const auto& message : serverActivity_) if (message.first > sequence) out.messages.push_back(message);
+    return out;
 }
 
 Bot::WrenchDenial Bot::lastWrenchDenial() const {
@@ -2051,7 +2222,7 @@ std::string Bot::itemDialogFields(uint16_t itemId, uint32_t count) {
     return "itemID|" + std::to_string(itemId) + "|\ncount|" + std::to_string(count);
 }
 
-core::Status Bot::requestItemDialog(bool trash, uint16_t itemId, uint32_t count) {
+core::Status Bot::requestItemDialog(bool trash, uint16_t itemId, uint32_t count, bool protectedDrop, bool ownDrop) {
     if (itemId == 0 || itemId == game::kEmptySlot) {
         return Error(ErrorCode::INVALID_ARGUMENT, "item id is out of range");
     }
@@ -2082,7 +2253,7 @@ core::Status Bot::requestItemDialog(bool trash, uint16_t itemId, uint32_t count)
         if (!paced.isOk()) return paced;
         sequence = ++itemDialogSequence_;
         pendingItemDialog_ = {trash ? "trash_item" : "drop_item", itemId,
-                              count == 0 ? inBag : count, now + 10000, sequence};
+                              count == 0 ? inBag : count, now + 10000, sequence, false, protectedDrop, ownDrop};
     }
     // Mori sends both stages as outer Text (2), including the request that
     // opens the server's quantity dialog.
@@ -2104,6 +2275,7 @@ void Bot::clearItemDialogs() {
 
 void Bot::applyItemDialogAnswer(bool allowDismiss) {
     std::string answer;
+    uint64_t ownDropToken = 0;
     ItemDialogRequest item;
     {
         const std::lock_guard lock(itemDialogMutex_);
@@ -2111,7 +2283,7 @@ void Bot::applyItemDialogAnswer(bool allowDismiss) {
             pendingItemDialog_ = {};
         }
         if (!pendingItemDialog_.ready && (!allowDismiss || pendingDismissAnswer_.empty())) return;
-        if (!gate(ActionKind::Inventory).isOk()) return;
+        if (!gate(pendingItemDialog_.ready ? ActionKind::Dialog : ActionKind::Inventory).isOk()) return;
         if (pendingItemDialog_.ready) {
             item = pendingItemDialog_;
             pendingItemDialog_.ready = false;
@@ -2125,6 +2297,18 @@ void Bot::applyItemDialogAnswer(bool allowDismiss) {
             (current == BotState::InWorld ||
              (current == BotState::Connected && item.name == "trash_item"))) {
             answer = dialogReturnText(item.name, itemDialogFields(item.itemId, item.count));
+            if (item.protectedDrop && fleet_ != nullptr) {
+                if (const auto* local = localPlayer(); local != nullptr) {
+                    const auto before = world_.world().droppedItems();
+                    fleet_->expectProtectedDrop(world_.name(), item.itemId, local->x, local->y, before);
+                }
+            }
+            if (item.ownDrop) {
+                if (const auto* local=localPlayer()) {
+                    const auto before=world_.world().droppedItems();
+                    ownDropToken=ownDrops_.expect(world_.name(),item.itemId,local->x,local->y,before,item.count);
+                }
+            }
         } else {
             log(core::LogLevel::Warn, "bot %u: item confirmation cancelled; bag or session changed", id_);
         }
@@ -2132,6 +2316,7 @@ void Bot::applyItemDialogAnswer(bool allowDismiss) {
     const bool isItem = item.itemId != 0;
     const auto sent = answer.empty() ? core::Status::ok() : connection_.sendText(
         isItem ? protocol::netid::Text : protocol::netid::GameMessage, answer);
+    if (!sent.isOk() && ownDropToken!=0) ownDrops_.cancel(ownDropToken);
     if (isItem) {
         const std::lock_guard lock(itemDialogMutex_);
         if (pendingItemDialog_.sequence == item.sequence) pendingItemDialog_ = {};
@@ -2298,6 +2483,20 @@ void Bot::recordDialog(const protocol::PipeMap& payload) {
             if (parts.size() >= 3 && !parts[0].empty()) {
                 const bool checked = parts[2] != "0";
                 dialog.rows.push_back({Row::Kind::Checkbox, {}, dialog.checkboxes.size()});
+                dialog.checkboxes.push_back({parts[0], parts[1], checked});
+                if (checked) dialog.checked.push_back(parts[0]);
+            }
+            continue;
+        }
+        // Crime deck selector: callback, label, flags, item id, amount, checked.
+        if (key == "add_checkicon") {
+            const auto parts = cells(value);
+            if (parts.size() >= 6 && !parts[0].empty()) {
+                int32_t itemId = 0;
+                static_cast<void>(parseNonNegative(parts[3], itemId));
+                const bool checked = parts[5] == "1";
+                dialog.rows.push_back({Row::Kind::Checkbox, {}, dialog.checkboxes.size(),
+                                       static_cast<uint16_t>(std::clamp(itemId, 0, 65535))});
                 dialog.checkboxes.push_back({parts[0], parts[1], checked});
                 if (checked) dialog.checked.push_back(parts[0]);
             }
@@ -2475,10 +2674,20 @@ void Bot::recordDialog(const protocol::PipeMap& payload) {
                 c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
             }
             if (label == "OK" && !dialog.name.empty()) {
-                pendingDismissAnswer_ =
-                    dialogReturnText(dialog.name, "buttonClicked|OK\n");
-                log(core::LogLevel::Info,
-                    "bot %u: auto-dismissed dialog '%s' (OK)", id_, dialog.name.c_str());
+                // The PVP license popup (renew_pvp_license) is a real question:
+                // "Get Card Battle License, :Continue" — do NOT auto-dismiss it,
+                // or the bot answers OK to a decision it was not asked about.
+                if (dialog.name.find("pvp") != std::string::npos ||
+                    dialog.name.find("PVP") != std::string::npos) {
+                    log(core::LogLevel::Info,
+                        "bot %u: dialog '%s' skipped auto-dismiss (PVP license)",
+                        id_, dialog.name.c_str());
+                } else {
+                    pendingDismissAnswer_ =
+                        dialogReturnText(dialog.name, "buttonClicked|OK\n");
+                    log(core::LogLevel::Info,
+                        "bot %u: auto-dismissed dialog '%s' (OK)", id_, dialog.name.c_str());
+                }
             }
         }
     }
@@ -2492,7 +2701,7 @@ core::Status Bot::buy(std::string_view item) {
     if (!paced.isOk()) {
         return paced;
     }
-    return connection_.sendText(protocol::netid::GameMessage,
+    return connection_.sendText(protocol::netid::Text,
                                 "action|buy\nitem|" + std::string(item) + "\n");
 }
 
@@ -2763,15 +2972,21 @@ core::Status Bot::warpImpl(std::string_view worldName, bool remember, bool cance
     // Recorded before the send so an unanswered join is retried against the world
     // the user asked for, and so the world-select menu that follows a login can
     // answer it. Nothing else joins a world any more.
+    //
+    // Uppercase: a world name arriving lowercase is not found by the server and
+    // the join request hangs until timeout. The user's log shows 'ZEPHYRGEIGe'
+    // never entered; the fix is to normalise at the single entry point so no
+    // caller has to remember.
     {
-        const std::lock_guard lock(warpMutex_);
-        pendingWarpWorld_ = std::string(worldName);
+        std::lock_guard lock(warpMutex_);
+        pendingWarpWorld_.clear();
+        pendingWarpWorld_ = upperWorld(std::string(worldName));
         worldRetryCount_ = 0;
         redirectedJoinRetried_ = false;
         // Replacing a pending warp can leave the state at EnteringWorld.
         stateEnteredAtMs_.store(nowMs());
     }
-    const core::Status joined = joinWorld(worldName);
+    const core::Status joined = joinWorld(pendingWarpWorld_);
     if (!joined.isOk()) {
         const std::lock_guard lock(warpMutex_);
         pendingWarpWorld_.clear();
@@ -2839,8 +3054,11 @@ core::Status Bot::loadWorldData(std::span<const uint8_t> data) {
         world_.reset(config_.world);
         return status;
     }
-    // A new world has a different population: the players of the world that was
-    // left are not here, and a stale entry would keep drawing after the warp.
+    {
+        const std::lock_guard lock(dialogMutex_);
+        lastDialog_.name.clear();
+    }
+    // A new world has a different population; old players must not survive a warp.
     // The local player comes back with its own OnSpawn.
     players_.clear();
     portalWorldGeneration_.fetch_add(1);
@@ -3032,8 +3250,10 @@ void Bot::dispatchGameUpdate(const protocol::GameUpdatePacket& update) {
     case protocol::packetType::kState: {
         // Player movement, local or remote, in world pixels.
         const int32_t actor = update.innerNetId();
-        const int32_t tileX = static_cast<int32_t>(std::floor(update.vectorX() / 32.0f));
-        const int32_t tileY = static_cast<int32_t>(std::floor(update.vectorY() / 32.0f));
+        // The same conversion PlayerManager stores, so the bounds check and the
+        // "did this packet change tiles" test cannot disagree with the model.
+        const int32_t tileX = game::playerTileX(update.vectorX());
+        const int32_t tileY = game::playerTileY(update.vectorY());
         // A tile outside the map is not a place anyone can stand, and storing one
         // disables the page: the character draws off canvas and every click says
         // "path start is outside the world". Dropped here, before the write,
@@ -3099,8 +3319,16 @@ void Bot::dispatchGameUpdate(const protocol::GameUpdatePacket& update) {
         const uint64_t receivedAt = nowMs();
         if (auto signal = decodeGeigerSignal(update, receivedAt)) {
             const auto* player = localPlayer();
-            if (player != nullptr && std::abs(player->x - signal->x) <= 1 &&
-                std::abs(player->y - signal->y) <= 1) {
+            // The proximity gate used to discard every red/yellow reading: a
+            // geiger particle is drawn at the prize's tile, which is 15-30
+            // tiles away for red and 6-16 for yellow. The task waits for the
+            // signal to arrive at the probe it chose; gating on "near the
+            // player" meant the signal was stored but immediately treated as
+            // stale and thrown away (quietProbes_ >= 3 => "No Geiger readings").
+            // The decode is already strict (packet type, animation 114,
+            // vectorY2=114, color 0-3, finite coordinates) — that is enough to
+            // identify a geiger particle. No proximity check needed.
+            if (player != nullptr) {
                 const std::lock_guard lock(particleMutex_);
                 if (state() != BotState::InWorld) break;
                 const auto& previous = lastGeigerSignal_;
@@ -3293,8 +3521,9 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
 
         const std::string position = protocol::pipeValue(payload, "posXY");
         if (parsePosition(position, player.worldX, player.worldY)) {
-            player.x = static_cast<int32_t>(std::floor(player.worldX / 32.0f));
-            player.y = static_cast<int32_t>(std::floor(player.worldY / 32.0f));
+            // The same sprite-offset conversion every other position read uses.
+            player.x = game::playerTileX(player.worldX);
+            player.y = game::playerTileY(player.worldY);
         }
         parseAvatar(protocol::pipeValue(payload, "avatar"), player);
         players_.add(player);
@@ -3420,18 +3649,51 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
     }
 
     if (function == protocol::callFunction::kOnSetClothing) {
-        // A player's appearance, including the local player's. The avatar pipe
-        // map carries clothing0..9; handled rather than dropped, because the
-        // world renderer draws it.
-        const int32_t netId = protocol::pipeInt(payload, "netID");
-        if (netId != 0) {
-            std::array<uint32_t, game::clothingSlot::kCount> clothing{};
-            for (size_t slot = 0; slot < game::clothingSlot::kCount; ++slot) {
-                clothing[slot] = static_cast<uint32_t>(
-                    protocol::pipeInt(payload, "clothing" + std::to_string(slot)));
+        const auto& data=update.objectData();
+        int32_t netId=0;
+        std::array<uint32_t,game::clothingSlot::kCount> clothing{};
+        std::optional<uint32_t> skin;
+        if(data.size()>=2 && data.at(1).type()==protocol::Variant::kVector3) {
+            // Retail capture 2026-10-30: vectors 1..3, skin 4, extra 5;
+            // target net id is the update header, not an extra variant.
+            if(data.size()<6 || update.innerNetId()<=0) return;
+            netId=update.innerNetId();
+            const auto item=[](float value)->std::optional<uint32_t> {
+                if(!std::isfinite(value) || value<0 || value>=game::kEmptySlot || std::floor(value)!=value) return {};
+                return static_cast<uint32_t>(value);
+            };
+            for(size_t group=0;group<3;++group) {
+                const auto* vector=data.at(group+1).vec3(); if(!vector) return;
+                const float values[]={vector->x,vector->y,vector->z};
+                for(size_t part=0;part<3;++part) {
+                    const auto id=item(values[part]); if(!id) return;
+                    clothing[group*3+part]=*id;
+                }
             }
-            players_.updateAppearance(netId, clothing);
+            const auto* extra=data.at(5).vec3(); if(!extra) return;
+            const auto ances=item(extra->x); if(!ances) return;
+            clothing[game::clothingSlot::kAnces]=*ances;
+            if(data.at(4).type()!=protocol::Variant::kUInt32 && data.at(4).type()!=protocol::Variant::kInt32) return;
+            const auto color=data.at(4).asInt64(-1);
+            if(color<0 || color>UINT32_MAX) return;
+            skin=static_cast<uint32_t>(color);
+        } else {
+            // Preserve support for named avatar-map events and existing callers.
+            netId=protocol::pipeInt(payload,"netID");
+            const auto previous=players_.clothingSnapshot(netId); if(!previous) return;
+            clothing=*previous;
+            for(size_t slot=0;slot<clothing.size();++slot) {
+                const auto field=protocol::pipeValue(payload,"clothing"+std::to_string(slot));
+                if(field.empty()) continue;
+                uint32_t id=0; const auto parsed=std::from_chars(field.data(),field.data()+field.size(),id);
+                if(parsed.ec!=std::errc{} || parsed.ptr!=field.data()+field.size() || id>=game::kEmptySlot) return;
+                clothing[slot]=id;
+            }
         }
+        if(netId<=0) return;
+        players_.updateAppearance(netId,clothing,skin);
+        if(netId==localPlayerNetId()) for(size_t slot=0;slot<game::kEquipmentSlots;++slot)
+            static_cast<void>(inventory_.equip(slot,static_cast<uint16_t>(clothing[slot])));
         return;
     }
 
@@ -3541,8 +3803,13 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         if (const auto body = chatEnvelopeBody(text)) {
             const size_t channelEnd = body->starts_with("CT:[") ? body->find("]_") : std::string_view::npos;
             if (channelEnd != std::string_view::npos) {
-                logGame(std::string(body->substr(3, channelEnd - 2)) + " " +
-                        std::string(trimView(body->substr(channelEnd + 2))));
+                const auto channel = body->substr(3, channelEnd - 2);
+                const std::string line = std::string(channel) + " " +
+                                         std::string(trimView(body->substr(channelEnd + 2)));
+                logGame(line);
+                if (channel == "[SB]") {
+                    TelemetryCollector::instance().noteBroadcast(line);
+                }
             } else if (!body->empty()) {
                 logGame(std::string(trimView(*body)));
             }
@@ -3567,9 +3834,22 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
                 }
             } else {
                 logGame(text);
+                {
+                    const std::lock_guard lock(dialogMutex_);
+                    serverActivity_.emplace_back(++serverActivitySequence_, text.substr(0, 16384));
+                    if (serverActivity_.size() > 64) serverActivity_.pop_front();
+                }
                 recordWrenchDenial(text);
                 noteLockAccessOffer(text);
                 updateMaladyFromConsole(text);
+                // Banwave Monitor: the global online count is only ever in
+                // this server-line stream. One collector per process, not per
+                // bot, so a fleet in one world contributes one sensor, not N.
+                const std::string stripped = game::colorStripped(text);
+                TelemetryCollector::instance().noteBroadcast(text);
+                if (const auto online = parseGlobalOnlineCount(stripped)) {
+                    TelemetryCollector::instance().noteOnlineCount(id_, *online);
+                }
                 // Server lines also carry tutorial progress ("Congratulations,
                 // You have completed the task: X"), which is what the
                 // TutorialTask stage machine reads. Chat was parsed out above,
@@ -3604,6 +3884,11 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
                         if (!isOwnBanText(game::colorStripped(text), ownName)) {
                             log(core::LogLevel::Info,
                                 "bot %u: global ban broadcast, not this bot", id_);
+                            // A ban broadcast about another player is the
+                            // global suspension signal; the backend dedups by
+                            // normalized text, and this is where it is heard.
+                            TelemetryCollector::instance().noteSuspension(
+                                game::colorStripped(text));
                             return;
                         }
                     }
@@ -3697,8 +3982,9 @@ void Bot::applyCallFunction(const protocol::GameUpdatePacket& update) {
         // capture shows the menu offered right after the Set-Home task, and a
         // session under the tutorial flag then plays the last beats of it.
         ftueActive_.store(false);
-        if (tutorialQueued_.load()) {
+        if (tutorialQueued_.exchange(false)) {
             tutorialRefused_.store(false);
+            tutorialNextRetryAtMs_.store(0);
         }
         world_.reset("");
         players_.clear();
@@ -3928,6 +4214,33 @@ void Bot::applyTileChangeEcho(const protocol::GameUpdatePacket& update) {
     if (tile.foreground == previous.foreground && tile.background == previous.background) {
         return;
     }
+    if (tile.foreground != previous.foreground) {
+        // A new foreground replaces whatever the old block carried. The flags
+        // and `parent` stay: a block placed inside a lock region inherits the
+        // region's parent link, and the parent is what `hasLockAccess` walks.
+        tile.extraKind = game::tileExtra::kNone;
+        tile.objectData = 0;
+        tile.accessUids.clear();
+        tile.signText.clear();
+        tile.ovenIngredientCount = 0;
+        tile.seedAge = 0;
+        if (item->actionType == game::itemType::kLock) {
+            // The placement echo names the item and the actor, not the lock's
+            // owner, so the world used to keep a lock-less tile until the next
+            // relog re-read the full map: ownsLock()/hasLockAccess() then said
+            // "unknown block", which blocked world setup and team access.
+            // Reconstruct what the map parser would have read.
+            tile.extraKind = game::tileExtra::kLock;
+            const game::Player* placer = players_.find(update.actorNetId());
+            tile.objectData = placer != nullptr && placer->userId > 0
+                                  ? static_cast<uint32_t>(placer->userId) : 0;
+        } else if (game::cooking::isSupportedOven(
+                       game::Tile{.foreground = tile.foreground}, *items_)) {
+            tile.extraKind = game::tileExtra::kNone;
+            tile.ovenIngredientCount = 0;
+            tile.objectData = 0;
+        }
+    }
     // The server's placement echo also spends one item for the placing client.
     // In this packet type particleRotation is zero when the bag should be debited.
     const int32_t localNetId = localPlayerNetId();
@@ -3998,19 +4311,24 @@ void Bot::applyItemChangeObject(const protocol::GameUpdatePacket& update) {
         item.y = std::ceil(update.vectorY());
         item.count = static_cast<uint8_t>(update.floatVariable());
         item.flags = update.objectType();
-        world_.world().addDroppedItem(item);
+        const auto uid=world_.world().addDroppedItem(item);
+        item.uid=uid;
+        static_cast<void>(ownDrops_.contains(world_.name(),item));
         return;
     }
     if (netId == -3) {
         world_.world().setDroppedItemCount(
             static_cast<uint32_t>(update.targetNetId()),
             static_cast<uint8_t>(update.floatVariable()));
+        if (const auto drop=world_.world().droppedItem(static_cast<uint32_t>(update.targetNetId())))
+            static_cast<void>(ownDrops_.contains(world_.name(),*drop));
         return;
     }
 
     // A pickup. The drop's item id and count only exist in our own list, so it
     // has to be read before it is removed.
     const uint32_t collectedUid = static_cast<uint32_t>(update.value());
+    ownDrops_.forget(world_.name(),collectedUid);
     for (const game::DroppedItem& drop : world_.world().droppedItems()) {
         if (drop.uid != collectedUid) {
             continue;
@@ -4019,6 +4337,7 @@ void Bot::applyItemChangeObject(const protocol::GameUpdatePacket& update) {
             addInventoryItem(drop.itemId, drop.count == 0 ? 1 : drop.count);
         }
         world_.world().removeDroppedItem(drop.uid);
+        if (fleet_ != nullptr) fleet_->forgetProtectedDrop(world_.name(), drop.uid);
         break;
     }
 }
@@ -4072,9 +4391,10 @@ void Bot::applyNpcPacket(const protocol::GameUpdatePacket& update) {
             npc.y = reader.readF32();
             npc.destX = reader.readF32();
             npc.destY = reader.readF32();
-            npc.unk1 = reader.readF32();
-            npc.unk2 = reader.readF32();
+            npc.unk1 = reader.readI32();
+            npc.unk2 = reader.readI32();
             npc.variant = reader.readF32();
+            npc.observedAtMs = nowMs();
             world.setNpc(npc);
         }
         return;
@@ -4086,14 +4406,21 @@ void Bot::applyNpcPacket(const protocol::GameUpdatePacket& update) {
     npc.type = update.objectType();
     switch (update.animationType()) {
     case protocol::npcAction::kAdd:
-    case protocol::npcAction::kMoveTo:
     case protocol::npcAction::kFullState:
         npc.x = update.vectorX();
         npc.y = update.vectorY();
         npc.destX = update.vectorX2();
         npc.destY = update.vectorY2();
-        npc.variant = update.floatVariable();
+        npc.unk1 = update.intX();
+        npc.unk2 = update.intY();
+        npc.variant = update.particleRotation();
+        npc.observedAtMs = nowMs();
         world.setNpc(npc);
+        break;
+    case protocol::npcAction::kMoveTo:
+        // MOVE carries a destination, not a replacement type/origin (gtools state.py).
+        world.moveNpc(npc.id, update.vectorX2(), update.vectorY2(), update.intX(),
+                      update.intY(), update.particleRotation(), nowMs());
         break;
     case protocol::npcAction::kDelete:
     case protocol::npcAction::kSucked:
@@ -4307,8 +4634,10 @@ bool Bot::tickOwnerFollow(uint64_t now) {
 }
 
 void Bot::tickAutoCollect(uint64_t now) {
+    const auto task = automation_ ? automation_->currentTaskName() : std::string{};
     const bool ready = state() == BotState::InWorld && hasWorld() && localPlayer() != nullptr &&
                        !worldSearchActive_.load() && !dirtFarmDonating_.load() &&
+                       task != "factory" && task != "farm rotation" &&
                        autoFarmSettings().autoCollect;
     const uint64_t generation = worldGeneration();
     if (!ready || generation != autoCollectWorld_) autoCollector_.reset();
@@ -4321,7 +4650,7 @@ void Bot::tickAutoCollect(uint64_t now) {
     }
     autoCollectActive_.store(autoCollector_ != nullptr);
     if (autoCollector_ != nullptr) {
-        const auto task = automation_->currentTaskName();
+        if (automationOwnsCollection()) return;
         // An explicit collector already owns this tick when the queue runs.
         if (!config_.startPaused && task == "auto-collect") return;
         auto cleanup = CollectCleanup::None;
@@ -4331,6 +4660,387 @@ void Bot::tickAutoCollect(uint64_t now) {
         }
         autoCollector_->updateStanding(*this, now, cleanup);
     }
+}
+
+bool BotConfig::AutoBuyPackSettings::validStorageWorld(std::string_view world) {
+    return !world.empty() && world.size() <= 32 && std::all_of(world.begin(), world.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    });
+}
+
+bool BotConfig::AutoWearSettings::validStorageWorld(std::string_view world) {
+    // "WORLD" or "WORLD|DOOR": the pipe form is what warp() itself parses, so
+    // one lowercase letter would split a world into two names. The door id is
+    // the game's own; keep it verbatim (letters and digits).
+    const size_t pipe = world.find('|');
+    const std::string_view name = world.substr(0, pipe);
+    if (name.empty() || name.size() > 32 || !validStorageWorld(name)) return false;
+    if (pipe == std::string_view::npos) return true;
+    const std::string_view door = world.substr(pipe + 1);
+    return !door.empty() && door.size() <= 32 &&
+           std::all_of(door.begin(), door.end(), [](char c) {
+               return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+           });
+}
+
+bool Bot::tickAutoBuyPack(uint64_t now) {
+    using Settings = BotConfig::AutoBuyPackSettings;
+    using Phase = AutoBuyPackRun::Phase;
+    constexpr uint16_t kWorldLockItem = 242;
+    constexpr uint64_t kRequestTimeoutMs = 15000;
+    constexpr uint64_t kWarpTimeoutMs = 35000;
+    auto& run = autoBuyPackRun_;
+    const BotState current = state();
+    const auto settings = [this] {
+        const std::lock_guard lock(mutex_);
+        return config_.autoBuyPack;
+    }();
+    if (!settings.enabled) run.blocked = false;
+    if (run.phase == Phase::Idle) {
+        if (!settings.enabled || run.blocked || now < run.nextStart ||
+            current != BotState::InWorld || !hasWorld() || localPlayer() == nullptr ||
+            !inventoryReceived() || !hasBalance() ||
+            gems() < static_cast<uint64_t>(std::max(Settings::kMinimumGems, settings.gemsLimit)) ||
+            ftueActive_.load() || tutorialRefused_.load() || config_.startPaused ||
+            worldSearchActive_.load() || dirtFarmDonating_.load() ||
+            (automation_ != nullptr && (automation_->reconnectPending() || automation_->hasTaskNamed("auto-cook"))) ||
+            !Settings::validStorageWorld(settings.storageWorld) ||
+            lower(world_.name()) == lower(settings.storageWorld)) {
+            return false;
+        }
+        if (inventory_.countOf(kWorldLockItem) == 0 && inventory_.isFull()) return false;
+
+        run.origin = world_.name();
+        run.storage = settings.storageWorld;
+        run.phase = Phase::Buy;
+        run.purchased = 0;
+        run.originalLocks = inventory_.countOf(kWorldLockItem);
+        run.deadline = now + kRequestTimeoutMs;
+        stopWalk();
+        log(core::LogLevel::Info, "auto-buy pack: buying two World Locks");
+    }
+    if (!isOnline(current)) {
+        if (current == BotState::Banned || current == BotState::Disconnected || current == BotState::Error) {
+            run.blocked = settings.enabled;
+            run.phase = Phase::Idle;
+            log(core::LogLevel::Warn, "auto-buy pack: session ended; check inventory before re-enabling");
+        }
+        return false;
+    }
+
+    const auto finish = [&] {
+        run.phase = Phase::Idle;
+        run.nextStart = now + 5000;
+    };
+    const auto returnToWork = [&](const char* error) {
+        if (error != nullptr) {
+            run.blocked = settings.enabled;
+            log(core::LogLevel::Warn, "auto-buy pack: %s", error);
+        }
+        run.phase = Phase::Return;
+        run.warpSent = false;
+        run.deadline = now + kWarpTimeoutMs;
+    };
+    const auto atWorld = [&](std::string_view target) {
+        return current == BotState::InWorld && hasWorld() && lower(world_.name()) == lower(std::string(target));
+    };
+    const auto warpTo = [&](std::string_view target) {
+        if (run.warpSent || (current != BotState::Connected && current != BotState::InWorld)) {
+            return true;
+        }
+        const auto status = warpForAutomation(target);
+        if (status.isOk()) run.warpSent = true;
+        return status.isOk() || pacedOut(status);
+    };
+
+    switch (run.phase) {
+    case Phase::Idle:
+        return false;
+    case Phase::Buy: {
+        if (!settings.enabled || !atWorld(run.origin) || gems() < Settings::kWorldLockPrice ||
+            now >= run.deadline) {
+            returnToWork("purchase interrupted; any confirmed World Locks stay in inventory");
+            break;
+        }
+        run.locksBeforeAction = inventory_.countOf(kWorldLockItem);
+        run.gemsBeforeBuy = gems();
+        const auto result = buy("world_lock");
+        if (pacedOut(result)) break;
+        if (!result.isOk()) {
+            returnToWork("store request failed");
+            break;
+        }
+        run.phase = Phase::ConfirmBuy;
+        run.deadline = now + kRequestTimeoutMs;
+        break;
+    }
+    case Phase::ConfirmBuy:
+        if (inventory_.countOf(kWorldLockItem) > run.locksBeforeAction &&
+            gems() <= run.gemsBeforeBuy - static_cast<uint64_t>(Settings::kWorldLockPrice)) {
+            ++run.purchased;
+            run.phase = run.purchased == Settings::kWorldLockBatch ? Phase::Storage : Phase::Buy;
+            run.warpSent = false;
+            run.deadline = now + (run.phase == Phase::Storage ? kWarpTimeoutMs : kRequestTimeoutMs);
+        } else if (now >= run.deadline) {
+            returnToWork("store purchase was not confirmed; check inventory before re-enabling");
+        }
+        break;
+    case Phase::Storage:
+        if (!settings.enabled || now >= run.deadline) {
+            returnToWork("storage trip interrupted; purchased World Locks stay in inventory");
+        } else if (atWorld(run.storage)) {
+            if (localPlayer() == nullptr) break;
+            run.locksBeforeAction = inventory_.countOf(kWorldLockItem);
+            if (run.locksBeforeAction < run.originalLocks + run.purchased) {
+                returnToWork("purchased World Locks are missing");
+                break;
+            }
+            const auto result = drop(kWorldLockItem, run.purchased);
+            if (pacedOut(result) || (!result.isOk() && result.error().code() == ErrorCode::ALREADY_RUNNING)) break;
+            if (!result.isOk()) {
+                returnToWork("could not start the drop");
+                break;
+            }
+            run.phase = Phase::ConfirmDrop;
+            run.deadline = now + kRequestTimeoutMs;
+        } else if (!warpTo(run.storage)) {
+            returnToWork("could not warp to the storage world");
+        }
+        break;
+    case Phase::ConfirmDrop:
+        if (atWorld(run.storage) && inventory_.countOf(kWorldLockItem) <= run.locksBeforeAction - run.purchased) {
+            log(core::LogLevel::Info, "auto-buy pack: dropped %u World Locks in %s",
+                run.purchased, run.storage.c_str());
+            returnToWork(nullptr);
+        } else if (now >= run.deadline) {
+            returnToWork("drop was not confirmed; check inventory before re-enabling");
+        }
+        break;
+    case Phase::Return:
+        if (atWorld(run.origin)) {
+            if (localPlayer() == nullptr && now < run.deadline) break;
+            finish();
+            return false;
+        }
+        if (now >= run.deadline || !warpTo(run.origin)) {
+            run.blocked = settings.enabled;
+            log(core::LogLevel::Warn, "auto-buy pack: could not return to %s", run.origin.c_str());
+            if (automation_ != nullptr) automation_->cancelAll();
+            finish();
+        }
+        break;
+    }
+    return true;
+}
+
+bool Bot::tickAutoWear(uint64_t now) {
+    using Phase = AutoWearRun::Phase;
+    using Settings = BotConfig::AutoWearSettings;
+    constexpr uint64_t kWarpTimeoutMs = 35000;
+    constexpr uint64_t kCollectTimeoutMs = 30000;
+    auto& run = autoWearRun_;
+    const BotState current = state();
+    const auto settings = [this] {
+        const std::lock_guard lock(mutex_);
+        return config_.autoWear;
+    }();
+
+    // A slug of the item id is not needed: the slot is the item's own clothing
+    // type, which is what the game itself uses (hand = 5 for a Pickaxe). A
+    // non-wearable id is refused rather than sent as a guess.
+    const auto slotFor = [this](uint32_t itemId) -> std::optional<size_t> {
+        const game::ItemDatabase* catalogue = items_;
+        if (catalogue == nullptr) return std::nullopt;
+        const game::ItemDefinition* definition = catalogue->find(static_cast<uint16_t>(itemId));
+        if (definition == nullptr || definition->clothingType >= game::kEquipmentSlots) {
+            return std::nullopt;
+        }
+        return static_cast<size_t>(definition->clothingType);
+    };
+    const auto equippedAlready = [this](uint32_t itemId, size_t slot) {
+        return inventory_.equipped(slot) == itemId;
+    };
+
+    if (!settings.enabled || settings.itemId == 0 || settings.itemId > 0xFFFF) {
+        run.blocked = false;
+        if (run.phase != Phase::Idle) {
+            run.phase = Phase::Idle;
+            run.warpSent = false;
+        }
+        return false;
+    }
+    // A corrected item id or storage world is a new decision: unblock it.
+    if (run.lastItem != settings.itemId || run.lastStorage != settings.storageWorld) {
+        run.lastItem = settings.itemId;
+        run.lastStorage = settings.storageWorld;
+        run.blocked = false;
+    }
+    if (current != BotState::InWorld || !hasWorld() || localPlayer() == nullptr ||
+        !inventoryReceived() || config_.startPaused || worldSearchActive_.load() ||
+        dirtFarmDonating_.load() || ftueActive_.load() || tutorialRefused_.load()) {
+        // A session that ended mid-trip restarts the decision from scratch on
+        // the next one: the "already carried" check is what makes the reconnect
+        // path cheap.
+        if (!isOnline(current)) {
+            run.phase = Phase::Idle;
+            run.warpSent = false;
+        }
+        return false;
+    }
+    const auto itemId = static_cast<uint16_t>(settings.itemId);
+    const auto slot = slotFor(settings.itemId);
+    if (!slot) {
+        if (!run.blocked) {
+            log(core::LogLevel::Warn, "auto wear: item %u is not a wearable this build knows",
+                settings.itemId);
+            run.blocked = true;
+        }
+        return false;
+    }
+
+    if (run.phase == Phase::Idle) {
+        if (run.blocked) return false;
+        if (equippedAlready(itemId, *slot)) return false;
+        if (inventory_.countOf(itemId) > 0) {
+            // The reconnect rule: the item is already carried, so the storage
+            // trip is skipped entirely and it is put straight on.
+            run.phase = Phase::Wear;
+            return true;
+        }
+        if (!Settings::validStorageWorld(settings.storageWorld)) {
+            if (!run.blocked) {
+                log(core::LogLevel::Warn,
+                    "auto wear: %u is not in the backpack and the supplies world is not set",
+                    settings.itemId);
+                run.blocked = true;
+            }
+            return false;
+        }        run.origin = world_.name();
+        run.storage = settings.storageWorld;
+        run.phase = Phase::ToStorage;
+        run.warpSent = false;
+        run.deadline = now + kWarpTimeoutMs;
+        stopWalk();
+        log(core::LogLevel::Info, "auto wear: fetching item %u from %s", settings.itemId,
+            run.storage.c_str());
+        return true;
+    }
+
+    if (!isOnline(current)) {
+        // Unreachable in this frame (the gate above returned), but a defensive
+        // reset keeps a stale phase from surviving into the next session.
+        run.phase = Phase::Idle;
+        run.warpSent = false;
+        return false;
+    }
+
+    const auto finish = [&] {
+        run.phase = Phase::Idle;
+        run.warpSent = false;
+        run.blocked = false;
+    };
+    const auto atWorld = [&](std::string_view target) {
+        return hasWorld() && lower(world_.name()) == lower(std::string(target));
+    };
+    const auto warpTo = [&](std::string_view target) {
+        if (run.warpSent || (current != BotState::Connected && current != BotState::InWorld)) {
+            return true;
+        }
+        const auto status = warpForAutomation(target);
+        if (status.isOk()) run.warpSent = true;
+        return status.isOk() || pacedOut(status);
+    };
+    const auto returnOrFinish = [&] {
+        if (run.origin.empty() || atWorld(run.origin)) {
+            finish();
+            return false;
+        }
+        run.phase = Phase::Return;
+        run.warpSent = false;
+        run.deadline = now + kWarpTimeoutMs;
+        return true;
+    };
+
+    switch (run.phase) {
+    case Phase::Idle:
+        return false;
+    case Phase::Wear: {
+        if (equippedAlready(itemId, *slot)) {
+            log(core::LogLevel::Info, "auto wear: wearing item %u", settings.itemId);
+            return returnOrFinish();
+        }
+        if (inventory_.countOf(itemId) == 0) {
+            log(core::LogLevel::Warn, "auto wear: item %u disappeared before it could be worn",
+                settings.itemId);
+            finish();
+            return false;
+        }
+        const auto worn = wear(itemId, *slot);
+        if (pacedOut(worn)) return true;
+        if (!worn.isOk()) {
+            log(core::LogLevel::Warn, "auto wear: could not wear item %u: %s", settings.itemId,
+                worn.error().toString().c_str());
+            run.blocked = true;
+            finish();
+            return false;
+        }
+        // The equip echo is the confirmation; wait for it next tick.
+        return true;
+    }
+    case Phase::ToStorage:
+        if (!settings.enabled) {
+            finish();
+            return false;
+        }
+        if (atWorld(run.storage)) {
+            run.phase = Phase::Collect;
+            run.deadline = now + kCollectTimeoutMs;
+            return true;
+        }
+        if (now >= run.deadline || !warpTo(run.storage)) {
+            log(core::LogLevel::Warn, "auto wear: could not reach %s", run.storage.c_str());
+            run.blocked = true;
+            return returnOrFinish();
+        }
+        return true;
+    case Phase::Collect: {
+        if (!atWorld(run.storage)) {
+            run.phase = Phase::ToStorage;
+            run.warpSent = false;
+            run.deadline = now + kWarpTimeoutMs;
+            return true;
+        }
+        if (inventory_.countOf(itemId) > 0) {
+            run.phase = Phase::Wear;
+            return true;
+        }
+        if (now >= run.deadline) {
+            log(core::LogLevel::Warn, "auto wear: no item %u on the ground in %s",
+                settings.itemId, run.storage.c_str());
+            run.blocked = true;
+            return returnOrFinish();
+        }
+        const auto result = pickupMaterials(*this, std::span{&itemId, 1});
+        if (result.hasError()) {
+            log(core::LogLevel::Warn, "auto wear: pickup failed: %s",
+                result.error().toString().c_str());
+            run.blocked = true;
+            return returnOrFinish();
+        }
+        return true;
+    }
+    case Phase::Return:
+        if (atWorld(run.origin)) {
+            finish();
+            return false;
+        }
+        if (now >= run.deadline || !warpTo(run.origin)) {
+            log(core::LogLevel::Warn, "auto wear: could not return to %s", run.origin.c_str());
+            finish();
+        }
+        return true;
+    }
+    return false;
 }
 
 void Bot::tick(uint64_t now) {
@@ -4419,6 +5129,17 @@ void Bot::tick(uint64_t now) {
         }
     }
 
+    const uint32_t maxPingMs = maxPingMs_.load();
+    // A disconnected socket clears pingMs; zero is "not measured", not healthy.
+    const uint32_t pingMs = connection_.pingMs();
+    if (maxPingMs > 0 && pingMs > maxPingMs && isOnline(state_.load())) {
+        const std::string detail = "ping " + std::to_string(pingMs) + " ms exceeded maximum " +
+                                   std::to_string(maxPingMs) + " ms";
+        log(core::LogLevel::Warn, "bot %u: %s", id_, detail.c_str());
+        static_cast<void>(stopSession(DisconnectReason::PingLimit, false));
+        return;
+    }
+
     // What the server said about this session, applied here because the reactor
     // thread that received it must not tear down its own socket. Session health,
     // like the timeout above, so it runs even for a paused bot.
@@ -4446,19 +5167,24 @@ void Bot::tick(uint64_t now) {
     }
 
     applyLockAccessAnswer();
-    applyAutoPortal();
     applyItemDialogAnswer(!config_.startPaused);
+    if (tickAutoBuyPack(now)) return;
+    if (tickAutoWear(now)) return;
+    applyAutoPortal();
     {
         const std::lock_guard lock(chatSpamMutex_);
         if (chatSpam_ != nullptr) chatSpam_->update(*this, now);
     }
     static_cast<void>(tickOwnerFollow(now));
     if (config_.startPaused) {
-        // Explicit farm starts can run while background automation is paused.
+        // Explicit starts can run while background automation is paused.
         if (automation_) {
             const std::string task = automation_->currentTaskName();
+            if (task == "auto-cook") static_cast<void>(automation_->cancelTaskNamed(task));
             if ((task == "place-break" && hasWorld()) || task == DirtFarmTask::kName ||
-                task == AutoClearWorldTask::kName) automation_->tick(now);
+                task == AutoClearWorldTask::kName || task == "factory" ||
+                task == "farm rotation" || task == "auto-surgery" ||
+                task == "auto-crime") automation_->tick(now);
         }
         tickAutoCollect(now);
         return;
@@ -4502,7 +5228,8 @@ void Bot::tick(uint64_t now) {
             }
         }
     }
-    if (autoTutorial && hasWorld() && !tutorialQueued_.load() && automation_ != nullptr) {
+    if (autoTutorial && hasWorld() && !tutorialQueued_.load() &&
+        now >= tutorialNextRetryAtMs_.load() && automation_ != nullptr) {
         if (!ftueActive_.load() && tutorialRefused_.load()) {
             if (TutorialTask::matchesTutorialWorld(lower(growId()), lower(world_.name()),
                                                    tutorialWarped_.load())) {
@@ -4648,6 +5375,7 @@ BotSnapshot Bot::snapshot() const {
     }
     const ConnectionStats stats = connection_.stats();
     out.pingMs = isOnline(out.state) ? stats.pingMs : 0;
+    out.maxPingMs = maxPingMs_.load();
     out.packetsSent = stats.packetsSent;
     out.packetsReceived = stats.packetsReceived;
     out.uptimeMs = uptimeMs();

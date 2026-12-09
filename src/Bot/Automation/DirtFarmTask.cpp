@@ -200,7 +200,7 @@ core::Status DirtFarmTask::start(Bot& bot) {
     direction_ = column_ == 0 ? 1 : -1;
     if (layered_) {
         if (team_) {
-            lane_ = 1;
+            lane_ = (team_->workers_ >= 2 && worker_ >= (team_->workers_ + 1) / 2) ? 0 : 1;
             sharing_ = team_->sharing_;
             sharingSlot_ = worker_;
         } else {
@@ -540,7 +540,7 @@ core::Status DirtFarmTask::planLayers(Bot& bot) {
             upper_.push_back({x, y, Work::Build});
         }
     }
-    if (lane_ == 0) {
+    if (crew_ && lane_ == 0) {
         std::lock_guard lock(crew_->mutex);
         if (crew_->workers[0] == this) crew_->split = true;
     }
@@ -702,6 +702,11 @@ TaskState DirtFarmTask::updateLayers(Bot& bot, uint64_t now) {
     if (team_ && workIndex_ <= shaftEnd_ && phase_ == Phase::Lower) {
         if (workIndex_ == shaftEnd_ && skippedWork_ != 0) {
             bot.logGame("Dirt Farm: could not open the shared entrance; another worker can retry.");
+            {
+                std::lock_guard lock(team_->mutex_);
+                const size_t laneIdx = (lane_ >= 0 && lane_ < 2) ? static_cast<size_t>(lane_) : 1;
+                if (team_->shaftOwner_[laneIdx] == this) team_->shaftOwner_[laneIdx] = nullptr;
+            }
             return TaskState::Failed;
         }
         if (waitForShaft(bot)) return TaskState::Waiting;
@@ -1137,7 +1142,9 @@ void DirtFarmTask::releaseLane() {
     }
     if (team_) {
         std::lock_guard lock(team_->mutex_);
-        if (team_->shaftOwner_ == this) team_->shaftOwner_ = nullptr;
+        if (lane_ >= 0 && lane_ < 2 && team_->shaftOwner_[lane_] == this) {
+            team_->shaftOwner_[lane_] = nullptr;
+        }
     }
     if (crew_) {
         std::lock_guard lock(crew_->mutex);
@@ -1155,16 +1162,17 @@ size_t DirtFarmTask::teamRowOwner(int32_t y) const {
 
 bool DirtFarmTask::waitForShaft(Bot& bot) {
     std::lock_guard lock(team_->mutex_);
-    if (team_->shaftReady_) {
+    const size_t laneIdx = (lane_ >= 0 && lane_ < 2) ? static_cast<size_t>(lane_) : 1;
+    if (team_->shaftReady_[laneIdx]) {
         workIndex_ = shaftEnd_;
         return false;
     }
-    if (team_->shaftOwner_ == nullptr) {
-        team_->shaftOwner_ = this;
+    if (team_->shaftOwner_[laneIdx] == nullptr) {
+        team_->shaftOwner_[laneIdx] = this;
         bot.logGame("Dirt Farm: opening the shared entrance.");
     }
-    if (team_->shaftOwner_ != this) return true;
-    if (workIndex_ == shaftEnd_) team_->shaftReady_ = true;
+    if (team_->shaftOwner_[laneIdx] != this) return true;
+    if (workIndex_ == shaftEnd_) team_->shaftReady_[laneIdx] = true;
     return false;
 }
 

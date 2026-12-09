@@ -374,8 +374,9 @@ core::Error World::readExtra(ByteReader& reader, uint8_t kind, uint16_t foregrou
         break;
     }
     case tileExtra::kCookingOven: {
-        (void)reader.readU32();
+        out.objectData = reader.readU32();
         const uint32_t count = reader.readU32();
+        out.ovenIngredientCount = count / 2;
         for (uint32_t i = 0; i < count / 2 && !reader.overflowed(); ++i) {
             (void)reader.readU32(); // ingredient item id
             (void)reader.readU32(); // time added
@@ -977,13 +978,20 @@ size_t World::droppedItemCount() const {
 }
 
 
-void World::addDroppedItem(DroppedItem item) {
+uint32_t World::addDroppedItem(DroppedItem item) {
     std::unique_lock<std::shared_mutex> guard(mutex_);
     if (item.uid == 0) {
         item.uid = nextDroppedUid_++;
     }
     dropped_.push_back(item);
     revision_.fetch_add(1, std::memory_order_relaxed);
+    return item.uid;
+}
+
+std::optional<DroppedItem> World::droppedItem(uint32_t uid) const {
+    const std::shared_lock guard(mutex_);
+    const auto found = std::ranges::find(dropped_, uid, &DroppedItem::uid);
+    return found == dropped_.end() ? std::nullopt : std::optional<DroppedItem>{*found};
 }
 
 void World::removeDroppedItem(uint32_t uid) {
@@ -1005,6 +1013,36 @@ void World::setDroppedItemCount(uint32_t uid, uint8_t count) {
     }
 }
 
+
+std::optional<std::pair<float, float>> Npc::positionAt(uint64_t now) const noexcept {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(destX) ||
+        !std::isfinite(destY) || !std::isfinite(variant) || variant < 0 ||
+        observedAtMs == 0 || now < observedAtMs) return std::nullopt;
+    const double dx = static_cast<double>(destX) - x, dy = static_cast<double>(destY) - y;
+    const double distance = std::hypot(dx, dy);
+    if (distance == 0 || variant == 0) return std::pair{x, y};
+    const double fraction = std::min(1.0, static_cast<double>(variant) *
+        static_cast<double>(now - observedAtMs) / 1000.0 / distance);
+    return std::pair{static_cast<float>(x + dx * fraction), static_cast<float>(y + dy * fraction)};
+}
+
+void World::moveNpc(uint8_t id, float destX, float destY, int32_t param1,
+                    int32_t param2, float speed, uint64_t now) {
+    if (!std::isfinite(destX) || !std::isfinite(destY) || !std::isfinite(speed) || speed < 0) return;
+    std::unique_lock<std::shared_mutex> guard(mutex_);
+    for (Npc& npc : npcs_) {
+        if (npc.id != id) continue;
+        const auto position = npc.positionAt(now);
+        if (!position) return;
+        npc.x = position->first; npc.y = position->second;
+        npc.destX = destX; npc.destY = destY;
+        npc.unk1 = param1; npc.unk2 = param2;
+        if (speed > 0) npc.variant = speed;
+        npc.observedAtMs = now;
+        revision_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+}
 
 void World::setNpc(Npc npc) {
     std::unique_lock<std::shared_mutex> guard(mutex_);

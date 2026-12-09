@@ -337,9 +337,9 @@ bool Pathfinder::isAdjacent(const game::World& world, int32_t fromX, int32_t fro
 }
 
 std::vector<PathNode> Pathfinder::reachable(const game::World& world, int32_t x, int32_t y,
-                                            int32_t radius) {
+                                            int32_t radius, bool allowBlockedOrigin) {
     std::vector<PathNode> out;
-    if (!world.inBounds(x, y) || radius <= 0 || !world.isWalkable(x, y)) {
+    if (!world.inBounds(x, y) || radius < 0 || (!allowBlockedOrigin && !world.isWalkable(x, y))) {
         return out;
     }
     // A flood fill, four way. The previous version answered "walkable and inside

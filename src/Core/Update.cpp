@@ -113,6 +113,7 @@ Result<ReleaseInfo> parseReleaseInfo(std::string_view json) {
     }
 
     ReleaseInfo info;
+    if (root.contains("client_identity")) info.clientIdentity=root["client_identity"];
     info.version = root.contains("version") ? root.asObject().at("version").asString() : std::string();
     if (info.version.empty()) {
         return Error(ErrorCode::UPDATE_MANIFEST_MALFORMED, "update manifest has no version");

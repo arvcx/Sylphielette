@@ -25,6 +25,8 @@
 #include "Bot/Farming/FactoryPlan.hpp"
 #include "Bot/Farming/PlantHarvestPlan.hpp"
 #include "Bot/GeigerSignal.hpp"
+#include "Bot/GhostHunt.hpp"
+#include "Bot/DropProtection.hpp"
 #include "Bot/BotState.hpp"
 #include "Bot/Pathfinding/Pathfinder.hpp"
 #include "Bot/World/BotWorld.hpp"
@@ -74,7 +76,15 @@ struct BotConfig {
     /// Delay after an unexpected session loss before one automatic login retry.
     uint32_t autoReconnectDelaySeconds = 10;
     bool autoReconnectRandomDelay = false;
+    struct ActivitySettings {
+        uint32_t actionDelayMs = 1200, timeoutMs = 10000, maxTurns = 128;
+        uint32_t maxConsecutiveFailures = 3, maxNoProgress = 4, minimumToolStock = 1;
+    };
+    ActivitySettings surgeryActivity, crimeActivity;
+    std::string autoReconnectWorld;
     bool startPaused = false;
+    /// Disconnect a live session above this measured ENet RTT; zero disables it.
+    uint32_t maxPingMs = 0;
     /// Leave the world as soon as a moderator spawns in it. Off by default:
     /// leaving is visible behaviour, and a false positive (a hidden player who
     /// is not a moderator) would end a farm for nothing. Mori's
@@ -193,14 +203,25 @@ struct BotConfig {
     };
     AutoFarmSettings autoFarm;
 
-    /// Auto-fishing. `baitItem` is a real item id from the bag and `tileX`/
-    /// `tileY` the water tile it is thrown at; -1 means "not chosen", which is
-    /// what keeps the task from guessing a tile. Whether it is *running* is
-    /// session state, the same rule as the farm and the chat spammer.
+    /// Auto-fishing. `baitItem` is a verified fishing-bait id owned in the bag
+    /// (see `Game/Items/FishingItems.hpp`) and `tileX`/`tileY` the water tile
+    /// it is thrown at; 0 / -1 means "not chosen", which is what keeps the task
+    /// from guessing an item or a tile. `AutoFishTask` refuses a bait that is
+    /// not on the verified list. Whether it is *running* is session state, the
+    /// same rule as the farm and the chat spammer.
     struct AutoFishSettings {
         uint16_t baitItem = 0;
+        /// Fishing rod to equip when casting. 0 means "do not auto-equip" (the
+        /// user has already equipped one, or they want to pick manually). When
+        /// set it must be a verified fishing rod (`fishing::isRod`) and be in
+        /// the bag; it is never an unrelated hand-slot item like a Pickaxe.
+        uint16_t fishingRodItem = 0;
         int32_t tileX = -1;
         int32_t tileY = -1;
+        uint16_t keepItem = 0;
+        std::string storageWorld;
+        int32_t standX = -1;
+        int32_t standY = -1;
 
         [[nodiscard]] bool configured() const noexcept {
             return baitItem != 0 && tileX >= 0 && tileY >= 0;
@@ -215,6 +236,16 @@ struct BotConfig {
         int32_t rechargeMinutes = 30;
     };
     AutoGeigerSettings autoGeiger;
+    struct AutoGhostSettings {
+        std::string world; // Empty means the currently loaded world.
+        int32_t targetCount = 0; // Zero hunts until supplies run out or the user stops.
+        int32_t maxMisses = 5;
+        int32_t shotIntervalMs = 250;
+        int32_t idleTimeoutSeconds = 120;
+        std::string pickupWorld; // Optional WORLD or WORLD|DOOR for empty jars.
+        std::string storageWorld; // Optional WORLD or WORLD|DOOR for hunting rewards.
+    };
+    AutoGhostSettings autoGhost;
 
     struct MaladySettings {
         int target = 0;
@@ -266,6 +297,12 @@ struct BotConfig {
     /// foreground block the bot carries, and the Automation tab picks it from
     /// the bag so a block the bot cannot place is not offered.
     uint16_t placeBreakItem = 0;
+    /// The two halves of the place-and-break loop, separately switchable:
+    /// Punch only = break what stands on the selected tiles and never place;
+    /// Place only = fill empty selected tiles and never punch; both = the
+    /// classic place-and-break. Both off is refused before a task is queued.
+    bool placeBreakPunch = true;
+    bool placeBreakPlace = true;
     /// Place-and-break pacing, in milliseconds between actions of each kind:
     /// `pnbPunchMs` between two punches, `pnbPlaceMs` between two placements.
     /// One per bot, edited on the PnB card, with the same value repeated. The
@@ -289,6 +326,49 @@ struct BotConfig {
     uint64_t autoBuyWlGems = 2000;
     std::string autoBuyWlVendingWorld;
     std::string autoBuyWlDrop;
+
+    struct CookingSettings {
+        static constexpr size_t kMaxOvens = 64;
+        std::string recipe;
+        std::string world;
+        std::vector<std::pair<int32_t, int32_t>> ovens;
+        int heat = 1;
+        bool seasoning = true;
+        bool repeat = false;
+        uint32_t maxCycles = 0;
+        std::string storageWorld;
+        int32_t cookX = -1;
+        int32_t cookY = -1;
+        std::string outputWorld;
+    } cooking;
+
+    struct AutoBuyPackSettings {
+        static constexpr int kWorldLockPrice = 2000;
+        static constexpr int kWorldLockBatch = 2;
+        static constexpr int kMinimumGems = kWorldLockPrice * kWorldLockBatch;
+        bool enabled = false;
+        int gemsLimit = kMinimumGems;
+        std::string storageWorld;
+
+        [[nodiscard]] static bool validStorageWorld(std::string_view world);
+    } autoBuyPack;
+
+    /// Auto Wear: one wearable the bot puts on every session. On start (and on
+    /// every reconnect) the bot checks the slot; if the item is already in the
+    /// bag it equips it and never leaves the world, and only when it is not
+    /// does it warp to `storageWorld` (WORLD or WORLD|DOOR), walk to the
+    /// dropped item, pick it up and wear it.
+    struct AutoWearSettings {
+        bool enabled = false;
+        /// The item to wear. 0 = not configured (the switch stays off in the
+        /// UI until an id is set).
+        uint32_t itemId = 0;
+        std::string storageWorld;
+
+        /// Same shape the other storage fields validate: letters/digits only,
+        /// optional single door id after a pipe.
+        [[nodiscard]] static bool validStorageWorld(std::string_view world);
+    } autoWear;
     /// The 25 bits of the 5x5 grid. Not a tile count: the grid is always 5x5.
     static constexpr uint32_t kPlaceBreakMaskBits = 0x1FFFFFFu;
     /// The size of the place-and-break grid, in tiles. The bot stands in the
@@ -407,6 +487,7 @@ struct BotSnapshot {
     int32_t x = 0;
     int32_t y = 0;
     uint32_t pingMs = 0;
+    uint32_t maxPingMs = 0;
     std::string scriptName;
     std::string taskName;
     TaskState taskState = TaskState::Pending;
@@ -468,9 +549,10 @@ public:
     Bot& operator=(const Bot&) = delete;
 
     // -- lifecycle ----------------------------------------------------------
-    core::Status start();                 ///< connect and enter the world
+    using LoginPreflight = std::function<core::Status()>;
+    core::Status start(std::string_view reconnectWorld = {}, const LoginPreflight& preflight = {});
     core::Status stop(DisconnectReason reason = DisconnectReason::UserRequest);
-    core::Status reconnect();
+    core::Status reconnect(bool automatic = false, const LoginPreflight& preflight = {});
     [[nodiscard]] DisconnectReason disconnectReason() const noexcept { return disconnectReason_.load(); }
     /// A missing deadline means login was refused permanently.
     [[nodiscard]] std::optional<uint64_t> automaticReconnectNotBefore() const noexcept {
@@ -484,6 +566,10 @@ public:
     [[nodiscard]] ActivityState activity() const noexcept { return activity_.load(); }
     [[nodiscard]] uint32_t id() const noexcept { return id_; }
     [[nodiscard]] const std::string& name() const noexcept { return name_; }
+    [[nodiscard]] std::string nameSnapshot() const {
+        const std::lock_guard lock(mutex_);
+        return name_;
+    }
     void setName(std::string value);
     [[nodiscard]] const BotConfig& config() const noexcept { return config_; }
     [[nodiscard]] BotConfig configSnapshot() const {
@@ -536,7 +622,8 @@ public:
     /// slider used to feed the pacer only, so the next save() serialized the
     /// startup pacing and the edit disappeared on the next launch.
     void setPacing(const ActionPacer::Settings& settings);
-    /// Auto-collect radius in tiles, clamped to 1..25 on read and on write.
+    /// Auto-collect radius in tiles, clamped to 1..kMaxCollectRangeTiles on read
+    /// and on write.
     [[nodiscard]] int32_t collectRangeTiles() const noexcept;
     void setCollectRangeTiles(int32_t tiles);
     /// The AutoFarm switches. A plain setter rather than `updateConfig()`,
@@ -551,12 +638,16 @@ public:
     void setDirtFarmDonating(bool donating) { dirtFarmDonating_.store(donating); }
     [[nodiscard]] bool worldSetupSupplyFilter() const { return worldSetupSupplyFilter_.load(); }
     void setWorldSearchActive(bool active) { worldSearchActive_.store(active); }
+    void setCollectionSwitch(bool BotConfig::AutoFarmSettings::*setting, bool enabled);
     void setAutoFarmSettings(const BotConfig::AutoFarmSettings& settings);
     void applySettingsPreset(const BotSettingsPreset& preset);
     /// Auto-fishing's bait and water tile. The same narrow setter, for the same
     /// reason: a bait change must not re-run `applyConfiguration()`.
     void setAutoFishSettings(const BotConfig::AutoFishSettings& settings);
     void setAutoGeigerSettings(const BotConfig::AutoGeigerSettings& settings);
+    void setAutoGhostSettings(const BotConfig::AutoGhostSettings& settings);
+    void setGhostHuntSnapshot(GhostHuntSnapshot snapshot);
+    [[nodiscard]] GhostHuntSnapshot ghostHuntSnapshot() const;
     /// Whether this bot's connection retries after a socket loss. Narrow on
     /// purpose: the connection holds its own copy of the flag, so writing the
     /// config alone would not reach a live session and calling
@@ -675,10 +766,16 @@ public:
     /// not clear it; the next tick retries.
     [[nodiscard]] bool walking() const;
     core::Status punch(int32_t x, int32_t y, bool approach = true);
+    core::Status addOvenIngredient(int32_t x, int32_t y, uint16_t item);
     /// Sends the two packets a tile action needs: the TileChangeRequest and the
     /// State packet that carries PUNCH/PLACE. `fromX/Y` is the player's tile.
     core::Status sendTileAction(int32_t fromX, int32_t fromY, int32_t tileX, int32_t tileY,
-                                int32_t itemId, bool punch);
+                                int32_t itemId, bool punch, bool ovenIngredient = false);
+    /// Sends the fishing cast or reel packet sequence without a reach check.
+    /// Fishing tiles can be far from the player; the server validates reachability
+    /// by the rod's range, not the bot's build range. `reel` adds the extra
+    /// State packet gtools send_reel_packet appends after click_packet.
+    core::Status sendFishAction(int32_t tileX, int32_t tileY, int32_t baitItemId, bool reel);
     /// The account's build and punch reach in tiles, as SetCharacterState
     /// reported it. Zero means the server has not said yet, and the reach check
     /// falls back to the client default.
@@ -693,6 +790,11 @@ public:
                             int32_t tileY, int32_t reach);
     core::Status place(int32_t x, int32_t y, uint16_t itemId, bool approach = true);
     core::Status drop(uint16_t itemId, uint32_t count = 0);
+    core::Status dropFromInventory(uint16_t itemId, uint32_t limit);
+    core::Status dropProtected(uint16_t itemId, uint32_t count);
+    void cancelProtectedDrop(uint16_t itemId);
+    [[nodiscard]] bool isProtectedDrop(const game::DroppedItem& drop) const;
+    [[nodiscard]] bool automationOwnsCollection() const;
     /// Asks the server to resend the item data, which is what makes it send the
     /// bag on the sessions where it did not send one at login. An explicit user
     /// action (the Inventory tab's button), never part of the login flow: a
@@ -735,7 +837,8 @@ public:
     /// carrying a newline would arrive as a second action line and hand a script
     /// arbitrary verbs, so it is refused rather than trimmed.
     core::Status dialogReturn(std::string_view name, std::string_view fields = {});
-    core::Status replyToWrenchDialog(uint64_t sequence, std::string_view fields);
+    core::Status replyToWrenchDialog(uint64_t sequence, std::string_view fields,
+                                    ActionKind pacing = ActionKind::Tile);
     /// The `itemID|...|` + `count|...|` lines a drop/trash confirmation answers
     /// with, exposed so the wire form is pinned by a test with no socket.
     ///
@@ -748,6 +851,13 @@ public:
     /// The last OnDialogRequest the server sent, copied under its own lock: the
     /// network thread writes it and the UI or a script reads it.
     [[nodiscard]] DialogRequest lastDialog() const;
+    struct ServerActivity {
+        uint64_t sequence = 0;
+        std::vector<std::pair<uint64_t, std::string>> messages;
+        bool gap = false;
+    };
+    /// Bounded raw server console messages; excludes parsed chat and broadcasts.
+    [[nodiscard]] ServerActivity serverActivitySince(uint64_t sequence) const;
     struct WrenchDenial {
         uint64_t sequence = 0;
         std::string text;
@@ -777,6 +887,10 @@ public:
     [[nodiscard]] std::string growId() const;
 
     // -- tutorial -----------------------------------------------------------
+    /// A stage that sees no server confirmation for five minutes ends that
+    /// attempt. Requeue no sooner than this, so a permanently unreachable target
+    /// cannot turn into a packet storm on every tick.
+    static constexpr uint64_t kTutorialRetryDelayMs = 30000;
     /// Whether a server tutorial signal or a confirmed fallback world began the tutorial.
     [[nodiscard]] bool isFtueSession() const noexcept { return ftueActive_.load(); }
     /// Drains the tutorial-completion titles the server has sent since the last
@@ -790,6 +904,10 @@ public:
     /// Sends a one-shot tutorial verb (e.g. `action|complete_seeddiary_tutorial`)
     /// through the Tile pacer gate, as GENERIC_TEXT.
     core::Status sendTutorialVerb(std::string_view verb);
+    /// Called by TutorialTask when a stage times out. Releases the once-per-login
+    /// latch after a cooldown so the task can resume from its checkpoint instead
+    /// of leaving the switch on with no task behind it.
+    void noteTutorialStalled(uint64_t nowMs);
     /// Activates a tile (door, switch, …): a TileActivateRequest carrying the
     /// player's pixel position and the target tile (Mori core.rs::active_tile).
     core::Status activateTile(int32_t x, int32_t y);
@@ -933,7 +1051,8 @@ private:
     void noteLockAccessOffer(std::string_view text);
     void applyAutoPortal();
     /// Remembers which drop/trash dialog to answer, before the request goes out.
-    core::Status requestItemDialog(bool trash, uint16_t itemId, uint32_t count);
+    core::Status requestItemDialog(bool trash, uint16_t itemId, uint32_t count, bool protectedDrop = false,
+                                 bool ownDrop = false);
     void clearItemDialogs();
     /// Sends the answer `recordDialog` built for that request. Runs on the tick
     /// thread, because answering from the reactor would put a paced send on a
@@ -1017,12 +1136,15 @@ private:
     std::atomic<BotState> state_{BotState::Created};
     std::atomic<ActivityState> activity_{ActivityState::Idle};
     std::atomic<DisconnectReason> disconnectReason_{DisconnectReason::None};
+    std::atomic<uint32_t> maxPingMs_{0};
     std::string lastError_;
     /// The last dialog the server sent. Written from the network thread by
     /// recordDialog, read by lastDialog() on the UI or a script thread, so it
     /// has its own mutex rather than riding mutex_ behind a world parse.
     mutable std::mutex dialogMutex_;
     DialogRequest lastDialog_;
+    uint64_t serverActivitySequence_ = 0;
+    std::deque<std::pair<uint64_t, std::string>> serverActivity_;
     WrenchDenial lastWrenchDenial_;
     std::string pendingLockAccessFields_;
     uint64_t pendingLockAccessUntil_ = 0;
@@ -1052,9 +1174,12 @@ private:
         uint64_t expiresAt = 0;
         uint64_t sequence = 0;
         bool ready = false;
+        bool protectedDrop = false;
+        bool ownDrop = false;
     };
     std::mutex itemDialogMutex_;
     ItemDialogRequest pendingItemDialog_;
+    mutable DropProtection ownDrops_;
     uint64_t itemDialogSequence_ = 0;
     std::string pendingDismissAnswer_;
     mutable std::mutex chatMoveMutex_;
@@ -1065,6 +1190,7 @@ private:
     mutable std::mutex particleMutex_;
     ParticleHit lastParticle_;
     std::optional<GeigerSignal> lastGeigerSignal_;
+    GhostHuntSnapshot ghostHunt_;
     /// Build and punch reach in tiles, written by the SetCharacterState handler
     /// on the network thread, read by the reach check on the tick thread. Zero
     /// until the server reports one.
@@ -1088,6 +1214,7 @@ private:
     /// session cannot drift into a warp loop against a world that just refused.
     std::atomic<bool> tutorialWarped_{false};
     std::atomic<bool> tutorialQueued_{false};
+    std::atomic<uint64_t> tutorialNextRetryAtMs_{0};
     mutable std::mutex tutorialMutex_;
     std::vector<std::string> tutorialCompletions_;
     std::optional<TutorialProgress> tutorialProgress_;
@@ -1217,6 +1344,40 @@ private:
     std::unique_ptr<AutoCollectTask> autoCollector_;
     bool tickOwnerFollow(uint64_t now);
     void tickAutoCollect(uint64_t now);
+    bool tickAutoBuyPack(uint64_t now);
+    bool tickAutoWear(uint64_t now);
+
+    struct AutoBuyPackRun {
+        enum class Phase { Idle, Buy, ConfirmBuy, Storage, ConfirmDrop, Return };
+        Phase phase = Phase::Idle;
+        uint64_t deadline = 0;
+        uint64_t nextStart = 0;
+        uint64_t gemsBeforeBuy = 0;
+        uint32_t originalLocks = 0;
+        uint32_t locksBeforeAction = 0;
+        uint32_t purchased = 0;
+        bool warpSent = false;
+        bool blocked = false;
+        std::string origin;
+        std::string storage;
+    } autoBuyPackRun_;
+
+    /// The Auto Wear state machine. Independent of the automation queue: a
+    /// user who enables Auto Wear does not want the farm paused for it, so it
+    /// only claims the tick when it has somewhere to be (a storage trip).
+    struct AutoWearRun {
+        enum class Phase { Idle, Wear, ToStorage, Collect, Return };
+        Phase phase = Phase::Idle;
+        uint64_t deadline = 0;
+        bool warpSent = false;
+        bool blocked = false;
+        std::string origin;
+        std::string storage;
+        /// The settings the last decision was made under: editing the item or
+        /// the world clears `blocked` so a corrected setting is tried.
+        uint32_t lastItem = 0;
+        std::string lastStorage;
+    } autoWearRun_;
     core::Status stopSession(DisconnectReason reason, bool keepAutomation);
     bool suspendAutomationForReconnect();
     ActionPacer pacer_;

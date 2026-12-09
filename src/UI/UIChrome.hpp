@@ -26,7 +26,6 @@ enum class Page : uint8_t {
     World,
     Proxy,
     Database,
-    GrowScan,
     Settings,
     Count,
 };
@@ -54,7 +53,7 @@ bool beginHost();
 void endHost();
 
 constexpr bool isToolsPage(Page page) {
-    return page == Page::World || page == Page::Console || page == Page::GrowScan;
+    return page == Page::World || page == Page::Console;
 }
 
 /// Draws the main tabs and returns the selected page.
@@ -69,7 +68,7 @@ bool navigationTab(const char* label, const ImVec2& size, bool active);
 void pageHeader(Page page);
 
 /// Opens the page area below navigation. Pair with endContentRegion().
-bool beginContentRegion();
+bool beginContentRegion(bool fullWidth = false);
 void endContentRegion();
 
 /// A page-level toolbar row. Pair with
@@ -129,7 +128,7 @@ int sectionTabs(const char* id, int current, const char* const labels[], int cou
 // ---------------------------------------------------------------------------
 
 /// Fraction of the row width taken by the label column.
-constexpr float kLabelColumnFraction = 0.37f;
+constexpr float kLabelColumnFraction = 0.30f;
 
 /// Section title with a rule underneath; separates groups in a settings page.
 void formSection(const char* title);

@@ -35,23 +35,42 @@ LuaRuntime* runtimeOf(lua_State* lua) {
     return runtime;
 }
 
-int luaLog(lua_State* lua) {
-    const char* levelText = luaL_optstring(lua, 1, "info");
-    const char* message = luaL_optstring(lua, 2, "");
-    ScriptContext* context = contextOf(lua);
-    const std::string source = context != nullptr ? context->scriptName : std::string("script");
-
-    std::string line = source;
+void writeScriptLog(ScriptContext* context, LogLevel level, std::string_view message,
+                    const char* source) {
+    std::string line = context != nullptr ? context->scriptName : "script";
     line += ": ";
     line += message;
+    auto& logger = core::Logger::instance();
+    if (logger.isEnabled(level)) {
+        core::LogRecord record{};
+        record.level = level;
+        record.subsystem = "script";
+        record.source = source;
+        record.message = line;
+        record.time = std::chrono::system_clock::now();
+        if (context != nullptr) {
+            record.botId = context->botId;
+            if (context->bots != nullptr && record.botId != 0) {
+                record.botName = context->bots->botName(record.botId);
+            } else if (context->bot != nullptr) {
+                record.botId = context->bot->id();
+                record.botName = context->bot->nameSnapshot();
+            }
+        }
+        logger.submit(record);
+    }
+    if (context != nullptr && context->bus != nullptr) {
+        context->bus->publish(std::make_shared<core::ConsoleEvent>(toString(level), line));
+    }
+}
 
+int luaLog(lua_State* lua) {
+    const char* levelText = luaL_optstring(lua, 1, "info");
+    size_t length = 0;
+    const char* message = luaL_optlstring(lua, 2, "", &length);
     LogLevel parsed = LogLevel::Info;
     static_cast<void>(core::parseLogLevel(levelText, parsed));
-    LUM_LOG("script", parsed, "%s", line.c_str());
-
-    if (context != nullptr && context->bus != nullptr) {
-        context->bus->publish(std::make_shared<core::ConsoleEvent>(toString(parsed), line));
-    }
+    writeScriptLog(contextOf(lua), parsed, std::string_view(message, length), __func__);
     return 0;
 }
 
@@ -67,9 +86,8 @@ int luaPrint(lua_State* lua) {
         joined.append(text, length);
         lua_pop(lua, 1);
     }
-    lua_pushstring(lua, "info");
-    lua_pushlstring(lua, joined.data(), joined.size());
-    return luaLog(lua);
+    writeScriptLog(contextOf(lua), LogLevel::Info, joined, __func__);
+    return 0;
 }
 
 /// sleep(ms) yields to the engine instead of blocking a thread. The main chunk

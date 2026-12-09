@@ -18,6 +18,7 @@ const char* toString(ActionKind kind) noexcept {
     case ActionKind::Chat: return "chat";
     case ActionKind::Inventory: return "inventory";
     case ActionKind::Warp: return "warp";
+    case ActionKind::Dialog: return "dialog";
     case ActionKind::Count: break;
     }
     return "unknown";
@@ -62,6 +63,7 @@ uint32_t ActionPacer::baseMs(ActionKind kind) const noexcept {
     case ActionKind::Chat: return settings_.chatMs;
     case ActionKind::Inventory: return settings_.inventoryMs;
     case ActionKind::Warp: return settings_.warpMs;
+    case ActionKind::Dialog: return 125;
     case ActionKind::Count: break;
     }
     return settings_.tileMs;

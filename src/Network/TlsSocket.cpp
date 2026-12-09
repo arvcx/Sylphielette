@@ -1,4 +1,5 @@
 #include "Network/TlsSocket.hpp"
+#include "Network/WindowsTrust.hpp"
 
 #include <chrono>
 
@@ -49,9 +50,9 @@ std::string sslError() {
 // OpenSSL on Windows has no compiled-in path to a trust store, so the chain
 // check has no anchors and every certificate fails with "unable to get local
 // issuer certificate". The OS root store is the machine's own answer to this:
-// populate the context from it, so the same certificates Windows accepts are
-// the ones OpenSSL accepts. A configured CA file still wins, because that is
-// the explicit override.
+// populate the context from cached roots as the fast path. The native chain
+// fallback below can retrieve missing roots/intermediates when Windows permits
+// it. A configured CA file remains an exclusive, explicit override.
 bool loadWindowsSystemRoots(SSL_CTX* context) {
     HCERTSTORE store = CertOpenSystemStoreW(0, L"ROOT");
     if (store == nullptr) {
@@ -282,11 +283,13 @@ Status TlsSocket::adopt(std::unique_ptr<TcpSocket> socket, const TlsOptions& opt
         }
     }
 #if defined(_WIN32)
-    else if (!loadWindowsSystemRoots(context)) {
-        SSL_CTX_free(context);
-        return Error(ErrorCode::TLS_CERTIFICATE_ERROR,
-                     "the Windows certificate store could not provide any trust anchors")
-            .with("hint", "install a CA bundle or pass an explicit CA path");
+    else {
+        // Cached roots are a fast path. Missing roots/intermediates are resolved
+        // by Windows on demand rather than requiring a bulk admin import.
+        static_cast<void>(loadWindowsSystemRoots(context));
+        ERR_clear_error();
+        if(tlsOptions_.verifyPeer)
+            SSL_CTX_set_cert_verify_callback(context,detail::verifyWithWindowsTrust,nullptr);
     }
 #else
     else if (SSL_CTX_set_default_verify_paths(context) != 1) {

@@ -18,6 +18,8 @@
 #include "Core/Logger.hpp"
 #include "Protocol/GameUpdatePacket.hpp"
 #include "Scripting/ScriptContext.hpp"
+#include "Scripting/LuaArguments.hpp"
+#include <optional>
 
 extern "C" {
 #include <lauxlib.h>
@@ -133,8 +135,8 @@ int findPathContinuation(lua_State* lua, int /*status*/, lua_KContext ctx) {
     bot::Bot* bot = (context != nullptr && context->bots != nullptr)
                         ? context->bots->find(wait.botId)
                         : nullptr;
-    const game::Player* player = bot != nullptr ? bot->localPlayer() : nullptr;
-    const bool arrived = player != nullptr && player->x == wait.x && player->y == wait.y;
+    const auto player = bot != nullptr ? bot->players().playerSnapshot(bot->localPlayerNetId()) : std::nullopt;
+    const bool arrived = player.has_value() && player->x == wait.x && player->y == wait.y;
     if (arrived) {
         releaseFindPathWait(&wait);
         lua_pushboolean(lua, 1);
@@ -203,7 +205,7 @@ int botSnapshot(lua_State* lua) {
     const auto* bot = resolveBot(lua, 1);
     if (bot == nullptr) {
         lua_pushnil(lua);
-        lua_pushliteral(lua, "no bot available");
+        lua_pushstring(lua, "no bot available");
         return 2;
     }
     const auto snapshot = bot->snapshot();
@@ -289,8 +291,8 @@ int botMove(lua_State* lua) {
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    return pushStatus(lua, bot->moveTo(static_cast<int32_t>(luaL_checkinteger(lua, 2)),
-                                       static_cast<int32_t>(luaL_checkinteger(lua, 3))));
+    return pushStatus(lua, bot->moveTo(checkedInteger<int32_t>(lua, 2),
+                                       checkedInteger<int32_t>(lua, 3)));
 }
 
 /// bot:moveTile(x, y) — walk to an absolute tile. Uses the Mori-style
@@ -300,8 +302,8 @@ int botMoveTile(lua_State* lua) {
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    return pushStatus(lua, bot->walkPath(static_cast<int32_t>(luaL_checkinteger(lua, 2)),
-                                         static_cast<int32_t>(luaL_checkinteger(lua, 3))));
+    return pushStatus(lua, bot->walkPath(checkedInteger<int32_t>(lua, 2),
+                                         checkedInteger<int32_t>(lua, 3)));
 }
 
 /// bot:moveTo(dx, dy) — step by an offset from the current tile. Lucifer spells
@@ -311,13 +313,15 @@ int botMoveOffset(lua_State* lua) {
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    const game::Player* player = bot->localPlayer();
-    if (player == nullptr) {
+    const auto player = bot->players().playerSnapshot(bot->localPlayerNetId());
+    if (!player) {
         return pushError(lua, ErrorCode::PLAYER_NOT_FOUND, "the bot has no local player yet");
     }
-    const int32_t nx = player->x + static_cast<int32_t>(luaL_checkinteger(lua, 2));
-    const int32_t ny = player->y + static_cast<int32_t>(luaL_checkinteger(lua, 3));
-    return pushStatus(lua, bot->moveTo(nx, ny));
+    const int64_t nx = static_cast<int64_t>(player->x) + checkedInteger<int32_t>(lua, 2);
+    const int64_t ny = static_cast<int64_t>(player->y) + checkedInteger<int32_t>(lua, 3);
+    if (nx < INT32_MIN || nx > INT32_MAX || ny < INT32_MIN || ny > INT32_MAX)
+        return pushError(lua, ErrorCode::INVALID_ARGUMENT, "relative destination is outside the supported range");
+    return pushStatus(lua, bot->moveTo(static_cast<int32_t>(nx), static_cast<int32_t>(ny)));
 }
 
 /// The four steppers. One tile by default; `moveLeft(n)` steps n tiles. They
@@ -327,14 +331,16 @@ int stepBy(lua_State* lua, int32_t dx, int32_t dy) {
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    const game::Player* player = bot->localPlayer();
-    if (player == nullptr) {
+    const auto player = bot->players().playerSnapshot(bot->localPlayerNetId());
+    if (!player) {
         return pushError(lua, ErrorCode::PLAYER_NOT_FOUND, "the bot has no local player yet");
     }
-    const int32_t count = static_cast<int32_t>(luaL_optinteger(lua, 2, 1));
-    const int32_t nx = player->x + dx * count;
-    const int32_t ny = player->y + dy * count;
-    return pushStatus(lua, bot->moveTo(nx, ny));
+    const int32_t count = optionalInteger<int32_t>(lua, 2, 1);
+    const int64_t nx = static_cast<int64_t>(player->x) + static_cast<int64_t>(dx) * count;
+    const int64_t ny = static_cast<int64_t>(player->y) + static_cast<int64_t>(dy) * count;
+    if (nx < INT32_MIN || nx > INT32_MAX || ny < INT32_MIN || ny > INT32_MAX)
+        return pushError(lua, ErrorCode::INVALID_ARGUMENT, "relative destination is outside the supported range");
+    return pushStatus(lua, bot->moveTo(static_cast<int32_t>(nx), static_cast<int32_t>(ny)));
 }
 
 int botMoveLeft(lua_State* lua) { return stepBy(lua, -1, 0); }
@@ -364,9 +370,9 @@ int botWalkTo(lua_State* lua) {
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    const auto avoid = static_cast<uint16_t>(luaL_optinteger(lua, 4, 0));
-    return pushStatus(lua, bot->walkTo(static_cast<int32_t>(luaL_checkinteger(lua, 2)),
-                                       static_cast<int32_t>(luaL_checkinteger(lua, 3)), avoid));
+    const auto avoid = optionalInteger<uint16_t>(lua, 4, 0);
+    return pushStatus(lua, bot->walkTo(checkedInteger<int32_t>(lua, 2),
+                                       checkedInteger<int32_t>(lua, 3), avoid));
 }
 
 /// bot:punch(x, y) / bot:hit(x, y). `hit` is the Lucifer name.
@@ -375,8 +381,8 @@ int botPunch(lua_State* lua) {
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    return pushStatus(lua, bot->punch(static_cast<int32_t>(luaL_checkinteger(lua, 2)),
-                                      static_cast<int32_t>(luaL_checkinteger(lua, 3))));
+    return pushStatus(lua, bot->punch(checkedInteger<int32_t>(lua, 2),
+                                      checkedInteger<int32_t>(lua, 3)));
 }
 
 int botPlace(lua_State* lua) {
@@ -384,9 +390,9 @@ int botPlace(lua_State* lua) {
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    return pushStatus(lua, bot->place(static_cast<int32_t>(luaL_checkinteger(lua, 2)),
-                                      static_cast<int32_t>(luaL_checkinteger(lua, 3)),
-                                      static_cast<uint16_t>(luaL_checkinteger(lua, 4))));
+    return pushStatus(lua, bot->place(checkedInteger<int32_t>(lua, 2),
+                                      checkedInteger<int32_t>(lua, 3),
+                                      checkedItemId(lua, 4)));
 }
 
 int botSay(lua_State* lua) {
@@ -469,15 +475,15 @@ int botState(lua_State* lua) {
 
 int botX(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
-    const game::Player* player = bot != nullptr ? bot->localPlayer() : nullptr;
-    lua_pushinteger(lua, player == nullptr ? 0 : player->x);
+    const auto player = bot != nullptr ? bot->players().playerSnapshot(bot->localPlayerNetId()) : std::nullopt;
+    lua_pushinteger(lua, !player ? 0 : player->x);
     return 1;
 }
 
 int botY(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
-    const game::Player* player = bot != nullptr ? bot->localPlayer() : nullptr;
-    lua_pushinteger(lua, player == nullptr ? 0 : player->y);
+    const auto player = bot != nullptr ? bot->players().playerSnapshot(bot->localPlayerNetId()) : std::nullopt;
+    lua_pushinteger(lua, !player ? 0 : player->y);
     return 1;
 }
 
@@ -504,7 +510,7 @@ int botIsWearing(lua_State* lua) {
         lua_pushboolean(lua, 0);
         return 1;
     }
-    const auto itemId = static_cast<uint16_t>(luaL_checkinteger(lua, 2));
+    const auto itemId = checkedInteger<uint16_t>(lua, 2);
     bool worn = false;
     for (size_t slot = 0; slot < game::kEquipmentSlots && !worn; ++slot) {
         worn = bot->inventory().equipped(slot) == itemId;
@@ -520,7 +526,7 @@ int botCollectObject(lua_State* lua) {
     if (bot == nullptr || !bot->hasWorld()) {
         return pushError(lua, ErrorCode::BOT_NO_WORLD, "bot has no world loaded");
     }
-    const auto uid = static_cast<uint32_t>(luaL_checkinteger(lua, 2));
+    const auto uid = checkedInteger<uint32_t>(lua, 2);
     for (const game::DroppedItem& drop : bot->world().world().droppedItems()) {
         if (drop.uid == uid) {
             return pushStatus(lua, bot->collectObject(drop.x, drop.y, uid));
@@ -531,13 +537,13 @@ int botCollectObject(lua_State* lua) {
 
 int botIsInTile(lua_State* lua) {
     bot::Bot* bot = resolveBot(lua, 1);
-    const game::Player* player = bot != nullptr ? bot->localPlayer() : nullptr;
-    if (player == nullptr) {
+    const auto player = bot != nullptr ? bot->players().playerSnapshot(bot->localPlayerNetId()) : std::nullopt;
+    if (!player) {
         lua_pushboolean(lua, 0);
         return 1;
     }
-    const int32_t x = static_cast<int32_t>(luaL_checkinteger(lua, 2));
-    const int32_t y = static_cast<int32_t>(luaL_checkinteger(lua, 3));
+    const int32_t x = checkedInteger<int32_t>(lua, 2);
+    const int32_t y = checkedInteger<int32_t>(lua, 3);
     lua_pushboolean(lua, (player->x == x && player->y == y) ? 1 : 0);
     return 1;
 }
@@ -548,7 +554,7 @@ int botWear(lua_State* lua) {
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    const auto itemId = static_cast<uint16_t>(luaL_checkinteger(lua, 2));
+    const auto itemId = checkedItemId(lua, 2);
     const auto slot = static_cast<size_t>(luaL_optinteger(lua, 3, 0));
     return pushStatus(lua, bot->wear(itemId, slot));
 }
@@ -558,7 +564,7 @@ int botUnwear(lua_State* lua) {
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    return pushStatus(lua, bot->unwear(static_cast<uint16_t>(luaL_checkinteger(lua, 2))));
+    return pushStatus(lua, bot->unwear(checkedItemId(lua, 2)));
 }
 
 int botTrash(lua_State* lua) { return botItemAction(lua, true); }
@@ -570,8 +576,8 @@ int botWrench(lua_State* lua) {
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    return pushStatus(lua, bot->wrench(static_cast<int32_t>(luaL_checkinteger(lua, 2)),
-                                       static_cast<int32_t>(luaL_checkinteger(lua, 3))));
+    return pushStatus(lua, bot->wrench(checkedInteger<int32_t>(lua, 2),
+                                       checkedInteger<int32_t>(lua, 3)));
 }
 
 int botWrenchPlayer(lua_State* lua) {
@@ -579,7 +585,7 @@ int botWrenchPlayer(lua_State* lua) {
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    return pushStatus(lua, bot->wrenchPlayer(static_cast<uint32_t>(luaL_checkinteger(lua, 2))));
+    return pushStatus(lua, bot->wrenchPlayer(checkedInteger<uint32_t>(lua, 2)));
 }
 
 int botRespawn(lua_State* lua) {
@@ -625,8 +631,8 @@ int botActivate(lua_State* lua) {
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    return pushStatus(lua, bot->activateTile(static_cast<int32_t>(luaL_checkinteger(lua, 2)),
-                                             static_cast<int32_t>(luaL_checkinteger(lua, 3))));
+    return pushStatus(lua, bot->activateTile(checkedInteger<int32_t>(lua, 2),
+                                             checkedInteger<int32_t>(lua, 3)));
 }
 
 /// bot:enter([pass]) — Lucifer enters the door on the bot's own tile. That is a
@@ -636,8 +642,8 @@ int botEnter(lua_State* lua) {
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    const game::Player* player = bot->localPlayer();
-    if (player == nullptr) {
+    const auto player = bot->players().playerSnapshot(bot->localPlayerNetId());
+    if (!player) {
         return pushError(lua, ErrorCode::PLAYER_NOT_FOUND, "the bot has no local player yet");
     }
     return pushStatus(lua, bot->activateTile(player->x, player->y));
@@ -652,8 +658,8 @@ int botRetrieve(lua_State* lua) {
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    const int32_t x = static_cast<int32_t>(luaL_checkinteger(lua, 2));
-    const int32_t y = static_cast<int32_t>(luaL_checkinteger(lua, 3));
+    const int32_t x = checkedInteger<int32_t>(lua, 2);
+    const int32_t y = checkedInteger<int32_t>(lua, 3);
     // Wrench the machine, then answer the dialog it opens. The dialog name is
     // not known here, so the generic sucker-retrieve line is sent; a script that
     // needs a specific dialog uses sendPacket directly.
@@ -685,15 +691,15 @@ int botGetPath(lua_State* lua) {
         lua_pushnil(lua);
         return 1;
     }
-    const game::Player* player = bot->localPlayer();
-    if (player == nullptr) {
+    const auto player = bot->players().playerSnapshot(bot->localPlayerNetId());
+    if (!player) {
         lua_pushnil(lua);
         return 1;
     }
     const core::Result<bot::PathResult> result = bot::Pathfinder::findDirectional(
         bot->world().world(), player->x, player->y,
-        static_cast<int32_t>(luaL_checkinteger(lua, 2)),
-        static_cast<int32_t>(luaL_checkinteger(lua, 3)));
+        checkedInteger<int32_t>(lua, 2),
+        checkedInteger<int32_t>(lua, 3));
     if (result.hasError() || result.value().nodes.empty()) {
         lua_pushnil(lua);
         return 1;
@@ -730,10 +736,10 @@ int botFindPath(lua_State* lua) {
     if (!bot->hasWorld()) {
         return pushError(lua, ErrorCode::BOT_NO_WORLD, "bot has no world loaded");
     }
-    const int32_t x = static_cast<int32_t>(luaL_checkinteger(lua, 2));
-    const int32_t y = static_cast<int32_t>(luaL_checkinteger(lua, 3));
-    const game::Player* player = bot->localPlayer();
-    if (player == nullptr) {
+    const int32_t x = checkedInteger<int32_t>(lua, 2);
+    const int32_t y = checkedInteger<int32_t>(lua, 3);
+    const auto player = bot->players().playerSnapshot(bot->localPlayerNetId());
+    if (!player) {
         return pushError(lua, ErrorCode::PLAYER_NOT_FOUND, "the bot has no local player yet");
     }
     if (player->x == x && player->y == y) {
@@ -780,8 +786,8 @@ int botFindWorldPath(lua_State* lua) {
     if (bot == nullptr) {
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
     }
-    return pushStatus(lua, bot->walkTo(static_cast<int32_t>(luaL_checkinteger(lua, 2)),
-                                       static_cast<int32_t>(luaL_checkinteger(lua, 3))));
+    return pushStatus(lua, bot->walkTo(checkedInteger<int32_t>(lua, 2),
+                                       checkedInteger<int32_t>(lua, 3)));
 }
 
 /// bot:clearConsole() — empties the bot's own log ring.
@@ -805,7 +811,7 @@ int botSendPacket(lua_State* lua) {
     int type = 2;
     const char* text = nullptr;
     if (lua_isnumber(lua, 2)) {
-        type = static_cast<int>(luaL_checkinteger(lua, 2));
+        type = checkedInteger<int>(lua, 2);
         text = luaL_checkstring(lua, 3);
     } else {
         text = luaL_checkstring(lua, 2);
@@ -1012,36 +1018,23 @@ int botGetCaptcha(lua_State* lua) {
     return 1;
 }
 
-/// bot:setSkin(id) — Lucifer sets which of the six default skins the bot wears.
-/// The server reads the skin from the login identity, not a packet, so this is
-/// accepted and stored in the config for the next reconnect. Returns true.
+// These compatibility names have no engine-backed implementation yet.
 int botSetSkin(lua_State* lua) {
-    bot::Bot* bot = resolveBot(lua, 1);
-    if (bot == nullptr) {
+    if (resolveBot(lua, 1) == nullptr)
         return pushError(lua, ErrorCode::BOT_NOT_FOUND, "no bot is bound to this script");
-    }
-    const int32_t skin = static_cast<int32_t>(luaL_checkinteger(lua, 2));
-    if (skin < 1 || skin > 6) {
+    const int32_t skin = checkedInteger<int32_t>(lua, 2);
+    if (skin < 1 || skin > 6)
         return pushError(lua, ErrorCode::INVALID_ARGUMENT, "skin must be 1 to 6");
-    }
-    lua_pushboolean(lua, 1);
-    return 1;
+    return pushError(lua, ErrorCode::NOT_IMPLEMENTED, "setSkin is not implemented; no skin change was applied");
 }
 
-/// bot:setCountry(cc) — Lucifer applies it on the next connect. The engine
-/// carries no per-bot country field yet, so this is accepted and reported as a
-/// no-op that succeeds.
 int botSetCountry(lua_State* lua) {
     luaL_checkstring(lua, 2);
-    lua_pushboolean(lua, 1);
-    return 1;
+    return pushError(lua, ErrorCode::NOT_IMPLEMENTED, "setCountry is not implemented; no country change was applied");
 }
 
-/// bot:setMac / bot:setRid / bot:updateBot — accepted; the engine logs in with
-/// the token/password identity and does not rewrite mac/rid at runtime.
-int botNoOpOk(lua_State* lua) {
-    lua_pushboolean(lua, 1);
-    return 1;
+int botUnsupportedIdentity(lua_State* lua) {
+    return pushError(lua, ErrorCode::NOT_IMPLEMENTED, "identity updates are not implemented; no change was applied");
 }
 
 /// bot:runScript(content) — runs another chunk in this script's environment.
@@ -1107,8 +1100,8 @@ int botIsInArea(lua_State* lua) {
     const auto minY = luaL_checkinteger(lua, 3);
     const auto maxX = luaL_checkinteger(lua, 4);
     const auto maxY = luaL_checkinteger(lua, 5);
-    const auto* player = bot != nullptr && bot->hasWorld() ? bot->localPlayer() : nullptr;
-    lua_pushboolean(lua, player != nullptr && player->x >= minX && player->x <= maxX &&
+    const auto player = bot != nullptr && bot->hasWorld() ? bot->players().playerSnapshot(bot->localPlayerNetId()) : std::nullopt;
+    lua_pushboolean(lua, player.has_value() && player->x >= minX && player->x <= maxX &&
                          player->y >= minY && player->y <= maxY);
     return 1;
 }
@@ -1515,11 +1508,11 @@ bool pushBotProperty(lua_State* lua, bot::Bot* bot, const std::string& key) {
     } else if (key == "netid" || key == "netId") {
         lua_pushinteger(lua, bot->localPlayerNetId());
     } else if (key == "x") {
-        const game::Player* player = bot->localPlayer();
-        lua_pushinteger(lua, player == nullptr ? 0 : player->x);
+        const auto player = bot->players().playerSnapshot(bot->localPlayerNetId());
+        lua_pushinteger(lua, !player ? 0 : player->x);
     } else if (key == "y") {
-        const game::Player* player = bot->localPlayer();
-        lua_pushinteger(lua, player == nullptr ? 0 : player->y);
+        const auto player = bot->players().playerSnapshot(bot->localPlayerNetId());
+        lua_pushinteger(lua, !player ? 0 : player->y);
     } else if (key == "ping") {
         lua_pushinteger(lua, static_cast<lua_Integer>(bot->connection().stats().pingMs));
     } else if (key == "gem_count") {
@@ -1637,7 +1630,8 @@ int botNewIndex(lua_State* lua) {
         } else {
             const lua_Integer tiles = luaL_checkinteger(lua, 3);
             if (tiles < 1 || tiles > BotConfig::kMaxCollectRangeTiles) {
-                return luaL_error(lua, "bot.collect_range accepts 1..25");
+                return luaL_error(lua, "bot.collect_range accepts 1..%d",
+                                  static_cast<int>(BotConfig::kMaxCollectRangeTiles));
             }
             bot->setCollectRangeTiles(static_cast<int32_t>(tiles));
         }
@@ -1725,9 +1719,9 @@ const luaL_Reg kBotMethods[] = {
     {"autocollect", botAutoCollect},
     {"setSkin", botSetSkin},
     {"setCountry", botSetCountry},
-    {"setMac", botNoOpOk},
-    {"setRid", botNoOpOk},
-    {"updateBot", botNoOpOk},
+    {"setMac", botUnsupportedIdentity},
+    {"setRid", botUnsupportedIdentity},
+    {"updateBot", botUnsupportedIdentity},
     {"runScript", botRunScript},
     {"stopScript", botStopScript},
     {"getPing", botGetPing},

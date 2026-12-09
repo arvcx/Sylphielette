@@ -53,7 +53,7 @@ struct Row {
     zephyr::bot::BotProxyStatus proxy;
 };
 
-void sortRows(std::vector<Row>& rows, int column, bool ascending) {
+void sortRows(std::vector<Row>& rows, int column, bool ascending, bool hideJammerNames) {
     if (column < 0 || column == kColActions || column == kColActive) {
         return;
     }
@@ -64,7 +64,8 @@ void sortRows(std::vector<Row>& rows, int column, bool ascending) {
     std::stable_sort(rows.begin(), rows.end(), [&](const Row& a, const Row& b) {
         switch (column) {
         case kColBot:
-            return byText(botDisplayName(a.snapshot), botDisplayName(b.snapshot));
+            return byText(botDisplayName(a.snapshot, hideJammerNames),
+                          botDisplayName(b.snapshot, hideJammerNames));
         case kColState:
             return ascending ? static_cast<int>(a.snapshot.state) < static_cast<int>(b.snapshot.state)
                              : static_cast<int>(a.snapshot.state) > static_cast<int>(b.snapshot.state);
@@ -290,7 +291,7 @@ void SwitchPanel::draw(PanelContext& context) {
     const int sorted = table.sortedColumn();
     sortRows(visible,
              sorted >= 0 && sorted < static_cast<int>(logicalOf.size()) ? logicalOf[sorted] : -1,
-             table.ascending());
+             table.ascending(), context.hideJammerBotNames);
 
     // Reserve a line for the status message when there is one, so the table
     // never pushes it below the fold. The page itself does not scroll.
@@ -326,7 +327,8 @@ void SwitchPanel::draw(PanelContext& context) {
                 const float botWidth = table.nextColumn(columnIndex[kColBot]);
                 const bool isSelected = context.selectedBotId == snapshot.id;
                 const float dotWidth = ImGui::GetTextLineHeight() * 0.75f + 4.0f;
-                statusDotSmall(botStateKind(snapshot.state), botDisplayName(snapshot));
+                statusDotSmall(botStateKind(snapshot.state),
+                               botDisplayName(snapshot, context.hideJammerBotNames));
                 ImGui::SameLine(0.0f, 4.0f);
                 float nameBudget = botWidth - dotWidth;
                 if (isSelected) {
@@ -338,7 +340,7 @@ void SwitchPanel::draw(PanelContext& context) {
                         setTooltip("Selected bot");
                     }
                 }
-                textEllipsized(botDisplayName(snapshot),
+                textEllipsized(botDisplayName(snapshot, context.hideJammerBotNames),
                                std::max(0.0f, nameBudget),
                                botStateKind(snapshot.state));
 
@@ -427,14 +429,14 @@ void SwitchPanel::draw(PanelContext& context) {
                     if (ImGui::SmallButton(icon::Stop)) {
                         setTooltip("Disconnect this bot");
                         const core::Status status = app.bots->stop(snapshot.id);
-                        status_ = status.isOk() ? "Disconnected " + botDisplayName(snapshot)
+                        status_ = status.isOk() ? "Disconnected " + botDisplayName(snapshot, context.hideJammerBotNames)
                                                 : status.error().toString();
                     }
                     ImGui::SameLine();
                     if (ImGui::SmallButton(icon::Refresh)) {
                         setTooltip("Reconnect this bot");
                         const core::Status status = reconnectBotAsync(app, snapshot.id);
-                        status_ = status.isOk() ? "Reconnecting " + botDisplayName(snapshot)
+                        status_ = status.isOk() ? "Reconnecting " + botDisplayName(snapshot, context.hideJammerBotNames)
                                                 : status.error().toString();
                     }
                 } else {
@@ -443,7 +445,7 @@ void SwitchPanel::draw(PanelContext& context) {
                     if (ImGui::SmallButton(icon::Run)) {
                         setTooltip("Connect this bot");
                         const core::Status status = startBotAsync(app, snapshot.id);
-                        status_ = status.isOk() ? "Connecting " + botDisplayName(snapshot)
+                        status_ = status.isOk() ? "Connecting " + botDisplayName(snapshot, context.hideJammerBotNames)
                                                 : status.error().toString();
                     }
                     ImGui::EndDisabled();

@@ -163,6 +163,7 @@ private:
     int wordLength_ = 0;
     std::vector<int> occurrences_;
     float scrollLines_ = 0.0f;
+    float scrollbarDragOffset_ = -1.0f;
     /// Horizontal scroll of the text area, in pixels. A long line used to run off
     /// the right edge with no way to reach its tail. Shift + wheel (or a
     /// horizontal wheel) moves it; it is also nudged to keep the caret in view.

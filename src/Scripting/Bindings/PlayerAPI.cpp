@@ -3,6 +3,7 @@
 #include "Bot/Bot.hpp"
 #include "Game/Items/ItemDatabase.hpp"
 #include "Scripting/ScriptContext.hpp"
+#include "Scripting/LuaArguments.hpp"
 
 extern "C" {
 #include <lauxlib.h>
@@ -70,8 +71,8 @@ void pushPlayer(lua_State* lua, const game::Player& player) {
 
 int getLocal(lua_State* lua) {
     bot::Bot* bot = playerBot(lua);
-    const game::Player* player = bot != nullptr ? bot->localPlayer() : nullptr;
-    if (player == nullptr) {
+    const auto player = bot != nullptr ? bot->players().playerSnapshot(bot->localPlayerNetId()) : std::nullopt;
+    if (!player) {
         lua_pushnil(lua);
         return 1;
     }
@@ -87,13 +88,13 @@ int getPlayer(lua_State* lua) {
     }
     // Lucifer takes either a net id or a name here; the engine exposes both
     // lookups, so a numeric key uses the id and a string uses the name.
-    const game::Player* player = nullptr;
+    std::optional<game::Player> player;
     if (lua_isnumber(lua, 1)) {
-        player = bot->players().find(static_cast<int32_t>(luaL_checkinteger(lua, 1)));
+        player = bot->players().playerSnapshot(checkedInteger<int32_t>(lua, 1));
     } else if (lua_isstring(lua, 1)) {
-        player = bot->players().find(lua_tostring(lua, 1));
+        player = bot->players().playerSnapshot(lua_tostring(lua, 1));
     }
-    if (player == nullptr) {
+    if (!player) {
         lua_pushnil(lua);
         return 1;
     }
@@ -108,8 +109,8 @@ int getPlayers(lua_State* lua) {
         return 1;
     }
     int32_t index = 1;
-    for (const game::Player* player : bot->players().snapshot()) {
-        pushPlayer(lua, *player);
+    for (const game::Player& player : bot->players().playerSnapshots()) {
+        pushPlayer(lua, player);
         lua_rawseti(lua, -2, index++);
     }
     return 1;
@@ -125,8 +126,8 @@ int getPlayerCount(lua_State* lua) {
 int findPlayer(lua_State* lua) {
     bot::Bot* bot = playerBot(lua);
     const char* name = luaL_checkstring(lua, 1);
-    const game::Player* player = bot != nullptr ? bot->players().find(name) : nullptr;
-    if (player == nullptr) {
+    const auto player = bot != nullptr ? bot->players().playerSnapshot(name) : std::nullopt;
+    if (!player) {
         lua_pushnil(lua);
         return 1;
     }
@@ -136,7 +137,7 @@ int findPlayer(lua_State* lua) {
 
 int itemName(lua_State* lua) {
     const game::ItemDatabase* items = itemDatabase(lua);
-    const auto itemId = static_cast<uint16_t>(luaL_checkinteger(lua, 1));
+    const auto itemId = checkedInteger<uint16_t>(lua, 1);
     const std::string name = items != nullptr ? items->nameOf(itemId) : ("item#" + std::to_string(itemId));
     lua_pushlstring(lua, name.data(), name.size());
     return 1;

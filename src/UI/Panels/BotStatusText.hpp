@@ -19,10 +19,11 @@
 
 namespace zephyr::ui {
 
-/// Display name is privacy-aware; the stored account name remains untouched.
-[[nodiscard]] inline const std::string& botDisplayName(const bot::BotSnapshot& snapshot) {
-    static const std::string hidden = "HIDDEN";
-    return snapshot.hiddenBySignalJammer ? hidden : snapshot.name;
+inline const std::string kHiddenBotName = "HIDDEN";
+
+[[nodiscard]] inline const std::string& botDisplayName(const bot::BotSnapshot& snapshot,
+                                                       bool hideJammerBotNames) {
+    return hideJammerBotNames && snapshot.hiddenBySignalJammer ? kHiddenBotName : snapshot.name;
 }
 
 [[nodiscard]] inline bool botHasWorld(const bot::BotSnapshot& snapshot) {

@@ -29,6 +29,7 @@
 
 #include "Bot/BotManager.hpp"
 #include "Bot/GrowtopiaAuthenticator.hpp"
+#include "Bot/TelemetryCollector.hpp"
 #include "Bot/ProviderToken.hpp"
 #include "Core/Application.hpp"
 #include "Core/TaskManager.hpp"
@@ -158,6 +159,8 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
     const float width = available.x;
     const float height = std::max(ImGui::GetFrameHeight(), available.y - 2.0f);
     const bool stacked = width < 650.0f;
+    const size_t onlineCount = static_cast<size_t>(std::ranges::count_if(
+        all, [](const auto& row) { return bot::isOnline(row.state); }));
     bool openAddBot = false;
     bool previewSettings = false;
     const auto previewPreset = [&](bot::BotSettingsPreset preset, std::string source,
@@ -175,15 +178,17 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
     };
     const auto sidebar = [&] {
         const float sidebarWidth = ImGui::GetContentRegionAvail().x;
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                            ImVec2(ImGui::GetStyle().FramePadding.x,
+                                   ImGui::GetStyle().FramePadding.y * 0.7f));
         const float addWidth = stacked ? std::min(space(35), sidebarWidth) : sidebarWidth;
-        openAddBot = actionButton(icon::User, "Add bot", true,
-                                  "Add a bot by credentials or by a seller token", 0, addWidth,
+        openAddBot = actionButton(icon::User, "Add bot", true, nullptr, 0, addWidth,
                                   ButtonVariant::Primary);
-        if (stacked && sidebarWidth > addWidth + space(40)) ImGui::SameLine();
         searchInput("bots_filter", filter_, "Search bots");
         const auto matchesFilter = [&](const bot::BotSnapshot& row) {
             return filter_.empty() ||
-                   (botDisplayName(row) + " " + row.worldName).find(filter_) != std::string::npos;
+                   (botDisplayName(row, context.hideJammerBotNames) + " " + row.worldName)
+                       .find(filter_) != std::string::npos;
         };
         const bool hasMatches = std::ranges::any_of(all, matchesFilter);
         bool running = false;
@@ -242,8 +247,18 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
             }
             ImGui::EndDisabled();
             ImGui::SameLine();
-            mutedText(countLabel(all.size(), "bot"));
+            mutedText(std::to_string(onlineCount) + "/" + std::to_string(all.size()) + " online");
         }
+        const bot::MonitorStatus monitor = bot::TelemetryCollector::instance().status();
+        std::string official = monitor.officialStatus == "maintenance"
+            ? "server maintenance"
+            : monitor.officialStatus == "up" && monitor.officialPlayers > 0
+                ? formatCount(static_cast<uint64_t>(monitor.officialPlayers)) + " online"
+                : "unavailable";
+        if (monitor.officialStatus != "unknown" && !monitor.officialFresh) {
+            official += " (stale)";
+        }
+        mutedText("Growtopia official: " + official);
         // The batch action only exists while there is a selection to act on.
         if (!batchSelection_.empty()) {
             ImGui::BeginDisabled(running);
@@ -320,7 +335,7 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
                     else batchSelection_.erase(row.id);
                 }
                 ImGui::SameLine();
-                std::string name = botDisplayName(row);
+                std::string name = botDisplayName(row, context.hideJammerBotNames);
                 const bool banned = botIsBanned(row);
                 if (banned) name += " (Banned)";
                 const bool online = bot::isOnline(row.state);
@@ -366,27 +381,19 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
                     context.selectedBotId = row.id;
                     ImGui::OpenPopup("##bot_menu");
                 }
-                if (ImGui::BeginPopup("##bot_menu")) {
-                    const bool hasTargets = batchSelection_.size() > batchSelection_.count(row.id);
-                    if (ImGui::MenuItem("Copy settings", nullptr, false, hasTargets)) {
+                if (ImGui::BeginPopup("##bot_menu", ImGuiWindowFlags_NoMove)) {
+                    if (ImGui::MenuItem("Copy settings")) {
                         if (const auto* source = app.bots->find(row.id)) {
-                            previewPreset(bot::BotSettingsPreset::fromConfig(source->configSnapshot()),
-                                          botDisplayName(row), row.id);
+                            copiedSettings_ = bot::BotSettingsPreset::fromConfig(source->configSnapshot());
+                            notify("Settings copied", StatusKind::Success);
                         }
+                        ImGui::CloseCurrentPopup();
                     }
-                    if (ImGui::MenuItem("Export settings")) {
-                        if (const auto* source = app.bots->find(row.id)) {
-                            const auto preset = bot::BotSettingsPreset::fromConfig(source->configSnapshot());
-                            std::string path;
-                            if (pickSettingsFile("Export bot settings", path, "zephyr-settings.json")) {
-                                const std::filesystem::path file(std::u8string_view(
-                                    reinterpret_cast<const char8_t*>(path.data()), path.size()));
-                                const auto saved = app.storage.writeNativeFileAtomic(
-                                    file, preset.toJson().dump(2) + "\n");
-                                notify(saved.isOk() ? "Settings exported" : saved.error().toString(),
-                                       saved.isOk() ? StatusKind::Success : StatusKind::Error);
-                            }
-                        }
+                    if (ImGui::MenuItem("Paste settings", nullptr, false, copiedSettings_.has_value())) {
+                        const auto pasted = app.bots->applySettingsPreset(*copiedSettings_, {row.id});
+                        notify(pasted.isOk() ? "Settings pasted" : pasted.error().toString(),
+                               pasted.isOk() ? StatusKind::Success : StatusKind::Error);
+                        ImGui::CloseCurrentPopup();
                     }
                     ImGui::Separator();
                     if (online) {
@@ -415,7 +422,10 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
         ImGui::Separator();
         const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
         if (actionButton("", "Start all", true, nullptr, 0, half)) {
-            static_cast<void>(startAllBotsAsync(app));
+            // The status is shown, not dropped: a refusal that only reached the
+            // log is what made this button look dead.
+            const core::Status started = startAllBotsAsync(app);
+            if (!started.isOk()) notify(started.error().toString(), StatusKind::Error);
         }
         ImGui::SameLine();
         if (actionButton("", "Stop all", true, nullptr, 0, half)) {
@@ -432,13 +442,14 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
             else pendingDeleteIds_.assign(batchSelection_.begin(), batchSelection_.end());
             confirmDeleteOpen_ = true;
         }
+        ImGui::PopStyleVar();
     };
     const auto details = [&] { if (detail != nullptr) detail->draw(context, true); };
     if (all.empty()) {
         emptyState("No bots yet", {}, icon::Bots, "Add bot",
                    [&] { openAddBot = true; });
     } else if (!stacked) {
-        const float sidebarWidth = std::clamp(width * 0.25f, space(36), space(64));
+        const float sidebarWidth = std::clamp(width * 0.22f, space(30), space(48));
         if (ImGui::BeginChild("##bots_sidebar", ImVec2(sidebarWidth, height),
                               ImGuiChildFlags_Borders)) sidebar();
         ImGui::EndChild();
@@ -465,7 +476,8 @@ void BotsPanel::drawWorkspace(PanelContext& context, BotDetailPanel* detail) {
     ImGui::SetNextWindowSizeConstraints(ImVec2(modalWidth, 0),
                                         ImVec2(modalWidth, viewportSize.y - space(4)));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(space(3), space(3)));
-    if (ImGui::BeginPopupModal("Add bot##add_bot_modal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (ImGui::BeginPopupModal("Add bot##add_bot_modal", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
         if (ImGui::BeginTabBar("##add_bot_modes")) {
             if (ImGui::BeginTabItem("Single bot")) {
                 ImGui::Spacing();
@@ -536,7 +548,7 @@ void BotsPanel::drawSettingsPreview(PanelContext& context) {
     ImGui::SetNextWindowSizeConstraints(ImVec2(space(96), 0.0f),
         ImVec2(space(140), ImGui::GetMainViewport()->WorkSize.y - space(6)));
     if (!ImGui::BeginPopupModal("Apply settings##bot_settings", nullptr,
-                                ImGuiWindowFlags_AlwaysAutoResize)) return;
+                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) return;
 
     mutedText("From " + settingsSource_, true);
     auto selected = settingsPreset_;
@@ -581,7 +593,7 @@ void BotsPanel::drawSettingsPreview(PanelContext& context) {
         for (const auto& [key, value] : proposed.asObject()) {
             if (key != "version" && before[key].dump(0) != value.dump(0)) ++changed;
         }
-        propertyRow(botDisplayName(target->snapshot()), changed == 0
+        propertyRow(botDisplayName(target->snapshot(), context.hideJammerBotNames), changed == 0
             ? "No changes" : countLabel(changed, "group") + " to update");
     }
     if (actionButton("", "Apply", allAvailable && !selected.empty() && !settingsTargets_.empty(),
@@ -597,8 +609,8 @@ void BotsPanel::drawSettingsPreview(PanelContext& context) {
 }
 
 void BotsPanel::drawBulkTokens(PanelContext& context) {
-    coloredText("One ltoken or name|ltoken per line.", StatusKind::Idle, true);
-    ImGui::InputTextMultiline(
+    coloredText("One token per line. Mixed formats accepted.", StatusKind::Idle, true);
+    const bool changed = ImGui::InputTextMultiline(
         "##bulk_ltokens", bulkTokens_.data(), bulkTokens_.size(),
         ImVec2(-1, ImGui::GetTextLineHeightWithSpacing() * 8),
         ImGuiInputTextFlags_NoUndoRedo | ImGuiInputTextFlags_CallbackResize,
@@ -609,6 +621,33 @@ void BotsPanel::drawBulkTokens(PanelContext& context) {
             return 0;
         },
         &bulkTokens_);
+    if (changed) {
+        const auto preview = parseBulkTokens(bulkTokens_.data());
+        // Counted by token identity, not by line: the same account pasted twice
+        // (or once as a bare ltoken and once as a full record) is one import,
+        // and a preview that counted lines promised more bots than the import
+        // could ever create.
+        std::unordered_set<std::string> unique;
+        size_t duplicates = 0;
+        for (const auto& account : preview.accounts) {
+            if (!unique.insert(bot::tokenIdentity(account.ltoken)).second) ++duplicates;
+        }
+        bulkPreview_ = std::to_string(unique.size()) + " recognized";
+        if (duplicates != 0) {
+            bulkPreview_ += " · " + std::to_string(duplicates) +
+                            (duplicates == 1 ? " duplicate" : " duplicates");
+        }
+        if (!preview.rejectedLines.empty()) {
+            bulkPreview_ += " · Check lines ";
+            const size_t shown = std::min(preview.rejectedLines.size(), size_t{5});
+            for (size_t i = 0; i < shown; ++i) {
+                if (i != 0) bulkPreview_ += ", ";
+                bulkPreview_ += std::to_string(preview.rejectedLines[i]);
+            }
+            if (shown < preview.rejectedLines.size()) bulkPreview_ += ", …";
+        }
+    }
+    if (!bulkPreview_.empty()) mutedText(bulkPreview_, true);
     const bool import = actionButton("", "Import bots", bulkTokens_.front() != '\0', nullptr, 0,
                                      ImGui::GetContentRegionAvail().x, ButtonVariant::Primary);
     if (!import) return;
@@ -633,12 +672,14 @@ void BotsPanel::drawBulkTokens(PanelContext& context) {
             taken.insert(foldName(std::string(key)));
         }
     }
-    std::unordered_set<std::string_view> importedTokens;
+    std::unordered_set<std::string> importedTokens;
     std::string firstError;
     size_t added = 0;
     size_t next = 1;
     for (const auto& account : parsed.accounts) {
-        if (importedTokens.contains(account.ltoken)) continue;
+        // Identity, not raw text: one account pasted in two shapes is still one
+        // account, and two bots on one token log each other out.
+        if (!importedTokens.insert(bot::tokenIdentity(account.ltoken)).second) continue;
         std::string name = account.name;
         if (name.empty()) {
             do {
@@ -669,6 +710,7 @@ void BotsPanel::drawBulkTokens(PanelContext& context) {
     if (!firstError.empty()) summary += ". " + firstError;
     if (added != 0) {
         std::ranges::fill(bulkTokens_, '\0');
+        bulkPreview_.clear();
         if (!bots.save().isOk()) {
             notify(summary + ". Could not save the fleet.", StatusKind::Error);
             return;
@@ -747,7 +789,7 @@ void BotsPanel::drawCreateForm(PanelContext& context) {
         // back to the grow id when it is empty, so it only earns a field for
         // the handful of people who run two accounts off one grow id.
         textField("name", name_, "Display name (optional)");
-        textField("world", world_, "World");
+        worldNameField("world", world_, "World");
         textField("server", serverOverride_, "Server override");
 
         // Per-bot proxy. Both halves of the game traffic and of the web login

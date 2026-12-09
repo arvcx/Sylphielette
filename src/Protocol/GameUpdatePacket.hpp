@@ -258,6 +258,11 @@ public:
     /// `playerX/Y` in world pixels, `tileX/Y` absolute tile coordinates.
     static std::vector<GameUpdatePacket> tileAction(float playerX, float playerY, int32_t tileX,
                                                     int32_t tileY, int32_t itemId, bool punch);
+    /// Fishing cast or reel packet sequence. Cast = 3 packets (same as place).
+    /// Reel = 4 packets: same 3 + an extra STANDING State with ix=iy=-1 that
+    /// signals the server to remove the bobber (gtools auto_fish.py send_reel_packet).
+    static std::vector<GameUpdatePacket> fishAction(float playerX, float playerY, int32_t tileX,
+                                                    int32_t tileY, int32_t baitItemId, bool reel);
     /// The **client's own** console line (`CallFunction OnConsoleMessage`). Not
     /// chat: a chat line is a text action, `action|input\n|text|<line>\n`, sent
     /// through `BotConnection::sendText` (see `Bot::say`). This builder was named

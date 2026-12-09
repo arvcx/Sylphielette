@@ -55,6 +55,9 @@ private:
     std::optional<Point> target_;
     std::vector<Reward> rewards_;
     std::optional<uint32_t> beforeDrop_;
+    uint32_t dropAmount_ = 0;
+    uint64_t dropDeadline_ = 0;
+    uint64_t pickupDeadline_ = 0;
     uint64_t actionAt_ = 0;
     uint64_t dwellUntil_ = 0;
     uint64_t minSignalAt_ = 0;

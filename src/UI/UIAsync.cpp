@@ -100,8 +100,39 @@ core::Status startAllBotsAsync(core::AppContext& app) {
     // machine's address at once is refused before any login is spent. `true`
     // because this button starts every bot, `start_paused` ones included.
     const core::Status preflight = app.bots->preflightStartAll(true);
-    if (!preflight.isOk()) {
+    // Only the direct-without-proxy refusal is downgraded. Every other code is a
+    // real refusal and travels to the caller.
+    const bool directOnly = !preflight.isOk() &&
+                            preflight.error().code() == core::ErrorCode::INVALID_ARGUMENT;
+    if (!preflight.isOk() && !directOnly) {
         return preflight;
+    }
+    if (directOnly) {
+        // The refusal's own advice is "start one at a time", so do exactly that:
+        // one worker starts each bot in turn, and `start` runs the whole blocking
+        // handshake before it returns, so the next login cannot begin until the
+        // previous session exists. The login gate still paces them. Refusing the
+        // button outright read as a dead button, which is what this replaces.
+        const std::vector<bot::Bot*> sequential = app.bots->all();
+        std::vector<uint32_t> ids;
+        ids.reserve(sequential.size());
+        for (const bot::Bot* bot : sequential) {
+            if (bot->config().startPaused || bot->connection().connected()) continue;
+            ids.push_back(bot->id());
+        }
+        if (ids.empty()) return core::Status::ok();
+        LUM_INFO(kSubsystem, "starting %zu bots one at a time: no proxy for a parallel start",
+                 ids.size());
+        return app.tasks.submit([bots = app.bots, ids = std::move(ids), &app] {
+            for (const uint32_t botId : ids) {
+                if (app.shuttingDown.load()) return;
+                const core::Status status = bots->start(botId);
+                if (!status.isOk() && !isUserStop(status)) {
+                    LUM_ERROR(kSubsystem, "bot %u login failed in the background: %s", botId,
+                              status.error().toString().c_str());
+                }
+            }
+        });
     }
     // One task per bot rather than one task looping over them all: several
     // workers can then run the web handshakes in parallel, keeping a fleet

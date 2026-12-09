@@ -21,7 +21,7 @@ JsonValue makeAppearance() {
     appearance.set("font_scale", 1.0);
     // The theme's own metrics are the baseline; these are multipliers on top of
     // them, so 1.0 means "exactly as designed" rather than "ImGui defaults".
-    appearance.set("rounding", 8.0);
+    appearance.set("rounding", 4.0);
     // Compact on by default. A table-driven tool shows far more per screen
     // this way, and the theme's own metrics already guarantee legibility.
     appearance.set("compact_rows", true);
@@ -39,6 +39,7 @@ JsonValue makeAppearance() {
     appearance.set("theme_preset", 0);
     // Colour-only world tiles, no seeds/drops. Read every frame, saved on toggle.
     appearance.set("performance_mode", false);
+    appearance.set("hide_jammer_bot_names", false);
     return appearance;
 }
 
@@ -136,11 +137,7 @@ JsonValue makeLogging() {
     // lost the log leading up to a disconnect; 5000 is the default and the page
     // floors it at 100 so a hand-edited config cannot turn the ring off.
     logging.set("ui_capacity", 5000);
-    // The Console page's two view preferences. They are here because the page
-    // reads them once and writes them back; a preference the runtime never
-    // asks about is a preference that does not survive a restart.
     logging.set("ui_autoscroll", true);
-    logging.set("ui_timestamps", true);
     return logging;
 }
 
@@ -181,6 +178,27 @@ JsonValue makeLicense() {
     // signed envelope in SecureStorage, never a config key, so there is no
     // plaintext license field here to leak into a file the user can edit.
     return license;
+}
+
+/// The Banwave Monitor preferences (BW PRD 3.6). Thresholds are fractions, not
+/// percentages: 0.60 is a 0.60% player drop, never 60%. The UI shows them with
+/// two decimals; keeping the stored form a plain fraction is what stops a
+/// 0.60 -> 60.0 slip between the widget and the file.
+JsonValue makeMonitor() {
+    JsonValue monitor = JsonValue::object();
+    // Off until the user opts in: telemetry leaves the machine, and an
+    // opt-out-by-default collector is the only honest default.
+    monitor.set("enabled", false);
+    monitor.set("auto_disconnect", false);
+    monitor.set("auto_reconnect", false);
+    // min is the point a tripped fleet may reconnect; max is the protective
+    // disconnect trigger. min < max, both percentages in 0.00-100.00.
+    monitor.set("min_threshold", 0.00);
+    monitor.set("max_threshold", 0.60);
+    monitor.set("recovery_cooldown", 60);
+    // Anonymous per-install id. Empty here; the app fills it on first send.
+    monitor.set("client_id", "");
+    return monitor;
 }
 
 } // namespace
@@ -229,7 +247,10 @@ void Config::applyDefaultsLocked() {
     root_.set("advanced", makeAdvanced());
     root_.set("license", makeLicense());
     root_.set("updates", makeUpdates());
+    JsonValue client=JsonValue::object(); client.set("auto_update",true); client.set("profile_cache","");
+    root_.set("client",std::move(client));
     root_.set("assets", makeAssets());
+    root_.set("monitor", makeMonitor());
 
     // Unknown sections from future versions are preserved rather than dropped.
     for (size_t i = 0; i < static_cast<size_t>(ConfigCategory::Count); ++i) {

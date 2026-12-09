@@ -3,6 +3,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
+#include <limits>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -48,30 +50,115 @@ constexpr const char* kInstructionCounter = "zephyr.instructions";
 constexpr int kHookGranularity = 1000;
 constexpr const char* kSandboxMarker = "zephyr_sandboxed";
 
+/// Match only a single edit (including an adjacent transposition), keeping the
+/// global scan linear in the number of names and bounded in name length.
+int globalNameDistance(std::string_view lhs, std::string_view rhs) {
+    if (lhs.size() > 64 || rhs.size() > 64 ||
+        lhs.size() > rhs.size() + 1 || rhs.size() > lhs.size() + 1) {
+        return -1;
+    }
+    if (lhs.size() == rhs.size()) {
+        size_t first = lhs.size();
+        size_t second = lhs.size();
+        for (size_t i = 0; i < lhs.size(); ++i) {
+            if (lhs[i] == rhs[i]) continue;
+            if (first == lhs.size()) first = i;
+            else if (second == lhs.size()) second = i;
+            else return -1;
+        }
+        if (first == lhs.size()) return 0;
+        if (second == lhs.size()) return 1;
+        return second == first + 1 && lhs[first] == rhs[second] && lhs[second] == rhs[first]
+                   ? 1
+                   : -1;
+    }
+
+    const std::string_view longer = lhs.size() > rhs.size() ? lhs : rhs;
+    const std::string_view shorter = lhs.size() > rhs.size() ? rhs : lhs;
+    size_t i = 0;
+    size_t j = 0;
+    bool skipped = false;
+    while (i < longer.size() && j < shorter.size()) {
+        if (longer[i] == shorter[j]) {
+            ++i;
+            ++j;
+        } else if (skipped) {
+            return -1;
+        } else {
+            skipped = true;
+            ++i;
+        }
+    }
+    return 1;
+}
+
+std::string suggestGlobalName(lua_State* lua, std::string message) {
+    // Lua prefixes the message with "chunk:line: ", so this is a find, not a
+    // prefix test; the two markers together only appear on a nil-value error.
+    if (message.find("attempt to ") == std::string::npos ||
+        message.find("nil value") == std::string::npos) {
+        return message;
+    }
+    constexpr std::string_view prefix = "(global '";
+    const size_t marker = message.find(prefix);
+    if (marker == std::string::npos) return message;
+    const size_t begin = marker + prefix.size();
+    const size_t end = message.find('\'', begin);
+    if (end == std::string::npos || end + 1 >= message.size() || message[end + 1] != ')' ||
+        end == begin || end - begin > 64) {
+        return message;
+    }
+
+    const std::string_view missing(message.data() + begin, end - begin);
+    if (!((missing.front() >= 'A' && missing.front() <= 'Z') ||
+          (missing.front() >= 'a' && missing.front() <= 'z') || missing.front() == '_')) {
+        return message;
+    }
+    for (const char ch : missing) {
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+              (ch >= '0' && ch <= '9') || ch == '_')) {
+            return message;
+        }
+    }
+
+    lua_rawgeti(lua, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS);
+    if (!lua_istable(lua, -1)) {
+        lua_pop(lua, 1);
+        return message;
+    }
+    std::string best;
+    int bestDistance = 2;
+    bool tied = false;
+    lua_pushnil(lua);
+    while (lua_next(lua, -2) != 0) {
+        if (lua_type(lua, -2) == LUA_TSTRING) {
+            size_t length = 0;
+            const char* name = lua_tolstring(lua, -2, &length);
+            const int distance = globalNameDistance(missing, std::string_view(name, length));
+            if (distance >= 0 && distance < bestDistance) {
+                best.assign(name, length);
+                bestDistance = distance;
+                tied = false;
+            } else if (distance == bestDistance) {
+                tied = true;
+            }
+        }
+        lua_pop(lua, 1);
+    }
+    lua_pop(lua, 1);
+    if (!best.empty() && !tied) message += "\nDid you mean " + best + "?";
+    return message;
+}
+
 /// A userdata wrapper: the payload is a stable id into the runtime registry
 /// table, so a stale pointer can never be dereferenced after an object died.
 struct ObjectRef {
     int id = 0;
 };
 
-void* luaRealloc(void* ud, void* ptr, size_t osize, size_t nsize) {
-    auto* limit = static_cast<size_t*>(ud);
-    if (nsize == 0) {
-        std::free(ptr);
-        return nullptr;
-    }
-    const size_t actual = (osize == 0 || ptr == nullptr) ? 0 : osize;
-    // The old block is released as part of the realloc, so the budget only has to
-    // cover the live total afterwards, not actual + nsize.
-    const size_t remaining = *limit > actual ? *limit - actual : 0;
-    if (*limit != 0 && nsize > remaining) {
-        return nullptr;   // allocation refused: Lua raises an out of memory error
-    }
-    void* next = std::realloc(ptr, nsize);
-    if (next != nullptr) {
-        *limit = remaining + nsize;
-    }
-    return next;
+size_t memoryLimitBytes(size_t kilobytes) {
+    constexpr size_t maximum = std::numeric_limits<size_t>::max();
+    return kilobytes > maximum / 1024 ? maximum : kilobytes * 1024;
 }
 
 LuaRuntime* runtimeOf(lua_State* lua) {
@@ -126,30 +213,53 @@ int luaPanic(lua_State* lua) {
 
 } // namespace
 
+void* LuaRuntime::reallocate(void* userdata, void* pointer, size_t oldSize, size_t newSize) {
+    auto& budget = *static_cast<MemoryBudget*>(userdata);
+    const size_t actual = pointer != nullptr ? oldSize : 0;
+    const size_t base = budget.used >= actual ? budget.used - actual : 0;
+    if (newSize == 0) {
+        std::free(pointer);
+        budget.used = base;
+        return nullptr;
+    }
+    if (newSize > std::numeric_limits<size_t>::max() - base) return nullptr;
+    // Shrinking/freeing must still work when a new limit is below current use.
+    if (newSize > actual && budget.limit != 0 &&
+        (base > budget.limit || newSize > budget.limit - base)) return nullptr;
+    void* next = std::realloc(pointer, newSize);
+    if (next != nullptr) budget.used = base + newSize;
+    return next;
+}
+
 LuaRuntime::LuaRuntime(ScriptRuntimeConfig config) : config_(std::move(config)) {
-    memoryLimit_ = new size_t(config_.memoryLimitKb * 1024);
-    state_ = lua_newstate(luaRealloc, memoryLimit_, 0);
+    memoryBudget_.limit = memoryLimitBytes(config_.memoryLimitKb);
+    state_ = lua_newstate(reallocate, &memoryBudget_, 0);
     if (state_ == nullptr) {
-        delete memoryLimit_;
-        memoryLimit_ = nullptr;
         LUM_ERROR(kSubsystem, "cannot create a Lua state");
         return;
     }
     lua_atpanic(state_, luaPanic);
-
-    // Remember the runtime and its configuration for the hooks.
+    // Standard-library/registry setup can allocate too: a small cap must report
+    // failure through pcall instead of invoking Lua's process-terminating panic.
+    lua_pushcfunction(state_, [](lua_State* lua) -> int {
+        auto* runtime = static_cast<LuaRuntime*>(lua_touserdata(lua, 1));
+        lua_pushlightuserdata(lua, runtime);
+        lua_setfield(lua, LUA_REGISTRYINDEX, "zephyr.runtime");
+        lua_pushinteger(lua, 0);
+        lua_setfield(lua, LUA_REGISTRYINDEX, "zephyr.instructions");
+        lua_newtable(lua);
+        lua_setfield(lua, LUA_REGISTRYINDEX, "zephyr.timers");
+        lua_settop(lua, 0);
+        runtime->installStdlib();
+        runtime->installSandbox();
+        return 0;
+    });
     lua_pushlightuserdata(state_, this);
-    lua_setfield(state_, LUA_REGISTRYINDEX, "zephyr.runtime");
-    lua_pushinteger(state_, 0);
-    lua_setfield(state_, LUA_REGISTRYINDEX, "zephyr.instructions");
-
-    // Registry table holding after()/every() timers: an array of
-    // { fn=<function>, due=<ms>, interval=<ms|0>, dead=<bool> }.
-    lua_newtable(state_);
-    lua_setfield(state_, LUA_REGISTRYINDEX, "zephyr.timers");
-
-    installStdlib();
-    installSandbox();
+    if (lua_pcall(state_, 1, 0, 0) != LUA_OK) {
+        LUM_ERROR(kSubsystem, "cannot initialize a Lua state within its memory limit");
+        lua_close(state_);
+        state_ = nullptr;
+    }
 }
 
 LuaRuntime::~LuaRuntime() {
@@ -157,14 +267,14 @@ LuaRuntime::~LuaRuntime() {
         lua_close(state_);
         state_ = nullptr;
     }
-    // lua_close() does not own the allocator's userdata, so it is freed here.
-    delete memoryLimit_;
-    memoryLimit_ = nullptr;
 }
 
 void LuaRuntime::setConfig(const ScriptRuntimeConfig& config) {
     std::lock_guard lock(mutex_);
     config_ = config;
+    memoryBudget_.limit = memoryLimitBytes(config.memoryLimitKb);
+    applyHook(state_);
+    applyHook(cooperative_);
 }
 
 void LuaRuntime::installStdlib() {
@@ -209,18 +319,19 @@ Result<std::string> LuaRuntime::run(std::string_view source, std::string_view ch
     clearInterrupt();
     resetInstructionBudget();
 
+    const int base = lua_gettop(state_);
     const std::string name = "=" + std::string(chunkName);
-    if (luaL_loadbuffer(state_, source.data(), source.size(), name.c_str()) != LUA_OK) {
+    const int loaded = luaL_loadbufferx(state_, source.data(), source.size(), name.c_str(), "t");
+    if (loaded != LUA_OK) {
         lastError_ = lua_tostring(state_, -1) != nullptr ? lua_tostring(state_, -1) : "load failed";
         lua_pop(state_, 1);
-        const bool syntax = lastError_.find("syntax error") != std::string::npos ||
-                            lastError_.find("<eof>") != std::string::npos;
+        const bool syntax = loaded == LUA_ERRSYNTAX;
         return Error(syntax ? ErrorCode::LUA_SYNTAX_ERROR : ErrorCode::LUA_RUNTIME_ERROR, lastError_);
     }
 
-    const int base = lua_gettop(state_);
     if (lua_pcall(state_, 0, 0, 0) != LUA_OK) {
-        lastError_ = lua_tostring(state_, -1) != nullptr ? lua_tostring(state_, -1) : "runtime error";
+        lastError_ = suggestGlobalName(
+            state_, lua_tostring(state_, -1) != nullptr ? lua_tostring(state_, -1) : "runtime error");
         lua_pop(state_, 1);
         lua_settop(state_, base);
         return Error(ErrorCode::LUA_RUNTIME_ERROR, lastError_);
@@ -239,23 +350,33 @@ Result<std::string> LuaRuntime::runCooperative(std::string_view source, std::str
     resetInstructionBudget();
 
     const std::string name = "=" + std::string(chunkName);
-    if (luaL_loadbuffer(state_, source.data(), source.size(), name.c_str()) != LUA_OK) {
+    const int loaded = luaL_loadbufferx(state_, source.data(), source.size(), name.c_str(), "t");
+    if (loaded != LUA_OK) {
         lastError_ = lua_tostring(state_, -1) != nullptr ? lua_tostring(state_, -1) : "load failed";
         lua_pop(state_, 1);
-        const bool syntax = lastError_.find("syntax error") != std::string::npos ||
-                            lastError_.find("<eof>") != std::string::npos;
+        const bool syntax = loaded == LUA_ERRSYNTAX;
         return Error(syntax ? ErrorCode::LUA_SYNTAX_ERROR : ErrorCode::LUA_RUNTIME_ERROR, lastError_);
     }
 
-    // The thread is anchored in the registry, so the main stack stays clean.
-    lua_State* thread = lua_newthread(state_);
-    lua_setfield(state_, LUA_REGISTRYINDEX, kCooperativeRegistry);
-    cooperative_ = thread;
-    applyHook(thread);
-
-    lua_pushvalue(state_, -1);
-    lua_xmove(state_, thread, 1);
-    lua_pop(state_, 1);   // the loaded chunk on the main state
+    // Coroutine creation also allocates: keep setup protected under the same cap.
+    lua_pushcfunction(state_, [](lua_State* lua) -> int {
+        auto* runtime = runtimeOf(lua);
+        lua_State* thread = lua_newthread(lua);
+        lua_setfield(lua, LUA_REGISTRYINDEX, kCooperativeRegistry);
+        runtime->cooperative_ = thread;
+        runtime->applyHook(thread);
+        lua_pushvalue(lua, 1);
+        lua_xmove(lua, thread, 1);
+        return 0;
+    });
+    lua_insert(state_, -2);
+    if (lua_pcall(state_, 1, 0, 0) != LUA_OK) {
+        lastError_ = lua_tostring(state_, -1) != nullptr ? lua_tostring(state_, -1) : "coroutine setup failed";
+        lua_pop(state_, 1);
+        releaseCooperative();
+        return Error(ErrorCode::LUA_RUNTIME_ERROR, lastError_);
+    }
+    lua_State* thread = cooperative_;
 
     // lua_resume takes an int* for the result count in Lua 5.4 and later.
     int resultCount = 0;
@@ -271,7 +392,8 @@ Result<std::string> LuaRuntime::runCooperative(std::string_view source, std::str
         return std::string{};
     }
     if (code != LUA_OK) {
-        lastError_ = lua_tostring(thread, -1) != nullptr ? lua_tostring(thread, -1) : "runtime error";
+        lastError_ = suggestGlobalName(
+            state_, lua_tostring(thread, -1) != nullptr ? lua_tostring(thread, -1) : "runtime error");
         lua_pop(thread, 1);
         releaseCooperative();
         return Error(ErrorCode::LUA_RUNTIME_ERROR, lastError_);
@@ -308,8 +430,9 @@ Result<std::string> LuaRuntime::resumeCooperative(uint64_t now) {
     suspended_ = false;
     wakeAtMs_ = 0;
     if (code != LUA_OK) {
-        lastError_ = lua_tostring(cooperative_, -1) != nullptr ? lua_tostring(cooperative_, -1)
-                                                               : "runtime error";
+        lastError_ = suggestGlobalName(
+            state_, lua_tostring(cooperative_, -1) != nullptr ? lua_tostring(cooperative_, -1)
+                                                               : "runtime error");
         lua_pop(cooperative_, 1);
         releaseCooperative();
         return Error(ErrorCode::LUA_RUNTIME_ERROR, lastError_);
@@ -402,7 +525,8 @@ Result<std::string> LuaRuntime::call(std::string_view functionName, int argument
     const int base = lua_gettop(state_) - argumentCount - 1;
 
     if (lua_pcall(state_, argumentCount, 0, 0) != LUA_OK) {
-        lastError_ = lua_tostring(state_, -1) != nullptr ? lua_tostring(state_, -1) : "runtime error";
+        lastError_ = suggestGlobalName(
+            state_, lua_tostring(state_, -1) != nullptr ? lua_tostring(state_, -1) : "runtime error");
         lua_pop(state_, 1);
         lua_settop(state_, base);
         return Error(ErrorCode::LUA_RUNTIME_ERROR, lastError_);
@@ -478,7 +602,8 @@ Result<std::string> LuaRuntime::runDueTimers(uint64_t nowMs) {
     resetInstructionBudget();
     if (lua_pcall(state_, 0, 0, 0) != LUA_OK) {
         const char* message = lua_tostring(state_, -1);
-        const std::string text = message != nullptr ? message : "timer callback error";
+        const std::string text = suggestGlobalName(
+            state_, message != nullptr ? message : "timer callback error");
         lua_pop(state_, 1);
         return Error(ErrorCode::LUA_RUNTIME_ERROR, text);
     }

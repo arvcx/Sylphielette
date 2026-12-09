@@ -1,6 +1,8 @@
 #include "Bot/ProxyPool.hpp"
+#include "Bot/ProxyHealth.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <memory>
 #include <sstream>
@@ -248,7 +250,9 @@ Result<ProxyEntry> ProxyPool::assign(uint32_t botId, ProxyAssignment mode,
     for (size_t attempt = 0; attempt < total; ++attempt) {
         const size_t index = mode == ProxyAssignment::Sticky ? attempt : (cursor_ + attempt) % total;
         const ProxyEntry& entry = entries_[index];
-        if (entry.isDown()) continue;
+        const auto now=std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        const bool retryQuick=entry.quickChecked && entry.lastCheckUnix>0 && now-entry.lastCheckUnix>=30;
+        if (entry.isDown() && !retryQuick) continue;
         hasReachable = true;
         const std::string endpoint = ProxyEntry::makeCredentialKey(entry.host, entry.port, "");
         const auto reserved = std::count_if(assignments_.begin(), assignments_.end(),
@@ -317,6 +321,18 @@ Result<ProxyEntry> ProxyPool::reserve(uint32_t botId, const std::string& host, u
     return *found;
 }
 
+void ProxyPool::recordQuickCheck(const ProxyCheckOutcome& outcome) {
+    std::lock_guard lock(mutex_);
+    for(auto& entry:entries_) if(entry.host==outcome.host && entry.port==outcome.port && entry.user==outcome.user) {
+        entry.probed=true;entry.quickChecked=true;entry.tcpOk=outcome.tcpOk;entry.udpCapable=outcome.udpOk;
+        entry.httpOk=false;entry.gtReachableNow=false;entry.gtProbed=false;entry.gtReachable=false;
+        entry.latencyMs=outcome.latencyMs;
+        entry.lastCheckUnix=std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        entry.consecutiveFailures=outcome.tcpOk&&outcome.udpOk?0:std::max(2u,entry.consecutiveFailures);
+        return;
+    }
+}
+
 void ProxyPool::noteProbe(const std::string& host, uint16_t port, bool udpCapable,
                           uint32_t latencyMs) {
     std::lock_guard lock(mutex_);
@@ -355,6 +371,7 @@ void ProxyPool::recordCheck(const std::string& host, uint16_t port, const std::s
                 entry.gtReachable = false;
                 entry.gtProbed = false;
             }
+            entry.quickChecked = false;
             entry.lastCheckUnix = unixSeconds;
             if (tcpOk) {
                 // It answered, so it is not down. A TCP-only proxy is incapable,

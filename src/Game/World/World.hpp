@@ -39,12 +39,14 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include <utility>
 
 #include "Core/Error.hpp"
 #include "Core/Json.hpp"
@@ -179,6 +181,7 @@ struct Tile {
     /// the wire is a music tempo on the lock's BPM channel, not a user id, so
     /// only non-negative entries are kept.
     std::vector<int32_t> accessUids;
+    uint32_t ovenIngredientCount = 0;
 
     [[nodiscard]] bool has(uint16_t flag) const noexcept { return (flags & flag) != 0; }
     [[nodiscard]] bool hasExtraData() const noexcept { return has(tileFlags::kHasExtraData); }
@@ -215,6 +218,11 @@ struct DroppedItem {
 };
 
 /// A non player character.
+// Matching mappings in local Mori WorldNpc and Growtopia-Multibot WorldNPC.
+namespace npcType {
+inline constexpr uint8_t kGhost = 1;
+inline constexpr uint8_t kGhostJar = 2;
+}
 struct Npc {
     uint8_t type = 0;
     uint8_t id = 0;
@@ -222,9 +230,11 @@ struct Npc {
     float y = 0.0f;
     float destX = 0.0f;
     float destY = 0.0f;
-    float unk1 = 0.0f;
-    float unk2 = 0.0f;
-    float variant = 0.0f;
+    int32_t unk1 = 0;
+    int32_t unk2 = 0;
+    float variant = 0.0f; // NPC param3: movement speed in pixels/second.
+    uint64_t observedAtMs = 0; // Local monotonic movement anchor, never a wire field.
+    [[nodiscard]] std::optional<std::pair<float, float>> positionAt(uint64_t now) const noexcept;
 };
 
 class World {
@@ -365,10 +375,12 @@ public:
                                        int32_t& outY) const;
 
     // -- Entity mutation, all network thread only -----------------------------
-    void addDroppedItem(DroppedItem item);
+    uint32_t addDroppedItem(DroppedItem item);
+    [[nodiscard]] std::optional<DroppedItem> droppedItem(uint32_t uid) const;
     void removeDroppedItem(uint32_t uid);
     void setDroppedItemCount(uint32_t uid, uint8_t count);
     void setNpc(Npc npc);
+    void moveNpc(uint8_t id, float destX, float destY, int32_t param1, int32_t param2, float speed, uint64_t now);
     void removeNpc(uint8_t id);
     void setNextDroppedUid(uint32_t uid) { nextDroppedUid_ = uid; }
     [[nodiscard]] uint32_t nextDroppedUid() const { return nextDroppedUid_; }

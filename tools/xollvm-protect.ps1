@@ -43,11 +43,13 @@ param(
     [string]$Library = "ZephyrEngine",
     [switch]$NoBuild,
     [switch]$Relink,
-    [switch]$SkipEncrypt
+    [switch]$SkipEncrypt,
+    [switch]$KeepGenerations
 )
 $ErrorActionPreference = "Stop"
 
 $root = $PSScriptRoot | Split-Path -Parent
+if ([string]::IsNullOrWhiteSpace($XollvmDir)) { $XollvmDir = $env:XOLLVM_DIR }
 if ([string]::IsNullOrWhiteSpace($XollvmDir)) { $XollvmDir = "C:\xollvm" }
 $clang = Join-Path $XollvmDir "bin\clang-cl.exe"
 
@@ -61,6 +63,16 @@ if (-not (Test-Path $msbuild)) {
         Where-Object { $_.FullName -match 'Current\\Bin' } | Select-Object -First 1).FullName
 }
 if (-not $msbuild) { throw "MSBuild not found" }
+
+# A protected generation and its tests must come from one unchanged checkout.
+function Get-ZephyrBuildInputStamp {
+    $inputRoots = @((Join-Path $root 'src'), (Join-Path $root 'tests'))
+    $records = Get-ChildItem -LiteralPath $inputRoots -Recurse -File -Include *.cpp,*.hpp,*.h,*.inc |
+        Sort-Object FullName |
+        ForEach-Object { '{0}|{1}|{2}' -f $_.FullName, $_.Length, $_.LastWriteTimeUtc.Ticks }
+    return ($records -join "`n")
+}
+$buildInputStamp = Get-ZephyrBuildInputStamp
 
 # ---------------------------------------------------------------------------
 # 1. The shadow tree: the sources with their string literals encrypted.
@@ -99,16 +111,43 @@ if (-not $SkipEncrypt) {
 }
 $sourceRootProperty = "/p:ZephyrSourceRoot=$sourceRoot"
 
+function Invoke-ZephyrBuild($project, [switch]$NoReferences) {
+    if ((Get-ZephyrBuildInputStamp) -cne $buildInputStamp) {
+        throw "Source or tests changed after this protected generation was captured. Finish editing, then restart the normal protected build without -SkipEncrypt or -NoBuild. No mixed-generation project was built."
+    }
+    $extra = @()
+    if ($NoReferences) { $extra += '/p:BuildProjectReferences=false' }
+    $logDirectory = Join-Path $root "build-vs\logs\protected\$Configuration"
+    New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
+    $projectName = [System.IO.Path]::GetFileNameWithoutExtension($project)
+    $logFile = Join-Path $logDirectory "$projectName.build.log"
+    & $msbuild (Join-Path $root $project) "/p:Configuration=$Configuration" /p:Platform=x64 `
+        $sourceRootProperty @extra /m:4 /v:minimal /nologo `
+        "/flp:LogFile=$logFile;Verbosity=normal;Encoding=UTF-8"
+    $buildExitCode = $LASTEXITCODE
+    if ($buildExitCode -ne 0) {
+        $errors = @()
+        if (Test-Path -LiteralPath $logFile) {
+            $errors = @(Select-String -LiteralPath $logFile -Encoding UTF8 `
+                -Pattern '(?i)\b(?:fatal\s+)?error\s+(?:[A-Z]+[0-9]+|:)|\bLNK[0-9]{4}\b' |
+                Select-Object -First 5 | ForEach-Object { $_.Line.Trim() })
+        }
+        $detail = if ($errors.Count) { "`n" + ($errors -join "`n") } else { '' }
+        throw "MSBuild failed for $project (exit code $buildExitCode). Log: $logFile$detail"
+    }
+    if ((Get-ZephyrBuildInputStamp) -cne $buildInputStamp) {
+        throw "Source or tests changed while building $project. Discard this mixed-generation result and restart the normal protected build after editing finishes. Log: $logFile"
+    }
+}
+
 # ---------------------------------------------------------------------------
 # 2. Build the configuration from the shadow tree.
 # ---------------------------------------------------------------------------
 if (-not $NoBuild) {
     Write-Host "== building $Configuration from $sourceRoot ==" -ForegroundColor Cyan
-    & $msbuild (Join-Path $root "Zephyr.sln") "/p:Configuration=$Configuration" /p:Platform=x64 $sourceRootProperty /m:4 /v:minimal /nologo 2>&1 |
-        Select-String -Pattern ': error ' | Select-Object -First 8 | ForEach-Object { Write-Host "  $($_.Line)" -ForegroundColor Red }
+    Invoke-ZephyrBuild "Zephyr.sln"
     foreach ($p in @('GameTests','UITests','ProtocolTests','SmokeTests','CoreTests','LicenseTests')) {
-        & $msbuild (Join-Path $root "vs\$p.vcxproj") "/p:Configuration=$Configuration" /p:Platform=x64 $sourceRootProperty /m:4 /v:minimal /nologo 2>&1 |
-            Select-String -Pattern ': error ' | Select-Object -First 4 | ForEach-Object { Write-Host "  $p $($_.Line)" -ForegroundColor Red }
+        Invoke-ZephyrBuild "vs\$p.vcxproj"
     }
 }
 
@@ -149,7 +188,6 @@ $obfFlags = @(
     "/D_CRT_SECURE_NO_WARNINGS", "/D_WINSOCK_DEPRECATED_NO_WARNINGS",
     "/D_CRT_NONSTDC_NO_WARNINGS", "/DUNICODE", "/D_UNICODE", "/DNDEBUG",
     "/DOPENSSL_NO_FILENAMES",
-    "/DZEPHYR_VERSION_MAJOR=0", "/DZEPHYR_VERSION_MINOR=1", "/DZEPHYR_VERSION_PATCH=0",
     "/I$($sourceRoot -replace '\\','/')",
     "/I$($root -replace '\\','/')/vcpkg_installed/x64-windows-static/include",
     "/I$($root -replace '\\','/')/third_party/enet/include",
@@ -160,6 +198,10 @@ $obfFlags = @(
     "/clang:-mllvm", "/clang:-obf-seed=1",
     "/clang:-mllvm", "/clang:-obf-deterministic"
 )
+if ($env:ZephyrVersionMajor -and $env:ZephyrVersionMinor -and $env:ZephyrVersionPatch) {
+    $obfFlags += "/DZEPHYR_VERSION_MAJOR=$env:ZephyrVersionMajor",
+        "/DZEPHYR_VERSION_MINOR=$env:ZephyrVersionMinor", "/DZEPHYR_VERSION_PATCH=$env:ZephyrVersionPatch"
+}
 
 $newObjects = @()
 foreach ($rel in $sources) {
@@ -180,10 +222,7 @@ foreach ($rel in $sources) {
     # name, so the plain one has to be removed from the list, not overwritten).
     $clangArgs = $obfFlags + @($src, "/Fo$obj")
     Write-Host "obfuscating $rel" -ForegroundColor DarkGray
-    # A native crash inside clang (the obfuscator's known failure mode) writes to
-    # stderr, and with ErrorActionPreference=Stop that becomes a terminating
-    # error that kills the whole run. The compile is therefore isolated: a crash
-    # skips this file and the rest of the set still gets obfuscated.
+    # Capture native stderr, then fail closed if any requested file was not protected.
     $compileOut = ""
     $compileCode = -1
     $previous = $ErrorActionPreference
@@ -201,8 +240,8 @@ foreach ($rel in $sources) {
         ($compileOut -split "`r?`n") | Where-Object { $_ -match 'error|warning' } | Select-Object -First 4 |
             ForEach-Object { Write-Host ("  " + $_.Trim()) -ForegroundColor Yellow }
     }
-    if ($compileCode -ne 0) { Write-Host "  skipped (clang-cl failed or crashed)" -ForegroundColor Yellow; continue }
-    if (-not (Test-Path $obj)) { Write-Host "  skipped (no object: the obfuscator crashed on this file)" -ForegroundColor Yellow; continue }
+    if ($compileCode -ne 0) { throw "xollvm failed for $rel (exit $compileCode); no protected release was produced" }
+    if (-not (Test-Path $obj)) { throw "xollvm produced no object for $rel; no protected release was produced" }
     $newObjects += $obj
 }
 
@@ -227,10 +266,7 @@ $libExe = (Get-ChildItem (Join-Path (& "${env:ProgramFiles(x86)}\Microsoft Visua
     Where-Object { $_.FullName -match 'Hostx64\\x64' } | Sort-Object FullName | Select-Object -Last 1).FullName
 if (-not $libExe) { throw "lib.exe not found" }
 Write-Host "rebuilding $Library.lib with $($newObjects.Count) obfuscated object(s)" -ForegroundColor Cyan
-# The library file is often still held by a linker that has not finished
-# shutting down, and lib.exe cannot open a file that is locked. A stale
-# linker is stopped and the write is retried.
-Get-Process link -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# Retry if a linker still holds the library open.
 $libOk = $false
 for ($attempt = 1; $attempt -le 6 -and -not $libOk; $attempt++) {
     & $libExe /NOLOGO /OUT:"$lib" @allObjects 2>&1 | Select-String -Pattern 'error|LNK' | Select-Object -First 3 | ForEach-Object { Write-Host "  $($_.Line)" -ForegroundColor Yellow }
@@ -248,11 +284,9 @@ if ($Relink) {
     # BuildProjectReferences says -- which would rebuild the library from the
     # plain objects and silently undo the whole substitution. The library is
     # already built; only the binaries have to relink against it.
-    & $msbuild (Join-Path $root "vs\Zephyr.vcxproj") "/p:Configuration=$Configuration" /p:Platform=x64 /p:BuildProjectReferences=false $sourceRootProperty /m:4 /v:minimal /nologo 2>&1 |
-        Select-String -Pattern ': error ' | Select-Object -First 6 | ForEach-Object { Write-Host "  $($_.Line)" -ForegroundColor Red }
+    Invoke-ZephyrBuild "vs\Zephyr.vcxproj" -NoReferences
     foreach ($p in @('GameTests','UITests','ProtocolTests','SmokeTests','CoreTests','LicenseTests')) {
-        & $msbuild (Join-Path $root "vs\$p.vcxproj") "/p:Configuration=$Configuration" /p:Platform=x64 /p:BuildProjectReferences=false $sourceRootProperty /m:4 /v:quiet /nologo 2>&1 |
-            Select-String -Pattern ': error ' | Select-Object -First 4 | ForEach-Object { Write-Host "  $p $($_.Line)" -ForegroundColor Red }
+        Invoke-ZephyrBuild "vs\$p.vcxproj" -NoReferences
     }
 }
 
@@ -270,7 +304,7 @@ if ($node) {
 # run: a generation that is newer belongs to a run that is still going, and
 # deleting it would pull the sources out from under that build. A compiler
 # process can still hold a file in one of them, so the prune is best effort.
-if (-not $SkipEncrypt -and (Test-Path $shadowRootBase)) {
+if (-not $SkipEncrypt -and -not $KeepGenerations -and (Test-Path $shadowRootBase)) {
     $thisGeneration = [int]([regex]::Match((Split-Path $shadowBase -Leaf), 'gen(\d+)').Groups[1].Value)
     Get-ChildItem $shadowRootBase -Directory | ForEach-Object {
         $match = [regex]::Match($_.Name, 'gen(\d+)')

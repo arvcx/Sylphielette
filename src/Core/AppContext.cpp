@@ -6,6 +6,7 @@
 #include "Bot/BotManager.hpp"
 #include "Core/LicenseEndpoint.hpp"
 #include "Core/Logger.hpp"
+#include "Core/ClientIdentityUpdater.hpp"
 #include "Network/LicenseService.hpp"
 #include "Scripting/LuaManager.hpp"
 
@@ -73,7 +74,18 @@ std::string AppContext::logPath() const {
 }
 
 void AppContext::createManagers() {
+    std::string profileUrl=core::licenseServerUrl(secrets);
+    while(!profileUrl.empty() && profileUrl.back()=='/') profileUrl.pop_back();
+    clientIdentity=std::make_shared<ClientIdentityUpdater>(config,configPath(),profileUrl+"/v1/client-profile");
+    if(!config.getString("client.profile_cache",{}).empty()) {
+        const auto restored=clientIdentity->restore();
+        if(!restored.isOk()) LUM_WARN(kSubsystem,"cached compatibility profile rejected: %s",restored.error().toString().c_str());
+    }
     bots = std::make_shared<bot::BotManager>(&events, &config, &items);
+    bots->setIdentityRefresh([service=clientIdentity](bool force) {
+        const auto result=service->refresh(force);
+        if(!result.isOk()) LUM_DEBUG("client.identity","profile unavailable; retaining known identity: %s",result.error().toString().c_str());
+    });
     bots->setFeatures(&features);
     bots->setLicense(&license);
     bots->setSecureStorage(&secrets);

@@ -27,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <utility>
 
 #include "Core/Error.hpp"
 #include "Core/Json.hpp"
@@ -37,12 +38,12 @@ using core::JsonValue;
 using core::Result;
 
 /// Constants the game client sends. They are not secret and they are not
-/// discovered at runtime; the real client hardcodes them and so does ours.
+/// Startup defaults; signed compatibility profiles may update supported fields.
 struct GrowtopiaConstants {
-    /// Growtopia's wire protocol revision. Captured live from the retail 5.61
-    /// client on 2026-10-30: it sends 227 in every login packet, not the 225
-    /// the older references used.
-    uint32_t protocol = 227;
+    /// Owner's December 1 retail greeting reports protocol 228.
+    uint32_t protocol = 228;
+    uint64_t compatibilityRevision = 0; // Local profile metadata, never transmitted.
+    std::vector<std::pair<std::string,std::string>> greetingFields{{"adc","1"}};
     /// The client version string sent in the web requests.
     /// Bumped 5.59 -> 5.61 on 2026-10-24: 5.59 drew `action|set_url`
     /// "Download Latest Version" + `action|logon_fail`, and the store listings
@@ -50,7 +51,7 @@ struct GrowtopiaConstants {
     /// learns the current build itself (`parseLatestGameVersion`) instead of
     /// waiting for a rebuild -- but the default here is what a fresh install
     /// sends, so it has to be current.
-    std::string gameVersion = "5.61";
+    std::string gameVersion = "5.62";
     /// The build hash the dashboard form has to agree with.
     int32_t fhash = -716928004;
     /// The valKey query argument the login endpoints expect.
@@ -97,7 +98,7 @@ struct GrowtopiaConstants {
     /// checktoken body's value, not the redirect's, and the door login that kept
     /// sending 1024 drew eight seconds of silence from the door host (live log
     /// 2026-10-30 20:56, wanstonks).
-    uint32_t redirectProtocol = 227;
+    uint32_t redirectProtocol = 228;
     int32_t redirectFz = 23883768;
     int32_t redirectCbits = 0;
     int32_t redirectPlayerAge = 25;

@@ -161,7 +161,7 @@ void WorldPage::draw(PanelContext& context) {
                 state_.dropScale = gameLook_ ? 0.52f : 1.0f;
                 state_.showGrid = showGrid_ && !gameLook_;
                 state_.showDrops = showDrops_;
-                state_.showPlayers = showPlayers_;
+                state_.showPlayerNames = showNames_;
                 state_.showWalkable = showWalkable_;
                 // Block mode is the user's choice, forced on only when there are
                 // no sprites to draw at all -- neither on disk nor compiled in.
@@ -192,7 +192,8 @@ void WorldPage::draw(PanelContext& context) {
                     const size_t budget = static_cast<size_t>(std::max<int64_t>(
                         1, app.config.getInt("assets.atlas_load_budget", 2)));
                     WorldCanvas canvas;
-                    canvas.draw(*bot, state_, *context.atlas, budget, context.performanceMode);
+                    canvas.draw(*bot, state_, *context.atlas, budget, context.performanceMode,
+                                context.hideJammerBotNames);
                 } else {
                     emptyState("Sprite cache unavailable");
                 }
@@ -715,7 +716,7 @@ void WorldPage::drawToolbar(PanelContext& context, zephyr::bot::Bot& bot) {
             warpWorld_ = bot.config().world;
         }
         ImGui::SameLine(0.0f, space(4));
-        textField("world_warp_target", warpWorld_, "World to enter", 0, space(40));
+        worldNameField("world_warp_target", warpWorld_, "World to enter", 0, space(40));
         ImGui::SameLine();
         if (actionButton(icon::World, "Warp", !warpWorld_.empty(), "Enter this world", 0, 0.0f,
                          ButtonVariant::Primary)) {
@@ -736,8 +737,7 @@ void WorldPage::drawToolbar(PanelContext& context, zephyr::bot::Bot& bot) {
         if (ImGui::Button(viewLabel.c_str(), ImVec2(menuWidth, 0.0f))) {
             ImGui::OpenPopup("##world_view_menu");
         }
-        setTooltip("Map layers, the inspector and the fit reset");
-        if (ImGui::BeginPopup("##world_view_menu")) {
+        if (ImGui::BeginPopup("##world_view_menu", ImGuiWindowFlags_NoMove)) {
             // First: it changes what the other entries mean. Grid has nothing to
             // draw while this is on, so it is disabled rather than silently
             // overridden by the page.
@@ -751,8 +751,9 @@ void WorldPage::drawToolbar(PanelContext& context, zephyr::bot::Bot& bot) {
                 ImGui::TextDisabled("(hidden)");
             }
             ImGui::EndDisabled();
-            ImGui::Checkbox("Players", &showPlayers_);
             ImGui::Checkbox("Drops", &showDrops_);
+            ImGui::Checkbox("Names", &showNames_);
+            setTooltip("Player names: green = world owner, light green = granted access");
             ImGui::Checkbox("Walkable", &showWalkable_);
             if (context.app != nullptr &&
                 ImGui::Checkbox("Simplified world rendering", &context.performanceMode)) {
@@ -760,7 +761,6 @@ void WorldPage::drawToolbar(PanelContext& context, zephyr::bot::Bot& bot) {
             }
             ImGui::Separator();
             ImGui::Checkbox("Tile inspector", &showInspector_);
-            setTooltip("The right-hand panel that describes the tile under the pointer");
             ImGui::Separator();
             // The world blob names its weather, and that is what decides the sky
             // the game look paints -- or why it paints nothing. An id above the

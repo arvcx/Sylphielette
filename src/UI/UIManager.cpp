@@ -37,7 +37,9 @@
 #include <imgui_impl_glfw.h>
 
 #include "Commands/CommandRegistry.hpp"
+#include "Bot/BanwaveConnectionManager.hpp"
 #include "Bot/BotManager.hpp"
+#include "Bot/TelemetryCollector.hpp"
 #include "Core/Application.hpp"
 #include "Core/DiscordConstants.hpp"
 #include "Core/LicenseEndpoint.hpp"
@@ -54,7 +56,6 @@
 #include "UI/Panels/ProxyPanel.hpp"
 #include "UI/Panels/ScriptPanel.hpp"
 #include "UI/Panels/BotStatusText.hpp"
-#include "UI/Panels/GrowScanPanel.hpp"
 #include "UI/Panels/WorldPage.hpp"
 #include "UI/Components/ThemeSelector.hpp"
 #include "UI/FramePacing.hpp"
@@ -261,7 +262,6 @@ Status UIManager::initialize(core::Application& application) {
     items_ = std::make_unique<ItemPanel>();
     scripts_ = std::make_unique<ScriptPanel>();
     console_ = std::make_unique<ConsolePanel>();
-    growscan_ = std::make_unique<GrowScanPanel>();
     licenseDialog_ = std::make_unique<LicenseDialog>();
     // The sprite cache uploads through the same device the renderer draws with,
     // and it is emptied before that device is released.
@@ -461,8 +461,19 @@ void UIManager::drawTitleBar() {
 
     const ImVec2 barPos = ImGui::GetWindowPos();
     const ImVec2 barSize = ImGui::GetWindowSize();
+    // Reference band fill + bottom hairline (nxrth DrawTitleBar).
+    ImGui::GetWindowDrawList()->AddRectFilled(
+        barPos, ImVec2(barPos.x + barSize.x, barPos.y + barSize.y),
+        ImGui::GetColorU32(ImVec4(0.055f, 0.078f, 0.145f, 1.0f)));
+    ImGui::GetWindowDrawList()->AddLine(
+        ImVec2(barPos.x, barPos.y + barSize.y - 1.0f),
+        ImVec2(barPos.x + barSize.x, barPos.y + barSize.y - 1.0f),
+        ImGui::GetColorU32(ImVec4(0.0f, 0.0f, 0.0f, 0.5f)));
     const float buttonWidth = barSize.y;
-    constexpr int buttonCount = 2;
+    // Reference window controls (nxrth DrawTitleBar): always-on-top, lock,
+    // minimise, close. The reference also draws a no-op maximise glyph for
+    // parity; that is a control that does nothing, so it is left out.
+    constexpr int buttonCount = 4;
     // The same right inset the page header uses, so the window controls and the
     // header's bot pill sit on one vertical line on every tab.
     const float rightInset = space(2);
@@ -470,10 +481,16 @@ void UIManager::drawTitleBar() {
         buttonWidth * static_cast<float>(buttonCount) + rightInset;
     ImDrawList* draw = ImGui::GetWindowDrawList();
 
-    // Dragging the title bar moves the fixed-size window.
-    ImGui::SetCursorScreenPos(barPos);
-    ImGui::InvisibleButton("##drag", ImVec2(std::max(1.0f, barSize.x - buttonsWidth), barSize.y));
-    if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+    // The reference's chevron opens the app menu on the far left; the drag
+    // handle starts after it.
+    const float chevronWidth = barSize.y;
+    // Dragging the title bar moves the fixed-size window. A locked window does
+    // not move (the reference's Lock window toggle).
+    ImGui::SetCursorScreenPos(ImVec2(barPos.x + chevronWidth + rightInset, barPos.y));
+    ImGui::InvisibleButton(
+        "##drag", ImVec2(std::max(1.0f, barSize.x - buttonsWidth - chevronWidth - rightInset),
+                         barSize.y));
+    if (!windowLocked_ && ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
         // Move by the cursor's movement in *screen* space. ImGui's MouseDelta is
         // content-area-relative, so once glfwSetWindowPos moves the window under
         // a stationary cursor that delta flips sign and the window snaps back:
@@ -505,35 +522,121 @@ void UIManager::drawTitleBar() {
     if (!gatedLayout_) {
         const float textSize = ImGui::GetFontSize();
         const float textY = barPos.y + (barSize.y - textSize) * 0.5f;
-        float textX = barPos.x + rightInset;
-        draw->PushClipRect(barPos, ImVec2(barPos.x + barSize.x - buttonsWidth, barPos.y + barSize.y), true);
+        // Reference title: centred "Zephyr vX.Y.Z" (nxrth DrawTitleBar). The
+        // brand logo stays on the left, after the app-menu chevron.
+        char titleText[128];
+#ifdef NDEBUG
+        std::snprintf(titleText, sizeof(titleText), "%s v%s", ZEPHYR_DISPLAY_NAME,
+                      ZEPHYR_VERSION_STRING);
+#else
+        std::snprintf(titleText, sizeof(titleText), "%s v%s Debug", ZEPHYR_DISPLAY_NAME,
+                      ZEPHYR_VERSION_STRING);
+#endif
+        const float titleWidth = ImGui::CalcTextSize(titleText).x;
+        draw->AddText(ImVec2(barPos.x + (barSize.x - titleWidth) * 0.5f, textY),
+                      ImGui::GetColorU32(rgba(p.textPrimary)), titleText);
+        float textX = barPos.x + chevronWidth + rightInset;
+        draw->PushClipRect(ImVec2(barPos.x + chevronWidth, barPos.y),
+                           ImVec2(barPos.x + barSize.x - buttonsWidth, barPos.y + barSize.y), true);
         if (brandLogo_.texture() != ImTextureID_Invalid) {
             const ImVec2 markPos(textX, textY);
             draw->AddImage(ImTextureRef(brandLogo_.texture()), markPos,
                            ImVec2(markPos.x + textSize, markPos.y + textSize));
-            textX += textSize + space(2);
         }
-        draw->AddText(ImVec2(textX, textY), ImGui::GetColorU32(rgba(p.textPrimary)), ZEPHYR_DISPLAY_NAME);
-        textX += ImGui::CalcTextSize(ZEPHYR_DISPLAY_NAME).x + space(3);
-#ifdef NDEBUG
-        constexpr const char* buildLabel = "v" ZEPHYR_VERSION_STRING;
-#else
-        constexpr const char* buildLabel = "Debug";
-#endif
-        const float labelSize = textSize * 0.85f;
-        const ImVec2 badgeMin(textX, textY);
-        const ImVec2 badgeMax(textX + ImGui::CalcTextSize(buildLabel).x * 0.85f + space(3),
-                              textY + textSize);
-        draw->AddRectFilled(badgeMin, badgeMax, ImGui::GetColorU32(rgba(p.surfaceOverlay)),
-                            ImGui::GetStyle().FrameRounding);
-        draw->AddText(ImGui::GetFont(), labelSize,
-                      ImVec2(textX + space(1) * 1.5f, textY + (textSize - labelSize) * 0.5f),
-                      ImGui::GetColorU32(rgba(p.textMuted)), buildLabel);
         draw->PopClipRect();
+
+        // Reference app menu (nxrth DrawTitleBar): a chevron on the far left
+        // opening the window toggles and the exit action.
+        ImGui::SetCursorScreenPos(barPos);
+        const bool menuClicked = ImGui::InvisibleButton("##appmenu", ImVec2(chevronWidth, barSize.y),
+                                                        ImGuiButtonFlags_EnableNav);
+        const bool menuHovered = ImGui::IsItemHovered();
+        if (menuHovered) {
+            draw->AddRectFilled(ImVec2(barPos.x, barPos.y),
+                                ImVec2(barPos.x + chevronWidth, barPos.y + barSize.y),
+                                ImGui::ColorConvertFloat4ToU32(rgba(p.surfaceHover)));
+        }
+        {
+            const ImVec2 glyphSize = ImGui::CalcTextSize(icon::CaretDown);
+            draw->AddText(ImVec2(barPos.x + (chevronWidth - glyphSize.x) * 0.5f,
+                                 barPos.y + (barSize.y - glyphSize.y) * 0.5f),
+                          ImGui::ColorConvertFloat4ToU32(menuHovered ? rgba(p.textPrimary)
+                                                                     : rgba(p.textSecondary)),
+                          icon::CaretDown);
+        }
+        if (menuClicked) {
+            ImGui::OpenPopup("##appmenupopup");
+        }
+        if (ImGui::BeginPopup("##appmenupopup")) {
+            ImGui::TextDisabled("%s v%s", ZEPHYR_DISPLAY_NAME, ZEPHYR_VERSION_STRING);
+            ImGui::Separator();
+            const bool floating = glfwGetWindowAttrib(window_, GLFW_FLOATING) != 0;
+            if (ImGui::MenuItem("Always on top", nullptr, floating)) {
+                glfwSetWindowAttrib(window_, GLFW_FLOATING, floating ? GLFW_FALSE : GLFW_TRUE);
+            }
+            if (ImGui::MenuItem("Lock window", nullptr, windowLocked_)) {
+                windowLocked_ = !windowLocked_;
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Exit")) {
+                windowShouldClose_ = true;
+                glfwSetWindowShouldClose(window_, GLFW_TRUE);
+            }
+            ImGui::EndPopup();
+        }
     }
 
     float x = barPos.x + barSize.x - buttonsWidth;
 
+    // Reference red window-control glyphs (nxrth kRed): every control is red,
+    // the hover lifts it with a background, and the close's hover is the
+    // danger wash.
+    const ImVec4 redGlyph(0.87f, 0.28f, 0.24f, 1.0f);
+
+    // Always on top. The state is visible in the app menu's checkmark.
+    {
+        ImGui::SetCursorScreenPos(ImVec2(x, barPos.y));
+        const bool pressed = ImGui::InvisibleButton("##onTop", ImVec2(buttonWidth, barSize.y),
+                                                    ImGuiButtonFlags_EnableNav);
+        const bool hovered = ImGui::IsItemHovered();
+        if (hovered) {
+            draw->AddRectFilled(ImVec2(x, barPos.y), ImVec2(x + buttonWidth, barPos.y + barSize.y),
+                                ImGui::ColorConvertFloat4ToU32(rgba(p.surfaceHover)));
+        }
+        const ImVec2 glyphSize = ImGui::CalcTextSize(icon::AlwaysOnTop);
+        draw->AddText(ImVec2(x + (buttonWidth - glyphSize.x) * 0.5f,
+                             barPos.y + (barSize.y - glyphSize.y) * 0.5f),
+                      ImGui::ColorConvertFloat4ToU32(rgba(redGlyph)),
+                      icon::AlwaysOnTop);
+        ImGui::SetItemTooltip("Always on top");
+        if (pressed) {
+            const bool floating = glfwGetWindowAttrib(window_, GLFW_FLOATING) != 0;
+            glfwSetWindowAttrib(window_, GLFW_FLOATING, floating ? GLFW_FALSE : GLFW_TRUE);
+        }
+        x += buttonWidth;
+    }
+
+    // Lock window: stops the title-bar drag. The glyph says which way it is.
+    {
+        ImGui::SetCursorScreenPos(ImVec2(x, barPos.y));
+        const bool pressed = ImGui::InvisibleButton("##lock", ImVec2(buttonWidth, barSize.y),
+                                                    ImGuiButtonFlags_EnableNav);
+        const bool hovered = ImGui::IsItemHovered();
+        if (hovered) {
+            draw->AddRectFilled(ImVec2(x, barPos.y), ImVec2(x + buttonWidth, barPos.y + barSize.y),
+                                ImGui::ColorConvertFloat4ToU32(rgba(p.surfaceHover)));
+        }
+        const char* lockGlyph = windowLocked_ ? icon::Lock : icon::LockOpen;
+        const ImVec2 glyphSize = ImGui::CalcTextSize(lockGlyph);
+        draw->AddText(ImVec2(x + (buttonWidth - glyphSize.x) * 0.5f,
+                             barPos.y + (barSize.y - glyphSize.y) * 0.5f),
+                      ImGui::ColorConvertFloat4ToU32(rgba(redGlyph)), lockGlyph);
+        ImGui::SetItemTooltip("%s", windowLocked_ ? "Unlock window" : "Lock window");
+        if (pressed) {
+            windowLocked_ = !windowLocked_;
+        }
+        x += buttonWidth;
+    }
 
     // Minimise.
     {
@@ -548,7 +651,7 @@ void UIManager::drawTitleBar() {
         const ImVec2 glyphSize = ImGui::CalcTextSize(icon::WindowMinimize);
         draw->AddText(ImVec2(x + (buttonWidth - glyphSize.x) * 0.5f,
                              barPos.y + (barSize.y - glyphSize.y) * 0.5f),
-                      ImGui::ColorConvertFloat4ToU32(hovered ? rgba(p.textPrimary) : rgba(p.textMuted)),
+                      ImGui::ColorConvertFloat4ToU32(rgba(redGlyph)),
                       icon::WindowMinimize);
         ImGui::SetItemTooltip("Minimize window");
         if (pressed) {
@@ -566,18 +669,19 @@ void UIManager::drawTitleBar() {
         const bool hovered = ImGui::IsItemHovered();
         if (hovered) {
             draw->AddRectFilled(ImVec2(x, barPos.y), ImVec2(x + buttonWidth, barPos.y + barSize.y),
-                                ImGui::ColorConvertFloat4ToU32(rgba(p.surfaceHover)));
+                                ImGui::ColorConvertFloat4ToU32(rgba(p.error, 0.30f)));
         }
         const ImVec2 glyphSize = ImGui::CalcTextSize(icon::Error);
         draw->AddText(ImVec2(x + (buttonWidth - glyphSize.x) * 0.5f,
                              barPos.y + (barSize.y - glyphSize.y) * 0.5f),
-                      ImGui::ColorConvertFloat4ToU32(hovered ? rgba(p.error) : rgba(p.textMuted)),
+                      ImGui::ColorConvertFloat4ToU32(rgba(redGlyph)),
                       icon::Error);
         ImGui::SetItemTooltip("Close window");
         if (pressed) {
             windowShouldClose_ = true;
             glfwSetWindowShouldClose(window_, GLFW_TRUE);
         }
+        x += buttonWidth;
     }
 
     ImGui::EndChild();
@@ -640,7 +744,8 @@ void UIManager::refreshTheme() {
         theme.itemSpacing *= scale;
         theme.framePadding *= scale;
         theme.scrollbarSize *= scale;
-        theme.rounding = static_cast<float>(config->getDouble("appearance.rounding", 8.0));
+        theme.rounding = std::clamp(
+            static_cast<float>(config->getDouble("appearance.rounding", 4.0)), 0.0f, 4.0f);
         theme.compactRows = config->getBool("appearance.compact_rows", true);
     }
 
@@ -1086,7 +1191,8 @@ void UIManager::drawRecommendedUpdate() {
         promptedRelease_ = latest;
         ImGui::OpenPopup("Update recommended");
     }
-    if (ImGui::BeginPopupModal("Update recommended", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (ImGui::BeginPopupModal("Update recommended", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
         ImGui::Text("Installed: v%s", ZEPHYR_VERSION_STRING);
         ImGui::Text("Recommended: v%s", promptedRelease_.c_str());
         ImGui::TextUnformatted("Get the latest release via /license on Discord.");
@@ -1166,6 +1272,8 @@ bool UIManager::renderFrame() {
     anim::setEnabled(animationEnabled());
     context_.performanceMode = context_.app != nullptr &&
         context_.app->config.getBool("appearance.performance_mode", false);
+    context_.hideJammerBotNames = context_.app != nullptr &&
+        context_.app->config.getBool("appearance.hide_jammer_bot_names", false);
     if (context_.app != nullptr &&
         activeTheme().compactRows != context_.app->config.getBool("appearance.compact_rows", false)) {
         refreshTheme();
@@ -1276,7 +1384,7 @@ bool UIManager::renderFrame() {
             droppedFiles_.clear();
         }
     }
-    if (beginContentRegion()) {
+    if (beginContentRegion(page_ == Page::Bots)) {
         drawPage(page_);
         context_.droppedFiles.clear();
         // A panel asked for the World page this frame; the switch happens after
@@ -1338,6 +1446,11 @@ bool UIManager::renderFrame() {
     endHost();
     if (console_ != nullptr && console_->drawFloating(context_)) {
         page_ = Page::Console;
+        if (glfwGetWindowAttrib(window_, GLFW_ICONIFIED) == GLFW_TRUE) glfwRestoreWindow(window_);
+        glfwFocusWindow(window_);
+    }
+    if (scripts_ != nullptr && scripts_->drawFloating(context_)) {
+        page_ = Page::Executor;
         if (glfwGetWindowAttrib(window_, GLFW_ICONIFIED) == GLFW_TRUE) glfwRestoreWindow(window_);
         glfwFocusWindow(window_);
     }
@@ -1408,10 +1521,9 @@ void UIManager::drawPage(Page page) {
     // the same line on every page, so it is drawn here rather than in each
     // panel: a panel that forgot it would be the one page without a title.
     if (isToolsPage(page)) {
-        constexpr Page tools[] = {Page::World, Page::Console, Page::GrowScan};
-        const char* labels[] = {pageDescriptor(tools[0]).label, pageDescriptor(tools[1]).label,
-                                pageDescriptor(tools[2]).label};
-        const int current = page == Page::World ? 0 : page == Page::Console ? 1 : 2;
+        constexpr Page tools[] = {Page::World, Page::Console};
+        const char* labels[] = {pageDescriptor(tools[0]).label, pageDescriptor(tools[1]).label};
+        const int current = page == Page::World ? 0 : 1;
         const int pressed = sectionTabs("tools_sections", current, labels, IM_ARRAYSIZE(tools));
         if (pressed >= 0) page = tools[pressed];
         page_ = lastTool_ = page;
@@ -1473,11 +1585,6 @@ void UIManager::drawPage(Page page) {
             items_->draw(context_);
         }
         break;
-    case Page::GrowScan:
-        if (growscan_ != nullptr) {
-            growscan_->draw(context_);
-        }
-        break;
     case Page::Settings:
         drawSettings();
         break;
@@ -1489,6 +1596,9 @@ void UIManager::drawPage(Page page) {
 void UIManager::drawSettings() {
     core::AppContext& app = *context_.app;
     const SettingsStatus status = settingsStatus();
+    auto& telemetry = bot::TelemetryCollector::instance();
+    telemetry.requestStatus(app.tasks);
+    const auto live = telemetry.status();
 
     const auto toggle = [&](const char* key, const char* label, bool fallback, float width = 0.0f) {
         bool value = app.config.getBool(key, fallback);
@@ -1500,6 +1610,13 @@ void UIManager::drawSettings() {
                 notify(saved.error().toString(), StatusKind::Error);
             }
         }
+    };
+    const auto drawSocialLink = [&](const char* label, const char* url) {
+        ImGui::PushID(label);
+        const bool pressed = ImGui::SmallButton(label);
+        setTooltip(url);
+        ImGui::PopID();
+        if (pressed) openExternalUrl(url);
     };
     // The theme selector. Six fixed presets: the user picks one, and cannot
     // edit a colour, create a theme or import one (REWORKUI.md 4.4). Each
@@ -1549,6 +1666,7 @@ void UIManager::drawSettings() {
             ImGui::Spacing();
             toggle("appearance.compact_rows", "Compact rows", true);
             toggle("appearance.animate", "Animations", true);
+            toggle("appearance.hide_jammer_bot_names", "Hide bot names in jammed worlds", false);
         }
         ImGui::PopID();
     };
@@ -1565,26 +1683,10 @@ void UIManager::drawSettings() {
         formSection("Bot connection");
         {
             toggle("bots.ignore_hosts_for_direct", "Direct without hosts", false);
-            ImGui::SetItemTooltip("Applies to all bots on the next connection. Custom SOCKS5 takes precedence.");
+            ImGui::SetItemTooltip("Ignores hosts-file overrides only for direct connections. Proxy pool and custom SOCKS5 take precedence on the next Start/Reconnect.");
         }
         ImGui::PopID();
 
-        ImGui::Spacing();
-        ImGui::PushID("settings_links");
-        formSection("Links");
-        {
-            const auto links = app.license.clientSettings();
-            if (ImGui::Button("Community")) {
-                openExternalUrl(links.discordUrl.starts_with("https://")
-                                    ? links.discordUrl.c_str() : core::discord::kInviteUrl);
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Hub")) {
-                openExternalUrl(links.hubUrl.starts_with("https://")
-                                    ? links.hubUrl.c_str() : core::kHubUrl);
-            }
-        }
-        ImGui::PopID();
     };
     const auto account = [&] {
         ImGui::PushID("settings_license");
@@ -1611,6 +1713,53 @@ void UIManager::drawSettings() {
         ImGui::PopID();
 
         ImGui::Spacing();
+        formSection("Zephyr activity");
+        if (live.ok && live.updatedAt > 0 && live.onlineClients >= 0) {
+            propertyRow("Online clients", formatCount(static_cast<uint64_t>(live.onlineClients)));
+        }
+        if (live.ok && live.reportingBots >= 0) {
+            propertyRow("Reporting bots", formatCount(static_cast<uint64_t>(live.reportingBots)));
+        }
+        if (app.bots != nullptr) propertyRow("Bots online here", formatCount(app.bots->stats().online));
+
+        const bool monitoring = app.config.getBool("monitor.enabled", false);
+        const bool hasState = monitoring && live.ok && !live.state.empty() &&
+                              live.state != "INSUFFICIENT_DATA" &&
+                              live.state != "MONITORING_UNAVAILABLE";
+        const bool hasCount = live.ok && live.playersOnline > 0;
+        const bool hasOfficial = live.ok && live.officialFresh &&
+            ((live.officialStatus == "up" && live.officialPlayers > 0) ||
+             live.officialStatus == "maintenance");
+        const bool hasDrop = live.ok && live.dropAvailable;
+        if (hasState || hasCount || hasOfficial || hasDrop || live.lastBanAt > 0) {
+            ImGui::Spacing();
+            formSection("Banwave status");
+            if (hasState) {
+                const auto stateKind = live.state == "SUSPECTED_BANWAVE" || live.state == "SERVER_UNAVAILABLE"
+                    ? StatusKind::Error : live.state == "NORMAL" ? StatusKind::Success : StatusKind::Warning;
+                std::string state = live.state;
+                std::replace(state.begin(), state.end(), '_', ' ');
+                propertyRow("Status", state, stateKind);
+            }
+            if (hasCount) {
+                propertyRow("Players online", formatCount(static_cast<uint64_t>(live.playersOnline)));
+            }
+            if (hasOfficial) {
+                propertyRow("Official site", live.officialStatus == "maintenance"
+                    ? "Maintenance" : formatCount(static_cast<uint64_t>(live.officialPlayers)));
+            }
+            char percent[32];
+            if (hasDrop) {
+                std::snprintf(percent, sizeof(percent), "%.2f%%", live.playerDropPercent);
+                propertyRow("Player drop", percent);
+            }
+            if (live.lastBanAt > 0) {
+                std::snprintf(percent, sizeof(percent), "%.2f%%", live.lastBanRate);
+                propertyRow("Last suspected drop", percent);
+            }
+        }
+
+        ImGui::Spacing();
         ImGui::PushID("settings_updates");
         formSection("Updates");
         {
@@ -1621,32 +1770,115 @@ void UIManager::drawSettings() {
             }
         }
         ImGui::PopID();
+        ImGui::Spacing();
+        ImGui::PushID("settings_links");
+        formSection("Links");
+        {
+            const auto links = app.license.clientSettings();
+            drawSocialLink("Discord", links.discordUrl.starts_with("https://")
+                                            ? links.discordUrl.c_str() : core::discord::kInviteUrl);
+            ImGui::SameLine();
+            drawSocialLink("TikTok", "https://www.tiktok.com/@zephyrgrowtopia");
+            ImGui::SameLine();
+            drawSocialLink("Hub", links.hubUrl.starts_with("https://")
+                                       ? links.hubUrl.c_str() : core::kHubUrl);
+        }
+        ImGui::PopID();
     };
 
-    if (beginPanelPage("settings")) {
-        ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(space(3), 0.0f));
-        if (ImGui::GetContentRegionAvail().x >= space(150)) {
-            if (ImGui::BeginTable("##settings_columns", 2, ImGuiTableFlags_SizingStretchSame)) {
-                ImGui::TableNextColumn();
-                appearance();
-                ImGui::Spacing();
-                performance();
-                ImGui::TableNextColumn();
-                account();
-                ImGui::Spacing();
-                preferences();
-                ImGui::EndTable();
+    const auto banwave = [&] {
+        ImGui::PushID("settings_banwave");
+        formSection("Banwave Monitor");
+        {
+            toggle("monitor.enabled", "Enable Banwave Monitor", false);
+            toggle("monitor.auto_disconnect", "Auto Disconnect", false);
+            toggle("monitor.auto_reconnect", "Auto Reconnect", false);
+
+            bool committed = false;
+            const auto threshold = [&](const char* key, const char* label, double fallback) {
+                float value = static_cast<float>(app.config.getDouble(key, fallback));
+                ImGui::TextUnformatted(label);
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::PushID(key);
+                if (ImGui::SliderFloat("##v", &value, 0.0f, 100.0f, "%.2f%%",
+                                       ImGuiSliderFlags_AlwaysClamp)) {
+                    // Snap to the PRD's 0.01 step so the file and the display
+                    // can never disagree about the value.
+                    app.config.setDouble(key, std::round(value * 100.0) / 100.0);
+                }
+                ImGui::PopID();
+                committed = committed || ImGui::IsItemDeactivatedAfterEdit();
+            };
+            threshold("monitor.min_threshold", "Min threshold", 0.00);
+            threshold("monitor.max_threshold", "Max threshold", 0.60);
+
+            // Keep min < max inside 0.00-100.00. A user who drags one end past
+            // the other would silently disarm the disconnect trigger, so the
+            // *other* end moves instead. One save, no phantom edit.
+            const double storedMin = app.config.getDouble("monitor.min_threshold", 0.0);
+            const double storedMax = app.config.getDouble("monitor.max_threshold", 0.60);
+            double minV = std::clamp(storedMin, 0.0, 100.0);
+            double maxV = std::clamp(storedMax, 0.0, 100.0);
+            if (minV >= maxV) {
+                minV = std::round(minV * 100.0) / 100.0;
+                if (minV >= 100.0) {
+                    minV = 99.99;
+                }
+                maxV = std::round((minV + 0.01) * 100.0) / 100.0;
             }
-        } else {
+            if (minV != storedMin || maxV != storedMax) {
+                app.config.setDouble("monitor.min_threshold", minV);
+                app.config.setDouble("monitor.max_threshold", maxV);
+                committed = true;
+            }
+            if (committed) {
+                const Status saved = app.config.save(app.configPath());
+                if (!saved) {
+                    notify(saved.error().toString(), StatusKind::Error);
+                }
+            }
+
+            const size_t held = bot::BanwaveConnectionManager::instance().armedCount();
+            if (held > 0) {
+                ImGui::Spacing();
+                if (actionButton(icon::Refresh, "Resume held bots", true)) {
+                    if (app.bots != nullptr) {
+                        bot::BanwaveConnectionManager::instance().resumeAll(*app.bots);
+                    }
+                }
+                mutedText(std::to_string(held) + " bot(s) held offline by the monitor");
+            }
+        }
+        ImGui::PopID();
+    };
+
+    if (beginPanelPage("settings", ImVec2(), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+        const float width = ImGui::GetContentRegionAvail().x;
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        const bool split = width >= space(133);
+        const float accountWidth = split ? std::clamp(width * 0.38f, space(66), space(92)) : 0.0f;
+        if (ImGui::BeginChild("##settings_controls",
+                              ImVec2(split ? width - accountWidth - gap : 0.0f, 0.0f),
+                              ImGuiChildFlags_Borders)) {
+            preferences();
+            ImGui::Spacing();
             appearance();
             ImGui::Spacing();
             performance();
             ImGui::Spacing();
-            account();
-            ImGui::Spacing();
-            preferences();
+            banwave();
+            if (!split) {
+                ImGui::Spacing();
+                account();
+            }
         }
-        ImGui::PopStyleVar();
+        ImGui::EndChild();
+        if (split) {
+            ImGui::SameLine();
+            if (ImGui::BeginChild("##settings_account", ImVec2(accountWidth, 0.0f),
+                                  ImGuiChildFlags_Borders)) account();
+            ImGui::EndChild();
+        }
     }
     endPanelPage();
 }

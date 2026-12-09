@@ -247,7 +247,7 @@ Status ItemDatabase::loadFromBuffer(std::span<const uint8_t> data) {
         parsed.push_back(std::move(item));
     }
 
-    std::vector<ItemDefinition> ordered = parsed;
+    std::vector<ItemDefinition> ordered = std::move(parsed);
     std::sort(ordered.begin(), ordered.end(),
               [](const ItemDefinition& a, const ItemDefinition& b) { return a.id < b.id; });
 
@@ -255,6 +255,8 @@ Status ItemDatabase::loadFromBuffer(std::span<const uint8_t> data) {
     byId_.clear();
     byName_.clear();
     ordered_ = std::move(ordered);
+    byId_.reserve(ordered_.size());
+    byName_.reserve(ordered_.size());
     for (const ItemDefinition& item : ordered_) {
         byId_[item.id] = item;
         if (!item.name.empty()) {
@@ -267,12 +269,20 @@ Status ItemDatabase::loadFromBuffer(std::span<const uint8_t> data) {
 }
 
 Status ItemDatabase::loadFromFile(const std::string& path) {
-    std::ifstream stream(path, std::ios::binary);
+    std::ifstream stream(path, std::ios::binary | std::ios::ate);
     if (!stream) {
         return Error(ErrorCode::ITEM_DATABASE_FAILED, "items.dat could not be opened").with("path", path);
     }
-    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(stream)),
-                                    std::istreambuf_iterator<char>());
+    const auto length = stream.tellg();
+    if (length < 0 || length > 256 * 1024 * 1024) {
+        return Error(ErrorCode::ITEM_DATABASE_FAILED, "items.dat has an invalid or excessive size").with("path", path);
+    }
+    // One allocation and one read; checked per-byte iterators dominated Debug startup.
+    std::vector<uint8_t> bytes(static_cast<size_t>(length));
+    stream.seekg(0);
+    if (!stream.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
+        return Error(ErrorCode::ITEM_DATABASE_FAILED, "items.dat could not be read completely").with("path", path);
+    }
     Status binary = loadFromBuffer(bytes);
     if (binary.isOk()) {
         return binary;
@@ -407,6 +417,33 @@ void ItemDatabase::loadBuiltIn() {
         {912, "Bronze Lock", ItemCategory::Lock, itemType::kLock},
         {1018, "Diamond Lock", ItemCategory::Lock, itemType::kLock},
         {9640, "My First World Lock", ItemCategory::Lock, itemType::kLock},
+        // Fishing rods and bait, at the ids verified against items.dat v27.
+        // `Game/Items/FishingItems.hpp` is what classifies them; these rows
+        // keep the fallback catalogue able to name the ones a bot owns.
+        {2912, "Fishing Rod", ItemCategory::Clothing, itemType::kClothing},
+        {3008, "E-Z Rod", ItemCategory::Clothing, itemType::kClothing},
+        {3010, "Licorice Rod", ItemCategory::Clothing, itemType::kClothing},
+        {3040, "Goldenrod", ItemCategory::Clothing, itemType::kClothing},
+        {3100, "Cursed Fishing Rod", ItemCategory::Clothing, itemType::kClothing},
+        {5740, "Magical Rainbow Fishing Rod", ItemCategory::Clothing, itemType::kClothing},
+        {6254, "Reliable Anomarod", ItemCategory::Clothing, itemType::kClothing},
+        {6256, "Pristine Anomarod", ItemCategory::Clothing, itemType::kClothing},
+        {6258, "Exquisite Anomarod", ItemCategory::Clothing, itemType::kClothing},
+        {6932, "Elegant Anomarod", ItemCategory::Clothing, itemType::kClothing},
+        {10262, "Thanksgiving Dinner Fishing Rod", ItemCategory::Clothing, itemType::kClothing},
+        {2914, "Wiggly Worm", ItemCategory::Consumable, itemType::kConsumable},
+        {3012, "Shiny Flashy Thing", ItemCategory::Consumable, itemType::kConsumable},
+        {3014, "Salmon Eggs", ItemCategory::Consumable, itemType::kConsumable},
+        {3016, "Fishing Fly", ItemCategory::Consumable, itemType::kConsumable},
+        {3018, "Shrimp Lure", ItemCategory::Consumable, itemType::kConsumable},
+        {3020, "Whizmo Gizmo", ItemCategory::Consumable, itemType::kConsumable},
+        {3098, "Otherworldly Bait", ItemCategory::Consumable, itemType::kConsumable},
+        {3218, "Candy Cane Bait", ItemCategory::Consumable, itemType::kConsumable},
+        {3432, "Catch-of-the-Day Bait", ItemCategory::Consumable, itemType::kConsumable},
+        {4246, "Minor Otherworldly Bait", ItemCategory::Consumable, itemType::kConsumable},
+        {4248, "Lesser Otherworldly Bait", ItemCategory::Consumable, itemType::kConsumable},
+        {5526, "Uranium Glowing Lure", ItemCategory::Consumable, itemType::kConsumable},
+        {5528, "Mega-Pellet Bait", ItemCategory::Consumable, itemType::kConsumable},
     };
 
     std::vector<ItemDefinition> parsed;

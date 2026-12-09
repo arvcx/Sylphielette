@@ -15,6 +15,20 @@ namespace zephyr::bot {
 
 namespace {
 
+/// Gems and essences are currency: a drop on or beside the factory row is worth
+/// picking up even with a full bag, and leaving one there blocks the seed and
+/// crop drops next to it (the owner's "gem ngeblock drop" report). Same ids the
+/// standalone collector uses in Automation/Presets.cpp.
+bool isCurrencyDrop(uint16_t itemId, bool collectGems, bool collectEssences) {
+    if (collectGems && itemId == 112) return true;
+    return collectEssences &&
+           (itemId == 5024 || itemId == 5026 || itemId == 5028 || itemId == 5030);
+}
+
+} // namespace
+
+namespace {
+
 constexpr const char* kSubsystem = "bot.farming";
 
 /// Whether the catalogue says this id is a seed, which is the only thing worth
@@ -477,6 +491,14 @@ std::string worldPart(std::string_view name) {
     return world;
 }
 
+bool validWorldTarget(std::string_view target) {
+    const auto door = target.find_first_of("|:");
+    return !target.empty() && target.size() <= 32 && door != 0 &&
+        (door == std::string_view::npos || (door + 1 < target.size() &&
+            target.find_first_of("|:", door + 1) == std::string_view::npos)) &&
+        std::all_of(target.begin(), target.end(), [](unsigned char c) { return c > 0x20 && c < 0x7F; });
+}
+
 std::vector<PathNode> spliceStances(const game::World& world, const game::Player& player) {
     const auto guard = world.readGuard();
     return Pathfinder::reachable(world, player.x, player.y, world.width() * world.height());
@@ -484,23 +506,14 @@ std::vector<PathNode> spliceStances(const game::World& world, const game::Player
 } // namespace
 
 core::Status PlantHarvestTask::validate(const Bot& bot) const {
-    const auto validTarget = [](std::string_view target) {
-        const auto door = target.find_first_of("|:");
-        return !target.empty() && target.size() <= 32 && door != 0 &&
-            (door == std::string_view::npos || (door + 1 < target.size() &&
-                target.find_first_of("|:", door + 1) == std::string_view::npos)) &&
-            std::all_of(target.begin(), target.end(), [](unsigned char c) {
-                return c > 0x20 && c < 0x7F;
-            });
-    };
-    if (!validTarget(plan_.storage)) {
+    if (!validWorldTarget(plan_.storage)) {
         return Error(ErrorCode::INVALID_ARGUMENT, "Enter a Storage world.");
     }
     const auto storage = worldPart(plan_.storage);
     bool hasFarm = false;
     for (const auto& target : plan_.farms) {
         if (target.empty()) continue;
-        if (!validTarget(target)) {
+        if (!validWorldTarget(target)) {
             return Error(ErrorCode::INVALID_ARGUMENT, "Enter each Farm World as WORLD or WORLD|DOORID.");
         }
         const auto farm = worldPart(target);
@@ -601,6 +614,13 @@ TaskState PlantHarvestTask::update(Bot& bot, uint64_t now) {
     if (phase_ == Phase::Storage && (bot.inventory().isFull() || now - phaseAt_ >= 30000)) {
         return fail(bot, "could not collect the selected seed in Storage");
     }
+    if (phase_==Phase::Storage) {
+        if(now<collectAgainAt_) return TaskState::Waiting;
+        const auto result=pickupMaterials(bot,std::span{&plan_.seed,1});
+        if(result.hasError()) return fail(bot,result.error().message());
+        collectAgainAt_=now+(result.value()==MaterialPickup::Requested?1500:250);
+        return TaskState::Waiting;
+    }
     if (collector_ == nullptr) {
         CollectProfile profile;
         profile.range = bot.configSnapshot().collectRangeTiles;
@@ -635,28 +655,9 @@ TaskState PlantHarvestTask::collectSpliceSeeds(Bot& bot, uint64_t now) {
     }
     if (bot.walking() || now < collectAgainAt_) return TaskState::Waiting;
 
-    const auto* player = bot.localPlayer();
-    const auto& world = bot.world().world();
-    auto drops = world.droppedItems();
-    std::erase_if(drops, [missing](const auto& drop) { return drop.itemId != missing; });
-    collectAgainAt_ = now + 250;
-    if (drops.empty()) return TaskState::Waiting;
-    const auto nearby = [&](int32_t x, int32_t y) {
-        return std::ranges::find_if(drops, [&](const auto& drop) {
-            return std::abs(x - drop.tileX()) <= 1 && std::abs(y - drop.tileY()) <= 1;
-        });
-    };
-    if (const auto drop = nearby(player->x, player->y); drop != drops.end()) {
-        const auto status = bot.collectObject(drop->x, drop->y, drop->uid);
-        if (!status.isOk() && !pacedOut(status)) return fail(bot, status.error().message());
-        if (status.isOk()) collectAgainAt_ = now + 1500;
-        return TaskState::Waiting;
-    }
-    for (const auto& stance : spliceStances(world, *player)) {
-        if (nearby(stance.x, stance.y) == drops.end()) continue;
-        const auto status = bot.walkPath(stance.x, stance.y);
-        return status.isOk() ? TaskState::Waiting : fail(bot, status.error().message());
-    }
+    const auto result=pickupMaterials(bot,std::span{&missing,1});
+    if(result.hasError()) return fail(bot,result.error().message());
+    if(result.value()==MaterialPickup::Requested) collectAgainAt_=now+1500;
     return TaskState::Waiting;
 }
 
@@ -780,12 +781,14 @@ void PlantHarvestTask::stop(Bot& bot) {
     collector_.reset();
 }
 
-core::Status FactoryTask::start(Bot& bot) {
-    if (worldPart(plan_.world).empty() || worldPart(plan_.storage).empty() ||
-        plan_.left < 0 || plan_.right < plan_.left || plan_.right > 65535 ||
+core::Status FactoryTask::validate(const Bot& bot) const {
+    if (!validWorldTarget(plan_.world)) return Error(ErrorCode::INVALID_ARGUMENT, "Enter a Farm world as WORLD or WORLD|DOORID (step 1)");
+    if (!validWorldTarget(plan_.storage)) return Error(ErrorCode::INVALID_ARGUMENT, "Enter a Storage world as WORLD or WORLD|DOORID (step 4)");
+    if (plan_.left < 0 || plan_.right < plan_.left || plan_.right > 65535 ||
         plan_.right - plan_.left >= 200 || plan_.floorY < 1 || plan_.floorY > 65535 ||
         plan_.breakX < 0 || plan_.breakX > 65535 || plan_.breakY < 0 || plan_.breakY > 65535 ||
-        plan_.dropX < 0 || plan_.dropX > 65535 || plan_.dropY < 0 || plan_.dropY > 65535) {
+        plan_.dropX < 0 || plan_.dropX > 65535 || plan_.dropY < 0 || plan_.dropY > 65535 ||
+        plan_.grinderX < 0 || plan_.grinderX > 65535 || plan_.grinderY < 0 || plan_.grinderY > 65535) {
         return Error(ErrorCode::INVALID_ARGUMENT, "factory needs a valid row, separate PnB tile and storage");
     }
     const auto* crop = plan_.seed != 0 && bot.items() != nullptr
@@ -798,7 +801,6 @@ core::Status FactoryTask::start(Bot& bot) {
     if (!isSeed(bot.items(), plan_.seed)) {
         return Error(ErrorCode::INVALID_ARGUMENT, "factory needs a valid seed ID");
     }
-    block_ = plan_.seed - 1;
     const auto* block = crop;
     if (block != nullptr && block->name == "Wheat") {
         const auto* flour = bot.items()->find("Flour");
@@ -806,22 +808,34 @@ core::Status FactoryTask::start(Bot& bot) {
         if (flour == nullptr || grinder == nullptr || flour->id > 65535 || grinder->id > 65535) {
             return Error(ErrorCode::ITEM_NOT_FOUND, "Wheat factory requires Flour and Food Grinder in the item catalogue");
         }
-        flour_ = static_cast<uint16_t>(flour->id);
-        grinder_ = static_cast<uint16_t>(grinder->id);
     } else if (block == nullptr || block->actionType != game::itemType::kForegroundBlock) {
         return Error(ErrorCode::INVALID_ARGUMENT, "factory requires Wheat or a crop producing a placeable foreground block");
     }
     if (worldPart(plan_.world) == worldPart(plan_.storage) &&
         ((plan_.dropX >= plan_.left && plan_.dropX <= plan_.right &&
           std::abs(plan_.dropY - (plan_.floorY - 1)) <= 1) ||
-         (std::abs(plan_.dropX - plan_.breakX) <= 1 &&
+         (crop->name != "Wheat" && std::abs(plan_.dropX - plan_.breakX) <= 1 &&
           std::abs(plan_.dropY - plan_.breakY) <= 1))) {
         return Error(ErrorCode::INVALID_ARGUMENT, "storage must be outside factory collection range");
     }
-    plan_.threshold = std::clamp(plan_.threshold, 180u, 200u);
-    if (static_cast<uint32_t>(plan_.right - plan_.left + 1) >= plan_.threshold) {
+    if (static_cast<uint32_t>(plan_.right - plan_.left + 1) >= std::clamp(plan_.threshold, 180u, 200u)) {
         return Error(ErrorCode::INVALID_ARGUMENT, "factory row must leave room for surplus seeds");
     }
+    return Status::ok();
+}
+
+core::Status FactoryTask::start(Bot& bot) {
+    const auto status = validate(bot);
+    if (!status.isOk()) return status;
+    block_ = plan_.seed - 1;
+    flour_ = grinder_ = 0;
+    if (bot.items()->find(block_)->name == "Wheat") {
+        flour_ = static_cast<uint16_t>(bot.items()->find("Flour")->id);
+        grinder_ = static_cast<uint16_t>(bot.items()->find("Food Grinder")->id);
+    }
+    plan_.threshold = std::clamp(plan_.threshold, 180u, 200u);
+    activeTarget_.clear();
+    arrived_ = false;
     growth_.clear();
     enter(Phase::Harvest);
     return Status::ok();
@@ -857,17 +871,43 @@ TaskState FactoryTask::update(Bot& bot, uint64_t now) {
         return TaskState::Waiting;
     }
     const std::string& target = phase_ == Phase::Store ? plan_.storage : plan_.world;
-    if (!bot.hasWorld() || worldPart(bot.world().name()) != worldPart(target)) {
+    if (target != activeTarget_) {
+        activeTarget_ = target;
+        arrived_ = false;
+        warpAt_ = 0;
+    }
+    const bool sameWorld = bot.state() == BotState::InWorld && bot.hasWorld() &&
+        worldPart(bot.world().name()) == worldPart(target);
+    if (arrived_ && (!sameWorld || worldGeneration_ != bot.worldGeneration())) {
+        return fail("world changed during factory work; start a new run");
+    }
+    if (!arrived_ && sameWorld && (warpAt_ != 0 ? bot.worldGeneration() != worldGeneration_
+                                  : target.find_first_of("|:") == std::string::npos)) {
+        arrived_ = true;
+        worldGeneration_ = bot.worldGeneration();
+        warpAt_ = 0;
+    }
+    if (!arrived_) {
         if (warpAt_ != 0) {
             return now - warpAt_ > 45000 ? fail("world entry timed out") : TaskState::Waiting;
         }
-        if (bot.state() == BotState::EnteringWorld) return TaskState::Waiting;
-        const auto status = bot.warpForAutomation(target);
-        if (status.isOk()) warpAt_ = now;
+        if (bot.state() == BotState::EnteringWorld || bot.state() == BotState::ChangingSubserver) return TaskState::Waiting;
+        std::string request = target;
+        std::replace(request.begin(), request.end(), ':', '|');
+        const auto generation = bot.worldGeneration();
+        const auto status = bot.warpForAutomation(request);
+        if (status.isOk()) { warpAt_ = now; worldGeneration_ = generation; }
         return step(status);
     }
     warpAt_ = 0;
-    if (!bot.inventoryReceived()) return TaskState::Waiting;
+    if (!bot.inventoryReceived() || bot.localPlayer() == nullptr) return TaskState::Waiting;
+    if (phase_ == Phase::Store) {
+        if (plan_.dropX >= bot.world().width() || plan_.dropY >= bot.world().height())
+            return fail("storage drop coordinates are outside this world");
+    } else if (plan_.right >= bot.world().width() || plan_.floorY >= bot.world().height() ||
+               (flour_ == 0 && (plan_.breakX >= bot.world().width() || plan_.breakY >= bot.world().height()))) {
+        return fail("factory row or PnB coordinates are outside this world");
+    }
 
     const uint32_t seeds = bot.inventory().countOf(plan_.seed);
     const auto reserve = static_cast<uint32_t>(plan_.right - plan_.left + 1);
@@ -962,8 +1002,13 @@ TaskState FactoryTask::update(Bot& bot, uint64_t now) {
     }
 
     if (phase_ == Phase::Harvest || phase_ == Phase::Break) {
+        const auto autoFarm = bot.autoFarmSettings();
         for (const auto& item : bot.world().world().droppedItems()) {
-            if (item.itemId != block_ && item.itemId != plan_.seed) continue;
+            const bool currency =
+                isCurrencyDrop(item.itemId, !autoFarm.ignoreGems, !autoFarm.ignoreEssences);
+            if (item.itemId != block_ && item.itemId != plan_.seed && !currency) {
+                continue;
+            }
             const bool onRow = item.tileX() >= plan_.left && item.tileX() <= plan_.right &&
                                std::abs(item.tileY() - y) <= 1;
             const bool byBreakTile = flour_ == 0 && std::abs(item.tileX() - plan_.breakX) <= 1 &&
@@ -1045,7 +1090,7 @@ TaskState FactoryTask::grindWheat(Bot& bot, uint64_t now) {
     }
     if (wheat < 50) {
         const auto seeds = bot.inventory().countOf(plan_.seed);
-        enter(seeds >= plan_.threshold ? Phase::Store : Phase::Harvest);
+        enter(seeds >= plan_.threshold || flour > 0 ? Phase::Store : Phase::Harvest);
         return TaskState::Waiting;
     }
     if (deadline_ == 0) {
@@ -1093,13 +1138,24 @@ core::Status FarmRotationTask::start(Bot& bot) {
         return Error(ErrorCode::INVALID_ARGUMENT, "rotation needs at least one farm world");
     }
     for (const std::string& world : plan_.farms) {
-        if (worldPart(world).empty()) {
-            return Error(ErrorCode::INVALID_ARGUMENT, "rotation contains an empty farm world");
+        if (!validWorldTarget(world)) {
+            return Error(ErrorCode::INVALID_ARGUMENT, "Enter farm worlds as WORLD or WORLD|DOORID");
         }
+    }
+    if ((!plan_.homeWorld.empty() && !validWorldTarget(plan_.homeWorld)) ||
+        (!plan_.seedStorageWorld.empty() && !validWorldTarget(plan_.seedStorageWorld))) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "Enter Home and Storage as WORLD or WORLD|DOORID");
     }
     const game::ItemDefinition* seed = bot.items() != nullptr ? bot.items()->find(plan_.seedId) : nullptr;
     if (seed == nullptr || !seed->isSeedItem()) {
         return Error(ErrorCode::INVALID_ARGUMENT, "rotation needs a valid seed item ID");
+    }
+    if (!plan_.homeWorld.empty()) {
+        const auto* block = bot.items()->find(plan_.blockId);
+        if (block == nullptr || block->actionType != game::itemType::kForegroundBlock ||
+            plan_.blockId + 1 != plan_.seedId) {
+            return Error(ErrorCode::INVALID_ARGUMENT, "Home PnB needs the foreground block matching the selected seed");
+        }
     }
     plan_.farmSeconds = std::clamp(plan_.farmSeconds, 30u, 3600u);
     plan_.homeSeconds = std::clamp(plan_.homeSeconds, 10u, 3600u);
@@ -1119,6 +1175,7 @@ void FarmRotationTask::enter(Phase phase, uint64_t) {
     phaseAtMs_ = 0;
     warpRequestedAtMs_ = 0;
     warpFailed_ = false;
+    arrived_ = false;
     dropRequested_ = false;
     worker_.reset();
     collector_.reset();
@@ -1142,16 +1199,28 @@ uint32_t FarmRotationTask::seedCount(const Bot& bot) const {
 }
 
 bool FarmRotationTask::worldReady(Bot& bot, std::string_view target, uint64_t now) {
-    if (bot.hasWorld() && worldPart(bot.world().name()) == worldPart(target)) {
+    const bool sameWorld = bot.state() == BotState::InWorld && bot.hasWorld() &&
+        worldPart(bot.world().name()) == worldPart(target);
+    if (arrived_) {
+        if (!sameWorld || worldGeneration_ != bot.worldGeneration()) warpFailed_ = true;
+        return !warpFailed_;
+    }
+    if (sameWorld && (warpRequestedAtMs_ != 0 ? bot.worldGeneration() != worldGeneration_
+                    : target.find_first_of("|:") == std::string_view::npos)) {
         warpRequestedAtMs_ = 0;
+        worldGeneration_ = bot.worldGeneration();
+        arrived_ = true;
         return true;
     }
     if (warpRequestedAtMs_ != 0) {
         if (now - warpRequestedAtMs_ > 45000) warpFailed_ = true;
         return false;
     }
-    if (bot.state() == BotState::EnteringWorld) return false;
-    const core::Status sent = bot.warpForAutomation(target);
+    if (bot.state() == BotState::EnteringWorld || bot.state() == BotState::ChangingSubserver) return false;
+    std::string request(target);
+    std::replace(request.begin(), request.end(), ':', '|');
+    const auto generation = bot.worldGeneration();
+    const core::Status sent = bot.warpForAutomation(request);
     if (pacedOut(sent)) return false;
     if (!sent.isOk()) {
         LUM_WARN(kSubsystem, "rotation warp to %s failed: %s", std::string(target).c_str(),
@@ -1160,6 +1229,7 @@ bool FarmRotationTask::worldReady(Bot& bot, std::string_view target, uint64_t no
         return false;
     }
     warpRequestedAtMs_ = now;
+    worldGeneration_ = generation;
     return false;
 }
 
@@ -1181,13 +1251,17 @@ TaskState FarmRotationTask::update(Bot& bot, uint64_t now) {
     if (phaseAtMs_ == 0) phaseAtMs_ = now;
 
     if (phase_ == Phase::SeedStorage) {
+        if (!bot.inventoryReceived() || bot.localPlayer() == nullptr) return TaskState::Waiting;
         const uint32_t count = seedCount(bot);
-        if (count <= plan_.seedDropAmount ||
-            (dropRequested_ && (count < seedsBeforeDrop_ || now - phaseAtMs_ > 10000))) {
+        if (count <= plan_.seedDropAmount) {
             if (!plan_.homeWorld.empty() && plan_.blockId != 0 &&
                 bot.inventory().has(plan_.blockId)) enter(Phase::Home, now);
             else nextFarm(now);
             return TaskState::Waiting;
+        }
+        if (dropRequested_ && now - dropRequestedAtMs_ >= 10000) {
+            LUM_WARN(kSubsystem, "rotation storage drop was not fully confirmed");
+            return TaskState::Failed;
         }
         if (!dropRequested_) {
             // Keep a reserve for planting in the next farm world.
@@ -1195,6 +1269,7 @@ TaskState FarmRotationTask::update(Bot& bot, uint64_t now) {
             if (pacedOut(dropped)) return TaskState::Waiting;
             if (!dropped.isOk()) return TaskState::Failed;
             seedsBeforeDrop_ = count;
+            dropRequestedAtMs_ = now;
             dropRequested_ = true;
         }
         return TaskState::Waiting;
@@ -1210,14 +1285,13 @@ TaskState FarmRotationTask::update(Bot& bot, uint64_t now) {
             profile.replant = plan_.replant;
             profile.stopWhenFull = true;
             worker_ = std::make_unique<FarmingTask>(std::move(profile));
-            if (bot.config().autoFarm.autoCollect) {
-                CollectProfile collect;
-                collect.range = bot.config().collectRangeTiles;
-                collect.collectGems = !bot.config().autoFarm.ignoreGems;
-                collect.collectEssences = !bot.config().autoFarm.ignoreEssences;
-                collector_ = std::make_unique<AutoCollectTask>(std::move(collect));
-                if (!collector_->start(bot).isOk()) collector_.reset();
-            }
+            CollectProfile collect;
+            collect.range = bot.config().collectRangeTiles;
+            collect.collectGems = !bot.config().autoFarm.ignoreGems;
+            collect.collectEssences = !bot.config().autoFarm.ignoreEssences;
+            collect.blacklist = bot.config().autoFarm.itemBlacklist;
+            collector_ = std::make_unique<AutoCollectTask>(std::move(collect));
+            if (!collector_->start(bot).isOk()) collector_.reset();
         } else {
             // With nothing picked, the three tiles directly above the bot are
             // the default: over the 5x5 grid that is row 1, bits 6, 7 and 8.

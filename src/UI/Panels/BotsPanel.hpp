@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <unordered_set>
@@ -80,6 +81,7 @@ private:
     /// A manually pasted ltoken.
     std::string manualLtoken_;
     std::vector<char> bulkTokens_{'\0'};
+    std::string bulkPreview_;
 
     // Per-bot proxy. Set on the creation form and copied into BotConfig.
     std::string proxyHost_;
@@ -157,6 +159,7 @@ private:
         std::string current;
     };
     std::unordered_set<uint32_t> batchSelection_;
+    std::optional<bot::BotSettingsPreset> copiedSettings_;
     bot::BotSettingsPreset settingsPreset_;
     std::vector<uint32_t> settingsTargets_;
     std::string settingsSource_;

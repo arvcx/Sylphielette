@@ -39,6 +39,7 @@ public:
     [[nodiscard]] uint32_t botFilter() const noexcept { return botFilter_; }
 
 private:
+    enum class Source { All, Script, Growtopia, Application };
     void drawContents(PanelContext& context);
     /// The log sink fires on whichever thread logged, so every access to the
     /// buffer is guarded and the frame works on a snapshot.
@@ -51,7 +52,7 @@ private:
     void removeRecord(uint64_t seq);
 
     std::string filter_;
-    std::string source_;
+    Source source_ = Source::All;
     bool autoScroll_ = true;
     bool paused_ = false;
     bool floating_ = false;
@@ -65,7 +66,7 @@ private:
     uint64_t ringVersion_ = 0;
     uint64_t visibleVersion_ = static_cast<uint64_t>(-1);
     std::string visibleFilter_;
-    std::string visibleSource_;
+    Source visibleSource_ = Source::All;
     uint32_t visibleBot_ = 0;
     /// Which bot to show, 0 for every bot (PRD C-2). Set from the Bots page's
     /// "Open console" action as well as from the toolbar, so a user can arrive
@@ -80,6 +81,7 @@ private:
     /// it back on, which is more discoverable than a checkbox the user has to
     /// notice has changed.
     bool atBottom_ = true;
+    bool jumpPending_ = false;
     mutable std::mutex mutex_;
     std::vector<core::LogRecord> buffer_;
     std::vector<core::LogRecord> frozen_;   ///< shown while paused

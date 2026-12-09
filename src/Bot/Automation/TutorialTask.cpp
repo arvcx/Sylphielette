@@ -36,6 +36,7 @@ constexpr uint16_t kFirstWorldLock = 9640;  ///< granted free on entry, item id 
 
 /// A deep lava dig can take minutes of paced punches.
 constexpr uint64_t kStageTimeoutMs = 300000;
+constexpr uint64_t kProgressNoteIntervalMs = 60000;
 constexpr int32_t kApproachSteps = 24;
 constexpr size_t kMaxRememberedDirt = 64;
 
@@ -64,12 +65,13 @@ bool readFtueString(std::string_view& packet, std::string_view& value) {
 
 template <typename FindTarget>
 bool findReachableAction(const game::World& world, int32_t px, int32_t py,
-                         const FindTarget& findTarget, PathNode& target, PathNode& stance) {
+                         const FindTarget& findTarget, PathNode& target, PathNode& stance,
+                         int32_t radius = kApproachSteps, bool allowBlockedOrigin = false) {
     if (findTarget(PathNode{px, py}, target)) {
         stance = {px, py};
         return true;
     }
-    for (const PathNode& candidate : Pathfinder::reachable(world, px, py, kApproachSteps)) {
+    for (const PathNode& candidate : Pathfinder::reachable(world, px, py, radius, allowBlockedOrigin)) {
         if (findTarget(candidate, target)) {
             stance = candidate;
             return true;
@@ -280,9 +282,13 @@ bool TutorialTask::findNearestForeground(const game::World& world, int32_t px, i
 
 bool TutorialTask::findReachableForeground(const game::World& world, int32_t px, int32_t py,
                                           uint16_t fg, PathNode& target, PathNode& stance) {
+    const bool dirtTree = fg == kDirtSeed;
+    // The starter house detour can exceed the local search used for mining.
+    const int32_t radius = dirtTree ? static_cast<int32_t>(world.tileCount()) : kApproachSteps;
     return findReachableAction(world, px, py, [&](PathNode from, PathNode& to) {
-        return findNearestForeground(world, from.x, from.y, 1, fg, to.x, to.y);
-    }, target, stance);
+        return (!dirtTree || world.isWalkable(from.x, from.y)) &&
+               findNearestForeground(world, from.x, from.y, 1, fg, to.x, to.y);
+    }, target, stance, radius, dirtTree);
 }
 
 bool TutorialTask::findOutdoorPlacement(const game::World& world, int32_t px, int32_t py,
@@ -381,6 +387,7 @@ core::Status TutorialTask::start(Bot& bot) {
         return Error(ErrorCode::BOT_NO_WORLD, "auto-tutorial needs the tutorial world loaded");
     }
     stageStartedAtMs_ = 0;
+    lastProgressNoteAtMs_ = 0;
     bot.log(core::LogLevel::Info,
             "auto-tutorial: playing the Welcome-to-Growtopia questline (lock, dirt, dig, "
             "seed diary, splice, lava, set home)");
@@ -447,6 +454,7 @@ TaskState TutorialTask::update(Bot& bot, uint64_t nowMs) {
         (lockTX_ >= 0 || !bot.inventory().has(kFirstWorldLock))) {
         stage_ = resumeStage_;
         stageStartedAtMs_ = nowMs;
+        lastProgressNoteAtMs_ = nowMs;
         note(bot, "resuming after server-confirmed '%s'", kStageTitles[stage_ - 1]);
     }
     if (stageStartedAtMs_ == 0) {
@@ -477,6 +485,7 @@ TaskState TutorialTask::update(Bot& bot, uint64_t nowMs) {
         subStep_ = 0;
         observedCount_ = 0;
         stageStartedAtMs_ = nowMs;
+        lastProgressNoteAtMs_ = nowMs;
     }
     if (progress && serverStage == stage_ && progress->count > observedCount_) {
         observedCount_ = progress->count;
@@ -516,12 +525,24 @@ TaskState TutorialTask::update(Bot& bot, uint64_t nowMs) {
         return TaskState::Completed;
     }
     const char* title = kStageTitles[stage_];
+    if (lastProgressNoteAtMs_ == 0) {
+        lastProgressNoteAtMs_ = nowMs;
+    }
+    if (nowMs - lastProgressNoteAtMs_ >= kProgressNoteIntervalMs) {
+        lastProgressNoteAtMs_ = nowMs;
+        char status[96];
+        std::snprintf(status, sizeof(status),
+                      "still waiting for server confirmation (%llus)",
+                      static_cast<unsigned long long>((nowMs - stageStartedAtMs_) / 1000));
+        note(bot, "%s", status);
+    }
     if (nowMs - stageStartedAtMs_ > kStageTimeoutMs) {
         char message[128];
         std::snprintf(message, sizeof(message),
                       "stage '%s' saw no server confirmation in %llu s; stopping", title,
                       static_cast<unsigned long long>(kStageTimeoutMs / 1000));
         note(bot, "%s", message);
+        bot.noteTutorialStalled(nowMs);
         return TaskState::Failed;
     }
     welcomePopupPending_ |= bot.consumeTutorialWelcomePopup();
@@ -663,7 +684,14 @@ bool TutorialTask::actPunchForeground(Bot& bot, uint16_t fg) {
         return false;
     }
     if (!findReachableForeground(world, player->x, player->y, fg, target, stance)) {
-        note(bot, "no reachable position next to the target block");
+        if (fg == kDirtSeed) {
+            int32_t x = 0, y = 0;
+            note(bot, findForeground(world, fg, x, y)
+                          ? "Dirt Trees are present, but no walkable route reaches them"
+                          : "the loaded map has no Dirt Tree yet");
+        } else {
+            note(bot, "no reachable position next to the target block");
+        }
         return false;
     }
     return punchFrom(bot, target, stance);
@@ -818,7 +846,7 @@ bool TutorialTask::actSeedDiary(Bot& bot) {
             return button.id == "seed_diary_customization" || button.label == "seed_diary_customization";
         })) {
         // The wrench menu itself: click the Seed Diary button (capture L1386).
-        return bot.replyToWrenchDialog(dialog.sequence, seedDiaryReturnFields(netId)).isOk();
+        return bot.replyToWrenchDialog(dialog.sequence, seedDiaryReturnFields(netId), ActionKind::Dialog).isOk();
     }
     const core::Status st = bot.wrenchPlayer(netId);
     return !pacedOut(st) && st.isOk();
@@ -956,7 +984,7 @@ bool TutorialTask::actSetHome(Bot& bot, uint64_t nowMs) {
                 return button.id == "set_as_home_world";
             })) {
             const core::Status st =
-                bot.replyToWrenchDialog(dialog.sequence, lockHomeReturnFields(lockTX_, lockTY_));
+                bot.replyToWrenchDialog(dialog.sequence, lockHomeReturnFields(lockTX_, lockTY_), ActionKind::Dialog);
             if (!st.isOk()) {
                 return false;
             }

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <imgui.h>
@@ -183,7 +184,7 @@ size_t ProxyPanel::testingCount() const {
 
 void ProxyPanel::draw(PanelContext& context, ImTextureID flags) {
     core::AppContext& app = *context.app;
-    beginPanelPage("proxy");
+    beginPanelPage("proxy", ImVec2(), ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
     if (!settingsSeeded_) {
         // Whether the password column is revealed is a view preference, but it
@@ -201,18 +202,28 @@ void ProxyPanel::draw(PanelContext& context, ImTextureID flags) {
 
     importDroppedFiles(context);
 
-    // Adding a proxy is the page's primary action and lives in a modal: inline,
-    // the host/port/user/password row alone overflowed a 720px page and pushed
-    // the pool table down. Import is the same form with its text area open.
-    // One toolbar row: adding/importing/testing are the primary actions;
-    // cleanup and geo lookup sit behind one labelled Maintenance menu so the
-    // table keeps its height at the 1100x700 target.
+    // Keep pool actions outside the scrollable table.
+    const float footerHeight = ImGui::GetFrameHeightWithSpacing() + ImGui::GetTextLineHeightWithSpacing() + space(4);
+    if (ImGui::BeginChild("##proxy_list", ImVec2(0.0f, -footerHeight), ImGuiChildFlags_None,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+        drawTable(app, flags);
+    }
+    ImGui::EndChild();
+    std::string count = countLabel(app.bots->proxyPool().entries().size(), "proxy", "proxies");
+    if (!selectedProxies_.empty()) count += " · " + std::to_string(selectedProxies_.size()) + " selected";
+    mutedText(count);
+
     bool openAddPopup = false;
+    bool openSettings = false;
     if (beginToolbarRow("proxy_actions")) {
-        if (actionButton(icon::Proxy, "Add proxy", true,
+        if (actionButton(icon::Proxy, "Add", true,
                          "Add one proxy by hand", 0, 0.0f, ButtonVariant::Primary)) {
             showImport_ = false;
             openAddPopup = true;
+        }
+        ImGui::SameLine();
+        if (actionButton(icon::Stop, "Remove", !selectedProxies_.empty())) {
+            removeSelectedRequested_ = true;
         }
         ImGui::SameLine();
         if (actionButton(icon::New, "Paste list", true,
@@ -221,18 +232,22 @@ void ProxyPanel::draw(PanelContext& context, ImTextureID flags) {
             openAddPopup = true;
         }
         ImGui::SameLine();
-        if (actionButton(icon::New, "Import .txt", true,
+        if (actionButton(icon::New, "Load", true,
                          "Import host:port lines from a .txt. A file dropped on "
                          "this page is imported the same way.",
                          0, 0.0f)) {
             importFileDialog(app);
         }
         ImGui::SameLine();
+        if (ImGui::Button("Save")) {
+            const auto saved = app.bots->saveProxyPool();
+            notify(saved.isOk() ? "Proxy pool saved" : saved.error().toString(),
+                   saved.isOk() ? StatusKind::Success : StatusKind::Error);
+        }
+        ImGui::SameLine();
         const size_t testing = testingCount();
-        if (actionButton(icon::Refresh, "Test all", testing == 0 && !app.bots->proxyPool().empty(),
-                         "Run the game through every proxy in the pool (server_data, "
-                         "UDP association, ServerHello). One press, the same check "
-                         "as Test in every row.",
+        if (actionButton(icon::Refresh, "Check proxies", testing == 0 && !app.bots->proxyPool().empty(),
+                         "Fast parallel SOCKS5 authentication and UDP association checks. Full game testing is available in Maintenance.",
                          0, 0.0f)) {
             testAll(app);
         }
@@ -240,6 +255,8 @@ void ProxyPanel::draw(PanelContext& context, ImTextureID flags) {
             setTooltip("Testing " + countLabel(static_cast<uint64_t>(testing), "proxy") +
                        " — the Test buttons stay disabled until each one finishes.");
         }
+        ImGui::SameLine();
+        if (ImGui::Button("Settings")) openSettings = true;
         ImGui::SameLine();
         // Framed like the other actions in this row: a ghost button among
         // filled and framed ones reads as a different kind of thing, and it
@@ -252,7 +269,12 @@ void ProxyPanel::draw(PanelContext& context, ImTextureID flags) {
         }
         setTooltip("Remove dead or shadowbanned proxies, or look up countries.");
         // BeginPopup must share the toolbar child's ID stack with OpenPopup.
-        if (ImGui::BeginPopup("##proxy_maintenance")) {
+        if (ImGui::BeginPopup("##proxy_maintenance", ImGuiWindowFlags_NoMove)) {
+            if (ImGui::MenuItem("Full game test (all)", nullptr, false, testingCount() == 0)) {
+                testAll(app, false);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::Separator();
             if (ImGui::MenuItem("Remove dead")) {
                 removeMatching(app, false);
                 ImGui::CloseCurrentPopup();
@@ -278,6 +300,11 @@ void ProxyPanel::draw(PanelContext& context, ImTextureID flags) {
         }
     }
     endToolbarRow();
+    if (openSettings) ImGui::OpenPopup("##proxy_settings");
+    if (ImGui::BeginPopup("##proxy_settings", ImGuiWindowFlags_NoMove)) {
+        drawPoolSettings(app);
+        ImGui::EndPopup();
+    }
     // OpenPopup and BeginPopupModal must share the same window ID stack.
     if (openAddPopup) ImGui::OpenPopup("Add proxy##proxy_add_modal");
     const ImVec2 viewportSize = ImGui::GetMainViewport()->WorkSize;
@@ -286,7 +313,7 @@ void ProxyPanel::draw(PanelContext& context, ImTextureID flags) {
                                         ImVec2(dialogWidth, viewportSize.y - space(4)));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(space(3), space(3)));
     if (ImGui::BeginPopupModal("Add proxy##proxy_add_modal", nullptr,
-                               ImGuiWindowFlags_AlwaysAutoResize)) {
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
         drawAdd(app);
         ImGui::Separator();
         const float closeWidth = space(20);
@@ -298,22 +325,12 @@ void ProxyPanel::draw(PanelContext& context, ImTextureID flags) {
         ImGui::EndPopup();
     }
     ImGui::PopStyleVar();
-    drawTable(app, flags);
-    // The count is the table's own footer. With an empty pool the empty state
-    // already says there is nothing here, and a "Total: 0 proxy" under it
-    // says the same thing a second time.
-    if (!app.bots->proxyPool().empty()) {
-        mutedText(countLabel(app.bots->proxyPool().entries().size(), "proxy", "proxies"));
-    }
     endPanelPage();
 }
 
-void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
+void ProxyPanel::drawPoolSettings(core::AppContext& app) {
     bot::ProxyPool& pool = app.bots->proxyPool();
-    const std::vector<ProxyEntry> entries = pool.entries();
-    const std::vector<bot::BotSnapshot> bots = app.bots->snapshots();
-    const int64_t nowUnix = unixSecondsNow();
-
+    ImGui::PushItemWidth(space(45));
     int limit = pool.botsPerProxy();
     // The stepper is styled like the rest of the form: the label on the left,
     // the value on the right. The stock ImGui control put its label after the
@@ -333,18 +350,25 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
     setTooltip("Saves when changed. Applies to new automatic assignments.");
 
 
-    if (!entries.empty()) {
-        searchInput("proxy_filter", poolFilter_, "Search proxies");
-        ImGui::SameLine();
-        if (toggleSwitch("proxy_show_passwords", "Show passwords", showPasswords_,
-                         toggleSwitchWidth("Show passwords"))) {
-            persistBool(app, "ui.proxy_show_passwords", showPasswords_);
-        }
-        setTooltip("Reveals the stored password column. Off by default: a screenshot should not "
-                   "carry a credential.");
+    if (toggleSwitch("proxy_show_passwords", "Show passwords", showPasswords_,
+                     toggleSwitchWidth("Show passwords"))) {
+        persistBool(app, "ui.proxy_show_passwords", showPasswords_);
     }
+    ImGui::PopItemWidth();
+}
+
+void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
+    bot::ProxyPool& pool = app.bots->proxyPool();
+    const std::vector<ProxyEntry> entries = pool.entries();
+    const std::vector<bot::BotSnapshot> bots = app.bots->snapshots();
+    const int64_t nowUnix = unixSecondsNow();
+
+    mutedText("Pool proxies are assigned on Start/Reconnect. Bots already online keep their current connection until reconnected.", true);
+    searchInput("proxy_filter", poolFilter_, "Search proxies");
 
     if (entries.empty()) {
+        selectedProxies_.clear();
+        removeSelectedRequested_ = false;
         emptyState("No proxies configured", {}, icon::Proxy);
         return;
     }
@@ -477,6 +501,24 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
                    lower(entry.country).find(needle) == std::string::npos;
         });
     }
+    std::unordered_set<std::string> currentKeys;
+    for (const auto& entry : entries) currentKeys.insert(keyOf(entry));
+    std::erase_if(selectedProxies_, [&](const std::string& key) { return !currentKeys.contains(key); });
+    const auto& io = ImGui::GetIO();
+    const bool shortcuts = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+        !io.WantTextInput && !ImGui::IsAnyItemActive() &&
+        !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+    if (shortcuts && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_A, false)) {
+        selectedProxies_ = currentKeys;
+    }
+    if (std::exchange(removeSelectedRequested_, false) ||
+        (shortcuts && ImGui::IsKeyPressed(ImGuiKey_Delete, false))) {
+        pendingRemove_.clear();
+        for (const auto& entry : entries) {
+            if (selectedProxies_.contains(keyOf(entry))) pendingRemove_.push_back(entry);
+        }
+        if (!pendingRemove_.empty()) confirmRemoveOpen_ = true;
+    }
     const auto countFor = [&](const ProxyEntry& entry) {
         const std::string endpoint = entry.host + ':' + std::to_string(entry.port);
         return std::count_if(bots.begin(), bots.end(), [&](const bot::BotSnapshot& bot) {
@@ -514,13 +556,7 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
     // after table.end() (capped, so a long down list cannot eat the table),
     // and floor the height at a header plus a few rows so it never inverts.
     const float lineHeight = ImGui::GetTextLineHeightWithSpacing();
-    const size_t downCount = static_cast<size_t>(std::count_if(
-        rows.begin(), rows.end(), [](const ProxyEntry& e) { return e.isDown(); }));
-    constexpr size_t kMaxReservedWarningLines = 3;
-    const float reservedHeight =
-        (1.0f + static_cast<float>(std::min(downCount, kMaxReservedWarningLines))) * lineHeight;
-    const float tableHeight = std::max(
-        lineHeight * 4.0f, ImGui::GetContentRegionAvail().y - reservedHeight);
+    const float tableHeight = std::max(lineHeight * 2.0f, ImGui::GetContentRegionAvail().y);
 
     if (table.begin(ImVec2(0.0f, tableHeight))) {
         for (const ProxyEntry& entry : rows) {
@@ -529,7 +565,17 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
             }
             const std::string key = keyOf(entry);
 
-            table.textCell(cHost, entry.host);
+            const float hostSpace = table.nextColumn(cHost);
+            ImGui::PushID(key.c_str());
+            const std::string address = ellipsize(entry.host, hostSpace);
+            const bool selected = selectedProxies_.contains(key);
+            if (ImGui::Selectable((address + "###select_proxy").c_str(), selected,
+                                  ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap)) {
+                if (!io.KeyCtrl) selectedProxies_.clear();
+                if (io.KeyCtrl && selected) selectedProxies_.erase(key);
+                else selectedProxies_.insert(key);
+            }
+            ImGui::PopID();
             if (!showCredentials) {
                 // The credentials columns are not on screen at this width, so the
                 // row still says whose proxy it is on hover. The host itself is
@@ -600,7 +646,7 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
             // only -- but that the tunnel forwards application data.
             if (compactChecks) ImGui::SameLine(0.0f, space(1));
             else (void)table.nextColumn(cHttp);
-            if (!entry.probed) {
+            if (!entry.probed || entry.quickChecked) {
                 statusDotSmall(StatusKind::Running, "Not checked yet");
             } else if (entry.httpOk) {
                 statusDotSmall(StatusKind::Success, "carries HTTP(S)");
@@ -633,6 +679,8 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
                 (void)table.nextColumn(cGt);
                 if (probe != nullptr && probe->pending) {
                     statusDotSmall(StatusKind::Warning, "testing...");
+                } else if (entry.quickChecked) {
+                    statusDotSmall(StatusKind::Running, "Quick check only; game reachability not tested");
                 } else if (probe != nullptr && probe->done) {
                     if (probe->reachable) {
                         statusDotSmall(StatusKind::Success, probe->detail);
@@ -670,11 +718,7 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
                 table.textCell(cLastCheck, lastCheckText(entry, nowUnix));
             }
 
-            // Actions: Test, Remove. Test needs the password, which is in
-            // SecureStorage, and it also fills in the country when the entry has
-            // none: the two questions ("does this proxy work" and "where is it")
-            // are asked in one press, so there is no second button whose only
-            // state is disabled-because-already-known.
+            // The default test does not open a game session or request geo data.
             (void)table.nextColumn(cActions);
             const bool testingNow = isTesting(key);
             ImGui::PushID(key.c_str());
@@ -686,9 +730,6 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
                     entry.credentialKey.empty() ? std::string() : passwordFor(app, entry);
                 setProbe(key, true, false, false, "testing");
                 startGtProbe(app, entry, password);
-                if (entry.country.empty()) {
-                    startCountryLookup(app, entry);
-                }
             }
             ImGui::EndDisabled();
             if (testingNow) {
@@ -709,16 +750,12 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
                 draw->PathArcTo(center, 6.0f, phase, phase + 2.8f, 16);
                 draw->PathStroke(track, 0, 2.0f);
             }
-            setTooltip("Run the game through this proxy (server_data, a UDP association, then "
-                       "the server's own ServerHello) and look its country up if it is not "
-                       "known yet.");
+            setTooltip("Fast SOCKS5 authentication and UDP association check. Maintenance > Full game test also checks HTTP and ServerHello.");
             ImGui::SameLine();
             if (ImGui::Button("Remove", ImVec2(removeWidth, 0.0f))) {
                 // Asks first: a pool entry can be the only thing keeping a live
                 // bot from leaving through this machine's own address.
-                pendingRemoveHost_ = entry.host;
-                pendingRemovePort_ = entry.port;
-                pendingRemoveUser_ = entry.user;
+                pendingRemove_ = {entry};
                 confirmRemoveOpen_ = true;
             }
             ImGui::PopID();
@@ -726,20 +763,21 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
     }
     table.end();
 
-    const std::string removeLabel = pendingRemoveHost_ + ":" +
-                                    std::to_string(pendingRemovePort_) +
-                                    (pendingRemoveUser_.empty()
-                                         ? std::string()
-                                         : " (" + pendingRemoveUser_ + ")");
-    if (confirmAction("proxy_remove", confirmRemoveOpen_, "Remove this proxy?",
-                      removeLabel + " will leave the pool, and every bot assigned to it "
-                                    "will stop using it.",
+    const auto removalCount = pendingRemove_.size();
+    const std::string removeLabel = removalCount == 1 ? pendingRemove_.front().describe()
+        : countLabel(removalCount, "proxy", "proxies");
+    if (confirmAction("proxy_remove", confirmRemoveOpen_,
+                      removalCount == 1 ? "Remove proxy?" : "Remove proxies?",
+                      removeLabel + " will be removed from the pool.",
                       "Remove")) {
         // Persist immediately, the same two writes the Save button makes.
         // Without this the removal only lived in memory: the pool reloads from
         // `proxy.pool` on the next start and the entry the user just deleted
         // came back.
-        app.bots->removeProxy(pendingRemoveHost_, pendingRemovePort_, pendingRemoveUser_);
+        for (const auto& entry : pendingRemove_) {
+            app.bots->removeProxy(entry.host, entry.port, entry.user);
+            selectedProxies_.erase(keyOf(entry));
+        }
         core::Status saved = app.bots->saveProxyPool();
         if (saved.isOk()) saved = app.saveAll();
         if (saved.isOk()) {
@@ -748,20 +786,9 @@ void ProxyPanel::drawTable(core::AppContext& app, ImTextureID flags) {
             notify("Could not save the proxy pool: " + saved.error().toString(),
                    StatusKind::Error);
         }
-        pendingRemoveHost_.clear();
-        pendingRemoveUser_.clear();
+        pendingRemove_.clear();
     }
 
-    // A down entry is the actionable error state (PRD G-8): say why, not just
-    // that it is down.
-    for (const ProxyEntry& entry : rows) {
-        if (entry.isDown()) {
-            coloredText(entry.describe() +
-                            " has failed " + countLabel(static_cast<uint64_t>(entry.consecutiveFailures), "check") +
-                            " in a row and will not be assigned.",
-                        StatusKind::Warning);
-        }
-    }
 }
 
 void ProxyPanel::drawAdd(core::AppContext& app) {
@@ -839,12 +866,13 @@ void ProxyPanel::importFileDialog(core::AppContext& app) {
 }
 
 void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
-                              const std::string& password) {
+                              const std::string& password, bool fast) {
     const std::string key = keyOf(entry);
-    bot::ProxyPool* pool = &app.bots->proxyPool();
-    const core::Status scheduled = app.tasks.submit([this, pool, entry, password] {
-        const bot::ProxyCheckOutcome health = bot::checkProxy(entry, password);
-        finishGtProbe(*pool, entry, health, password);
+    auto manager = app.bots;
+    const core::Status scheduled = app.tasks.submit([this, manager, entry, password, fast] {
+        const auto health = fast ? bot::checkProxyFast(entry, password) : bot::checkProxy(entry, password);
+        if(fast)finishQuickProbe(*manager,entry,health,password);
+        else finishGtProbe(*manager, entry, health, password);
     });
 
     if (!scheduled.isOk()) {
@@ -853,7 +881,17 @@ void ProxyPanel::startGtProbe(core::AppContext& app, const ProxyEntry& entry,
     }
 }
 
-void ProxyPanel::finishGtProbe(bot::ProxyPool& pool, const bot::ProxyEntry& entry,
+void ProxyPanel::finishQuickProbe(bot::BotManager& manager, const ProxyEntry& entry,
+                                 const bot::ProxyCheckOutcome& health, const std::string& password) {
+    net::Socks5Options options;
+    options.host=entry.host; options.port=entry.port; options.username=entry.user; options.password=password;
+    manager.recordProxyCheck(options, health);
+    manager.proxyPool().recordQuickCheck(health);
+    // A quick pass must not paint the separate GT/ServerHello column green.
+    setProbe(keyOf(entry),false,false,false,health.detail);
+}
+
+void ProxyPanel::finishGtProbe(bot::BotManager& manager, const bot::ProxyEntry& entry,
                                const bot::ProxyCheckOutcome& health,
                                const std::string& password) {
     const std::string key = keyOf(entry);
@@ -862,6 +900,8 @@ void ProxyPanel::finishGtProbe(bot::ProxyPool& pool, const bot::ProxyEntry& entr
     options.port = entry.port;
     options.username = entry.user;
     options.password = password;
+    auto& pool = manager.proxyPool();
+    manager.recordProxyCheck(options, health);
     // Fast on purpose: the whole GT test is this leg plus the ENet hello wait
     // below, so a slow-but-healthy proxy should still answer inside this. A
     // proxy that cannot answer SOCKS5 in 2.5 s cannot carry a login either --
@@ -952,6 +992,9 @@ void ProxyPanel::finishGtProbe(bot::ProxyPool& pool, const bot::ProxyEntry& entr
     if (hello) {
         // A real ServerHello proves that UDP reached the game even when
         // the separate public STUN probe was filtered.
+        auto verified = health;
+        verified.tcpOk = verified.udpOk = verified.gtOk = true;
+        manager.recordProxyCheck(options, verified);
         pool.recordCheck(entry.host, entry.port, entry.user, true, true,
                          health.latencyMs, unixSecondsNow(), true, true);
         pool.recordGtProbe(entry.host, entry.port, entry.user, true);
@@ -1033,7 +1076,7 @@ void ProxyPanel::lookupMissingCountries(core::AppContext& app) {
     }
 }
 
-void ProxyPanel::testAll(core::AppContext& app) {
+void ProxyPanel::testAll(core::AppContext& app, bool fast) {
     // Resolve passwords here: passwordFor touches the panel's cache, which is
     // not thread-safe, so workers must not read it. Everything below that
     // touches pool/probe state locks internally, so the fan-out is safe.
@@ -1048,7 +1091,7 @@ void ProxyPanel::testAll(core::AppContext& app) {
             entry.credentialKey.empty() ? std::string() : passwordFor(app, entry));
         entries.push_back(entry);
         setProbe(key, true, false, false, "testing");
-        if (entry.country.empty()) {
+        if (!fast && entry.country.empty()) {
             startCountryLookup(app, entry);
         }
     }
@@ -1057,22 +1100,23 @@ void ProxyPanel::testAll(core::AppContext& app) {
     }
     const size_t maxConcurrent = static_cast<size_t>(std::clamp<int>(
         static_cast<int>(app.config.getInt("proxy.health_max_concurrent",
-                                           static_cast<int64_t>(bot::kDefaultMaxConcurrent))),
+                                           static_cast<int64_t>(fast ? 16 : bot::kDefaultMaxConcurrent))),
         1, 32));
-    bot::ProxyPool* pool = &app.bots->proxyPool();
+    auto manager = app.bots;
     // One task slot, N-way fan-out inside: the shared task pool has only a
     // handful of workers, so a task per entry serialised Test All behind
     // that queue. checkAllParallel's workers hold one of maxConcurrent slots
     // and finishGtProbe runs on them, so ENet legs parallelise too. Still
     // on-demand only: nothing here is scheduled on a timer.
     const core::Status scheduled = app.tasks.submit(
-        [this, pool, entries, passwords, maxConcurrent] {
+        [this, manager, entries, passwords, maxConcurrent, fast] {
             static_cast<void>(bot::checkAllParallel(
                 entries, passwords, maxConcurrent,
-                [this, pool, entries, passwords](
+                [this, manager, entries, passwords, fast](
                     size_t index, const bot::ProxyCheckOutcome& outcome) {
-                    finishGtProbe(*pool, entries[index], outcome, passwords[index]);
-                }));
+                    if(fast)finishQuickProbe(*manager,entries[index],outcome,passwords[index]);
+                    else finishGtProbe(*manager, entries[index], outcome, passwords[index]);
+                }, fast));
         });
     if (!scheduled.isOk()) {
         for (const bot::ProxyEntry& entry : entries) {
@@ -1097,7 +1141,7 @@ void ProxyPanel::removeMatching(core::AppContext& app, bool shadowbanned) {
             // also required httpOk, which silently kept the shadowbanned
             // rows that fail HTTP too -- the exact proxies this button
             // exists to clear.)
-            return entry.probed && !entry.gtReachableNow;
+            return entry.probed && !entry.quickChecked && !entry.gtReachableNow;
         }
         return entry.isDown() || (!entry.tcpOk && entry.probed);
     };

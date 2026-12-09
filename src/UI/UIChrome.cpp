@@ -29,7 +29,6 @@ const PageDescriptor kPages[] = {
     {Page::World, "World", icon::World, "", "The world map and what is standing in it."},
     {Page::Proxy, "Proxy", icon::Proxy, "", "SOCKS5 proxies for the fleet, and their health."},
     {Page::Database, "Database", icon::Database, "", "The item catalogue and the game files on disk."},
-    {Page::GrowScan, "GrowScan", icon::ViewError, "", "Find seeds and blocks on the ground."},
     {Page::Settings, "Settings", icon::Settings, "", "Appearance, startup, licence and updates."},
 };
 
@@ -232,23 +231,15 @@ void endHost() { ImGui::End(); }
 bool navigationTab(const char* label, const ImVec2& size, bool active) {
     const Palette p = palette();
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-    ImGui::PushStyleColor(ImGuiCol_Button, active ? p.surfaceActive : rgba(p.background, 0.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, rgba(p.surfaceHover));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, rgba(p.surfaceActive));
-    ImGui::PushStyleColor(ImGuiCol_Text, active ? p.textPrimary : p.textSecondary);
+    // Reference tab bar (nxrth DrawTabBar): the active tab is a solid accent
+    // fill with white text; the rest are transparent and dim until hovered.
+    ImGui::PushStyleColor(ImGuiCol_Button, active ? p.accent : rgba(p.background, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, active ? p.accentHover : rgba(p.surfaceHover));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, active ? p.accentPressed : rgba(p.surfaceActive));
+    ImGui::PushStyleColor(ImGuiCol_Text, active ? p.accentInk : p.textSecondary);
     const bool clicked = ImGui::Button(label, size);
     ImGui::PopStyleColor(4);
     ImGui::PopStyleVar();
-    if (active) {
-        const ImVec2 min = ImGui::GetItemRectMin();
-        const ImVec2 max = ImGui::GetItemRectMax();
-        const float inset = (max.x - min.x - std::min(space(5), (max.x - min.x) * 0.5f)) * 0.5f;
-        const float line = std::max(1.0f, space(1) * 0.4f);
-        ImGui::GetWindowDrawList()->AddRectFilled(
-            ImVec2(min.x + inset, max.y - line),
-            ImVec2(max.x - inset, max.y),
-            ImGui::GetColorU32(rgba(p.accent)), line * 0.5f);
-    }
     return clicked;
 }
 
@@ -272,40 +263,50 @@ Page drawTopNavigation(Page current, Page lastTool) {
 
     Page selected = current;
     ImGui::PushID("top_navigation");
+    // Reference band (nxrth DrawTabBar): a kTitleBg fill behind the whole strip
+    // with an accent-dim hairline under it, so the tabs sit on one band.
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(space(1), space(1)));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                        ImVec2(ImGui::GetStyle().FramePadding.x, ImGui::GetStyle().FramePadding.y * 0.72f));
 
     const float available = ImGui::GetContentRegionAvail().x;
     const float gap = ImGui::GetStyle().ItemSpacing.x;
-    const float equalWidth = (available - gap * (tabCount - 1)) / tabCount;
-    std::array<float, tabCount> naturalWidths{};
-    float naturalTotal = gap * (tabCount - 1);
-    float labelWidth = 0.0f;
-    float iconLabelWidth = 0.0f;
+    // Reference tabs (nxrth DrawTabBar): content-sized, left-aligned on the
+    // band. The mode drops to labels and then bare glyphs only when the row
+    // genuinely cannot carry the wider forms.
+    float bothTotal = gap * static_cast<float>(tabCount - 1);
+    float labelTotal = bothTotal;
     for (std::size_t i = 0; i < tabCount; ++i) {
         const auto& entry = entries[i];
-        labelWidth = std::max(labelWidth, ImGui::CalcTextSize(entry.label).x);
-        const float measured = ImGui::CalcTextSize(icon::label(entry.glyph, entry.label)).x;
-        iconLabelWidth = std::max(iconLabelWidth, measured);
-        naturalWidths[i] = measured + space(5);
-        naturalTotal += naturalWidths[i];
+        bothTotal += ImGui::CalcTextSize(icon::label(entry.glyph, entry.label)).x + space(4);
+        labelTotal += ImGui::CalcTextSize(entry.label).x + space(4);
     }
-    const bool spaced = available >= naturalTotal + space(4);
-    const bool showBoth = spaced || equalWidth >= iconLabelWidth + space(2);
-    const bool showLabel = spaced || equalWidth >= labelWidth + space(2);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
-                        ImVec2(spaced ? space(2) : space(1), ImGui::GetStyle().FramePadding.y));
-    const float height = std::max(ImGui::GetFrameHeight(), space(8));
+    const bool showBoth = bothTotal <= available;
+    const bool showLabel = showBoth || labelTotal <= available;
+    const float height = std::max(ImGui::GetFrameHeight(), space(7));
+    // The reference band (nxrth DrawTabBar) is drawn behind the tabs, so it must
+    // not take a row of its own: a zero-size dummy at the band's top-left, then
+    // SameLine(0,0) so the first tab lands on it.
+    {
+        const ImVec2 barPos = ImGui::GetCursorScreenPos();
+        const Palette p = palette();
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
+        ImGui::GetWindowDrawList()->AddRectFilled(
+            barPos, ImVec2(barPos.x + available, barPos.y + height),
+            ImGui::GetColorU32(ImVec4(0.055f, 0.078f, 0.145f, 1.0f)));
+        ImGui::GetWindowDrawList()->AddLine(
+            ImVec2(barPos.x, barPos.y + height - 1.0f),
+            ImVec2(barPos.x + available, barPos.y + height - 1.0f),
+            ImGui::GetColorU32(p.accentSoft));
+        ImGui::SameLine(0.0f, 0.0f);
+    }
     for (std::size_t i = 0; i < tabCount; ++i) {
         if (i != 0) ImGui::SameLine();
-        const float width = spaced ? naturalWidths[i] : equalWidth;
-        if (spaced && i == tabCount - 1) {
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - width);
-        }
         const auto& entry = entries[i];
         const char* visible = showBoth ? icon::label(entry.glyph, entry.label)
                                       : showLabel ? entry.label : entry.glyph;
         const std::string label = std::string(visible) + "###" + entry.label;
-        if (navigationTab(label.c_str(), ImVec2(width, height), entry.active)) {
+        if (navigationTab(label.c_str(), ImVec2(0.0f, height), entry.active)) {
             selected = entry.target;
         }
         if (!showLabel) ImGui::SetItemTooltip("%s", entry.label);
@@ -315,8 +316,8 @@ Page drawTopNavigation(Page current, Page lastTool) {
     return selected;
 }
 
-bool beginContentRegion() {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(space(3), space(2)));
+bool beginContentRegion(bool fullWidth) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(fullWidth ? 0.0f : space(3), space(2)));
     const bool visible = ImGui::BeginChild("##content", ImVec2(0.0f, 0.0f),
                              ImGuiChildFlags_AlwaysUseWindowPadding,
                              ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar |
@@ -513,7 +514,12 @@ void formSection(const char* title) {
     BoldScope bold;
     ImGui::TextUnformatted(title);
     ImGui::PopStyleColor();
-    ImGui::Separator();
+    const float y = ImGui::GetItemRectMax().y + space(1);
+    ImGui::GetWindowDrawList()->AddLine(
+        ImVec2(ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMin().x, y),
+        ImVec2(ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x, y),
+        ImGui::GetColorU32(p.border), 1.0f);
+    ImGui::Dummy(ImVec2(0.0f, space(2)));
 }
 
 void formValue(const char* label, const std::string& value, StatusKind kind) {

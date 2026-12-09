@@ -1,4 +1,5 @@
 #pragma once
+#include "Bot/DropProtection.hpp"
 
 // Shared, mutex-guarded fleet registry.
 //
@@ -15,6 +16,7 @@
 // tile array follows).
 
 #include <cstdint>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <shared_mutex>
@@ -22,9 +24,11 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+namespace zephyr::game { struct DroppedItem; }
 namespace zephyr::bot {
 
 /// A compact, copyable snapshot of one bot: what every other bot can see.
@@ -98,6 +102,10 @@ public:
     void release(const std::string& key, uint32_t botId);
     void releaseAll(uint32_t botId);
     [[nodiscard]] std::optional<uint32_t> owner(const std::string& key) const;
+    void expectProtectedDrop(std::string world, uint16_t item, int32_t x, int32_t y,
+                             std::span<const game::DroppedItem> before);
+    [[nodiscard]] bool isProtectedDrop(const std::string& world, const game::DroppedItem& drop);
+    void forgetProtectedDrop(const std::string& world, uint32_t uid);
 
     // -- shared world knowledge ----------------------------------------------
     void upsertWorld(const FleetWorldShare& world);
@@ -113,6 +121,7 @@ private:
     mutable std::shared_mutex mutex_;
     std::unordered_map<uint32_t, FleetBotView> members_;
     std::unordered_map<std::string, uint32_t> claims_;
+    DropProtection protectedDrops_;
     std::unordered_map<std::string, FleetWorldShare> worlds_;
     AutomationConfig config_;
     GeigerTotals geigerTotals_;

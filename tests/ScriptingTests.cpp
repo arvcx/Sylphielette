@@ -9,6 +9,7 @@
 #include "Core/Config.hpp"
 #include "Core/EventBus.hpp"
 #include "Core/Json.hpp"
+#include "Core/Logger.hpp"
 #include "Core/Storage.hpp"
 #include "Game/World/World.hpp"
 #include "Scripting/LuaManager.hpp"
@@ -92,6 +93,63 @@ LUM_TEST(LuaRuntime, runsChunksAndReportsErrors) {
 
     // A failed chunk must not poison the state.
     LUM_CHECK(!runtime.run("x = 5", "after").hasError());
+}
+
+LUM_TEST(LuaRuntime, tagsPrintAndLogWithTheCurrentBotBinding) {
+    bot::BotManager bots(nullptr, nullptr, nullptr);
+    const auto first = bots.create(bot::BotConfig{.name = "first"});
+    const auto second = bots.create(bot::BotConfig{.name = "second"});
+    LUM_CHECK(first.hasValue() && second.hasValue());
+    if (!first.hasValue() || !second.hasValue()) return;
+
+    auto& logger = core::Logger::instance();
+    auto records = std::make_shared<std::vector<core::LogRecord>>();
+    logger.addSink(std::make_shared<core::CallbackLogSink>([records](const core::LogRecord& record) {
+        if (record.subsystem == "script" && record.message.starts_with("log-attribution: ")) {
+            records->push_back(record);
+        }
+    }));
+
+    LuaRuntime runtime;
+    ScriptContext context;
+    context.scriptName = "log-attribution";
+    context.bots = &bots;
+    context.botId = first.value();
+    storeContext(runtime.state(), &context);
+    installUtilApi(runtime.state());
+    LUM_CHECK(!runtime.run("print('first', 123, true)", "bound-print").hasError());
+    context.botId = second.value();
+    LUM_CHECK(!runtime.run("log('warn', 'second message')", "rebound-log").hasError());
+    context.botId = 0;
+    LUM_CHECK(!runtime.run("print(42)", "unbound-print").hasError());
+    logger.flush();
+    logger.removeSink("ui");
+
+    LUM_CHECK_EQ(records->size(), size_t{3});
+    if (records->size() != 3) return;
+    LUM_CHECK_EQ((*records)[0].botId, first.value());
+    LUM_CHECK_EQ((*records)[0].botName, "first");
+    LUM_CHECK_EQ((*records)[0].message, "log-attribution: first\t123\ttrue");
+    LUM_CHECK_EQ((*records)[1].botId, second.value());
+    LUM_CHECK_EQ((*records)[1].botName, "second");
+    LUM_CHECK((*records)[1].level == core::LogLevel::Warn);
+    LUM_CHECK_EQ((*records)[1].message, "log-attribution: second message");
+    LUM_CHECK_EQ((*records)[2].botId, 0u);
+    LUM_CHECK((*records)[2].botName.empty());
+    LUM_CHECK_EQ((*records)[2].message, "log-attribution: 42");
+}
+
+LUM_TEST(LuaRuntime, suggestsCloseGlobalNamesOnlyForNilGlobalErrors) {
+    LuaRuntime runtime;
+
+    const Result<std::string> typo = runtime.run("pritn('hello')", "typo");
+    LUM_CHECK(typo.hasError());
+    LUM_CHECK(runtime.lastError().find("Did you mean print?") != std::string::npos);
+
+    const Result<std::string> unrelated = runtime.run("error('boom')", "unrelated");
+    LUM_CHECK(unrelated.hasError());
+    LUM_CHECK(runtime.lastError().find("boom") != std::string::npos);
+    LUM_CHECK(runtime.lastError().find("Did you mean") == std::string::npos);
 }
 
 LUM_TEST(LuaRuntime, callsGlobalFunctions) {
@@ -1518,6 +1576,26 @@ LUM_TEST(ProviderToken, tokenCleaningExtractsAndDecodes) {
     LUM_CHECK_EQ(lower.provider.token, std::string(97, 'B') + "/==");
 }
 
+LUM_TEST(ProviderToken, tokenIdentityIsTheTokenForRecordsAndTheWholeTextOtherwise) {
+    const std::string token(100, 'H');
+    const std::string rid = "000000000000000018DD01C91ED13830";
+    const std::string mac = "02:64:B9:9F:89:D6";
+    // A provider record: the identity is the token field, so the same account
+    // imported in two shapes (or under two labels) still collides.
+    const std::string recordA = "code|" + token + "|" + mac + "|" + rid + "|2";
+    const std::string recordB = "label|" + token + "|" + mac + "|" + rid + "|2|VID9";
+    LUM_CHECK_EQ(zephyr::bot::tokenIdentity(recordA), token);
+    LUM_CHECK_EQ(zephyr::bot::tokenIdentity(recordB), token);
+    LUM_CHECK_EQ(zephyr::bot::tokenIdentity(recordA), zephyr::bot::tokenIdentity(recordB));
+    // A bare ltoken: the whole text is the identity, and two different tokens
+    // never collide.
+    const std::string bare1(96, 'A');
+    const std::string bare2(96, 'B');
+    LUM_CHECK_EQ(zephyr::bot::tokenIdentity(bare1), bare1);
+    LUM_CHECK(bare1 != bare2);
+    LUM_CHECK(zephyr::bot::tokenIdentity(bare1) != zephyr::bot::tokenIdentity(bare2));
+}
+
 LUM_TEST(ProviderToken, nothVidSurvivesNormalize) {
     const std::string token(100, 'H');
     const std::string rid = "000000000000000018DD01C91ED13830";
@@ -1652,6 +1730,76 @@ struct ScriptRun {
     bool loaded = false;
     [[nodiscard]] zephyr::scripting::LuaRuntime* runtime() const { return script.runtime(); }
 };
+
+std::vector<uint8_t> seedItemsDat(uint32_t growTime) {
+    protocol::ByteWriter writer;
+    writer.writeU16(26);
+    writer.writeU32(2);
+    constexpr char key[] = "PBG892FXX982ABC*";
+    const auto writeSeed = [&writer, &key](uint32_t id, uint32_t seedGrowTime) {
+    writer.writeU32(id);
+    writer.writeU16(0);
+    writer.writeU8(game::itemType::kSeed);
+    writer.writeU8(0);
+    constexpr std::string_view name = "Dirt Seed";
+    writer.writeU16(static_cast<uint16_t>(name.size()));
+    for (size_t i = 0; i < name.size(); ++i) {
+        writer.writeU8(static_cast<uint8_t>(name[i]) ^
+                       static_cast<uint8_t>(key[(id % 16 + i) % 16]));
+    }
+    const auto string = [&writer](std::string_view value = {}) {
+        writer.writeU16(static_cast<uint16_t>(value.size()));
+        if (!value.empty()) writer.writeBytes(value.data(), value.size());
+    };
+    string("tiles_page1.rttex");
+    writer.writeU32(0);
+    writer.writeU8(0);
+    writer.writeU32(0);
+    writer.writeU8(0);
+    writer.writeU8(0);
+    writer.writeU8(1);
+    writer.writeU8(0);
+    writer.writeU8(0);
+    writer.writeU8(0);
+    writer.writeU32(0);
+    writer.writeU8(0);
+    writer.writeU16(0);
+    writer.writeU8(0);
+    string();
+    writer.writeU32(0);
+    writer.writeU32(0);
+    for (int i = 0; i < 4; ++i) string();
+    for (int i = 0; i < 4; ++i) writer.writeU8(0);
+    writer.writeU32(0xFFFFFFFFu);
+    writer.writeU32(0xFFFFFFFFu);
+    writer.writeU32(0);
+    writer.writeU32(seedGrowTime);
+    writer.writeU16(0);
+    writer.writeU16(0);
+    for (int i = 0; i < 3; ++i) string();
+    for (int i = 0; i < 80; ++i) writer.writeU8(0);
+    string();
+    for (int i = 0; i < 13; ++i) writer.writeU8(0);
+    writer.writeU32(0);
+    writer.writeU32(0);
+    for (int i = 0; i < 25; ++i) writer.writeU8(0);
+    string();
+    string();
+    writer.writeU32(0);
+    writer.writeU32(0);
+    for (int i = 0; i < 9; ++i) writer.writeU8(0);
+    writer.writeU16(0);
+    string("seed readiness test");
+    writer.writeU32(0);
+    writer.writeU8(0);
+    string();
+    writer.writeU32(0);
+    writer.writeU8(0);
+    };
+    writeSeed(3, growTime);
+    writeSeed(5, 0);
+    return writer.take();
+}
 
 } // namespace
 
@@ -2197,6 +2345,84 @@ LUM_TEST(BotApi, autofarmTogglesFilterAndRange) {
     core::Storage::setDefaultRoot(std::string());
 }
 
+LUM_TEST(WorldApi, reportsTreeReadinessFromSeedAgeAndCatalogueGrowTime) {
+    zephyr::game::ItemDatabase items;
+    LUM_CHECK(items.loadFromBuffer(seedItemsDat(30)).isOk());
+    bot::BotConfig config;
+    config.name = "tree-api";
+    bot::BotManager manager(nullptr, nullptr, &items);
+    const auto created = manager.create(config);
+    LUM_CHECK(created.hasValue());
+    if (!created.hasValue()) return;
+    bot::Bot* owner = manager.find(created.value());
+    WorldBuilder builder;
+    builder.begin("FARM", 6, 1, 6);
+    WorldBuilder::tile(builder.writer, 3, 0, 0, game::tileFlags::kIsSeedling,
+                       game::tileExtra::kSeed, {}, 29);
+    WorldBuilder::tile(builder.writer, 3, 0, 0, game::tileFlags::kIsSeedling,
+                       game::tileExtra::kSeed, {}, 30);
+    WorldBuilder::tile(builder.writer, 2, 0, 0, 0);
+    WorldBuilder::tile(builder.writer, 5, 0, 0, game::tileFlags::kIsSeedling,
+                       game::tileExtra::kSeed, {}, 100000);
+    WorldBuilder::tile(builder.writer, 5, 0, 0, 0, game::tileExtra::kSeed, {}, 0);
+    WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+    LUM_CHECK(owner->loadWorldData(builder.finish()).isOk());
+
+    ScriptRun run("tree-ready", R"(
+        local growing = getTile(0, 0)
+        local ripe = getTile(1, 0)
+        local block = getTile(2, 0)
+        local unknown = getTile(3, 0)
+        local matureUnknownGrowTime = getTile(4, 0)
+        age = growing.seed_age
+        growingReady = growing:isReadyToHarvest()
+        ripeReady = ripe:isReadyToHarvest()
+        ripeAge = ripe.seed_age
+        blockReady = block:isReadyToHarvest()
+        emptyReady = getTile(5, 0):isReadyToHarvest()
+        unknownReady = unknown:isReadyToHarvest()
+        matureUnknownGrowTimeReady = matureUnknownGrowTime:isReadyToHarvest()
+        tamperedReady = (function()
+            ripe.seed_age = 0
+            ripe.fg = 2
+            return ripe:isReadyToHarvest()
+        end)()
+        legacyHarvest = ripe:canHarvest()
+    )", &items, &manager, owner);
+    LUM_CHECK(run.loaded);
+    lua_State* lua = run.runtime()->state();
+    lua_getglobal(lua, "age");
+    LUM_CHECK_EQ(lua_tointeger(lua, -1), lua_Integer{29});
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "growingReady");
+    LUM_CHECK(lua_toboolean(lua, -1) == 0);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "ripeReady");
+    LUM_CHECK(lua_toboolean(lua, -1) != 0);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "ripeAge");
+    LUM_CHECK_EQ(lua_tointeger(lua, -1), lua_Integer{30});
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "blockReady");
+    LUM_CHECK(lua_toboolean(lua, -1) == 0);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "emptyReady");
+    LUM_CHECK(lua_toboolean(lua, -1) == 0);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "legacyHarvest");
+    LUM_CHECK(lua_toboolean(lua, -1) != 0);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "unknownReady");
+    LUM_CHECK(lua_toboolean(lua, -1) == 0);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "matureUnknownGrowTimeReady");
+    LUM_CHECK(lua_toboolean(lua, -1) != 0);
+    lua_pop(lua, 1);
+    lua_getglobal(lua, "tamperedReady");
+    LUM_CHECK(lua_toboolean(lua, -1) != 0);
+    lua_pop(lua, 1);
+}
+
 LUM_TEST(BotApi, statusSpeaksTheDocumentedVocabularyAndReconnectIsReal) {
     // The Lucifer-style farm script waits with `while bot.status ~=
     // BotStatus.online`. `bot.status` returned the BotState display name
@@ -2412,3 +2638,209 @@ LUM_TEST(RotationAPI, zephyrPlanAndLuciferWorldManagerShareOneConfig) {
 }
 
 LUM_TEST_MAIN()
+
+
+LUM_TEST(LuaRuntime, memoryBudgetRejectsOversizedAllocationsAndRecoversAfterCollection) {
+    ScriptRuntimeConfig config; config.memoryLimitKb = 256;
+    LuaRuntime runtime(config); LUM_CHECK(runtime.state() != nullptr);
+    const auto rejected = runtime.run("payload = string.rep('x', 1024 * 1024)", "too-large");
+    LUM_CHECK(rejected.hasError());
+    LUM_CHECK(runtime.lastError().find("memory") != std::string::npos);
+    LUM_CHECK(runtime.runCooperative("payload = string.rep('x', 1024 * 1024)", "cooperative-too-large").hasError());
+    LUM_CHECK(!runtime.suspended());
+    for (int batch = 0; batch < 20; ++batch) {
+        LUM_CHECK(!runtime.run("payload = string.rep('x', 96 * 1024)", "within-cap").hasError());
+        LUM_CHECK(!runtime.run("payload = nil", "release").hasError());
+        lua_gc(runtime.state(), LUA_GCCOLLECT);
+    }
+    LUM_CHECK(lua_gc(runtime.state(), LUA_GCCOUNT) < 256);
+    config.memoryLimitKb = 2048;
+    runtime.setConfig(config);
+    LUM_CHECK(!runtime.run("payload = string.rep('x', 1024 * 1024)", "raised-cap").hasError());
+}
+
+LUM_TEST(LuaRuntime, unlimitedMemoryAndSmallInitializationLimitsHaveDefinedBehavior) {
+    ScriptRuntimeConfig unlimited; unlimited.memoryLimitKb = 0;
+    LuaRuntime runtime(unlimited); LUM_CHECK(runtime.state() != nullptr);
+    LUM_CHECK(!runtime.run("payload = string.rep('x', 128 * 1024)", "unlimited").hasError());
+    for (const size_t kilobytes : {size_t{1}, size_t{8}, size_t{16}}) {
+        ScriptRuntimeConfig tiny; tiny.memoryLimitKb = kilobytes;
+        LuaRuntime bounded(tiny);
+        // The allocator or protected standard-library initialization rejects it cleanly.
+        LUM_CHECK(bounded.state() == nullptr);
+        LUM_CHECK(bounded.run("return 1", "unavailable").hasError());
+    }
+}
+
+LUM_TEST(LuaRuntime, repeatedChunksAndErrorsPreserveTheCallingStack) {
+    LuaRuntime runtime;
+    lua_pushinteger(runtime.state(), 42);
+    for (int chunk = 0; chunk < 100; ++chunk) {
+        LUM_CHECK(!runtime.run("local value = 1 + 2", "repeat").hasError());
+        LUM_CHECK_EQ(lua_gettop(runtime.state()), 1);
+        LUM_CHECK(runtime.run("error('expected')", "error").hasError());
+        LUM_CHECK_EQ(lua_gettop(runtime.state()), 1);
+        LUM_CHECK(runtime.run("local = 3", "syntax").hasError());
+        LUM_CHECK_EQ(lua_gettop(runtime.state()), 1);
+    }
+    LUM_CHECK_EQ(lua_tointeger(runtime.state(), 1), lua_Integer{42});
+    lua_pop(runtime.state(), 1);
+}
+
+LUM_TEST(LuaRuntime, syntaxErrorsUseTheLoaderStatusForBothExecutionModes) {
+    LuaRuntime runtime;
+    const auto regular = runtime.run("local = 3", "regular");
+    LUM_CHECK(regular.hasError());
+    LUM_CHECK(regular.error().code() == core::ErrorCode::LUA_SYNTAX_ERROR);
+    const auto cooperative = runtime.runCooperative("local = 3", "cooperative");
+    LUM_CHECK(cooperative.hasError());
+    LUM_CHECK(cooperative.error().code() == core::ErrorCode::LUA_SYNTAX_ERROR);
+    LUM_CHECK_EQ(lua_gettop(runtime.state()), 0);
+}
+
+LUM_TEST(LuaRuntime, restartingAfterAnInterruptRestoresTheInstructionBudget) {
+    ScriptRuntimeConfig config; config.instructionBudget = 5000;
+    LuaRuntime runtime(config);
+    runtime.interrupt("stopped earlier");
+    const auto result = runtime.run("local sum=0; for i=1,100000 do sum=sum+i end", "restart");
+    LUM_CHECK(result.hasError());
+    LUM_CHECK(runtime.lastError().find("instruction budget") != std::string::npos);
+}
+
+
+LUM_TEST(BotApi, numericInputsRejectWrappingBeforeTargetingTilesOrItems) {
+    game::ItemDatabase items; items.loadBuiltIn();
+    bot::BotManager bots(nullptr, nullptr, &items);
+    const auto created = bots.create(bot::BotConfig{.name="numeric-validation"});
+    LUM_CHECK(created.hasValue());
+    auto* client = bots.find(created.value()); LUM_CHECK(client != nullptr);
+    WorldBuilder world; world.begin("NUMERIC",10,10,100);
+    for (int tile=0; tile<100; ++tile) WorldBuilder::tile(world.writer,0,0,0,0);
+    LUM_CHECK(client->loadWorldData(world.finish()).isOk());
+    client->players().setLocalPlayer(42);
+    client->players().add({.netId=42,.userId=7,.name="Numeric fixture",.x=1,.y=1});
+    client->inventory().applyUpdate(0,2,10);
+    ScriptRun run("numeric-validation", R"(
+        local b=getBot()
+        local function rejects(fn)
+            local ok=pcall(fn)
+            assert(not ok, 'an out-of-range value reached the underlying API')
+        end
+        rejects(function() b:move(4294967301,1) end)
+        rejects(function() b:punch(4294967301,1) end)
+        rejects(function() b:place(1,1,65538) end)
+        rejects(function() b:place(1,1,-65534) end)
+        rejects(function() b:wear(65538) end)
+        rejects(function() b:unwear(-1) end)
+        rejects(function() getTile(4294967297,1) end)
+        rejects(function() getItemCount(65538) end)
+        rejects(function() getItem(-1) end)
+        rejects(function() getInfo(4294967298) end)
+        local ok,message=b:drop(-1,1)
+        assert(ok==false and type(message)=='string')
+        ok,message=b:drop(65538,1)
+        assert(ok==false and type(message)=='string')
+        ok,message=b:moveTo(2147483647,0)
+        assert(ok==false and type(message)=='string')
+        assert(getTile(1,1).x==1)
+        assert(getItem(2).id==2 and getItemCount(2)==10)
+        assert(type(b.x)=='number' and type(b.y)=='number')
+    )", &items, &bots, client);
+    LUM_CHECK_MSG(run.loaded, run.script.info().lastError.c_str());
+    LUM_CHECK_EQ(client->localPlayer()->x,1);
+    LUM_CHECK_EQ(client->localPlayer()->y,1);
+    LUM_CHECK_EQ(client->inventory().countOf(2),10u);
+}
+
+
+LUM_TEST(BotApi, unsupportedIdentityAndAppearanceSettersNeverClaimSuccess) {
+    bot::BotManager bots(nullptr,nullptr,nullptr);
+    const auto created=bots.create(bot::BotConfig{.name="unsupported-setters"});
+    LUM_CHECK(created.hasValue());
+    auto* client=bots.find(created.value());
+    ScriptRun run("unsupported-setters", R"(
+        local b=getBot()
+        for _,call in ipairs({
+            function() return b:setSkin(2) end,
+            function() return b:setCountry('id') end,
+            function() return b:setMac('fixture') end,
+            function() return b:setRid('fixture') end,
+            function() return b:updateBot() end
+        }) do
+            local ok,message=call()
+            assert(ok==false and type(message)=='string' and message:find('not implemented'))
+        end
+        local ok,message=b:setSkin(99)
+        assert(ok==false and message:find('1 to 6'))
+    )", nullptr,&bots,client);
+    LUM_CHECK_MSG(run.loaded,run.script.info().lastError.c_str());
+}
+
+namespace {
+struct TileMutationAllocator {
+    lua_State* lua;
+    lua_Alloc original;
+    void* originalUserdata=nullptr;
+    game::World& world;
+    bool armed=true,changed=false;
+    TileMutationAllocator(lua_State* state,game::World& source):lua(state),world(source) {
+        original=lua_getallocf(lua,&originalUserdata);
+        lua_setallocf(lua,allocate,this);
+    }
+    ~TileMutationAllocator() {lua_setallocf(lua,original,originalUserdata);}
+    static void* allocate(void* userdata,void* pointer,size_t oldSize,size_t newSize) {
+        auto& self=*static_cast<TileMutationAllocator*>(userdata);
+        if(self.armed && newSize>0) {
+            self.armed=false;
+            // Emulate a network mutation exactly when Lua starts formatting its result.
+            const auto guard=self.world.writeGuard();
+            if(auto* tile=self.world.tile(0,0)) {tile->foreground=3;self.changed=true;}
+        }
+        return self.original(self.originalUserdata,pointer,oldSize,newSize);
+    }
+};
+}
+
+LUM_TEST(WorldApi, tileResultsUseOwnedSnapshotsBeforeLuaAllocates) {
+    game::ItemDatabase items;items.loadBuiltIn();
+    bot::Bot client(1,bot::BotConfig{},nullptr,&items);
+    WorldBuilder map;map.begin("SNAPSHOT",1,1,1);WorldBuilder::tile(map.writer,2,0,0,0);
+    LUM_CHECK(client.loadWorldData(map.finish()).isOk());
+    ScriptRun run("tile-snapshot","",&items,nullptr,&client);LUM_CHECK(run.loaded);
+    auto* lua=run.runtime()->state();
+    for(const char* name:{"getTile","getTiles","getTilesSafe"}) {
+        {const auto guard=client.world().world().writeGuard();client.world().world().tile(0,0)->foreground=2;}
+        const bool single=std::string_view(name)=="getTile";
+        // Prime the call frame before installing an allocator mutation point.
+        lua_getglobal(lua,name);if(single){lua_pushinteger(lua,0);lua_pushinteger(lua,0);}
+        LUM_CHECK_EQ(lua_pcall(lua,single?2:0,1,0),LUA_OK);lua_pop(lua,1);
+        lua_getglobal(lua,name);if(single){lua_pushinteger(lua,0);lua_pushinteger(lua,0);}
+        {
+            TileMutationAllocator allocator(lua,client.world().world());
+            LUM_CHECK_EQ(lua_pcall(lua,single?2:0,1,0),LUA_OK);
+            LUM_CHECK(allocator.changed);
+        }
+        if(!single) lua_rawgeti(lua,-1,1);
+        lua_getfield(lua,-1,"fg");
+        LUM_CHECK_EQ(lua_tointeger(lua,-1),lua_Integer{2});
+        lua_pop(lua,single?2:3);
+        LUM_CHECK_EQ(client.world().world().tileAt(0,0).foreground,uint16_t{3});
+    }
+}
+
+LUM_TEST(WorldApi, parentTileQueriesRejectMissingAndWrappingIndices) {
+    game::ItemDatabase items;items.loadBuiltIn();
+    bot::Bot client(1,bot::BotConfig{},nullptr,&items);
+    WorldBuilder map;map.begin("PARENT",2,1,2);
+    WorldBuilder::tile(map.writer,2,0,0,0);WorldBuilder::tile(map.writer,3,0,0,0);
+    LUM_CHECK(client.loadWorldData(map.finish()).isOk());
+    ScriptRun run("parent-validation",R"(
+        local w=getWorld()
+        assert(w:getTileParent({parent=0}).fg==2)
+        assert(w:getTileParent({parent=4294967296})==nil)
+        assert(w:getTileParent({parent=-1})==nil)
+        assert(w:getTileParent({parent='not an index'})==nil)
+        assert(w:getTileParent({})==nil)
+    )",&items,nullptr,&client);
+    LUM_CHECK_MSG(run.loaded,run.script.info().lastError.c_str());
+}

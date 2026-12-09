@@ -1,5 +1,7 @@
 #include "Scripting/Bindings/WorldAPI.hpp"
 
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -8,6 +10,8 @@
 #include "Game/Items/ItemDatabase.hpp"
 #include "Game/Players/Player.hpp"
 #include "Scripting/ScriptContext.hpp"
+#include "Scripting/LuaArguments.hpp"
+#include <optional>
 
 extern "C" {
 #include <lauxlib.h>
@@ -60,6 +64,8 @@ void pushTile(lua_State* lua, const game::Tile& tile) {
     lua_setfield(lua, -2, "fg");
     lua_pushinteger(lua, tile.foreground);
     lua_setfield(lua, -2, "foreground");
+    lua_pushinteger(lua, tile.seedAge);
+    lua_setfield(lua, -2, "seed_age");
     lua_pushinteger(lua, tile.extraKind);
     lua_setfield(lua, -2, "object");
     lua_pushinteger(lua, tile.flags);
@@ -103,6 +109,31 @@ void pushTile(lua_State* lua, const game::Tile& tile) {
         return 1;
     });
     lua_setfield(lua, -2, "canHarvest");
+
+    lua_pushinteger(lua, tile.foreground);
+    lua_pushinteger(lua, tile.seedAge);
+    lua_pushboolean(lua, tile.isSeed() ? 1 : 0);
+    lua_pushboolean(lua, tile.isSeedling() ? 1 : 0);
+    lua_pushcclosure(lua, [](lua_State* inner) -> int {
+        // Match GrowthClock::cropReady: a clear seedling flag is sufficient;
+        // a still-growing seed needs its known growTime and decoded age. Capture
+        // the real tile snapshot so Lua edits cannot manufacture a ripe crop.
+        const lua_Integer foreground = lua_tointeger(inner, lua_upvalueindex(1));
+        const lua_Integer age = lua_tointeger(inner, lua_upvalueindex(2));
+        const bool hasSeedExtra = lua_toboolean(inner, lua_upvalueindex(3)) != 0;
+        const bool seedling = lua_toboolean(inner, lua_upvalueindex(4)) != 0;
+        const game::ItemDatabase* items = itemDatabase(inner);
+        const game::ItemDefinition* item =
+            foreground > 0 && foreground <= 0xFFFF && items != nullptr
+                ? items->find(static_cast<uint32_t>(foreground))
+                : nullptr;
+        lua_pushboolean(inner, hasSeedExtra && item != nullptr && item->isSeedItem() &&
+                                    (!seedling ||
+                                     (item->growTime > 0 && age >= 0 &&
+                                      static_cast<uint64_t>(age) >= item->growTime)));
+        return 1;
+    }, 4);
+    lua_setfield(lua, -2, "isReadyToHarvest");
 
     lua_pushcfunction(lua, [](lua_State* inner) -> int {
         lua_getfield(inner, 1, "flags");
@@ -212,19 +243,24 @@ int getWorld(lua_State* lua) {
 
 int getTile(lua_State* lua) {
     bot::Bot* bot = worldBot(lua);
-    const auto x = static_cast<int32_t>(luaL_checkinteger(lua, 1));
-    const auto y = static_cast<int32_t>(luaL_checkinteger(lua, 2));
+    const auto x = checkedInteger<int32_t>(lua, 1);
+    const auto y = checkedInteger<int32_t>(lua, 2);
     if (bot == nullptr || !bot->hasWorld()) {
         lua_pushnil(lua);
         return 1;
     }
-    const game::Tile* tile = bot->world().world().tile(x, y);
-    if (tile == nullptr) {
+    std::optional<game::Tile> snapshot;
+    {
+        const auto& world = bot->world().world();
+        const auto guard = world.readGuard();
+        if (const auto* tile = world.tile(x, y)) snapshot = *tile;
+    }
+    if (!snapshot) {
         lua_pushnil(lua);
         return 1;
     }
-    // Stamp the coordinates so a tile pulled by index still knows where it is.
-    pushTile(lua, *tile);
+    // Lua allocation/error paths run after releasing the owning world's lock.
+    pushTile(lua, *snapshot);
     lua_pushinteger(lua, x);
     lua_setfield(lua, -2, "x");
     lua_pushinteger(lua, y);
@@ -232,57 +268,46 @@ int getTile(lua_State* lua) {
     return 1;
 }
 
-int getTiles(lua_State* lua) {
-    bot::Bot* bot = worldBot(lua);
-    lua_newtable(lua);
-    if (bot == nullptr || !bot->hasWorld()) {
-        return 1;
-    }
-    const game::World& world = bot->world().world();
-    // Only tiles that carry an object or a foreground item are interesting to
-    // a script, so the table stays small even in a large world.
-    int32_t index = 1;
+struct TileSnapshot {
+    int32_t x, y;
+    game::Tile tile;
+};
+
+std::vector<TileSnapshot> snapshotTiles(const game::World& world, bool includeEmpty) {
+    std::vector<TileSnapshot> snapshots;
+    const auto guard = world.readGuard();
+    if (includeEmpty) snapshots.reserve(world.tileCount());
     for (int32_t y = 0; y < world.height(); ++y) {
         for (int32_t x = 0; x < world.width(); ++x) {
-            const game::Tile& tile = world.tileAt(x, y);
-            if (tile.foreground == 0 && !tile.hasExtra()) {
-                continue;
-            }
-            pushTile(lua, tile);
-            lua_pushinteger(lua, x);
-            lua_setfield(lua, -2, "x");
-            lua_pushinteger(lua, y);
-            lua_setfield(lua, -2, "y");
-            lua_pushinteger(lua, index++);
-            lua_settable(lua, -3);
+            const auto& tile = world.tileAt(x, y);
+            if (includeEmpty || tile.foreground != 0 || tile.hasExtra())
+                snapshots.push_back({x, y, tile});
         }
+    }
+    return snapshots;
+}
+
+int getTileSnapshots(lua_State* lua, bool includeEmpty) {
+    bot::Bot* bot = worldBot(lua);
+    const auto snapshots = bot != nullptr ? snapshotTiles(bot->world().world(), includeEmpty)
+                                          : std::vector<TileSnapshot>{};
+    lua_newtable(lua);
+    int32_t index = 1;
+    for (const auto& snapshot : snapshots) {
+        pushTile(lua, snapshot.tile);
+        lua_pushinteger(lua, snapshot.x);
+        lua_setfield(lua, -2, "x");
+        lua_pushinteger(lua, snapshot.y);
+        lua_setfield(lua, -2, "y");
+        lua_rawseti(lua, -2, index++);
     }
     return 1;
 }
 
-/// world:getTilesSafe() — every tile, coordinates stamped. Lucifer's name for
-/// the full, non-live copy that is safe to iterate while iterating.
-int getTilesSafe(lua_State* lua) {
-    bot::Bot* bot = worldBot(lua);
-    lua_newtable(lua);
-    if (bot == nullptr || !bot->hasWorld()) {
-        return 1;
-    }
-    const game::World& world = bot->world().world();
-    int32_t index = 1;
-    for (int32_t y = 0; y < world.height(); ++y) {
-        for (int32_t x = 0; x < world.width(); ++x) {
-            pushTile(lua, world.tileAt(x, y));
-            lua_pushinteger(lua, x);
-            lua_setfield(lua, -2, "x");
-            lua_pushinteger(lua, y);
-            lua_setfield(lua, -2, "y");
-            lua_pushinteger(lua, index++);
-            lua_settable(lua, -3);
-        }
-    }
-    return 1;
-}
+int getTiles(lua_State* lua) { return getTileSnapshots(lua, false); }
+
+// Every tile, including air: snapshot under the lock, format after unlocking.
+int getTilesSafe(lua_State* lua) { return getTileSnapshots(lua, true); }
 
 int getObjects(lua_State* lua) {
     bot::Bot* bot = worldBot(lua);
@@ -301,7 +326,7 @@ int getObjects(lua_State* lua) {
 /// world:getObject(oid) — one dropped item by uid.
 int getObject(lua_State* lua) {
     bot::Bot* bot = worldBot(lua);
-    const auto uid = static_cast<uint32_t>(luaL_checkinteger(lua, 1));
+    const auto uid = checkedInteger<uint32_t>(lua, 1);
     if (bot == nullptr || !bot->hasWorld()) {
         lua_pushnil(lua);
         return 1;
@@ -323,8 +348,8 @@ int getPlayers(lua_State* lua) {
         return 1;
     }
     int32_t index = 1;
-    for (const game::Player* player : bot->players().snapshot()) {
-        pushPlayer(lua, *player);
+    for (const game::Player& player : bot->players().playerSnapshots()) {
+        pushPlayer(lua, player);
         lua_rawseti(lua, -2, index++);
     }
     return 1;
@@ -347,7 +372,7 @@ int getNpcs(lua_State* lua) {
 /// getNPC(id) — one NPC by its world id.
 int getNpc(lua_State* lua) {
     bot::Bot* bot = worldBot(lua);
-    const auto id = static_cast<int>(luaL_checkinteger(lua, 1));
+    const auto id = checkedInteger<int>(lua, 1);
     if (bot == nullptr || !bot->hasWorld()) {
         lua_pushnil(lua);
         return 1;
@@ -397,44 +422,39 @@ int worldTileCount(lua_State* lua) {
 /// the world lock tile is open, which is the honest mapping.
 int worldIsPublic(lua_State* lua) {
     bot::Bot* bot = worldBot(lua);
-    if (bot == nullptr || !bot->hasWorld()) {
-        lua_pushboolean(lua, 0);
-        return 1;
+    bool isPublic=false;
+    if(bot!=nullptr && bot->hasWorld()) {
+        const auto& world=bot->world().world();
+        const auto guard=world.readGuard();
+        const auto lockIndex=world.worldLockIndex();
+        int32_t x=0,y=0;
+        if(lockIndex>=0 && world.fromIndex(lockIndex,x,y)) {
+            const auto* tile=world.tile(x,y);
+            isPublic=tile && tile->isOpenToPublic();
+        }
     }
-    const int32_t lockIndex = bot->world().world().worldLockIndex();
-    if (lockIndex < 0) {
-        lua_pushboolean(lua, 0);
-        return 1;
-    }
-    int32_t x = 0;
-    int32_t y = 0;
-    if (!bot->world().world().fromIndex(lockIndex, x, y)) {
-        lua_pushboolean(lua, 0);
-        return 1;
-    }
-    const game::Tile* tile = bot->world().world().tile(x, y);
-    lua_pushboolean(lua, tile != nullptr && tile->isOpenToPublic() ? 1 : 0);
+    lua_pushboolean(lua,isPublic);
     return 1;
 }
 
 int isWalkable(lua_State* lua) {
     bot::Bot* bot = worldBot(lua);
-    const auto x = static_cast<int32_t>(luaL_checkinteger(lua, 1));
-    const auto y = static_cast<int32_t>(luaL_checkinteger(lua, 2));
+    const auto x = checkedInteger<int32_t>(lua, 1);
+    const auto y = checkedInteger<int32_t>(lua, 2);
     lua_pushboolean(lua, bot != nullptr && bot->world().isWalkable(x, y) ? 1 : 0);
     return 1;
 }
 
 int findItem(lua_State* lua) {
     bot::Bot* bot = worldBot(lua);
-    const auto itemId = static_cast<uint16_t>(luaL_checkinteger(lua, 1));
+    const auto itemId = checkedInteger<uint16_t>(lua, 1);
     if (bot == nullptr || !bot->hasWorld()) {
         lua_pushnil(lua);
         return 1;
     }
-    const game::Player* player = bot->localPlayer();
-    const auto fromX = player != nullptr ? player->x : 0;
-    const auto fromY = player != nullptr ? player->y : 0;
+    const auto player = bot->players().playerSnapshot(bot->localPlayerNetId());
+    const auto fromX = player.has_value() ? player->x : 0;
+    const auto fromY = player.has_value() ? player->y : 0;
     int32_t x = 0;
     int32_t y = 0;
     if (!bot->world().world().findHarvestable(itemId, fromX, fromY, x, y)) {
@@ -456,8 +476,8 @@ int findPath(lua_State* lua) {
         lua_pushstring(lua, "no world loaded");
         return 2;
     }
-    const game::Player* player = bot->localPlayer();
-    if (player == nullptr) {
+    const auto player = bot->players().playerSnapshot(bot->localPlayerNetId());
+    if (!player) {
         lua_pushnil(lua);
         lua_pushstring(lua, "no local player");
         return 2;
@@ -465,8 +485,8 @@ int findPath(lua_State* lua) {
     PathRequest request;
     request.startX = player->x;
     request.startY = player->y;
-    request.goalX = static_cast<int32_t>(luaL_checkinteger(lua, 1));
-    request.goalY = static_cast<int32_t>(luaL_checkinteger(lua, 2));
+    request.goalX = checkedInteger<int32_t>(lua, 1);
+    request.goalY = checkedInteger<int32_t>(lua, 2);
 
     Result<PathResult> path = Pathfinder::find(bot->world().world(), request);
     if (path.hasError()) {
@@ -491,8 +511,8 @@ int findPath(lua_State* lua) {
 /// world:isValidPosition(x, y) — inside the world bounds.
 int worldIsValidPosition(lua_State* lua) {
     bot::Bot* bot = worldBot(lua);
-    const auto x = static_cast<int32_t>(luaL_checkinteger(lua, 1));
-    const auto y = static_cast<int32_t>(luaL_checkinteger(lua, 2));
+    const auto x = checkedInteger<int32_t>(lua, 1);
+    const auto y = checkedInteger<int32_t>(lua, 2);
     lua_pushboolean(lua, bot != nullptr && bot->hasWorld() &&
                              bot->world().world().inBounds(x, y)
                          ? 1
@@ -503,8 +523,8 @@ int worldIsValidPosition(lua_State* lua) {
 /// world:hasAccess(x, y) — the tile is walkable for the bot.
 int worldHasAccess(lua_State* lua) {
     bot::Bot* bot = worldBot(lua);
-    const auto x = static_cast<int32_t>(luaL_checkinteger(lua, 1));
-    const auto y = static_cast<int32_t>(luaL_checkinteger(lua, 2));
+    const auto x = checkedInteger<int32_t>(lua, 1);
+    const auto y = checkedInteger<int32_t>(lua, 2);
     lua_pushboolean(lua, bot != nullptr && bot->hasWorld() && bot->world().isWalkable(x, y) ? 1 : 0);
     return 1;
 }
@@ -532,19 +552,23 @@ int worldGetTileParent(lua_State* lua) {
         return 1;
     }
     lua_getfield(lua, 2, "parent");
-    const lua_Integer parentIndex = lua_tointeger(lua, -1);
-    int32_t x = 0;
-    int32_t y = 0;
-    if (!bot->world().world().fromIndex(static_cast<int32_t>(parentIndex), x, y)) {
-        lua_pushnil(lua);
-        return 1;
+    int converted=0;
+    const auto parentIndex=lua_tointegerx(lua,-1,&converted);
+    lua_pop(lua,1);
+    if(!converted || parentIndex<0 || parentIndex>std::numeric_limits<int32_t>::max()) {
+        lua_pushnil(lua);return 1;
     }
-    const game::Tile* tile = bot->world().world().tile(x, y);
-    if (tile == nullptr) {
-        lua_pushnil(lua);
-        return 1;
+    int32_t x=0,y=0;
+    std::optional<game::Tile> snapshot;
+    {
+        const auto& world=bot->world().world();
+        const auto guard=world.readGuard();
+        if(world.fromIndex(static_cast<int32_t>(parentIndex),x,y)) {
+            if(const auto* tile=world.tile(x,y)) snapshot=*tile;
+        }
     }
-    pushTile(lua, *tile);
+    if(!snapshot) {lua_pushnil(lua);return 1;}
+    pushTile(lua,*snapshot);
     lua_pushinteger(lua, x);
     lua_setfield(lua, -2, "x");
     lua_pushinteger(lua, y);
@@ -555,8 +579,8 @@ int worldGetTileParent(lua_State* lua) {
 /// world:getLocal() — the local player table, or nil.
 int worldGetLocal(lua_State* lua) {
     bot::Bot* bot = worldBot(lua);
-    const game::Player* player = bot != nullptr ? bot->localPlayer() : nullptr;
-    if (player == nullptr) {
+    const auto player = bot != nullptr ? bot->players().playerSnapshot(bot->localPlayerNetId()) : std::nullopt;
+    if (!player) {
         lua_pushnil(lua);
         return 1;
     }
@@ -571,13 +595,13 @@ int worldGetPlayer(lua_State* lua) {
         lua_pushnil(lua);
         return 1;
     }
-    const game::Player* player = nullptr;
+    std::optional<game::Player> player;
     if (lua_isnumber(lua, 2)) {
-        player = bot->players().find(static_cast<int32_t>(lua_tointeger(lua, 2)));
+        player = bot->players().playerSnapshot(checkedInteger<int32_t>(lua, 2));
     } else if (lua_isstring(lua, 2)) {
-        player = bot->players().find(lua_tostring(lua, 2));
+        player = bot->players().playerSnapshot(std::string_view(lua_tostring(lua, 2)));
     }
-    if (player == nullptr) {
+    if (!player) {
         lua_pushnil(lua);
         return 1;
     }

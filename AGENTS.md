@@ -1,5 +1,340 @@
 # AGENTS.md
 
+## 2026-12-10 (e): Factory's Enable says why it is dead, and queueing works offline
+
+The Factory card's switch was disabled with **no reason shown** — the card's
+own `coloredText` only fires `!running && !ready.isOk()`, so the two other
+cases (bot offline, another task in the queue) left a dead switch and no
+explanation, which reads as "factory is broken":
+
+- The hint is now always drawn (`factoryHint`, the Dirt Farm card's shape):
+  "Stop Factory." / "Stop the other automation first." / "Starts when the bot
+  connects." / the validation message, whichever applies.
+- **Being offline no longer blocks queueing.** `FactoryTask::update` already
+  waits for an online session (every door-target test relies on it), so the
+  card now requires only an idle queue; an offline bot queues the task and it
+  starts when the session connects. The `ready` validation (world syntax, row,
+  PnB tile, storage distance, seed id) still gates the switch.
+
+Debug x64, 2026-12-10: six suites **778 passed, 0 failed** — UITests 76,
+GameTests 502, ProtocolTests 45, SmokeTests 79, CoreTests 50, LicenseTests 26.
+The Factory card verified visually through `tools/capture-zephyr.ps1`. No live
+game session was run.
+
+## 2026-12-10 (d): world view shows player names, not characters
+
+Characters are gone from the canvas (block (c)), so the canvas now draws **name
+labels only** at each player's tile — the owner's convention from the game:
+
+- `WorldCanvas::playerNameColor(isOwner, hasAccess, isLocal)`: the selected bot
+  is the accent (it must stay findable at any zoom); the world lock's owner is
+  green `#56C866`; a player the lock grants access to is light green
+  `#A0EAA0`; everyone else is the primary text colour. Owner wins over access.
+- Ownership comes from the world lock tile: `worldLockIndex()`'s tile
+  `objectData` is compared with `Player::userId`; access uses
+  `World::hasLockAccess` on the lock tile. The read guard is released before
+  `hasLockAccess` (it takes its own shared lock — nesting would deadlock).
+- Labels draw with a black drop shadow, centred above the tile, and only when
+  the tile is at least 10 px wide; the local bot's name ignores that floor so
+  "where am I" survives a full-world fit. Signal-jammer hiding
+  (`hiddenBySignalJammer`) is honoured again for the local label.
+- `WorldCanvasState::showPlayerNames` (default true) and a **Names** checkbox in
+  the World page's View menu control it. Pinned by
+  `WorldCanvas.playerNamesShowOwnerGreenAndAccessLightGreen`, which reads the
+  draw-list vertex colours for owner/access/guest and checks the pure ordering.
+
+Debug x64, 2026-12-10: six suites **778 passed, 0 failed** — UITests 76,
+GameTests 502, ProtocolTests 45, SmokeTests 79, CoreTests 50, LicenseTests 26.
+No live game session was run.
+
+## 2026-12-10 (c): GrowScan scroll, inventory bulk, PnB modes and pacing
+
+Five requests from the owner's live session, each a concrete defect:
+
+- **GrowScan scrolls again.** The blocks/drops tables used to fill the remaining
+  height and carry `ScrollY` themselves; nested inside the bot-detail page's own
+  scrolling child the wheel had two windows to argue over and rows could not be
+  reached. Both tables now sit in one child (`##growscan_blocks_scroll` /
+  `##growscan_drops_scroll`) that owns the scroll, and the table grows to its
+  rows — the same shape the log list uses. `EndChild` is unconditional, the
+  table's `begin/end` are balanced through the clipped path.
+- **Drop / Trash amount sits at the top of the Inventory tab and is always
+  visible.** It used to be drawn only under a *selected* stack, so clearing a
+  bag was select → scroll → adjust → drop, per stack. One persistent slider
+  per bot (`inventoryQuantities_`) now lives under the stack count; the action
+  row below the table reads it. The actions themselves are unchanged (still
+  `dropFromInventory` / `trash`, limited to current stock).
+- **Place & Break has two switches** (`BotConfig::placeBreakPunch` /
+  `placeBreakPlace`, replacing `placeBreakPunchOnly`): Enable Punch only =
+  break what stands on the selected tiles; Enable Place only = fill empty
+  tiles and never punch; both = the classic loop; neither refuses to start.
+  `start()` and `actionFor(..., punchOnly, placeOnly)` take the modes, and
+  the card says which mode is running. Persistence moved to
+  `place_break_punch` / `place_break_place`; a profile with the old
+  `place_break_punch_only` loads as punch-only.
+- **The loop finishes a break before placing the next block.** A pre-scan of
+  the selected cells sets `breakInProgress` while any tile still holds our
+  block with punch budget left, and the Place branch then waits instead of
+  filling the neighbouring tile. That is the live report "blm selesai hancur
+  blocknya udah pasang lagi di tile sebelahnya": the old loop placed on the
+  next empty cell while the current punch was inside its hit reset. Pinned by
+  `PlaceBreak.finishesTheBreakBeforePlacingTheNextTile`; the hit-gap timing
+  itself was already server-measured (`HitWindow`, §5.14/2026-11-10b).
+- **World setup no longer demands a storage world the bot does not need.**
+  `WorldSetupTask::start` and the card's blocker now check the bag first: a
+  bot already carrying the Small Lock / exactly one Signal Jammer starts
+  without a supplies world (`carriesSupplies`). A jammer sitting in the bag
+  used to leave the Enable button disabled behind "Enter the Supplies World.",
+  which read as the setup refusing to place it. Auto Dirt Farm and Auto Clear
+  World were already wrapping their work in `WorldSetupTask`; with this plus
+  the live-lock fix from the previous block, the jammer placement/activation
+  path runs without a relog.
+
+Debug x64, 2026-12-10: the six suites are **777 passed, 0 failed** — UITests
+75, GameTests 502, ProtocolTests 45, SmokeTests 79, CoreTests 50, LicenseTests
+26. The Farming card's two switches and the Inventory layout were verified
+through `tools/capture-zephyr.ps1`; GrowScan needs a loaded world and was not
+run live.
+
+## 2026-12-10 (b): world setup layout, live lock detection, tile offsets, Auto Wear
+
+Owner's live report: the world-setup automation could not see the Small Lock it
+had placed (until a relog), every tile readout sat one tile off the game's own,
+and the reference layout was wrong. Four fixes and one new feature, all pinned:
+
+- **The setup layout is the owner's** (`WorldSetupTask::update`, Acquire
+  phase): the Small Lock goes **directly above the White Door** (doorX,
+  doorY-1), the Signal Jammer **beside the lock** (lockX-1, lockY), and the
+  punch afterwards is what switches the jammer on. A lock/jammer already
+  standing on a neighbouring tile is *adopted*, not duplicated — placing them
+  by hand before enabling the task is the normal way to run it, and the old
+  fixed diagonal (doorX-1, doorY-1 / doorX, doorY-1) looked past them. When
+  both side tiles are blocked the task still fails with "clear the setup
+  tiles" (pinned), it never places the jammer where it was not asked to.
+- **A lock placed live is a lock without a relog**
+  (`Bot::applyTileChangeEcho`): the placement echo names the item and the
+  actor, and nothing else. The echo used to write only `foreground`, so
+  `isLock()`/`ownsLock()`/`hasLockAccess()` answered "unknown block" until the
+  next full map read — which is why the bot had to relog before world setup
+  could see its own lock. The echo now reconstructs what the map parser would
+  have read: `extraKind = kLock`, `objectData` = the actor's userId (the
+  placer's OnSpawn gives the net id its userId), and the other extras cleared.
+  Pinned by `Bot.aLockPlacedLiveIsALockWithoutARelog`.
+- **The off-by-one tile is the client's sprite offset**
+  (`game::playerTileX/Y` in Player.hpp): the retail client converts a world
+  position with `tile = floor((x+10)/32), floor((y+15)/32)` (gtproxy
+  docs/07-tuzaklar.md, verified against a real log: 1093,738 → 34,23). The
+  bare `floor(x/32)` Zephyr used put every readout, path step and automation
+  target one tile up-left of the game's. `PlayerManager::updatePosition` and
+  `Bot::dispatchGameUpdate`'s bounds/tile test both go through the helpers, so
+  they can never disagree. Pinned by
+  `PlayerManager.tileConversionCarriesTheClientsSpriteOffsets`.
+- **Auto Wear** (`BotConfig::AutoWearSettings`, `Bot::tickAutoWear`): one
+  wearable per bot, configured through Preferences (label + gear popup +
+  switch, the Auto Buy Pack shape). The gear asks for the item id (its own
+  clothing slot decides where it goes — 98 Pickaxe → hand) and the supplies
+  world in `WORLD|DOOR` form. On start and on every reconnect: the slot
+  already carrying the item does nothing; the item in the bag is worn in
+  place with **no** storage trip; only a missing item warps to the supplies
+  world, picks it up (`pickupMaterials`), wears it and returns. A corrected
+  id/world unblocks a refusal; persisted as `auto_wear` in bots.json.
+- **World view draws no player characters** (`WorldCanvas`): `drawCharacter`,
+  `playerColor` and `kMinCharacterPixels` are gone. The layered avatar
+  compositing was the most expensive and least verified part of the canvas,
+  and the world view exists to read the map; the Players tab is where a
+  player is inspected and wrenched. The two character tests went with the
+  feature they pinned. `WorldCanvasState::showPlayers` and the World page's
+  Players checkbox were removed with it.
+- **World → Controls keeps its header without a world** and gained the warp
+  box: "World to enter" + Go on the same row as the zoom controls, so entering
+  a world no longer detours through Main. The empty state stays for Worldview
+  and Scan.
+- **Every world-name field uppercases what is typed**
+  (`UIWidgets::worldNameField`): Bots panel world, World page warp, Main
+  overview, Auto Reconnect, Auto Buy Pack, Auto Wear, World Setup storage and
+  reclaim, Malady, Ghost hunt/pickup/storage, Hunt/Pickup/Loot, Factory
+  world/storage, Rotation storage, Cook storage/output, Fish storage, and
+  `worldSelectMenu`'s own box. Upper-cased after the edit, not an ImGui char
+  filter, so caret behaviour is stock; digits and `|DOOR` pass through.
+
+Debug x64, 2026-12-10: the six suites are **776 passed, 0 failed** — UITests
+75, GameTests 501, ProtocolTests 45, SmokeTests 79, CoreTests 50, LicenseTests
+26. Controls-with-warp-box and the Preferences Auto Wear row verified visually
+through `tools/capture-zephyr.ps1`. No live game session was run.
+
+## 2026-12-10: nxrth chrome parity (tabs, title bar, window controls)
+
+The owner asked for Zephyr's UI to look like the nxrth reference
+(`~/Desktop/Project/nxrth-main`, an ImGui app with the same deep-navy palette)
+while keeping every Zephyr feature. The palette and panel treatment had already
+been ported in an earlier pass (the `darkPalette()` navy values, the reference
+tab band, PanelBegin-style cards, the pill toggle); this pass finished the
+chrome:
+
+- **Tabs are content-sized and left-aligned** (`UIChrome.cpp`
+  `drawTopNavigation`), the way nxrth's `DrawTabBar` lays them out — they were
+  stretched edge to edge in equal columns before. The drop path (labels, then
+  bare glyphs) now measures the whole row instead of per-tab widths; the
+  Settings test still passes because it clicks the *last item*, not a computed
+  centre.
+- **The title bar is nxrth's**: a left chevron opens the app menu (version line,
+  Always on top, Lock window, Exit — `GLFW_FLOATING` and a new `windowLocked_`
+  that stops the drag), and the right side carries **four** red controls
+  (on-top, lock, minimise, close) instead of two. The reference's no-op
+  maximise glyph is deliberately not reproduced. The brand logo moved after the
+  chevron; the drag handle starts there too.
+- **Three new icons** (`icon::Lock` F023, `LockOpen` F3C1, `AlwaysOnTop` F0B2),
+  codepoints verified against both font files' cmap by parsing the sfnt tables
+  (no fontTools on this machine). **One encoding slip, and the test missed it:**
+  `\xEF\x80\xB2` decoded to U+F032 and rendered as a stray "B", but
+  `Icons.everyGlyphIsOneCodepointAndIsLoaded` only checks constants listed via
+  `ZEPHYR_ICON(...)` — the new ones were not listed, so the suite stayed green
+  with a wrong glyph. They are listed now; a wrong encoding fails the test.
+- Feature audit after the rework: **Switch** (per-bot control page) was already
+  gone before this rework — commit `ab8c34a` deleted the page; its panel still
+  compiles but nothing calls it. **GrowScan** is not lost: it lives in the bot
+  detail's World tab as the "Scan" sub-tab (`BotDetailPanel::drawWorld`). The
+  Import/export .txt drop targets name the Proxy page only, which still matches
+  what `droppedFiles_` routes.
+
+Debug x64, 2026-12-10: the six suites are **776 passed, 0 failed** — UITests
+77, GameTests 499, ProtocolTests 45, SmokeTests 79, CoreTests 50, LicenseTests
+26. (Counts grew from the 2026-11-28 block because the uncommitted working tree
+carries the earlier session's new tests.) Screenshots captured through
+`tools/capture-zephyr.ps1`; the app menu popup, the four controls and the
+left-aligned tabs verified visually. No live game session was run.
+
+## 2026-11-28: Global Banwave Monitor (client side)
+
+One telemetry collector per *process*, not per bot, plus a conservative
+disconnect policy. Both are function-local-static singletons
+(`TelemetryCollector::instance()`, `BanwaveConnectionManager::instance()`);
+each carries a `ponytail:` note saying to move the instance into `AppContext`
+if a second consumer ever needs it.
+
+What the client sends, and what it deliberately never sends:
+
+- `GET/POST` go to the **license server**, not a new service. Telemetry is
+  `POST /v1/telemetry` authenticated by the licence `code` + `machine_id`
+  (`Store.AuthorizeTelemetry` checks active/unexpired/`AllowsMachine` and
+  writes **no** licence row). The status the UI reads is `GET /v1/monitor/status`
+  (public, 20/min, no auth).
+- `src/Bot/TelemetryCollector.{hpp,cpp}`: async worker on the task pool, bounded
+  `kMaxQueuedEvents` queue, local suspension-text dedupe, batched flush every
+  10 s, status poll every 15 s, 8 s timeout. It owns its own `net::HttpClient`
+  so it never touches the shared cookie jar. A failed flush re-marks its samples
+  and events dirty and retries. Producers (`noteOnlineCount`, `noteSuspension`,
+  `noteBotState`) only enqueue POD under one mutex.
+- The wire body is `{code, machine_id, client_id, sent_at, samples[], events[],
+  bots[]}`. `client_id` is 32 hex chars from `std::random_device`, generated on
+  first enable and persisted. It is **not** derived from any device signal —
+  a stable-across-reinstall id is the fingerprint the PRD forbids. No password,
+  no ltoken, no proxy credential, no raw packet ever enters the body.
+
+`parseGlobalOnlineCount` reads the count off the two verified server lines and
+is pinned by `Monitor.parsesTheGlobalOnlineCountFromTheVerifiedServerLines`:
+
+```
+World NAME entered.  There are 0 other people here, 80,337 online.
+Where would you like to go? (80,603 online)
+```
+
+The count is the run of digits and commas immediately before the **last**
+`" online"`, so the first form's `"0 other people here"` is never picked, and
+commas are stripped rather than read as digits.
+
+Thresholds are stored as plain **fractions in 0.00–0.60** (`monitor.*_threshold`),
+never percentages: 0.60 is a 0.60 % player drop and never 60 %. The Settings
+slider is bounded to that range with a 0.01 snap on edit and a `%.2f%%` display,
+and a round trip through `config.json` is pinned by
+`Monitor.thresholdsAreFractionsAndSurviveARestart`. Settings live in a *section
+of the existing Settings page* (`UIManager::drawSettings`), not a new page.
+
+`src/Bot/BanwaveConnectionManager.{hpp,cpp}` is the protective policy, and every
+guarantee is asymmetric on purpose:
+
+- It only ever touches bots **it** stopped (`stoppedByMonitor_`).
+- A trip needs `status.ok && dropAvailable && drop >= max && isTripState(state)`;
+  `isTripState` is `SUSPECTED_BANWAVE`/`ELEVATED_ACTIVITY` only. An unavailable
+  endpoint (`SERVER_UNAVAILABLE`, `MONITORING_UNAVAILABLE`, `MAINTENANCE`,
+  `INSUFFICIENT_DATA`) **never** trips and **never** counts as a recovery —
+  that pair is `isRecoverySignal`, pinned by
+  `Monitor.anUnavailableBackendNeverTripsNorCountsAsARecovery`.
+- A suspended account (`BotState::Banned` or `loginHoldKind == "banned"`) is
+  never stopped-and-held twice over and never started, even by the manual
+  Resume (`resumeAll` skips suspended ids).
+- A bot that comes back **online while a trip is in force** can only be one the
+  user restarted by hand, so it is remembered in `optedOut_` and left alone
+  until the trip clears. Without this the trip loop re-stopped a bot the user
+  had just started on the very next tick — a second, less predictable autostart.
+- `RECOVERING` or a fresh valid drop `<= min` after the cooldown releases the
+  fleet. Turning the monitor off clears the arm set; it is not a resume.
+
+Driver: `Application::updateBanwaveMonitor()` runs each frame after the licence
+heartbeat. It parses the `monitor.*` keys into `MonitorConfig`, refreshes the
+licence code / machine id / server URL on a 30 s cadence (so a redeem or a
+server override is picked up without per-frame secrets I/O), feeds per-bot state
+from `BotManager::snapshots()`, then ticks the collector and the manager.
+
+The Settings section also shows **Online Clients** (distinct fresh client
+instances across every version, so one instance with a hundred bots counts once)
+and **Last Ban Rate** (`last_ban_rate`/`last_ban_at`, kept across outages and
+restarts). Thresholds slide 0.00–100.00 with 0.01 snaps; a value is a percentage,
+so 100 is a full drop, not 1.0. The backend exposes the same two numbers at
+`GET /v1/monitor/status` and the Discord bot renders them with `/monitor`
+(snapshot) and `/monitorpanel` (live, 10 s refresh, resumed after a restart).
+
+**Official-site cross-check** (asked for as "if no client is on, compare with
+real Growtopia's website online count and whether the server is up or in
+maintenance, scrape https://growtopiagame.com/"). The backend scrapes the public
+page `https://growtopiagame.com/detail` every 60 s (`monitor.official_url`,
+`official_interval_seconds`, `official_fallback_url`; see
+`luminous-license-server/go-server/internal/monitor/official.go`). The site
+renders "Server is down for maintenance!" when `online_user <= 0`, so **0 is
+the maintenance signal**. Status adds `official_status` (`up` | `maintenance` |
+`unknown`), `official_players`, `official_fresh`, `official_source`,
+`official_checked_at`. **Reference only: it never feeds `player_drop_percent`,
+which stays a median of fresh client telemetry; `MONITORING_UNAVAILABLE`
+(no sensor) is kept distinct from `SERVER_UNAVAILABLE` (the game is down).**
+With no sensors at all, a fresh `maintenance` reading is evidence of an outage;
+a fresh `up` reading keeps the no-telemetry state (`MONITORING_UNAVAILABLE` on a
+cold start, `INSUFFICIENT_DATA` once any telemetry has been seen) but adds the
+real number.
+A failed/stale reading keeps the last known value and is marked not fresh, never
+read as maintenance. The production VPS receives **403 from
+growtopiagame.com for every user agent**, so when the direct scrape fails the
+backend falls back to the already-integrated **NorthGems**
+`https://northgems.net/api/online` (UA `Zephyr-License-Bot/1.0`, Cloudflare),
+which reports `detail.src = "growtopia-official"`, rejects its own `stale`
+readings and any non-official source; `official_source` says which answered.
+Client `TelemetryCollector::parseMonitorStatus` parses the fields; Settings
+adds **Players Online (Zephyr)** and **Official Site (growtopiagame.com)**
+rows; Discord `monitorEmbed` adds **Official Site**; webhook
+`[Server] Unavailable` / `[Monitor] Insufficient telemetry` append
+`(official site: maintenance)` / `(official site: N online)` when fresh.
+Pinned by `monitor.official_test.go`, `TestOfficial*`, `TestClientWithoutSamples*`
+and `Monitor.parsesTheOfficialSiteReferenceFromTheStatusReply`. A client that
+reports connection state but no player sample is `INSUFFICIENT_DATA`, not an
+outage; only a fresh sample of zero is `SERVER_UNAVAILABLE`.
+
+Debug x64, 2026-11-28 final: the Release solution builds
+(`build-vs\x64\Release\Zephyr.exe`, ~16.06 MB; the post-build signing step warns
+`ARVC_PFX_PASSWORD not set`, which is not a build break), and the six suites are
+**583 passed, 0 failed** - UITests 66/0, GameTests 336/0, ProtocolTests 39/0,
+SmokeTests 66/0, CoreTests 50/0, LicenseTests 26/0. The three earlier
+collect-range failures are gone: `kMaxCollectRangeTiles` is back to the
+committed 25 and `BotAPI.cpp` formats its `1..N` refusal from that constant
+instead of a hardcoded `1..5`. Backend (Go) on the same day: `gofmt` clean,
+`go vet ./...` clean, `go test ./...` all ok, `go build` EXIT 0. The backend is
+deployed on the existing VPS (`zephyr-license.service`, binary sha256
+`7af17d58...b8242c`, webhook URL only in `/etc/sylphie-license.env` 0600); health,
+monitor status, a refused telemetry POST, a 204 webhook POST and the intact
+31-license `licenses.json` were verified after restart, and the official-site
+cross-check (`official_*`, `official_source=northgems.net`) was verified live.
+Rollback copies are in `/opt/zephyr-license/backups/20261128-050743` and
+`/opt/zephyr-license/backups/zephyr-license.20261128-061528`. No live game
+session was run; see `BW-MONITOR-REPORT.md` section 4.
+
 ## 2026-11-15: the AutoCollect switch is a standing order
 
 The switch only saved `auto_farm.autoCollect`; nothing acted on it, so

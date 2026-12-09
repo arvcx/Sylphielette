@@ -180,6 +180,7 @@ public:
     void clearRefusalCooldown();
     [[nodiscard]] const Session& session() const noexcept { return session_; }
     [[nodiscard]] ConnectionStats stats() const;
+    [[nodiscard]] uint32_t pingMs() const noexcept { return pingMs_.load(); }
 
     /// The persistent ENet wrapper. Observers can subscribe before connect() so
     /// lifecycle and packet events from the initial handshake are not missed.
@@ -301,7 +302,9 @@ public:
                                                         std::string_view token,
                                                         std::string_view platformIds,
                                                         std::string_view gameVersion,
-                                                        std::string_view deviceVersion, bool mobile);
+                                                        std::string_view deviceVersion, bool mobile,
+                                                        std::span<const std::pair<std::string,std::string>> fields = {});
+    void setIdentityRefresh(std::function<void(bool)> refresh) { identityRefresh_=std::move(refresh); }
 
     /// The device identity a redirect answers the door with.
     struct RedirectIdentity {
@@ -408,6 +411,7 @@ private:
     core::EventBus* bus_ = nullptr;
     LogSink logSink_;
     LogSink consoleSink_;
+    std::function<void(bool)> identityRefresh_; // Installed once before the bot can start.
     PacketSink packetSink_;
     /// Steady clock the capture lease expires at. 0 means disarmed.
     std::atomic<int64_t> captureUntilMs_{0};

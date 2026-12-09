@@ -124,6 +124,7 @@ bool looksLikePlatformId(std::string_view value) {
 
 std::string cleanTokenValue(std::string_view raw);
 std::string detectPlatform(const std::string& mac, const std::string& wk);
+std::string normalizePlatformName(std::string_view value);
 
 std::string_view takeColonPlatform(std::string_view& token) {
     const size_t colon = token.rfind(':');
@@ -149,17 +150,25 @@ std::string_view takeColonPlatform(std::string_view& token) {
 }
 
 void setCompactToken(std::string_view token, BotCredentials::ProviderToken& provider) {
-    const auto platform = takeColonPlatform(token);
+    const auto separator = token.find(':');
+    std::string platform;
+    if (separator != std::string_view::npos && separator <= 11 &&
+        looksLikeToken(token.substr(separator + 1))) {
+        platform = normalizePlatformName(token.substr(0, separator));
+        if (!platform.empty()) token.remove_prefix(separator + 1);
+    }
+    const auto suffix = takeColonPlatform(token);
     if (provider.platform.empty()) {
+        if (platform.empty()) platform = suffix;
         provider.platform = platform.empty() ? detectPlatform(provider.mac, provider.wk)
-                                             : std::string(platform);
+                                             : std::move(platform);
     }
     provider.token = cleanTokenValue(token);
 }
 
 /// Seller export used by the token lists this project receives:
 ///
-///   [CODE|]MAC:RID:WK:TOKEN[:PLATFORM]
+///   [CODE|]MAC:RID:[WK:][PLATFORM:]TOKEN[:PLATFORM]
 ///
 /// The first five colons belong to the MAC. The next three separate the
 /// identity fields. Read the remaining token and optional platform together.
@@ -176,10 +185,11 @@ bool parseCompactColonRecord(std::string_view text, BotCredentials::ProviderToke
         const size_t secondBar = payload.find('|');
         if (secondBar != std::string_view::npos) {
             const std::string platform = trim(payload.substr(secondBar + 1));
-            if (!looksLikePlatformId(platform)) {
+            provider.platform = normalizePlatformName(platform);
+            if (provider.platform.empty() && !looksLikePlatformId(platform)) {
                 return false;
             }
-            provider.platform = platform;
+            if (provider.platform.empty()) provider.platform = platform;
             payload = payload.substr(0, secondBar);
         }
     }
@@ -191,27 +201,23 @@ bool parseCompactColonRecord(std::string_view text, BotCredentials::ProviderToke
             separators[count++] = i;
         }
     }
-    // Masconon refreshed_v3: 8 subparts = MAC(6) + RID + TOKEN, no wk field.
-    // That is 7 separators; the wk falls back to NONE0.
-    if (count == 7) {
-        provider.mac = trim(payload.substr(0, separators[5]));
-        provider.rid = trim(payload.substr(separators[5] + 1,
-                                           separators[6] - separators[5] - 1));
-        provider.wk = "NONE0";
-        setCompactToken(payload.substr(separators[6] + 1), provider);
-        return looksLikeMac(provider.mac) && isHex32(provider.rid) &&
-               looksLikeToken(provider.token);
-    }
-    if (count != 8) {
-        return false;
-    }
-
+    if (count < 7) return false;
     provider.mac = trim(payload.substr(0, separators[5]));
     provider.rid = trim(payload.substr(separators[5] + 1,
                                        separators[6] - separators[5] - 1));
-    provider.wk = trim(payload.substr(separators[6] + 1,
-                                      separators[7] - separators[6] - 1));
-    setCompactToken(payload.substr(separators[7] + 1), provider);
+    std::string_view token = payload.substr(separators[6] + 1);
+    provider.wk = "NONE0";
+    if (count == 8) {
+        const auto field = trim(payload.substr(separators[6] + 1,
+                                               separators[7] - separators[6] - 1));
+        if (validWk(field)) {
+            provider.wk = field;
+            token = payload.substr(separators[7] + 1);
+        } else if (normalizePlatformName(field).empty() && !looksLikeToken(field)) {
+            return false;
+        }
+    }
+    setCompactToken(token, provider);
 
     return looksLikeMac(provider.mac) && isHex32(provider.rid) && validWk(provider.wk) &&
            looksLikeToken(provider.token);
@@ -380,8 +386,7 @@ bool parseColonFullRecord(std::string_view text, BotCredentials::ProviderToken& 
     provider.name = sub[0];
     provider.mac = mac;
     provider.rid = sub[7];
-    provider.token = cleanTokenValue(token);
-    provider.platform = detectPlatform(provider.mac, provider.wk);
+    setCompactToken(token, provider);
     return looksLikeToken(provider.token);
 }
 
@@ -556,10 +561,8 @@ bool parseProviderToken(std::string_view text, BotCredentials& out) {
                 if (i > tokenAt) token += ":";
                 token += sub[i];
             }
-            provider.token = cleanTokenValue(token);
-            provider.platform = suffixPlatform.empty()
-                                    ? detectPlatform(provider.mac, provider.wk)
-                                    : suffixPlatform;
+            provider.platform = suffixPlatform;
+            setCompactToken(token, provider);
         } else if (parts.size() == 5 && !looksLikeToken(parts[0]) &&
                    looksLikeToken(parts[1]) &&
                    (trim(parts[4]) == "NONE0" || isHex32(trim(parts[4])))) {
@@ -597,6 +600,22 @@ bool parseProviderToken(std::string_view text, BotCredentials& out) {
             // The leading code names the account, which the UI shows and which
             // checktoken echoes back as `aid`.
             provider.name = trim(parts[0]);
+        } else if (parts.size() == 4 && trim(parts[0]).find('@') != std::string::npos &&
+                   looksLikeToken(trim(parts[1]))) {
+            // Format 1 with the `wk` slot omitted: EMAIL|TOKEN|MAC|RID. A token
+            // is long and never a MAC, so this cannot be Format3 below.
+            // pandastore accepts the shape by locating the MAC itself; reading
+            // it as Format3 put the MAC in `rid` and every such line failed its
+            // 32-character RID check, so a seller export without `wk` imported
+            // nothing.
+            provider.name = trim(parts[0]);
+            provider.token = cleanTokenValue(parts[1]);
+            provider.mac = trim(parts[2]);
+            provider.rid = trim(parts[3]);
+            provider.wk = "NONE0";
+            provider.platform = suffixPlatform.empty()
+                                    ? detectPlatform(provider.mac, provider.wk)
+                                    : suffixPlatform;
         } else if (parts.size() == 4 &&
                    (trim(parts[0]).find('@') != std::string::npos ||
                     looksLikeMac(trim(parts[1])))) {
@@ -728,6 +747,14 @@ std::string canonicalProviderRecord(const BotCredentials::ProviderToken& provide
         out += "|vid:" + provider.vid;
     }
     return out;
+}
+
+std::string tokenIdentity(std::string_view text) {
+    BotCredentials creds;
+    if (looksLikeProviderToken(text) && parseProviderToken(text, creds)) {
+        return creds.provider.token;
+    }
+    return std::string(text);
 }
 
 namespace {

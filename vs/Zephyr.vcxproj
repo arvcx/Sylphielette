@@ -37,25 +37,6 @@
   </ItemDefinitionGroup>
   <ItemGroup><ClCompile Include="$(ZephyrSourceRoot)\main.cpp" /></ItemGroup>
   <ItemGroup><ResourceCompile Include="Zephyr.rc" /></ItemGroup>
-  <!-- Fonts are embedded (see Zephyr.rc), but UIFonts searches a folder beside
-       the exe first so a developer can swap a face without a rebuild. That folder
-       went stale once: it held JetBrainsMono-Regular.ttf while the loader asks for
-       CascadiaCode-Medium.ttf, and because the embedded set is only consulted when
-       the *UI* face is missing, the UI face loaded and the monospace face quietly
-       became Inter, so the console and log views lost their monospace with nothing
-       in the log to say so. Mirroring the folder means deleting what is no longer
-       in assets\fonts, which turned out to be a good way to empty the output
-       directory: the stale-file list is computed before the copy, and a run where
-       the source glob came up empty deleted everything already there. So this
-       copies and stops. The one stale file it was written for is gone from the
-       repository and from both output trees; nothing here needs to remove files. -->
-  <Target Name="StageFonts" AfterTargets="Build" Condition="Exists('$(ZephyrRoot)assets\fonts')">
-    <ItemGroup>
-      <FontSource Include="$(ZephyrRoot)assets\fonts\*.ttf" />
-      <FontSource Include="$(ZephyrRoot)assets\fonts\*.otf" />
-    </ItemGroup>
-    <Copy SourceFiles="@(FontSource)" DestinationFolder="$(OutDir)assets\fonts" SkipUnchangedFiles="true" Condition="'@(FontSource)' != ''" />
-  </Target>
   <!-- Release-only: sign the built exe so the UAC prompt shows the publisher as
        "Arvc" instead of "Unknown Publisher". Failure to sign is not fatal here
        (a machine without the certificate or the SDK still gets a working exe);

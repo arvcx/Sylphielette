@@ -53,6 +53,7 @@
   <ItemGroup>
     <ClCompile Include="$(ZephyrRoot)tests\GameTests.cpp" />
     <ClCompile Include="$(ZephyrRoot)tests\ProxyRelayTests.cpp" />
+    <ClCompile Include="$(ZephyrRoot)tests\CrimeTests.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="ZephyrEngine.vcxproj"><Project>{1537DCD5-6F6A-416B-88C7-C159827D76C4}</Project><ReferenceOutputAssembly>false</ReferenceOutputAssembly></ProjectReference>

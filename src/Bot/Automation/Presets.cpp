@@ -1,8 +1,10 @@
 ﻿#include "Bot/Automation/Presets.hpp"
 
 #include <algorithm>
+#include "Game/Text/ColorCodes.hpp"
 #include <cmath>
 #include <cctype>
+#include <random>
 #include <span>
 
 #include "Bot/Bot.hpp"
@@ -15,6 +17,8 @@
 #include "Bot/Farming/NoTileFarming.hpp"
 #include "Core/Logger.hpp"
 #include "Game/Inventory/Inventory.hpp"
+#include "Game/Items/ClothingSlot.hpp"
+#include "Game/Items/FishingItems.hpp"
 #include "Game/World/World.hpp"
 
 namespace zephyr::bot {
@@ -34,6 +38,11 @@ constexpr uint16_t kGemItemId = 112;
 bool isEssence(uint16_t itemId) {
     return itemId == 5024 || itemId == 5026 || itemId == 5028 || itemId == 5030;
 }
+
+constexpr std::string_view kMaladyWords[] = {
+    "apple", "bright", "candle", "dream", "eager", "forest", "gentle", "harbor",
+    "island", "jungle", "kindness", "lantern", "meadow", "nectar", "ocean", "puzzle",
+    "quiet", "river", "sunshine", "travel", "umbrella", "valley", "window", "yellow"};
 
 /// Chebyshev distance in tiles: max(|dx|, |dy|). This is the metric the game's
 /// own collect loop uses (Mori core.rs:2210 checks dx/dy absolutely, which is
@@ -210,7 +219,7 @@ TaskState AutoCollectTask::updateStanding(Bot& bot, uint64_t now, CollectCleanup
     bool found = false;
     for (const auto& item : drops) {
         const bool currency = item.itemId == kGemItemId || isEssence(item.itemId);
-        if (filtered(item) || (keepSetupSuppliesOnGround &&
+        if (filtered(item) || bot.isProtectedDrop(item) || (keepSetupSuppliesOnGround &&
             (item.itemId == kSetupSmallLock || item.itemId == kSetupSignalJammer))) {
             ++stats_.skipped;
             continue;
@@ -352,21 +361,86 @@ constexpr uint64_t kCastTimeoutMs = 30000;
 } // namespace
 
 core::Status AutoFishTask::start(Bot& bot) {
-    if (!settings_.configured()) {
-        return Error(ErrorCode::INVALID_ARGUMENT,
-                     "auto-fish needs a bait item and a water tile")
-            .with("bait", std::to_string(settings_.baitItem))
-            .with("tile", std::to_string(settings_.tileX) + "," + std::to_string(settings_.tileY));
-    }
+    const std::lock_guard lock(runMutex_);
     if (!bot.hasWorld()) {
         return Error(ErrorCode::BOT_NO_WORLD, "auto-fish needs the bot to be in a world");
     }
-    // The bait is a real item and the bag is the only place a real item id comes
-    // from, so this is checked here rather than when the queue was built (the
-    // preset can be built before the bot has logged in).
+    // A stale `bots.json` can name any bag id (the old dropdown offered every
+    // item), so the task refuses a bait that is not on the verified fishing
+    // list rather than throwing a Pickaxe at the water.
+    if (!game::fishing::isBait(settings_.baitItem)) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "the chosen bait is not a fishing bait")
+            .with("item", std::to_string(settings_.baitItem));
+    }
+    if (settings_.fishingRodItem != 0 && !game::fishing::isRod(settings_.fishingRodItem)) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "the chosen rod is not a fishing rod")
+            .with("item", std::to_string(settings_.fishingRodItem));
+    }
     if (!bot.inventory().has(settings_.baitItem)) {
         return Error(ErrorCode::ITEM_NOT_FOUND, "the bot does not carry the fishing bait")
             .with("item", std::to_string(settings_.baitItem));
+    }
+    const auto* local = bot.localPlayer();
+    if (local == nullptr) return Error(ErrorCode::PLAYER_NOT_FOUND, "Wait for the bot to spawn.");
+    fishingWorld_ = bot.world().name();
+    if ((settings_.standX < 0) != (settings_.standY < 0))
+        return Error(ErrorCode::INVALID_ARGUMENT, "Enter both fishing stand coordinates.");
+    if (settings_.standX < 0) {
+        settings_.standX = local->x;
+        settings_.standY = local->y;
+    }
+    if (settings_.keepItem == settings_.baitItem || game::fishing::isRod(settings_.keepItem))
+        return Error(ErrorCode::INVALID_ARGUMENT, "Choose a catch item rather than the fishing gear.");
+    if (!settings_.storageWorld.empty()) {
+        if (!BotConfig::AutoBuyPackSettings::validStorageWorld(settings_.storageWorld) ||
+            settings_.keepItem == 0)
+            return Error(ErrorCode::INVALID_ARGUMENT, "Enter a storage world and a fish item ID.");
+        std::ranges::transform(settings_.storageWorld, settings_.storageWorld.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        if (settings_.storageWorld == fishingWorld_)
+            return Error(ErrorCode::INVALID_ARGUMENT, "Use a different world for fish storage.");
+    }
+    const auto& world = bot.world().world();
+    if (settings_.tileX < 0 || settings_.tileY < 0) {
+        const auto* player = bot.localPlayer();
+        if (player == nullptr) return Error(ErrorCode::PLAYER_NOT_FOUND, "Wait for the bot to spawn.");
+        const auto water = game::fishing::nearestWaterTile(world, bot.items(), player->x, player->y);
+        if (!water) return Error(ErrorCode::INVALID_ARGUMENT, "No water tile found in this world.");
+        settings_.tileX = water->first;
+        settings_.tileY = water->second;
+    } else {
+        const auto guard = world.readGuard();
+        if (!world.inBounds(settings_.tileX, settings_.tileY)) {
+            return Error(ErrorCode::INVALID_ARGUMENT, "Fishing tile is outside this world.");
+        }
+    }
+    if (!world.isWalkable(settings_.standX, settings_.standY)) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "Fishing position is not walkable.");
+    }
+    // Equip the fishing rod if one is configured and present in the bag. A
+    // rod already in the hand is left alone: re-sending the activate packet
+    // would toggle it off on the server.
+    rodEquipPending_ = false;
+    if (settings_.fishingRodItem != 0) {
+        if (!bot.inventory().has(settings_.fishingRodItem)) {
+            return Error(ErrorCode::ITEM_NOT_FOUND, "the bot does not carry the fishing rod")
+                .with("item", std::to_string(settings_.fishingRodItem));
+        }
+        if (bot.inventory().equipped(game::clothingSlot::kHand) != settings_.fishingRodItem) {
+            const core::Status worn =
+                bot.wear(settings_.fishingRodItem, game::clothingSlot::kHand);
+            if (pacedOut(worn)) {
+                // Nothing was sent; update() retries before the first cast.
+                rodEquipPending_ = true;
+            } else if (!worn.isOk() &&
+                       bot.inventory().equipped(game::clothingSlot::kHand) !=
+                           settings_.fishingRodItem) {
+                // The local equip itself failed. A send failure is left to the
+                // first cast to report: by then the session is the problem.
+                rodEquipPending_ = false;
+                return worn;
+            }
+        }
     }
     phase_ = Phase::Cast;
     nextActionAtMs_ = 0;
@@ -375,6 +449,7 @@ core::Status AutoFishTask::start(Bot& bot) {
     casts_ = 0;
     reels_ = 0;
     failed_ = 0;
+    bot.stopWalk();
     return Status::ok();
 }
 
@@ -384,6 +459,25 @@ bool AutoFishTask::isBite(const Bot::ParticleHit& hit, uint64_t castAtMs, int32_
 }
 
 TaskState AutoFishTask::update(Bot& bot, uint64_t now) {
+    const std::lock_guard lock(runMutex_);
+    if (stopped_) return TaskState::Cancelled;
+    if (phase_ == Phase::ToStorage) return travel(bot, now, settings_.storageWorld, Phase::Deposit);
+    if (phase_ == Phase::Return) return travel(bot, now, fishingWorld_, Phase::Cast);
+    const auto& expected = phase_ == Phase::Deposit ? settings_.storageWorld : fishingWorld_;
+    if (!bot.hasWorld() || bot.world().name() != expected)
+        return fail(bot, "Fishing world or connection changed.");
+    if (rodEquipPending_) {
+        const core::Status worn = bot.wear(settings_.fishingRodItem, game::clothingSlot::kHand);
+        if (pacedOut(worn)) {
+            return TaskState::Waiting;
+        }
+        if (!worn.isOk() &&
+            bot.inventory().equipped(game::clothingSlot::kHand) != settings_.fishingRodItem) {
+            ++failed_;
+            return TaskState::Failed;
+        }
+        rodEquipPending_ = false;
+    }
     if (now < nextActionAtMs_) {
         return TaskState::Waiting;
     }
@@ -392,12 +486,31 @@ TaskState AutoFishTask::update(Bot& bot, uint64_t now) {
     case Phase::Cast:
     case Phase::Reel: {
         const bool reeling = phase_ == Phase::Reel;
+        if (!reeling) {
+            if (!bot.inventory().has(settings_.baitItem)) {
+                bot.log(core::LogLevel::Info, "auto-fish: out of bait");
+                return TaskState::Completed;
+            }
+            const auto* player = bot.localPlayer();
+            if (player == nullptr) return TaskState::Waiting;
+            if (player->x != settings_.standX || player->y != settings_.standY) {
+                const auto walk = bot.walkTo(settings_.standX, settings_.standY);
+                if (!walk.isOk() && !pacedOut(walk)) return fail(bot, "Cannot return to fishing position.");
+                nextActionAtMs_ = now + 500;
+                return TaskState::Waiting;
+            }
+        } else if (sortCatch_) {
+            beforeCatch_.clear();
+            for (const auto& entry : bot.inventory().entries()) beforeCatch_.emplace(entry.id, entry.count);
+        }
         bot.setActivity(reeling ? ActivityState::Idle : ActivityState::Placing);
-        // The cast and the reel are the same packet: the client sends one
-        // TileChangeRequest with the bait as `value` and the water tile as the
-        // target for each click (gtools `click_packet`, used by both
-        // `send_throw_packet` and `send_reel_packet`).
-        const core::Status status = bot.place(settings_.tileX, settings_.tileY, settings_.baitItem);
+        // Cast and reel both use fishAction which bypasses the reach check
+        // (fishing tiles can be far from the player) and sends the correct
+        // packet sequence: 3 packets for cast, 4 for reel (gtools click_packet
+        // + the extra STANDING State that removes the bobber).
+        const core::Status status = bot.sendFishAction(
+            settings_.tileX, settings_.tileY,
+            static_cast<int32_t>(settings_.baitItem), reeling);
         bot.setActivity(ActivityState::Idle);
         if (pacedOut(status)) {
             // Nothing was sent and the tile is still the target, so the next
@@ -406,13 +519,12 @@ TaskState AutoFishTask::update(Bot& bot, uint64_t now) {
             return TaskState::Waiting;
         }
         if (!status.isOk()) {
-            ++failed_;
-            return TaskState::Failed;
+            return fail(bot, status.error().toString());
         }
         if (reeling) {
             ++reels_;
-            // The catch is in the bag; throw again.
-            phase_ = Phase::Cast;
+            phase_ = sortCatch_ ? Phase::Catch : Phase::Cast;
+            deadline_ = now + 4500;
             nextActionAtMs_ = now + kRecastDelayMs;
             return TaskState::Waiting;
         }
@@ -438,16 +550,91 @@ TaskState AutoFishTask::update(Bot& bot, uint64_t now) {
         }
         return TaskState::Waiting;
     }
+    case Phase::Catch:
+        for (const auto& entry : bot.inventory().entries()) {
+            if (entry.id == settings_.baitItem || game::fishing::isRod(entry.id)) continue;
+            const auto old = beforeCatch_.find(entry.id);
+            const uint32_t previous = old == beforeCatch_.end() ? 0 : old->second;
+            if (entry.count <= previous) continue;
+            caughtItem_ = entry.id;
+            caughtCount_ = entry.count - previous;
+            dropPending_ = false;
+            if (caughtItem_ != settings_.keepItem) phase_ = Phase::Drop;
+            else if (settings_.storageWorld.empty()) phase_ = Phase::Cast;
+            else {
+                phase_ = Phase::ToStorage;
+                deadline_ = now + 35000;
+            }
+            return TaskState::Waiting;
+        }
+        if (now >= deadline_) phase_ = Phase::Cast;
+        return TaskState::Waiting;
+    case Phase::Drop:
+        return dropCatch(bot, now, Phase::Cast);
+    case Phase::Deposit:
+        return dropCatch(bot, now, Phase::Return);
+    case Phase::ToStorage:
+    case Phase::Return:
+        break;
     }
     return TaskState::Waiting;
 }
 
+TaskState AutoFishTask::fail(Bot& bot, const std::string& reason) {
+    ++failed_;
+    bot.log(core::LogLevel::Warn, "auto-fish: %s", reason.c_str());
+    return TaskState::Failed;
+}
+
+TaskState AutoFishTask::travel(Bot& bot, uint64_t now, const std::string& target, Phase next) {
+    if (now >= deadline_) return fail(bot, "World travel timed out.");
+    if (bot.state() == BotState::InWorld && bot.world().name() == target) {
+        if (bot.localPlayer() == nullptr || !bot.inventoryReceived()) return TaskState::Waiting;
+        pendingWarp_.clear();
+        phase_ = next;
+        return TaskState::Waiting;
+    }
+    if (!pendingWarp_.empty() || bot.state() != BotState::InWorld) return TaskState::Waiting;
+    const auto sent = bot.warpForAutomation(target);
+    if (pacedOut(sent)) return TaskState::Waiting;
+    if (!sent.isOk()) return fail(bot, sent.error().toString());
+    pendingWarp_ = target;
+    return TaskState::Waiting;
+}
+
+TaskState AutoFishTask::dropCatch(Bot& bot, uint64_t now, Phase next) {
+    const auto held = bot.inventory().countOf(caughtItem_);
+    if (dropPending_) {
+        if (held > beforeDrop_ - caughtCount_)
+            return now >= deadline_ ? fail(bot, "Drop was not confirmed.") : TaskState::Waiting;
+    } else if (held != 0) {
+        caughtCount_ = std::min(caughtCount_, held);
+        const auto sent = bot.dropProtected(caughtItem_, caughtCount_);
+        if (pacedOut(sent) || (!sent.isOk() && sent.error().code() == ErrorCode::ALREADY_RUNNING))
+            return TaskState::Waiting;
+        if (!sent.isOk()) return fail(bot, sent.error().toString());
+        beforeDrop_ = held;
+        dropPending_ = true;
+        deadline_ = now + 12000;
+        return TaskState::Waiting;
+    }
+    dropPending_ = false;
+    phase_ = next;
+    deadline_ = now + 35000;
+    nextActionAtMs_ = now + kRecastDelayMs;
+    return TaskState::Waiting;
+}
+
 void AutoFishTask::stop(Bot& bot) {
-    static_cast<void>(bot);
-    phase_ = Phase::Cast;
+    const std::lock_guard lock(runMutex_);
+    stopped_ = true;
+    bot.stopWalk();
+    if (dropPending_) bot.cancelProtectedDrop(caughtItem_);
+    if (!pendingWarp_.empty()) bot.stopRetryingAutomationWarp(pendingWarp_);
 }
 
 core::JsonValue AutoFishTask::toJson() const {
+    const std::lock_guard lock(runMutex_);
     core::JsonValue root = core::JsonValue::object();
     root.set("name", name());
     root.set("bait", static_cast<int64_t>(settings_.baitItem));
@@ -455,6 +642,11 @@ core::JsonValue AutoFishTask::toJson() const {
     root.set("tile_y", static_cast<int64_t>(settings_.tileY));
     root.set("phase", phase_ == Phase::WaitForBite ? "waiting"
                         : phase_ == Phase::Reel        ? "reeling"
+                        : phase_ == Phase::Catch       ? "checking catch"
+                        : phase_ == Phase::Drop        ? "dropping catch"
+                        : phase_ == Phase::ToStorage   ? "going to storage"
+                        : phase_ == Phase::Deposit     ? "storing catch"
+                        : phase_ == Phase::Return      ? "returning"
                                                        : "casting");
     root.set("casts", static_cast<int64_t>(casts_));
     root.set("reels", static_cast<int64_t>(reels_));
@@ -465,6 +657,46 @@ core::JsonValue AutoFishTask::toJson() const {
 // ---------------------------------------------------------------------------
 // PresetLibrary
 // ---------------------------------------------------------------------------
+
+core::Result<BotConfig::MaladySettings> MaladyTask::activitySettings(const Bot& bot, int target) {
+    if (target != 0 && target != 3)
+        return Error(ErrorCode::INVALID_ARGUMENT, "choose Chicken Feet or Grumbleteeth");
+    if (!bot.hasWorld() || bot.localPlayer() == nullptr)
+        return Error(ErrorCode::BOT_NO_WORLD, "join a world first");
+    auto settings = bot.configSnapshot().malady;
+    settings.target = target;
+    settings.world = bot.world().name();
+    return settings;
+}
+
+uint64_t MaladyTask::chatDelay(std::mt19937& random) {
+    return std::uniform_int_distribution<uint64_t>(kMaladyChatMinIntervalMs, kMaladyChatMaxIntervalMs)(random);
+}
+
+core::Result<PathResult> MaladyTask::roamingRoute(const Bot& bot, std::mt19937& random) {
+    if (!bot.hasWorld() || bot.localPlayer() == nullptr)
+        return Error(ErrorCode::BOT_NO_WORLD, "join a world first");
+    const int x = bot.localPlayer()->x, y = bot.localPlayer()->y;
+    const auto& world = bot.world().world();
+    std::vector<PathNode> destinations;
+    {
+        const auto guard = world.readGuard();
+        destinations = Pathfinder::reachable(world, x, y, static_cast<int32_t>(world.tileCount()));
+        std::erase_if(destinations, [&](const PathNode& tile) {
+            return (tile.x == x && tile.y == y) || !world.inBounds(tile.x, tile.y + 1) ||
+                world.tileAt(tile.x, tile.y + 1).foreground == 0 || world.isWalkable(tile.x, tile.y + 1);
+        });
+    }
+    std::shuffle(destinations.begin(), destinations.end(), random);
+    const size_t tries = std::min<size_t>(destinations.size(), 8);
+    for (size_t i = 0; i < tries; ++i) {
+        const auto goal = destinations[i];
+        auto path = Pathfinder::findDirectional(world, x, y, goal.x, goal.y,
+                                                bot.configSnapshot().pathfindingMaxNodes, false);
+        if (path.hasValue() && path.value().nodes.size() > 1) return path;
+    }
+    return Error(ErrorCode::PATHFIND_FAILED, "no reachable walking destination with solid ground");
+}
 
 core::Status MaladyTask::start(Bot& bot) {
     if (settings_.target < 0 || settings_.target >= kAvailableMaladyTargets) {
@@ -492,22 +724,32 @@ core::Status MaladyTask::start(Bot& bot) {
         return Error(ErrorCode::BOT_NO_WORLD, "enter the world in the malady preset");
     }
     activeWorld_ = world;
+    startedAt_ = 0;
+    nextActionAt_ = 0;
+    roamingPath_.clear();
+    roamingStep_ = 1;
+    lastWordIndex_ = -1;
+    chatNoticesAfter_ = std::chrono::system_clock::now();
+    std::random_device entropy;
+    random_.seed(entropy() ^ (bot.id() * 2654435761u));
     if (settings_.target == 4) {
-        fishing_ = std::make_unique<AutoFishTask>(bot.configSnapshot().autoFish);
+        auto fish = bot.configSnapshot().autoFish;
+        fish.storageWorld.clear();
+        fish.standX = -1;
+        fish.standY = -1;
+        fishing_ = std::make_unique<AutoFishTask>(std::move(fish), false);
         return fishing_->start(bot);
     }
-    if (settings_.target == 3) {
-        if (settings_.chat.empty() || settings_.chat.find_first_of("\r\n|") != std::string::npos) {
-            return Error(ErrorCode::INVALID_ARGUMENT, "enter a single-line chat message");
-        }
+    if (settings_.target == 0) {
+        auto route = roamingRoute(bot, random_);
+        if (route.hasError()) return route.error();
+        roamingPath_ = std::move(route.value().nodes);
         return Status::ok();
     }
+    if (settings_.target == 3) return Status::ok();
     const auto lock = bot.world().world().readGuard();
     const auto* first = bot.world().world().tile(settings_.x, settings_.y);
     if (first == nullptr ||
-        (settings_.target == 0 && (!bot.world().world().isWalkable(settings_.x, settings_.y) ||
-                                   !bot.world().world().isWalkable(settings_.otherX, settings_.otherY) ||
-                                   (settings_.x == settings_.otherX && settings_.y == settings_.otherY))) ||
         (settings_.target == 1 && !bot.world().world().isDiggable(settings_.x, settings_.y))) {
         return Error(ErrorCode::INVALID_ARGUMENT, "malady preset has an invalid target tile");
     }
@@ -527,7 +769,8 @@ TaskState MaladyTask::update(Bot& bot, uint64_t now) {
         bot.hasWorld() && worldName.size() == activeWorld_.size() &&
         std::equal(worldName.begin(), worldName.end(), activeWorld_.begin(),
                    [](unsigned char a, unsigned char b) { return std::toupper(a) == std::toupper(b); });
-    if (!active.empty() || now - startedAt_ >= 300000 || !inPresetWorld) {
+    const bool activityTarget = settings_.target == 0 || settings_.target == 3;
+    if (!active.empty() || (!activityTarget && now - startedAt_ >= 300000) || !inPresetWorld) {
         bot.logGame(active.empty() ? "Auto Malady paused: target not confirmed"
                                    : "Auto Malady paused: " + active);
         stop(bot);
@@ -539,14 +782,34 @@ TaskState MaladyTask::update(Bot& bot, uint64_t now) {
     core::Status status = Status::ok();
     switch (settings_.target) {
     case 0: {
-        int32_t x = secondPoint_ ? settings_.otherX : settings_.x;
-        int32_t y = secondPoint_ ? settings_.otherY : settings_.y;
-        if (player->x == x && player->y == y) {
-            secondPoint_ = !secondPoint_;
-            return TaskState::Waiting;
+        nextActionAt_ = now + 500;
+        while (roamingStep_ < roamingPath_.size() &&
+               player->x == roamingPath_[roamingStep_].x && player->y == roamingPath_[roamingStep_].y)
+            ++roamingStep_;
+        if (roamingStep_ >= roamingPath_.size()) {
+            auto route = roamingRoute(bot, random_);
+            if (route.hasError()) {
+                bot.logGame("Auto Chicken Feet stopped: " + std::string(route.error().message()));
+                return TaskState::Failed;
+            }
+            roamingPath_ = std::move(route.value().nodes);
+            roamingStep_ = 1;
         }
-        if (bot.walking()) return TaskState::Waiting;
-        status = bot.walkPath(x, y);
+        const auto previous = roamingPath_[roamingStep_ - 1];
+        const auto next = roamingPath_[roamingStep_];
+        {
+            const auto& world = bot.world().world();
+            const auto guard = world.readGuard();
+            if (player->x != previous.x || player->y != previous.y ||
+                !world.canTraverse(player->x, player->y, next.x, next.y)) {
+                roamingPath_.clear();
+                roamingStep_ = 1;
+                return TaskState::Waiting;
+            }
+        }
+        // One adjacent step, through the same movement limiter as normal walking.
+        status = bot.moveTo(next.x, next.y);
+        if (status.isOk()) ++roamingStep_;
         break;
     }
     case 1: {
@@ -566,16 +829,39 @@ TaskState MaladyTask::update(Bot& bot, uint64_t now) {
                 tileChebyshev(item.tileX(), item.tileY(), settings_.x, settings_.y) > 2) continue;
             if (tileChebyshev(item.tileX(), item.tileY(), player->x, player->y) <= 2) {
                 status = bot.collectObject(item.x, item.y, item.uid);
-            } else if (!bot.walking()) {
-                status = bot.walkPath(item.tileX(), item.tileY());
+            } else {
+                // One step per call, retried on a paced refusal; walkPath()
+                // would cancel this very task (see case 0).
+                status = bot.walkTo(item.tileX(), item.tileY());
             }
             break;
         }
         break;
-    case 3:
-        status = bot.say(settings_.chat);
-        if (status.isOk()) nextActionAt_ = now + 15000;
+    case 3: {
+        for (const auto& notice : bot.gameLogRecords()) {
+            if (notice.time <= chatNoticesAfter_) continue;
+            chatNoticesAfter_ = notice.time;
+            auto text = game::colorStripped(notice.message);
+            std::transform(text.begin(), text.end(), text.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (text.starts_with("please stop spamming") || text.starts_with("you are muted") ||
+                text.starts_with("you've been muted") || text.starts_with("you have been muted") ||
+                text.starts_with("you are talking too fast") || text.starts_with("please wait before")) {
+                bot.logGame("Auto Grumbleteeth stopped: chat restriction received");
+                return TaskState::Failed;
+            }
+        }
+        std::size_t index = std::uniform_int_distribution<std::size_t>(0, std::size(kMaladyWords) - 1)(random_);
+        // Never the same word twice in a row: repeated lines are the pattern
+        // the server's own spam filter reacts to.
+        if (lastWordIndex_ >= 0 && static_cast<std::size_t>(lastWordIndex_) == index) {
+            index = (index + 1) % std::size(kMaladyWords);
+        }
+        lastWordIndex_ = static_cast<int32_t>(index);
+        status = bot.say(kMaladyWords[index]);
+        if (status.isOk()) nextActionAt_ = now + chatDelay(random_);
         break;
+    }
     case 4: {
         if (!fishing_) return TaskState::Failed;
         // Fishing has no completion of its own: it casts and reels until it is
@@ -658,14 +944,16 @@ Result<std::vector<TaskPtr>> buildAutoWarpLoop(const Bot& bot) {
 }
 
 Result<std::vector<TaskPtr>> buildAutoFish(const Bot& bot) {
-    // The user's own bait and water tile, refusing here as well as at start()
-    // so the button can say why before a queue slot is spent.
-    const BotConfig::AutoFishSettings& settings = bot.config().autoFish;
-    if (!settings.configured()) {
-        return Error(ErrorCode::INVALID_ARGUMENT,
-                     "auto-fish needs a bait item and a water tile in this bot's settings")
-            .with("bait", std::to_string(settings.baitItem))
-            .with("tile", std::to_string(settings.tileX) + "," + std::to_string(settings.tileY));
+    const auto settings = bot.configSnapshot().autoFish;
+    // Same check the task makes at start(): the card can only offer verified
+    // items now, but a saved selection can predate that filter.
+    if (!game::fishing::isBait(settings.baitItem)) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "auto-fish bait is not a fishing bait")
+            .with("item", std::to_string(settings.baitItem));
+    }
+    if (settings.fishingRodItem != 0 && !game::fishing::isRod(settings.fishingRodItem)) {
+        return Error(ErrorCode::INVALID_ARGUMENT, "auto-fish rod is not a fishing rod")
+            .with("item", std::to_string(settings.fishingRodItem));
     }
     return std::vector<TaskPtr>{std::make_shared<AutoFishTask>(settings)};
 }
@@ -692,7 +980,7 @@ Result<std::vector<TaskPtr>> buildPlaceBreak(const Bot& bot) {
     // The user's own mask and block, refusing here as well as at start() so the
     // card can say what is missing before a queue slot is spent.
     const BotConfig& config = bot.config();
-    if (config.placeBreakItem == 0) {
+    if (config.placeBreakItem == 0 && config.placeBreakPlace) {
         return Error(ErrorCode::INVALID_ARGUMENT,
                      "place and break needs a block chosen from the bag")
             .with("item", "0");

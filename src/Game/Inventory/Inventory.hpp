@@ -48,6 +48,9 @@ public:
     [[nodiscard]] size_t usedSlots() const;
     [[nodiscard]] size_t freeSlots() const;
     [[nodiscard]] bool isFull() const;
+    /// Bumped on every mutation. A display that caches a filtered view of the
+    /// bag can rebuild only when this moves instead of snapshotting every frame.
+    [[nodiscard]] uint32_t version() const;
 
     /// One entry per distinct item id, with the total across every slot.
     ///

@@ -298,11 +298,25 @@ ProxyCheckOutcome checkProxy(const ProxyEntry& entry, const std::string& passwor
     return outcome;
 }
 
+ProxyCheckOutcome checkProxyFast(const ProxyEntry& entry, const std::string& password) {
+    ProxyCheckOutcome out;out.host=entry.host;out.port=entry.port;out.user=entry.user;
+    net::Socks5Options options;options.host=entry.host;options.port=entry.port;
+    options.username=entry.user;options.password=password;options.timeoutMs=1500;
+    const auto started=std::chrono::steady_clock::now();
+    net::Socks5UdpRelay relay;
+    out.udpOk=relay.startAssociation(options);
+    out.tcpOk=out.udpOk || relay.probe().capability==net::ProxyCapability::NoUdpAssociation;
+    out.latencyMs=static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-started).count());
+    out.detail=out.udpOk?"SOCKS5 authentication and UDP association OK; game/HTTP not tested":relay.lastError();
+    relay.stop();
+    return out;
+}
+
 std::vector<ProxyCheckOutcome> checkAllParallel(
     const std::vector<ProxyEntry>& entries,
     const std::vector<std::string>& passwords,
     size_t maxConcurrency,
-    const CheckOutcomeCallback& onDone) {
+    const CheckOutcomeCallback& onDone, bool fast) {
     std::vector<ProxyCheckOutcome> outcomes(entries.size());
     if (entries.empty()) {
         return outcomes;
@@ -326,7 +340,7 @@ std::vector<ProxyCheckOutcome> checkAllParallel(
                 }
                 const std::string password =
                     index < passwords.size() ? passwords[index] : std::string{};
-                outcomes[index] = checkProxy(entries[index], password);
+                outcomes[index] = fast ? checkProxyFast(entries[index], password) : checkProxy(entries[index], password);
                 if (onDone) {
                     onDone(index, outcomes[index]);
                 }

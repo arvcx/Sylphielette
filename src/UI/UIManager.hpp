@@ -60,7 +60,6 @@ class PlayerPanel;
 class ItemPanel;
 class ScriptPanel;
 class ConsolePanel;
-class GrowScanPanel;
 class LicenseDialog;
 
 class UIManager {
@@ -225,6 +224,9 @@ private:
 
     /// True while the window is the small fixed gate dialog.
     bool gatedLayout_ = false;
+    /// The reference's Lock window toggle: true stops the title-bar drag. Not
+    /// persisted — a restart always lets the window move again.
+    bool windowLocked_ = false;
     /// Working geometry, remembered so leaving the gate restores the size the
     /// app would have opened at rather than a second guess.
     int workingWidth_ = 0;
@@ -261,8 +263,6 @@ private:
     std::unique_ptr<ItemPanel> items_;
     std::unique_ptr<ScriptPanel> scripts_;
     std::unique_ptr<ConsolePanel> console_;
-    /// GrowScan: what is in the selected bot's loaded world.
-    std::unique_ptr<GrowScanPanel> growscan_;
     /// The license popup the footer's summary line opens. A dialog and not a
     /// page, because PRD v0.1 §5 removes Settings from the nav and §12 puts
     /// license information in the footer.

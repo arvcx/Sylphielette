@@ -67,12 +67,13 @@ bool failedBot(const bot::BotSnapshot& snapshot) {
     return snapshot.state == bot::BotState::Error || snapshot.state == bot::BotState::Banned;
 }
 
-void sortFleet(std::vector<bot::BotSnapshot>& rows, int column, bool ascending) {
+void sortFleet(std::vector<bot::BotSnapshot>& rows, int column, bool ascending, bool hideJammerNames) {
     if (column < 0) return;
-    const auto byColumn = [column](const bot::BotSnapshot& a, const bot::BotSnapshot& b) {
+    const auto byColumn = [column, hideJammerNames](const bot::BotSnapshot& a,
+                                                   const bot::BotSnapshot& b) {
         switch (column) {
         case kColId: return a.id < b.id;
-        case kColName: return botDisplayName(a) < botDisplayName(b);
+        case kColName: return botDisplayName(a, hideJammerNames) < botDisplayName(b, hideJammerNames);
         case kColLevel: return std::tie(a.hasLevel, a.level) < std::tie(b.hasLevel, b.level);
         case kColPing: return a.pingMs < b.pingMs;
         case kColStatus: return std::tie(a.loginHoldKind, a.state) < std::tie(b.loginHoldKind, b.state);
@@ -190,7 +191,7 @@ void FleetPanel::draw(PanelContext& context) {
             if (filter_.empty()) {
                 return false;
             }
-            const std::string haystack = botDisplayName(snapshot) + ' ' +
+            const std::string haystack = botDisplayName(snapshot, context.hideJammerBotNames) + ' ' +
                                          (snapshot.hiddenBySignalJammer ? std::string() : snapshot.username) + ' ' +
                                          botWorldLabel(snapshot) + ' ' + snapshot.proxy;
             return haystack.find(filter_) == std::string::npos;
@@ -298,7 +299,7 @@ void FleetPanel::draw(PanelContext& context) {
                      {"Malady", maladyW, false, true, false, false}},
                     ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
                     DataTable::ColumnLayout::Fixed, true);
-    sortFleet(rows, table.sortedColumn(), table.ascending());
+    sortFleet(rows, table.sortedColumn(), table.ascending(), context.hideJammerBotNames);
 
     const float tableWidth = ImGui::GetContentRegionAvail().x;
     const bool tableVisible = table.begin(ImVec2(0.0f, tableHeight));
@@ -319,7 +320,7 @@ void FleetPanel::draw(PanelContext& context) {
                 const float nameWidth = table.nextColumn(kColName);
                 const ImVec2 nameOrigin = ImGui::GetCursorScreenPos();
                 const bool selected = context.selectedBotId == snapshot.id;
-                const auto& fullName = botDisplayName(snapshot);
+                const auto& fullName = botDisplayName(snapshot, context.hideJammerBotNames);
                 std::string_view name = fullName;
                 const auto at = name.find('@');
                 if (at != std::string_view::npos && at > 0 &&
@@ -429,7 +430,7 @@ void FleetPanel::draw(PanelContext& context) {
                     table.textCell(kColMalady, label, StatusKind::Warning);
                 }
 
-                if (menuBotId_ == snapshot.id && ImGui::BeginPopup("##fleet_row_menu")) {
+                if (menuBotId_ == snapshot.id && ImGui::BeginPopup("##fleet_row_menu", ImGuiWindowFlags_NoMove)) {
                     drawRowMenu(context, snapshot.id);
                     ImGui::EndPopup();
                 }
@@ -478,7 +479,7 @@ void FleetPanel::draw(PanelContext& context) {
                      ButtonVariant::Quiet)) {
         ImGui::OpenPopup("##fleet_maintenance");
     }
-    if (ImGui::BeginPopup("##fleet_maintenance")) {
+    if (ImGui::BeginPopup("##fleet_maintenance", ImGuiWindowFlags_NoMove)) {
         if (ImGui::MenuItem("Remove failed bots", nullptr, false,
                             std::ranges::any_of(allRows, failedBot))) {
             pendingRemoval_.clear();

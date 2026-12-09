@@ -24,12 +24,14 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <imgui.h>
 
 #include "Bot/ProxyHealth.hpp"
 #include "Bot/ProxyPool.hpp"
+#include "Bot/BotManager.hpp"
 #include "UI/PanelContext.hpp"
 
 namespace zephyr::ui {
@@ -40,6 +42,7 @@ public:
 
 private:
     void drawTable(core::AppContext& app, ImTextureID flags);
+    void drawPoolSettings(core::AppContext& app);
     void drawAdd(core::AppContext& app);
 
     /// Imports host:port[:user[:password]] lines, stores the passwords and saves
@@ -52,15 +55,15 @@ private:
     /// across integrity levels), and a discoverable alternative in Debug.
     void importFileDialog(core::AppContext& app);
 
-    /// Kicks off a per-row GT reachability probe on the task pool and stores the
-    /// result in the row's slot. Async: the probe opens a game session, so it
+    /// Starts a worker check; fast mode checks SOCKS5/UDP association only.
+    /// Full mode also opens a diagnostic game session, so it
     /// must not run on the frame thread.
-    void startGtProbe(core::AppContext& app, const bot::ProxyEntry& entry, const std::string& password);
+    void startGtProbe(core::AppContext& app, const bot::ProxyEntry& entry, const std::string& password, bool fast = true);
 
     /// Records a finished `checkProxy` outcome and, when the web legs passed,
     /// runs the ENet ServerHello leg. Runs on a worker thread (single test or
     /// bulk Test All); the pool and probe writes it makes are mutex-guarded.
-    void finishGtProbe(bot::ProxyPool& pool, const bot::ProxyEntry& entry,
+    void finishGtProbe(bot::BotManager& manager, const bot::ProxyEntry& entry,
                        const bot::ProxyCheckOutcome& health, const std::string& password);
 
     /// Kicks off the geo lookup for one entry. Async: it resolves a name and
@@ -105,9 +108,9 @@ private:
     /// Remove is destructive and asks first. The pending entry is kept by key so
     /// the dialog can name it and the pool can find it after a re-import.
     bool confirmRemoveOpen_ = false;
-    std::string pendingRemoveHost_;
-    uint16_t pendingRemovePort_ = 0;
-    std::string pendingRemoveUser_;
+    bool removeSelectedRequested_ = false;
+    std::unordered_set<std::string> selectedProxies_;
+    std::vector<bot::ProxyEntry> pendingRemove_;
 
     // Per-row probe state, keyed by host:port. A vector so the panel does not
     // grow a map it would have to prune; the pool is small.
@@ -132,7 +135,9 @@ private:
 
     /// Runs the full GT probe for every entry that is not already testing.
     /// One press, same ceiling as pressing Test in every row.
-    void testAll(core::AppContext& app);
+    void testAll(core::AppContext& app, bool fast = true);
+    void finishQuickProbe(bot::BotManager& manager, const bot::ProxyEntry& entry,
+                          const bot::ProxyCheckOutcome& health, const std::string& password);
     /// True while this entry's probe is still running.
     [[nodiscard]] bool isTesting(const std::string& key) const;
     /// How many entries are currently testing (Test All's disabled state).
