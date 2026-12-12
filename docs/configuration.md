@@ -259,10 +259,11 @@ at the world selection menu. A manual Start or Reconnect does not auto-join it.
 Proxies added in the Proxy page are assigned automatically on the bot's next
 Start or Reconnect. Adding an entry does not replace an already connected
 session. A custom per-bot proxy takes precedence over automatic assignment.
-The `bots.ignore_hosts_for_direct` (Direct without hosts) option only affects
-connections when no proxy pool or custom proxy is configured; it does not
-bypass the proxy pool. When the pool has no usable capacity, startup returns an
-error instead of silently choosing a direct connection.
+Direct connections **always** ignore hosts-file overrides (hardcoded on since
+2026-12-12; there is no setting to change). This only affects connections when
+no proxy pool or custom proxy is configured; it does not bypass the proxy pool.
+When the pool has no usable capacity, startup returns an error instead of
+silently choosing a direct connection.
 
 ### Startup verification
 

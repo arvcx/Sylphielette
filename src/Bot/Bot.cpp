@@ -352,7 +352,9 @@ void Bot::applyConfiguration() {
     // The proxy is copied by value because ConnectionSettings outlives this
     // scope and must not hold a view into a config another thread may edit.
     settings.useSocks5 = config_.hasProxy();
-    settings.ignoreHostsFile = connection_.settings().ignoreHostsFile && !settings.useSocks5;
+    // Hardcoded ON (2026-12-12): a direct connection always ignores hosts-file
+    // overrides, so a leftover entry from a proxy tool cannot hijack the login.
+    settings.ignoreHostsFile = !settings.useSocks5;
     if (settings.useSocks5) {
         settings.socks5.host = config_.proxyHost;
         settings.socks5.port = config_.proxyPort;
@@ -5092,6 +5094,20 @@ void Bot::tick(uint64_t now) {
             stateEnteredAtMs_.load() == enteredAt) {
             log(core::LogLevel::Info, "bot %u: re-sending join_request for '%s'",
                 id_, requested.c_str());
+            // A session that never received an inventory is half-open: the
+            // server still believes the previous session is in the world, so a
+            // join to it is a silent no-op (live 2026-12-10 02:39:23: three
+            // unanswered joins, then the 30 s timeout). Leaving the server-side
+            // world first is what clears that state. Only on the last retry and
+            // only when no inventory ever arrived: a working session must never
+            // be sent a quit in the middle of a join.
+            if (!inventoryReceived() && !hasWorld() && retryWindow >= 3) {
+                log(core::LogLevel::Info,
+                    "bot %u: no inventory this session; leaving the stale server world before the last join",
+                    id_);
+                static_cast<void>(connection_.sendText(protocol::netid::GameMessage,
+                                                       "action|quit_to_exit\n"));
+            }
             // The initial warp already asked to leave. The old map can still
             // be loaded locally while the server is processing that request.
             const core::Status joined = connection_.joinWorld(requested, false);

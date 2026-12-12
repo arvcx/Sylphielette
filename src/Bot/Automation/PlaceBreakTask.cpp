@@ -44,8 +44,12 @@ constexpr uint64_t kHitTimeoutMs = 1200;
 /// finds it by backing off until a hit lands.
 constexpr uint64_t kRefusalBackoffMs = 500;
 constexpr uint64_t kMaxRefusalBackoffMs = 8000;
-/// Punches in a row the server did not answer before the tile is left alone.
-constexpr int32_t kMaxRefusals = 6;
+/// How long one tile may go on answering punches with nothing before it is
+/// left alone. A count of refusals was the old rule, and it gave up on a block
+/// at health 1 after seven unanswered punches while the item was still inside
+/// its hit reset (live 2026-12-09 14:06). A time budget covers every reset in
+/// the item file (the largest is 15 s) and still ends a ghost tile.
+constexpr uint64_t kRefusalGiveUpMs = 45000;
 /// The smallest gap the client assumes between two landed hits.
 constexpr uint64_t kMinHitGapMs = 200;
 
@@ -131,6 +135,7 @@ bool PlaceBreakTask::noteHealth(HitWindow& window, int32_t health, uint64_t now)
     window.lastHealth = health;
     ++window.hitsLanded;
     window.refusals = 0;
+    window.refusalStartedAtMs = 0;
     window.punchSentAtMs = 0;
     if (window.lastHitAtMs != 0) {
         // The gap between two landed hits is the server's own rate for this
@@ -317,7 +322,8 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                 if (aboveHits_.punchSentAtMs != 0 && !inFlight) {
                     aboveHits_.punchSentAtMs = 0;
                     ++aboveHits_.refusals;
-                    if (aboveHits_.refusals > kMaxRefusals) {
+                    if (aboveHits_.refusalStartedAtMs == 0) aboveHits_.refusalStartedAtMs = now;
+                    if (now - aboveHits_.refusalStartedAtMs >= kRefusalGiveUpMs) {
                         abovePunchesLeft_ = 0;
                     } else {
                         const uint64_t backoff = std::min<uint64_t>(
@@ -495,11 +501,13 @@ TaskState PlaceBreakTask::update(Bot& bot, uint64_t now) {
                 cell.hits.punchSentAtMs = 0;
                 ++cell.hits.refusals;
                 waitingOnAnswer = true;
-                if (cell.hits.refusals > kMaxRefusals) {
+                if (cell.hits.refusalStartedAtMs == 0) cell.hits.refusalStartedAtMs = now;
+                if (now - cell.hits.refusalStartedAtMs >= kRefusalGiveUpMs) {
                     LUM_INFO(kSubsystem,
-                             "%s leaving tile %d,%d alone: the server refused %d punches in a "
-                             "row (health %d)",
+                             "%s leaving tile %d,%d alone: the server refused %d punches over %.1f s "
+                             "(health %d)",
                              bot.name().c_str(), x, y, cell.hits.refusals,
+                             (now - cell.hits.refusalStartedAtMs) / 1000.0,
                              world.tileHealth(x, y));
                     cell.punchesLeft = 0;
                     wouldNotBreak = true;

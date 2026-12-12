@@ -1682,8 +1682,11 @@ void UIManager::drawSettings() {
         ImGui::PushID("settings_bot_network");
         formSection("Bot connection");
         {
-            toggle("bots.ignore_hosts_for_direct", "Direct without hosts", false);
-            ImGui::SetItemTooltip("Ignores hosts-file overrides only for direct connections. Proxy pool and custom SOCKS5 take precedence on the next Start/Reconnect.");
+            // Hardcoded ON (2026-12-12): direct connections always ignore
+            // hosts-file overrides, so there is no switch to find or mis-set.
+            // A leftover hosts entry from a proxy tool otherwise hijacks every
+            // direct login. Proxy pool / per-bot SOCKS5 still win.
+            mutedText("Direct connections always ignore hosts-file overrides. Proxy pool and per-bot SOCKS5 take precedence.", true);
         }
         ImGui::PopID();
 

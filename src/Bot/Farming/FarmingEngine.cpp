@@ -1298,7 +1298,7 @@ TaskState FarmRotationTask::update(Bot& bot, uint64_t now) {
             constexpr uint32_t kDefaultMask = (1u << 6) | (1u << 7) | (1u << 8);
             const uint32_t mask = bot.config().placeBreakMask != 0 ? bot.config().placeBreakMask
                                                                  : kDefaultMask;
-            worker_ = std::make_unique<PlaceBreakTask>(plan_.blockId, mask);
+            worker_ = std::make_unique<PlaceBreakTask>(plan_.blockId, mask, 0, 0);
         }
         const core::Status started = worker_->start(bot);
         if (!started.isOk()) {

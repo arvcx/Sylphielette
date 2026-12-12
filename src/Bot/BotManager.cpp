@@ -21,7 +21,12 @@ namespace zephyr::bot {
 namespace {
 
 constexpr const char* kSubsystem = "bot.manager";
-constexpr char kDirectWithoutHostsSetting[] = "bots.ignore_hosts_for_direct";
+// Direct connections always ignore hosts-file overrides. This is hardcoded ON
+// (2026-12-12, owner's request): most users do not know what the setting does,
+// and a hosts entry left over from a proxy tool silently hijacks every direct
+// login to the wrong address — which reads as "can't enter world". Proxy pool
+// and per-bot SOCKS5 still take precedence (see prepareProxy); this only
+// applies when a bot would otherwise connect direct.
 
 bool isUnexpectedDisconnect(DisconnectReason reason) {
     return reason == DisconnectReason::NetworkError || reason == DisconnectReason::ServerClosed ||
@@ -411,7 +416,7 @@ core::Result<BotPtr> BotManager::prepareProxy(uint32_t botId, bool reconnecting)
     BotConfig config = bot->configSnapshot();
     if (!reconnecting && bot->connection().connected()) return bot;
 
-    const bool directWithoutHosts = config_ != nullptr && config_->getBool(kDirectWithoutHostsSetting);
+    const bool directWithoutHosts = true; // hardcoded ON, see the note above
     const bool explicitProxy = config.hasProxy() && !config.proxyFromPool;
     const auto entries = proxyPool_.entries();
     if(entries.empty() && config.proxyFromPool && config.hasProxy())

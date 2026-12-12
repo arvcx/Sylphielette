@@ -3678,7 +3678,7 @@ void BotDetailPanel::drawReachGrids(zephyr::bot::Bot& bot, PanelContext& context
 
         // Keep the runtime value in sync during the drag and save on release.
         // The shared Tile pacer still applies to every action.
-        if (ImGui::CollapsingHeader("Action timing")) {
+        if (ImGui::CollapsingHeader("Action timing", ImGuiTreeNodeFlags_DefaultOpen)) {
             bool ended = false;
             const auto [savedPunch, savedPlace] = bot.placeBreakDelays();
             int punchMs = static_cast<int>(savedPunch);

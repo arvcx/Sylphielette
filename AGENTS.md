@@ -1,5 +1,48 @@
 # AGENTS.md
 
+## 2026-12-12 (b): world-entry half-open retry, PnB timers that actually apply, Geiger worn confirmation, Direct-without-hosts hardcoded ON
+
+Four live reports from the owner's log (2026-12-10 02:39–02:40, plus the older
+14:06 PnB lines), fixed together:
+
+- **"Can't enter world"**: a session that connected but never received its
+  inventory is half-open — the server still believes the previous session is in
+  the world, so a `join_request` to it is a silent no-op (three unanswered
+  joins, then the 30 s timeout and disconnect). The last join retry now sends
+  `quit_to_exit` first when no inventory ever arrived and no world is loaded.
+  A session with a world loaded never gets the quit (pinned by
+  `Bot.retriesPendingWarpsWithoutLeavingTwice`, which keeps its exact frame
+  sequence).
+- **PnB timers could be ignored.** The card's Break/Place delay sliders write
+  `BotConfig::pnbPunchMs/pnbPlaceMs`, and `PlaceBreakTask` followed them only
+  when constructed with a zero delay — but the constructor defaulted to a fixed
+  110 ms, and farm rotation passed no delay at all. The defaults are now 0
+  ("follow the bot's live setting") everywhere. The break give-up is also a
+  **time** budget now (45 s of unanswered punches), not a refusal count: the
+  old count of 7 abandoned a Wheat block (880) at health 1 while it was still
+  inside its hit reset. The "Action timing" section is open by default.
+- **Geiger reported "No Geiger readings" while the counter was not active.**
+  The search started on the optimistic inventory equip (`Bot::wear` updates
+  locally first), so it listened before the server confirmed the clothing.
+  `prepare()` now waits for the server's clothing echo (`wornOnPlayer`, 5 s
+  deadline with a named failure), readings taken **while walking** count
+  (previously only the 4.5 s standstill at a probe was listened to), a dead
+  counter waiting to recharge has a deadline instead of waiting forever, and
+  the quiet-probe limit is 6 instead of 3.
+- **Direct without hosts is hardcoded ON** (owner's request: users do not know
+  the toggle, and a leftover hosts entry hijacks direct logins). There is no
+  switch in Settings (an explanatory line instead), no
+  `bots.ignore_hosts_for_direct` schema key (`Config.everySchemaKeyIsReadByTheCode`
+  requires every key to be read), and both `BotManager::prepareProxy` and
+  `Bot::applyConfiguration` set `ignoreHostsFile = !useSocks5`. Proxy pool and
+  per-bot SOCKS5 still take precedence; a bot with a proxy never gets the flag.
+  Pinned by `BotManager.directWithoutHostsIsAlwaysOnForDirectBots`, which sets
+  the old key to `false` in every place it could be read and requires ON.
+
+Debug x64, 2026-12-12: six suites **781 passed, 0 failed** — GameTests 505,
+UITests 76, ProtocolTests 45, SmokeTests 79, CoreTests 50, LicenseTests 26.
+No live game session was run.
+
 ## 2026-12-12: Auto Surgery and Ghost Hunt are enabled, with the defects that blocked them
 
 The owner asked to fix Auto Surgery and Auto Ghost Hunt. Both were switched off

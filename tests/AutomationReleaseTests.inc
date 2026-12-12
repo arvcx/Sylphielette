@@ -10,6 +10,10 @@ struct ReleaseGeigerFixture {
         fixture.bot.pacer().setSettings({.walkMs=0,.tileMs=0,.chatMs=0,.inventoryMs=0,.jitterMs=0});
         fixture.bot.dispatchPacket(inventoryPacket(inventoryBlob(30,{{2204,1,0},{2242,5,0}})));
         LUM_CHECK(fixture.bot.inventory().equip(0,2204).isOk());
+        // The search waits for the server's clothing echo before it listens.
+        std::array<uint32_t,clothingSlot::kCount> clothes{};
+        clothes[clothingSlot::kHand]=2204;
+        fixture.bot.players().updateAppearance(4242,clothes);
         LUM_CHECK(task.start(fixture.bot).isOk());
         task.update(fixture.bot,1000);
         GameUpdatePacket prize; prize.setPacketType(packetType::kSendParticleEffect);

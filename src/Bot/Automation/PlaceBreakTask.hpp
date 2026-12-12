@@ -48,9 +48,12 @@ public:
 
     /// `punchDelayMs` / `placeDelayMs` are the pacing floors between two
     /// punches and between two placements; the Tile pacer owns the real
-    /// interval. A zero delay follows the bot's live Farm setting.
-    PlaceBreakTask(uint16_t blockItem, uint32_t mask, uint32_t punchDelayMs = 110,
-                   uint32_t placeDelayMs = 110);
+    /// interval. A zero delay follows the bot's live Farm setting
+    /// (`Bot::placeBreakDelays()`), and zero is the default so the card's
+    /// Break/Place delay sliders always take effect, including for tasks
+    /// built by presets and farm rotation.
+    PlaceBreakTask(uint16_t blockItem, uint32_t mask, uint32_t punchDelayMs = 0,
+                   uint32_t placeDelayMs = 0);
 
     const char* name() const override { return "place-break"; }
     core::Status start(Bot& bot) override;
@@ -116,6 +119,11 @@ private:
         uint64_t waitUntilMs = 0;
         /// Punches in a row the server did not answer.
         int32_t refusals = 0;
+        /// When the current unanswered streak began. The give-up is a time
+        /// budget, not a count: an item's hit reset can be longer than the
+        /// backoff sequence, and the live log showed a block left at health 1
+        /// after seven refusals that a longer wait would have broken.
+        uint64_t refusalStartedAtMs = 0;
         /// Hits that landed. This is what a punch budget is spent on.
         int32_t hitsLanded = 0;
     };

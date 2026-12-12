@@ -4149,6 +4149,11 @@ LUM_TEST(AutoGeiger, waitsForRechargingBeforeStartingAnotherHunt) {
     CollectingBot fixture(false);
     fixture.bot.dispatchPacket(inventoryPacket(inventoryBlob(60, {{2204, 1, 0}})));
     LUM_CHECK(fixture.bot.inventory().equip(0, 2204).isOk());
+    // The search waits for the server's clothing echo, not the optimistic
+    // inventory equip: a counter that is not worn yet emits nothing.
+    std::array<uint32_t, clothingSlot::kCount> clothes{};
+    clothes[clothingSlot::kHand] = 2204;
+    fixture.bot.players().updateAppearance(4242, clothes);
     bot::AutoGeigerTask task({.huntWorld = "start", .rechargeMinutes = 1});
     LUM_CHECK(task.start(fixture.bot).isOk());
 
@@ -11416,16 +11421,20 @@ LUM_TEST(BotManager, plantMigratesSingleFarmAndPersistsAnOrderedList) {
     LUM_CHECK_EQ(planter->config().plantHarvest.spliceSeed, 11u);
 }
 
-LUM_TEST(BotManager, directWithoutHostsUsesOneSettingForNewAndSavedBots) {
+LUM_TEST(BotManager, directWithoutHostsIsAlwaysOnForDirectBots) {
+    // Hardcoded ON since 2026-12-12: most users do not know what the toggle
+    // does, and a leftover hosts entry hijacks direct logins. The saved
+    // config value no longer matters in either direction.
     TempTree tree("direct-without-hosts");
     const ScopedEnv home("ZEPHYR_HOME", tree.path.string());
     const auto file = tree.path / "bots" / "bots.json";
     std::filesystem::create_directories(file.parent_path());
-    writeTextFile(file, R"({"bots":[{"name":"direct","username":"direct","ignore_hosts_for_direct":true},
+    writeTextFile(file, R"({"bots":[{"name":"direct","username":"direct","ignore_hosts_for_direct":false},
                                       {"name":"normal","username":"normal"}]})");
     const game::ItemDatabase items;
     constexpr char key[] = "bots.ignore_hosts_for_direct";
     core::Config config;
+    config.setBool(key, false);
     bot::BotManager manager(nullptr, &config, &items);
     LUM_CHECK(manager.load().isOk());
     auto* direct = manager.find(std::string_view("direct"));
@@ -11436,10 +11445,6 @@ LUM_TEST(BotManager, directWithoutHostsUsesOneSettingForNewAndSavedBots) {
         const auto started = manager.start(account.id());
         LUM_CHECK(!started.isOk() && started.error().code() == ErrorCode::BOT_CREDENTIALS_MISSING);
     };
-    prepareWithoutLogin(*direct);
-    LUM_CHECK(!direct->connection().settings().ignoreHostsFile);
-
-    config.setBool(key, true);
     prepareWithoutLogin(*direct);
     prepareWithoutLogin(*normal);
     LUM_CHECK(direct->connection().settings().ignoreHostsFile);
@@ -11462,15 +11467,10 @@ LUM_TEST(BotManager, directWithoutHostsUsesOneSettingForNewAndSavedBots) {
     LUM_CHECK(normal->connection().settings().useSocks5);
     LUM_CHECK(!normal->connection().settings().ignoreHostsFile);
 
-    const auto configFile = (tree.path / "config.json").string();
-    LUM_CHECK(config.save(configFile).isOk());
-    core::Config reloaded;
-    LUM_CHECK(reloaded.load(configFile).isOk());
-    LUM_CHECK(reloaded.getBool(key));
+    // The old key cannot turn it back off.
     config.setBool(key, false);
-    LUM_CHECK(direct->connection().settings().ignoreHostsFile);
     prepareWithoutLogin(*direct);
-    LUM_CHECK(!direct->connection().settings().ignoreHostsFile);
+    LUM_CHECK(direct->connection().settings().ignoreHostsFile);
     for (const auto* host : {"127.0.0.1", "::1"}) {
         const auto result = net::resolve(host, 17091, true);
         LUM_CHECK(result.hasValue());
