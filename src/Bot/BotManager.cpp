@@ -1298,6 +1298,8 @@ static core::Status saveBotProfiles(const std::vector<BotConfig>& profiles) {
 
         core::JsonValue autoBuyPack = core::JsonValue::object();
         autoBuyPack.set("enabled", config.autoBuyPack.enabled);
+        autoBuyPack.set("pack", std::string(
+            BotConfig::AutoBuyPackSettings::packInfo(config.autoBuyPack.pack).storeId));
         autoBuyPack.set("gems_limit", config.autoBuyPack.gemsLimit);
         autoBuyPack.set("storage_world", config.autoBuyPack.storageWorld);
         entry.set("auto_buy_pack", std::move(autoBuyPack));
@@ -1764,10 +1766,12 @@ core::Status BotManager::load() {
             }
         }
         if (const auto& pack = entry["auto_buy_pack"]; pack.isObject()) {
+            using PackSettings = BotConfig::AutoBuyPackSettings;
             config.autoBuyPack.enabled = pack.getBool("enabled", false);
-            constexpr int kMinimumGems = BotConfig::AutoBuyPackSettings::kMinimumGems;
+            config.autoBuyPack.pack = PackSettings::packFromStoreId(pack.getString("pack", "world_lock"));
+            const int minimumGems = PackSettings::packInfo(config.autoBuyPack.pack).price;
             config.autoBuyPack.gemsLimit = static_cast<int>(std::clamp<int64_t>(
-                pack.getInt("gems_limit", kMinimumGems), kMinimumGems, std::numeric_limits<int>::max()));
+                pack.getInt("gems_limit", minimumGems), minimumGems, std::numeric_limits<int>::max()));
             config.autoBuyPack.storageWorld = pack.getString("storage_world", "");
         }
         if (const auto& wear = entry["auto_wear"]; wear.isObject()) {

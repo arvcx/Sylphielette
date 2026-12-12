@@ -4671,6 +4671,31 @@ void Bot::tickAutoCollect(uint64_t now) {
     }
 }
 
+const BotConfig::AutoBuyPackSettings::PackInfo&
+BotConfig::AutoBuyPackSettings::packInfo(Pack pack) {
+    for (const PackInfo& info : kPacks) {
+        if (info.pack == pack) return info;
+    }
+    return kPacks.front();
+}
+
+BotConfig::AutoBuyPackSettings::Pack
+BotConfig::AutoBuyPackSettings::packFromStoreId(std::string_view storeId) {
+    for (const PackInfo& info : kPacks) {
+        if (storeId == info.storeId) return info.pack;
+    }
+    // A missing or unknown id (an old bots.json has no pack key at all) is the
+    // plain World Lock pack: the behaviour before pack choice existed.
+    return Pack::WorldLock;
+}
+
+int BotConfig::AutoBuyPackSettings::packIndex(Pack pack) {
+    for (size_t i = 0; i < kPacks.size(); ++i) {
+        if (kPacks[i].pack == pack) return static_cast<int>(i);
+    }
+    return 0;
+}
+
 bool BotConfig::AutoBuyPackSettings::validStorageWorld(std::string_view world) {
     return !world.empty() && world.size() <= 32 && std::all_of(world.begin(), world.end(), [](char c) {
         return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
@@ -4695,7 +4720,6 @@ bool BotConfig::AutoWearSettings::validStorageWorld(std::string_view world) {
 bool Bot::tickAutoBuyPack(uint64_t now) {
     using Settings = BotConfig::AutoBuyPackSettings;
     using Phase = AutoBuyPackRun::Phase;
-    constexpr uint16_t kWorldLockItem = 242;
     constexpr uint64_t kRequestTimeoutMs = 15000;
     constexpr uint64_t kWarpTimeoutMs = 35000;
     auto& run = autoBuyPackRun_;
@@ -4706,10 +4730,11 @@ bool Bot::tickAutoBuyPack(uint64_t now) {
     }();
     if (!settings.enabled) run.blocked = false;
     if (run.phase == Phase::Idle) {
+        const Settings::PackInfo info = settings.selectedPack();
         if (!settings.enabled || run.blocked || now < run.nextStart ||
             current != BotState::InWorld || !hasWorld() || localPlayer() == nullptr ||
             !inventoryReceived() || !hasBalance() ||
-            gems() < static_cast<uint64_t>(std::max(Settings::kMinimumGems, settings.gemsLimit)) ||
+            gems() < static_cast<uint64_t>(std::max(info.price, settings.gemsLimit)) ||
             ftueActive_.load() || tutorialRefused_.load() || config_.startPaused ||
             worldSearchActive_.load() || dirtFarmDonating_.load() ||
             (automation_ != nullptr && (automation_->reconnectPending() || automation_->hasTaskNamed("auto-cook"))) ||
@@ -4717,16 +4742,20 @@ bool Bot::tickAutoBuyPack(uint64_t now) {
             lower(world_.name()) == lower(settings.storageWorld)) {
             return false;
         }
-        if (inventory_.countOf(kWorldLockItem) == 0 && inventory_.isFull()) return false;
+        if (inventory_.countOf(info.itemId) == 0 && inventory_.isFull()) return false;
 
         run.origin = world_.name();
         run.storage = settings.storageWorld;
         run.phase = Phase::Buy;
-        run.purchased = 0;
-        run.originalLocks = inventory_.countOf(kWorldLockItem);
+        run.storeId = info.storeId;
+        run.itemId = info.itemId;
+        run.price = info.price;
+        run.quantity = static_cast<uint32_t>(info.quantity);
+        run.originalCount = inventory_.countOf(info.itemId);
         run.deadline = now + kRequestTimeoutMs;
         stopWalk();
-        log(core::LogLevel::Info, "auto-buy pack: buying two World Locks");
+        log(core::LogLevel::Info, "auto-buy pack: buying %s (%s, %d gems)",
+            info.label, info.storeId, info.price);
     }
     if (!isOnline(current)) {
         if (current == BotState::Banned || current == BotState::Disconnected || current == BotState::Error) {
@@ -4766,14 +4795,14 @@ bool Bot::tickAutoBuyPack(uint64_t now) {
     case Phase::Idle:
         return false;
     case Phase::Buy: {
-        if (!settings.enabled || !atWorld(run.origin) || gems() < Settings::kWorldLockPrice ||
+        if (!settings.enabled || !atWorld(run.origin) || gems() < static_cast<uint64_t>(run.price) ||
             now >= run.deadline) {
-            returnToWork("purchase interrupted; any confirmed World Locks stay in inventory");
+            returnToWork("purchase interrupted; any confirmed pack items stay in inventory");
             break;
         }
-        run.locksBeforeAction = inventory_.countOf(kWorldLockItem);
+        run.countBeforeAction = inventory_.countOf(run.itemId);
         run.gemsBeforeBuy = gems();
-        const auto result = buy("world_lock");
+        const auto result = buy(run.storeId);
         if (pacedOut(result)) break;
         if (!result.isOk()) {
             returnToWork("store request failed");
@@ -4784,27 +4813,30 @@ bool Bot::tickAutoBuyPack(uint64_t now) {
         break;
     }
     case Phase::ConfirmBuy:
-        if (inventory_.countOf(kWorldLockItem) > run.locksBeforeAction &&
-            gems() <= run.gemsBeforeBuy - static_cast<uint64_t>(Settings::kWorldLockPrice)) {
-            ++run.purchased;
-            run.phase = run.purchased == Settings::kWorldLockBatch ? Phase::Storage : Phase::Buy;
+        // Confirmed only when BOTH answers arrive: the pack's full quantity in
+        // the bag and the price gone from the balance. Either alone could be
+        // another feature's doing, and dropping on a guess would store items
+        // this run never bought.
+        if (inventory_.countOf(run.itemId) >= run.countBeforeAction + run.quantity &&
+            gems() <= run.gemsBeforeBuy - static_cast<uint64_t>(run.price)) {
+            run.phase = Phase::Storage;
             run.warpSent = false;
-            run.deadline = now + (run.phase == Phase::Storage ? kWarpTimeoutMs : kRequestTimeoutMs);
+            run.deadline = now + kWarpTimeoutMs;
         } else if (now >= run.deadline) {
             returnToWork("store purchase was not confirmed; check inventory before re-enabling");
         }
         break;
     case Phase::Storage:
         if (!settings.enabled || now >= run.deadline) {
-            returnToWork("storage trip interrupted; purchased World Locks stay in inventory");
+            returnToWork("storage trip interrupted; purchased pack items stay in inventory");
         } else if (atWorld(run.storage)) {
             if (localPlayer() == nullptr) break;
-            run.locksBeforeAction = inventory_.countOf(kWorldLockItem);
-            if (run.locksBeforeAction < run.originalLocks + run.purchased) {
-                returnToWork("purchased World Locks are missing");
+            run.countBeforeAction = inventory_.countOf(run.itemId);
+            if (run.countBeforeAction < run.originalCount + run.quantity) {
+                returnToWork("purchased pack items are missing");
                 break;
             }
-            const auto result = drop(kWorldLockItem, run.purchased);
+            const auto result = drop(run.itemId, run.quantity);
             if (pacedOut(result) || (!result.isOk() && result.error().code() == ErrorCode::ALREADY_RUNNING)) break;
             if (!result.isOk()) {
                 returnToWork("could not start the drop");
@@ -4817,9 +4849,9 @@ bool Bot::tickAutoBuyPack(uint64_t now) {
         }
         break;
     case Phase::ConfirmDrop:
-        if (atWorld(run.storage) && inventory_.countOf(kWorldLockItem) <= run.locksBeforeAction - run.purchased) {
-            log(core::LogLevel::Info, "auto-buy pack: dropped %u World Locks in %s",
-                run.purchased, run.storage.c_str());
+        if (atWorld(run.storage) && inventory_.countOf(run.itemId) <= run.countBeforeAction - run.quantity) {
+            log(core::LogLevel::Info, "auto-buy pack: dropped %u pack item(s) in %s",
+                run.quantity, run.storage.c_str());
             returnToWork(nullptr);
         } else if (now >= run.deadline) {
             returnToWork("drop was not confirmed; check inventory before re-enabling");

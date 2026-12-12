@@ -154,6 +154,7 @@ private:
     std::string chatOwnerStatus_;
     bool followOwnerEditing_ = false;
     int autoBuyGemsDraft_ = 0;
+    int autoBuyPackDraft_ = 0;
     std::string autoBuyStorageDraft_;
     /// Auto Wear popup drafts, seeded from the config when the gear opens.
     int autoWearItemDraft_ = 0;

@@ -1,5 +1,39 @@
 # AGENTS.md
 
+## 2026-12-12 (c): Auto Buy Pack buys a chosen store pack (World Lock ×1 / ×10, Signal Jammer)
+
+The owner asked for the Growtopia Store packs to be selectable in Auto Buy Pack:
+World Lock ×1, World Lock ×10 and Signal Jammer, under the existing per-bot gems
+limit. The gear popup's Pack combo used to offer exactly one fake option
+("World Lock ×2"):
+
+- `BotConfig::AutoBuyPackSettings` now carries a `pack` choice with a `PackInfo`
+  table: `world_lock` (2000 gems → item 242 ×1), `world_lock_10_pack` (20000 →
+  242 ×10), `signal_jammer` (2000 → 226 ×1). Ids, prices and items are Mori's
+  store table (`Mori/src/lua/runtime.rs` `packs`: `WorldLock:world_lock:2000:242`,
+  `WorldLockPack:world_lock_10_pack:20000:242`, `SignalJammer:signal_jammer:2000:226`),
+  corroborated by gtools item ids. Not live-verified; the confirmation is what
+  makes a wrong row safe (below).
+- One purchase per trip replaces the old hardcoded two `world_lock` buys. The
+  run snapshots pack id/item/price/quantity at start; confirmation requires
+  **both** answers — the full quantity in the bag and the price gone from the
+  balance — before the storage trip, and the drop is confirmed by the exact
+  inventory decrease. A partial grant (9 of 10) confirms nothing, warps
+  nowhere, and drops nothing. Pinned by
+  `AutoBuyPack.tenPackAndSignalJammerConfirmExactQuantityAndPrice`, which also
+  walks the below-limit, buy, storage-drop and return frames for both new packs;
+  `AutoBuyPack.confirmsThePurchaseAndTheExactDropBeforeResumingWork` covers ×1.
+- Trigger is `gems >= max(pack price, gemsLimit)` per bot; the limit must be at
+  least the pack price (the popup says so per pack and disables Apply). Old
+  profiles without a `pack` key load as World Lock ×1 with their saved limit
+  unchanged; the pack persists as its store id.
+- The run loop repeats: after returning to the origin world and the 5 s
+  cooldown, a balance still at the limit buys the next pack.
+
+Debug x64, 2026-12-12: six suites **784 passed, 0 failed** — GameTests 508,
+UITests 76, ProtocolTests 45, SmokeTests 79, CoreTests 50, LicenseTests 26.
+No live game session was run.
+
 ## 2026-12-12 (b): world-entry half-open retry, PnB timers that actually apply, Geiger worn confirmation, Direct-without-hosts hardcoded ON
 
 Four live reports from the owner's log (2026-12-10 02:39–02:40, plus the older

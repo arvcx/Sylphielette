@@ -1298,6 +1298,7 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, const zephyr::bot::BotS
         ImGui::SameLine();
         ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), gearX));
         if (ImGui::SmallButton(icon::label(icon::Settings, "##auto_buy_pack_gear"))) {
+            autoBuyPackDraft_ = zephyr::bot::BotConfig::AutoBuyPackSettings::packIndex(config.autoBuyPack.pack);
             autoBuyGemsDraft_ = config.autoBuyPack.gemsLimit;
             autoBuyStorageDraft_ = config.autoBuyPack.storageWorld;
             ImGui::OpenPopup("##auto_buy_pack");
@@ -1307,20 +1308,39 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, const zephyr::bot::BotS
         if (ImGui::BeginPopup("##auto_buy_pack", ImGuiWindowFlags_NoMove)) {
             using Settings = zephyr::bot::BotConfig::AutoBuyPackSettings;
             ImGui::TextUnformatted("Auto Buy Pack");
+            autoBuyPackDraft_ = std::clamp(autoBuyPackDraft_, 0,
+                                           static_cast<int>(Settings::kPacks.size()) - 1);
+            const Settings::PackInfo& packInfo = Settings::kPacks[autoBuyPackDraft_];
             ImGui::SetNextItemWidth(200.0f);
-            if (ImGui::BeginCombo("Pack", "World Lock Ã—2")) {
-                if (ImGui::Selectable("World Lock Ã—2", true)) ImGui::CloseCurrentPopup();
+            if (ImGui::BeginCombo("Pack", packInfo.label)) {
+                for (size_t i = 0; i < Settings::kPacks.size(); ++i) {
+                    const Settings::PackInfo& info = Settings::kPacks[i];
+                    const bool selected = static_cast<int>(i) == autoBuyPackDraft_;
+                    if (ImGui::Selectable(info.label, selected)) {
+                        autoBuyPackDraft_ = static_cast<int>(i);
+                    }
+                    if (selected) ImGui::SetItemDefaultFocus();
+                }
                 ImGui::EndCombo();
             }
+            setTooltip("One store purchase per trip: World Lock x1 (2,000 gems), "
+                       "World Lock x10 (20,000), Signal Jammer (2,000). The purchased "
+                       "items are dropped in the storage world.");
             ImGui::SetNextItemWidth(200.0f);
             ImGui::InputInt("Gems limit", &autoBuyGemsDraft_, 1000, 10000);
+            setTooltip("Buy when this bot's balance reaches this many gems. "
+                       "Must be at least the pack price.");
             worldNameField("auto_buy_storage_world", autoBuyStorageDraft_, "Storage world", 0, 200.0f);
 
-            const bool validGems = autoBuyGemsDraft_ >= Settings::kMinimumGems;
+            const bool validGems = autoBuyGemsDraft_ >= packInfo.price;
             const bool validWorld = Settings::validStorageWorld(autoBuyStorageDraft_);
-            if (!validGems) mutedText("Minimum 4,000 gems for 2 World Locks.");
+            if (!validGems) {
+                mutedText("Minimum " + std::to_string(packInfo.price) + " gems for " +
+                          std::string(packInfo.label) + ".");
+            }
             ImGui::BeginDisabled(!validGems || !validWorld || bots == nullptr);
             if (ImGui::Button("Apply")) {
+                config.autoBuyPack.pack = packInfo.pack;
                 config.autoBuyPack.gemsLimit = autoBuyGemsDraft_;
                 config.autoBuyPack.storageWorld = autoBuyStorageDraft_;
                 changed = true;

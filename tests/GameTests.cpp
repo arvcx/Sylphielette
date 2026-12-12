@@ -5988,7 +5988,7 @@ LUM_TEST(AutoFish, storesTheSelectedCatchAndReturnsBeforeCheckingTheLastBait) {
     fishing.stop(client);
 }
 
-LUM_TEST(AutoBuyPack, confirmsEachPurchaseAndTheExactDropBeforeResumingWork) {
+LUM_TEST(AutoBuyPack, confirmsThePurchaseAndTheExactDropBeforeResumingWork) {
     struct Work final : bot::AutomationTask {
         int updates = 0;
         const char* name() const override { return "test-work"; }
@@ -6036,7 +6036,9 @@ LUM_TEST(AutoBuyPack, confirmsEachPurchaseAndTheExactDropBeforeResumingWork) {
     };
 
     auto config = client.configSnapshot();
-    config.autoBuyPack = {.enabled = true, .gemsLimit = 4000, .storageWorld = "STORE"};
+    config.autoBuyPack = {.enabled = true,
+                          .pack = bot::BotConfig::AutoBuyPackSettings::Pack::WorldLock,
+                          .gemsLimit = 4000, .storageWorld = "STORE"};
     client.updateConfig(config);
     bag(5);
     balance("3999");
@@ -6046,23 +6048,19 @@ LUM_TEST(AutoBuyPack, confirmsEachPurchaseAndTheExactDropBeforeResumingWork) {
 
     balance("4000");
     tick(2000);
+    LUM_CHECK_EQ(purchases.size(), size_t{1});
+    if (purchases.size() == 1) {
+        LUM_CHECK_EQ(purchases[0], std::string("action|buy\nitem|world_lock\n"));
+    }
     bag(6);
-    tick(2100);   // The gem balance has not reflected the first purchase yet.
+    tick(2100);   // The gem balance has not reflected the purchase yet.
     LUM_CHECK_EQ(purchases.size(), size_t{1});
     LUM_CHECK(joins.empty());
     balance("2000");
-    tick(2200);
+    tick(2200);   // Confirmed: +1 lock and -2000 gems. Storage warp follows.
     tick(2300);
-    LUM_CHECK_EQ(purchases.size(), size_t{2});
-    if (purchases.size() == 2) {
-        LUM_CHECK_EQ(purchases[0], std::string("action|buy\nitem|world_lock\n"));
-        LUM_CHECK_EQ(purchases[1], purchases[0]);
-    }
-    LUM_CHECK(joins.empty());
-    balance("0");
-    bag(7);
     tick(2400);
-    tick(2500);
+    LUM_CHECK_EQ(purchases.size(), size_t{1});
     LUM_CHECK_EQ(joins.size(), size_t{1});
     if (joins.size() == 1) LUM_CHECK(joins[0].find("name|STORE\n") != std::string::npos);
     LUM_CHECK_EQ(work->updates, 1);
@@ -6070,11 +6068,11 @@ LUM_TEST(AutoBuyPack, confirmsEachPurchaseAndTheExactDropBeforeResumingWork) {
     enter("STORE");
     tick(2600);
     client.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnDialogRequest,
-        {{"embed_data", "itemID|242|"}, {"add_text_input", "count|Amount|7|3|"},
+        {{"embed_data", "itemID|242|"}, {"add_text_input", "count|Amount|6|1|"},
          {"end_dialog", "drop_item|Cancel|OK|"}}));
     tick(2700);
     LUM_CHECK_EQ(drops.size(), size_t{2});
-    if (drops.size() == 2) LUM_CHECK(drops[1].find("\ncount|2\n") != std::string::npos);
+    if (drops.size() == 2) LUM_CHECK(drops[1].find("\ncount|1\n") != std::string::npos);
     LUM_CHECK_EQ(joins.size(), size_t{1});
 
     bag(5);
@@ -6087,6 +6085,121 @@ LUM_TEST(AutoBuyPack, confirmsEachPurchaseAndTheExactDropBeforeResumingWork) {
     tick(3000);
     LUM_CHECK_EQ(work->updates, 2);
     LUM_CHECK_EQ(client.inventory().countOf(242), uint32_t{5});
+}
+
+LUM_TEST(AutoBuyPack, tenPackAndSignalJammerConfirmExactQuantityAndPrice) {
+    using Pack = bot::BotConfig::AutoBuyPackSettings::Pack;
+    const auto runPack = [](Pack pack, int gemsLimit, uint16_t itemId, const char* storeFrame,
+                            uint32_t quantity, const char* belowLimit) {
+        std::vector<std::string> purchases, joins, drops;
+        CollectingBot fixture(false);
+        auto& client = fixture.bot;
+        const auto host = connectTutorialLoopback(client);
+        if (!host) return;
+        auto& connection = client.connection();
+        connection.setPacketSink([&](bool outgoing, const GamePacket& packet) {
+            if (!outgoing) return;
+            const auto frame = packet.asText();
+            if (packet.netId() == netid::GameMessage && frame.starts_with("action|join_request")) {
+                joins.push_back(frame);
+            }
+            if (packet.netId() == netid::Text) {
+                if (frame.starts_with("action|buy")) purchases.push_back(frame);
+                if (frame.starts_with("action|drop") || frame.starts_with("action|dialog_return")) {
+                    drops.push_back(frame);
+                }
+            }
+        });
+        connection.armPacketCapture(std::chrono::seconds(30));
+        const auto tick = [&](uint64_t now) { client.pacer().reset(0); client.tick(now); };
+        const auto balance = [&](const char* gemsText) {
+            client.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnSetBux,
+                                                     {{"gems", gemsText}}));
+        };
+        const auto bag = [&](uint32_t count) {
+            client.dispatchPacket(inventoryPacket(inventoryBlob(16, {{itemId, count, 0}})));
+        };
+        const auto enter = [&](const std::string& world) {
+            WorldBuilder builder;
+            builder.begin(world, 4, 4, 16);
+            for (int n = 0; n < 16; ++n) WorldBuilder::tile(builder.writer, 0, 0, 0, 0);
+            LUM_CHECK(client.loadWorldData(builder.finish()).isOk());
+            client.players().setLocalPlayer(4242);
+            client.players().add({.netId = 4242, .userId = 7, .name = "Buyer", .x = 1, .y = 1});
+        };
+        auto config = client.configSnapshot();
+        config.autoBuyPack = {.enabled = true, .pack = pack, .gemsLimit = gemsLimit,
+                              .storageWorld = "STORE"};
+        client.updateConfig(config);
+        bag(0);
+        balance(belowLimit);
+        tick(1000);
+        LUM_CHECK(purchases.empty());
+
+        balance(std::to_string(gemsLimit).c_str());
+        tick(1100);
+        LUM_CHECK_EQ(purchases.size(), size_t{1});
+        if (purchases.size() == 1) LUM_CHECK_EQ(purchases[0], std::string(storeFrame));
+        LUM_CHECK(joins.empty());
+
+        // One short of the pack quantity with the gems already gone: not
+        // confirmed, so nothing is warped or dropped on a partial grant.
+        bag(quantity - 1);
+        balance("0");
+        tick(1200);
+        LUM_CHECK(joins.empty());
+
+        bag(quantity);
+        tick(1300);   // Confirmed: full quantity in, price out.
+        tick(1400);
+        tick(1500);
+        LUM_CHECK_EQ(joins.size(), size_t{1});
+        if (joins.size() == 1) LUM_CHECK(joins[0].find("name|STORE\n") != std::string::npos);
+
+        enter("STORE");
+        tick(1600);
+        client.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnDialogRequest,
+            {{"embed_data", "itemID|" + std::to_string(itemId) + "|"},
+             {"add_text_input", "count|Amount|" + std::to_string(quantity) + "|1|"},
+             {"end_dialog", "drop_item|Cancel|OK|"}}));
+        tick(1700);
+        LUM_CHECK_EQ(drops.size(), size_t{2});
+        if (drops.size() == 2) {
+            LUM_CHECK(drops[1].find("\ncount|" + std::to_string(quantity) + "\n") !=
+                      std::string::npos);
+        }
+
+        bag(0);
+        tick(1800);
+        tick(1900);
+        LUM_CHECK_EQ(joins.size(), size_t{2});
+        if (joins.size() == 2) LUM_CHECK(joins[1].find("name|START\n") != std::string::npos);
+        enter("START");
+        tick(2000);
+        LUM_CHECK_EQ(client.inventory().countOf(itemId), uint32_t{0});
+    };
+    // World Lock x10: one store buy of world_lock_10_pack (20,000 gems)
+    // grants ten item 242.
+    runPack(Pack::WorldLock10, 20000, 242, "action|buy\nitem|world_lock_10_pack\n", 10, "19999");
+    // Signal Jammer: one buy of signal_jammer (2,000 gems) grants item 226,
+    // which is what World Setup stocking needs.
+    runPack(Pack::SignalJammer, 2000, 226, "action|buy\nitem|signal_jammer\n", 1, "1999");
+}
+
+LUM_TEST(AutoBuyPack, storePackTableIsComplete) {
+    using Settings = bot::BotConfig::AutoBuyPackSettings;
+    LUM_CHECK(Settings::packFromStoreId("world_lock") == Settings::Pack::WorldLock);
+    LUM_CHECK(Settings::packFromStoreId("world_lock_10_pack") ==
+              Settings::Pack::WorldLock10);
+    LUM_CHECK(Settings::packFromStoreId("signal_jammer") == Settings::Pack::SignalJammer);
+    LUM_CHECK(Settings::packFromStoreId("no-such-pack") == Settings::Pack::WorldLock);
+    LUM_CHECK(Settings::packInfo(Settings::Pack::WorldLock).quantity == 1);
+    LUM_CHECK(Settings::packInfo(Settings::Pack::WorldLock).price == 2000);
+    LUM_CHECK(Settings::packInfo(Settings::Pack::WorldLock10).quantity == 10);
+    LUM_CHECK(Settings::packInfo(Settings::Pack::WorldLock10).price == 20000);
+    LUM_CHECK(Settings::packInfo(Settings::Pack::WorldLock10).itemId == 242);
+    LUM_CHECK(Settings::packInfo(Settings::Pack::SignalJammer).itemId == 226);
+    LUM_CHECK(Settings::packInfo(Settings::Pack::SignalJammer).quantity == 1);
 }
 
 LUM_TEST(AutoCook, followsTheOvenDialogAndDistinguishesResultsAcrossSelectedTiles) {
@@ -11288,6 +11401,36 @@ LUM_TEST(AutoGeiger, savesPerBotSettingsWithoutStartingTheTask) {
         LUM_CHECK_EQ(settings.lootItemIds, std::string("2242,2244"));
         LUM_CHECK_EQ(settings.rechargeMinutes, 25);
         LUM_CHECK(detector->automation()->idle());
+    }
+}
+
+LUM_TEST(AutoBuyPack, selectedPackPersistsPerBot) {
+    using Settings = bot::BotConfig::AutoBuyPackSettings;
+    TempTree tree("auto-buy-pack-config");
+    const ScopedEnv home("ZEPHYR_HOME", tree.path.string());
+    ItemDatabase items;
+    items.loadBuiltIn();
+    {
+        bot::BotConfig config;
+        config.name = "buyer";
+        config.username = "buyer";
+        config.autoBuyPack = {.enabled = true, .pack = Settings::Pack::SignalJammer,
+                              .gemsLimit = 12345, .storageWorld = "STORE"};
+        bot::BotManager manager(nullptr, nullptr, &items);
+        LUM_CHECK(!manager.create(config).hasError());
+        LUM_CHECK(manager.save().isOk());
+    }
+    {
+        bot::BotManager manager(nullptr, nullptr, &items);
+        LUM_CHECK(manager.load().isOk());
+        auto* buyer = manager.find(std::string_view("buyer"));
+        LUM_CHECK(buyer != nullptr);
+        const auto settings = buyer->configSnapshot().autoBuyPack;
+        LUM_CHECK(settings.enabled);
+        LUM_CHECK(settings.pack == Settings::Pack::SignalJammer);
+        LUM_CHECK_EQ(settings.gemsLimit, 12345);
+        LUM_CHECK_EQ(settings.storageWorld, std::string("STORE"));
+        LUM_CHECK(buyer->automation()->idle());
     }
 }
 

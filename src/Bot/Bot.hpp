@@ -7,6 +7,7 @@
 // object: the UI creates and controls it through BotManager, and Lua talks to
 // it through the binding layer (never directly).
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -343,11 +344,45 @@ struct BotConfig {
     } cooking;
 
     struct AutoBuyPackSettings {
-        static constexpr int kWorldLockPrice = 2000;
-        static constexpr int kWorldLockBatch = 2;
-        static constexpr int kMinimumGems = kWorldLockPrice * kWorldLockBatch;
+        /// The Growtopia Store packs Auto Buy Pack can buy. `storeId` is the
+        /// wire id in `action|buy\nitem|<storeId>`; `price` is its gem cost;
+        /// `quantity` is how many of `itemId` one purchase grants (the ×10
+        /// pack's table row lists the item once — the count comes from the
+        /// pack). Prices and ids: Mori's store table
+        /// (`Mori/src/lua/runtime.rs`, the `packs` string:
+        /// WorldLock:world_lock:2000:242,
+        /// WorldLockPack:world_lock_10_pack:20000:242,
+        /// SignalJammer:signal_jammer:2000:226), corroborated by gtools'
+        /// item ids (WORLD_LOCK 242, SIGNAL_JAMMER 226). Not live-verified:
+        /// the purchase confirmation (gem drop + exact quantity gain) is what
+        /// keeps a wrong row from dropping the wrong thing, and blocks instead.
+        enum class Pack { WorldLock, WorldLock10, SignalJammer };
+        struct PackInfo {
+            Pack pack;
+            const char* storeId;
+            int price;
+            uint16_t itemId;
+            int quantity;
+            const char* label;
+        };
+        static constexpr std::array<PackInfo, 3> kPacks{{
+            {Pack::WorldLock, "world_lock", 2000, 242, 1, "World Lock x1"},
+            {Pack::WorldLock10, "world_lock_10_pack", 20000, 242, 10, "World Lock x10"},
+            {Pack::SignalJammer, "signal_jammer", 2000, 226, 1, "Signal Jammer"},
+        }};
+
+        [[nodiscard]] static const PackInfo& packInfo(Pack pack);
+        [[nodiscard]] static Pack packFromStoreId(std::string_view storeId);
+        [[nodiscard]] static int packIndex(Pack pack);
+        [[nodiscard]] const PackInfo& selectedPack() const { return packInfo(pack); }
+        /// The cheapest balance that can ever trigger a run for this pack.
+        [[nodiscard]] int minimumGems() const { return selectedPack().price; }
+
         bool enabled = false;
-        int gemsLimit = kMinimumGems;
+        Pack pack = Pack::WorldLock;
+        /// Buy whenever the balance reaches this many gems (per bot). Must be
+        /// at least the pack's price; the trigger takes the higher of the two.
+        int gemsLimit = 4000;
         std::string storageWorld;
 
         [[nodiscard]] static bool validStorageWorld(std::string_view world);
@@ -1357,9 +1392,14 @@ private:
         uint64_t deadline = 0;
         uint64_t nextStart = 0;
         uint64_t gemsBeforeBuy = 0;
-        uint32_t originalLocks = 0;
-        uint32_t locksBeforeAction = 0;
-        uint32_t purchased = 0;
+        /// Snapshot of the chosen pack at run start, so editing the settings
+        /// mid-trip cannot change what the confirmation and the drop expect.
+        std::string storeId;
+        uint16_t itemId = 242;
+        int price = 2000;
+        uint32_t quantity = 1;
+        uint32_t originalCount = 0;
+        uint32_t countBeforeAction = 0;
         bool warpSent = false;
         bool blocked = false;
         std::string origin;
