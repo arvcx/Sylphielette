@@ -781,6 +781,10 @@ public:
     /// falls back to the client default.
     [[nodiscard]] int32_t buildRangeTiles() const noexcept { return buildRange_.load(); }
     [[nodiscard]] int32_t punchRangeTiles() const noexcept { return punchRange_.load(); }
+    /// Whether a tile is inside this bot's punch reach, using the server's
+    /// reported range (or the client default). Automation checks this before
+    /// spending the shared tile pacer on a punch the server would refuse.
+    [[nodiscard]] bool inPunchReach(int32_t tileX, int32_t tileY) const;
     /// Whether a tile is inside the client's own reach, measured from the pixel
     /// position so a player standing past the middle of its tile reaches one
     /// further on that side. Public and static for the same reason

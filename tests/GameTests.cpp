@@ -12154,6 +12154,27 @@ LUM_TEST(LiveDialog, currentEmergenciesOverrideThePreviousTreatment) {
     d.buttons.clear();
     LUM_CHECK(bot::activity::surgeryChoice(d,false).button.empty());
 }
+LUM_TEST(LiveDialog, surgicalItemNamesAreRecognizedAsTools) {
+    // The retail items.dat names the tools "Surgical Sponge" (1258),
+    // "Surgical Scalpel" (1260), ... and the dialog offers the item name. The
+    // old matcher compared the label verbatim with "sponge"/"scalpel", so every
+    // tool lookup failed and Auto Surgery never sent an action.
+    auto d=surgeryFixture("brain tumor");
+    d.buttons={{"tool1258","Surgical Sponge"},{"tool1260","Surgical Scalpel"},
+               {"tool1262","Surgical Anesthetic"},{"tool1270","Surgical Stitches"},
+               {"tool4318","Surgical Lab Kit"},{"tool1266","Surgical Antibiotics"},
+               {"tool4310","Surgical Transfusion"},{"tool4312","Surgical Defibrillator"},
+               {"tool4316","Surgical Ultrasound"},{"tool4308","Surgical Pins"},
+               {"tool1268","Surgical Splint"},{"tool4314","Surgical Clamp"},
+               {"tool1264","Surgical Antiseptic"}};
+    LUM_CHECK_EQ(bot::activity::surgeryChoice(d,false).button,std::string("tool1260"));
+    d.text+="\nYou can't see what you are doing!";
+    LUM_CHECK_EQ(bot::activity::surgeryChoice(d,false).button,std::string("tool1258"));
+    // The bare label still works: older captures and the fixtures use it.
+    LUM_CHECK_EQ(bot::activity::surgeryChoice(surgeryFixture("brain tumor"),false).button,
+                 std::string("tool1260"));
+}
+
 LUM_TEST(LiveDialog, crimeUsesActualHPAndRejectsUnestablishedVillains) {
     bot::DialogRequest d;d.name="crime_edit";
     d.text="Player - Life: 1/8\nJimmy Snow - Life: 8/8";
@@ -13043,15 +13064,18 @@ LUM_TEST(AutoGhost, searchTimeoutCancellationDisconnectAndWorldChangeAreBounded)
     LUM_CHECK(changed.fixture.bot.ghostHuntSnapshot().detail.find("World changed")!=std::string::npos);
 }
 
-LUM_TEST(AutoGhost, disabledGhostCannotBeQueuedOrJoinAWorld) {
+LUM_TEST(AutoGhost, ghostHuntQueuesWhileCrimeRemainsHeldBack) {
     GhostHuntFixture f; f.connect(); auto& client=f.fixture.bot;
-    auto task=std::make_shared<bot::AutoGhostTask>(bot::BotConfig::AutoGhostSettings{.world="OTHER"});
-    const auto result=client.automation()->enqueue(task,1);
-    LUM_CHECK(!result.isOk());
-    LUM_CHECK(result.error().toString().find("temporarily disabled")!=std::string::npos);
+    auto task=std::make_shared<bot::AutoGhostTask>(bot::BotConfig::AutoGhostSettings{});
+    LUM_CHECK(client.automation()->enqueue(task,1).isOk());
+    auto crime=std::make_shared<bot::LiveDialogTask>(bot::LiveDialogTask::Kind::Crime);
+    const auto refused=client.automation()->enqueue(crime,1);
+    LUM_CHECK(!refused.isOk());
+    LUM_CHECK(refused.error().toString().find("temporarily disabled")!=std::string::npos);
     client.automation()->tick(f.now);
+    LUM_CHECK(client.automation()->hasTaskNamed(bot::AutoGhostTask::kName));
+    client.automation()->cancelTaskNamed(bot::AutoGhostTask::kName);
     LUM_CHECK(client.automation()->idle());
-    LUM_CHECK(f.texts.empty()); LUM_CHECK(f.actions.empty());
 }
 
 LUM_TEST(AutoGhost, npcPacketUpdatesCarryLocalFreshnessAndDeletionRemovesTheTarget) {
@@ -13092,6 +13116,35 @@ LUM_TEST(AutoGhost, settingsPersistPerBotWithoutStartingAHunt) {
     LUM_CHECK_EQ(b.world,std::string("OTHER")); LUM_CHECK_EQ(b.targetCount,2);
     LUM_CHECK_EQ(b.shotIntervalMs,650); LUM_CHECK(first->automation()->idle() && second->automation()->idle());
     LUM_CHECK(b.pickupWorld.empty() && b.storageWorld.empty());
+}
+
+LUM_TEST(AutoGhost, aOneTilePositionEchoWalksBackToTheArmedJar) {
+    GhostHuntFixture f; f.connect(); auto& client=f.fixture.bot;
+    bot::AutoGhostTask task({.maxMisses=1}); f.beginPlacement(task);
+    f.npc(8,game::npcType::kGhostJar,5,6,f.now+1);
+    LUM_CHECK(task.update(client,f.now+1)==bot::TaskState::Waiting);
+    LUM_CHECK(client.ghostHuntSnapshot().phase==bot::GhostHuntPhase::Arming);
+    // The server corrects the optimistic walk model by one tile right after the
+    // placement. A person steps back onto the stance; the old guard failed the
+    // whole hunt here ("Player moved away from the armed jar").
+    LUM_CHECK(client.players().updatePosition(4242,6,5,0,0,game::PlayerState::Idle));
+    LUM_CHECK(task.update(client,f.now+300)==bot::TaskState::Waiting);
+    LUM_CHECK(client.ghostHuntSnapshot().phase==bot::GhostHuntPhase::Arming);
+}
+
+LUM_TEST(AutoGhost, aReachableLureIsNotDroppedOnTheFirstTimer) {
+    GhostHuntFixture f; f.connect(); auto& client=f.fixture.bot;
+    // The ghost hovers two tiles above the stance: inside punch reach, outside
+    // the 48 px placement window. The lure is landing, so the first 30 s timer
+    // must extend instead of pretending the terrain became inaccessible.
+    f.npc(7,game::npcType::kGhost,5,3,f.now);
+    bot::AutoGhostTask task({.idleTimeoutSeconds=10}); LUM_CHECK(task.start(client).isOk());
+    LUM_CHECK(task.update(client,f.now)==bot::TaskState::Waiting);
+    LUM_CHECK(client.ghostHuntSnapshot().phase==bot::GhostHuntPhase::Approaching);
+    LUM_CHECK(task.update(client,f.now+30000)==bot::TaskState::Waiting);
+    LUM_CHECK(client.ghostHuntSnapshot().phase==bot::GhostHuntPhase::Approaching);
+    LUM_CHECK(client.ghostHuntSnapshot().target.has_value());
+    LUM_CHECK(client.ghostHuntSnapshot().shots>0);
 }
 
 #include "InventoryPickupTests.inc"

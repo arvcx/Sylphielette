@@ -19,21 +19,17 @@ struct ReleaseLifecycleTask final : bot::AutomationTask {
 };
 }
 
-LUM_TEST(AutomationRelease, unverifiedActivitiesAreRefusedBeforeStartupAndSendNoPackets) {
+LUM_TEST(AutomationRelease, onlyAutoCrimeIsRefusedBeforeStartupAndSendsNoPackets) {
     GhostHuntFixture f; f.connect(); auto& client=f.fixture.bot;
-    std::vector<bot::TaskPtr> activities{
-        std::make_shared<bot::AutoGhostTask>(bot::BotConfig::AutoGhostSettings{}),
-        std::make_shared<bot::LiveDialogTask>(bot::LiveDialogTask::Kind::Crime),
-        std::make_shared<bot::LiveDialogTask>(bot::LiveDialogTask::Kind::Surgery)};
-    for(const auto& task:activities) {
-        const auto status=client.automation()->enqueue(task);
-        LUM_CHECK(!status.isOk());
-        LUM_CHECK(status.error().toString().find("temporarily disabled")!=std::string::npos);
-    }
+    const auto status=client.automation()->enqueue(
+        std::make_shared<bot::LiveDialogTask>(bot::LiveDialogTask::Kind::Crime));
+    LUM_CHECK(!status.isOk());
+    LUM_CHECK(status.error().toString().find("temporarily disabled")!=std::string::npos);
     client.automation()->tick(f.now);
     LUM_CHECK(client.automation()->idle());
     LUM_CHECK(f.actions.empty());LUM_CHECK(f.texts.empty());
-    for(const std::string_view name:{"auto-farm","auto-geiger","factory","farm rotation","auto-cook"})
+    for(const std::string_view name:{"auto-farm","auto-geiger","factory","farm rotation","auto-cook",
+                                     "auto-ghost","auto-surgery"})
         LUM_CHECK(bot::AutomationManager::disabledReason(name).empty());
 }
 
@@ -44,7 +40,7 @@ LUM_TEST(AutomationRelease, aQueuedOrRunningActivityCannotBypassTheDisabledPolic
     manager.tick(1000);LUM_CHECK(manager.idle());LUM_CHECK_EQ(pending->starts,0u);
     auto running=std::make_shared<ReleaseLifecycleTask>();
     LUM_CHECK(manager.enqueue(running).isOk());manager.tick(2000);
-    LUM_CHECK_EQ(running->updates,1u);running->label="auto-ghost";
+    LUM_CHECK_EQ(running->updates,1u);running->label="auto-crime";
     manager.tick(3000);LUM_CHECK(manager.idle());
     LUM_CHECK_EQ(running->updates,1u);LUM_CHECK_EQ(running->stops,1u);
 }

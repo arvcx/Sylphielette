@@ -1,5 +1,53 @@
 # AGENTS.md
 
+## 2026-12-12: Auto Surgery and Ghost Hunt are enabled, with the defects that blocked them
+
+The owner asked to fix Auto Surgery and Auto Ghost Hunt. Both were switched off
+at the queue (`AutomationManager::disabledReason` returned "temporarily disabled
+pending verification"), so neither card could start; behind that gate each had a
+real defect:
+
+- **Auto Surgery could not name a single tool.** The retail `items.dat` calls the
+  tools `Surgical Sponge` (1258), `Surgical Scalpel` (1260), `Surgical
+  Anesthetic` (1262), … and the server dialog offers the item's own name, while
+  `activity::tool()` compared the label verbatim with `"sponge"`/`"scalpel"`.
+  Every lookup returned "Required tool unavailable", the task held on its first
+  evaluation, and no `dialog_return` was ever sent. `toolName()` now strips the
+  `Surgical ` prefix (bare labels from older captures and the fixtures still
+  match). Pinned by `LiveDialog.surgicalItemNamesAreRecognizedAsTools`, which
+  uses the real item names and checks both the emergency path and the bare one.
+- **Auto Ghost fired at nothing.** The owner's live log (13:03) shows 12–14 of
+  16 shots answered `out_of_range`: `shoot()` punched the ghost's tile from
+  wherever the bot stood, and `sendTileAction` refuses the target before sending
+  anything, so the shared tile pacer and the shot clock were spent on nothing.
+  `Bot::inPunchReach(tile)` exposes the same reach the action uses (the server's
+  reported range or the client default of 4); an out-of-reach aim now waits and
+  the caller keeps walking.
+- **A reachable lure was dropped on the first 30 s timer** with the untrue
+  message "Ghost moved into inaccessible terrain". The timer and the missing
+  site are separate now: no site reselects immediately, while a lure whose shots
+  are landing gets two bounded 15 s extensions before the target is dropped.
+- **"Player moved away from the armed jar" fired 0.25 s after the jar was
+  confirmed**, while the bot still stood on the stance (16,50 above jar 16,51).
+  A server position echo can correct the optimistic walk model right after the
+  placement. A one- or two-tile departure now walks back to the stance instead
+  of failing the hunt; only a real departure ends it, and the stance mismatch is
+  logged with both coordinates. Pinned by
+  `AutoGhost.aOneTilePositionEchoWalksBackToTheArmedJar`.
+- **Auto Crime stays held back.** One recorded defeat and an unestablished
+  villain-deck model are not enough to verify its card policy, so
+  `disabledReason` still names only `auto-crime`.
+
+The UI tests that asserted the old policy were rewritten: the Ghost Hunt card
+now renders its real controls (offline, the toggle still cannot queue) and only
+the Crime card explains a hold-out. `MaterialPickup` and `AutomationRelease`
+were updated the same way.
+
+Debug x64, 2026-12-12: six suites **781 passed, 0 failed** — GameTests 505,
+UITests 76, ProtocolTests 45, SmokeTests 79, CoreTests 50, LicenseTests 26.
+No live game session was run. Both activities are still live-unverified
+end-to-end; the panels expose their Start/Pause/Stop controls again.
+
 ## 2026-12-10 (e): Factory's Enable says why it is dead, and queueing works offline
 
 The Factory card's switch was disabled with **no reason shown** — the card's

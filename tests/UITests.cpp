@@ -573,7 +573,7 @@ LUM_TEST(BotDetailPanel, automationShowsModuleRailAndStacksOnNarrowWindows) {
     LUM_CHECK(child("##automation_details") != nullptr);
 }
 
-LUM_TEST(BotDetailPanel, disabledGhostHuntModuleRendersInWideAndCompactLayoutsWithoutStarting) {
+LUM_TEST(BotDetailPanel, ghostHuntModuleRendersInWideAndCompactLayoutsWithoutStarting) {
     ImGuiFixture fixture;
     zephyr::core::AppContext app;
     app.bots=std::make_shared<zephyr::bot::BotManager>(nullptr,nullptr,&app.items);
@@ -603,7 +603,8 @@ LUM_TEST(BotDetailPanel, disabledGhostHuntModuleRendersInWideAndCompactLayoutsWi
     ImGui::ActivateItemByID(rail->GetID("Ghost Hunt")); fixture.run(draw,3);
     auto* card=ghostCard(); LUM_CHECK(card!=nullptr);
     LUM_CHECK(card->Size.x>0 && card->Size.y>0);
-    LUM_CHECK(!zephyr::bot::AutomationManager::disabledReason("auto-ghost").empty());
+    // Re-enabled on 2026-12-12; only Auto Crime is still held back.
+    LUM_CHECK(zephyr::bot::AutomationManager::disabledReason("auto-ghost").empty());
     ImGui::ActivateItemByID(card->GetID("enable_ghost")); fixture.run(draw,3);
     LUM_CHECK(client->automation()->idle());
     LUM_CHECK(client->ghostHuntSnapshot().phase==zephyr::bot::GhostHuntPhase::Idle);
@@ -614,7 +615,7 @@ LUM_TEST(BotDetailPanel, disabledGhostHuntModuleRendersInWideAndCompactLayoutsWi
     LUM_CHECK(client->automation()->idle());
 }
 
-LUM_TEST(BotDetailPanel, unverifiedModulesRemainDisabledForOnlineAndOfflineBots) {
+LUM_TEST(BotDetailPanel, unverifiedCrimeModuleRemainsDisabledForOnlineAndOfflineBots) {
     ImGuiFixture fixture;
     zephyr::core::AppContext app;
     app.items.loadBuiltIn();
@@ -655,7 +656,7 @@ LUM_TEST(BotDetailPanel, unverifiedModulesRemainDisabledForOnlineAndOfflineBots)
     auto* tabs=child("##botdetailtabs"); LUM_CHECK(tabs!=nullptr);
     ImGui::ActivateItemByID(tabs->GetID("###Automation")); fixture.run(draw,3);
     const std::pair<const char*,const char*> modules[]={
-        {"Crime","auto-crime"},{"Auto Surgery","auto-surgery"},{"Ghost Hunt","auto-ghost"},
+        {"Crime","auto-crime"},
     };
     for(const auto state:{zephyr::bot::BotState::Created,zephyr::bot::BotState::InWorld}) {
         client->setState(state);

@@ -275,7 +275,10 @@ Maintenance > Full game test (all) retains the complete diagnostic. See
 
 ### Temporarily disabled built-in activities (December 2, 2026)
 
-Auto Crime, Auto Surgery and Ghost Hunt are held out of the public client.
-Their saved configuration remains readable but does not enable execution.
-The UI and task manager share a fixed availability policy, with no user/Lua
-setting to override it. See [public release readiness](PUBLIC_RELEASE_READINESS.md).
+Auto Crime is held out of the public client. Its saved configuration remains
+readable but does not enable execution. The UI and task manager share a fixed
+availability policy, with no user/Lua setting to override it.
+
+Auto Surgery and Ghost Hunt were re-enabled on 2026-12-12 after the tool-label
+and ghost-controller defects were fixed; see
+[public release readiness](PUBLIC_RELEASE_READINESS.md).

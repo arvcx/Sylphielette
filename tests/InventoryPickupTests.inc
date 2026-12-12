@@ -198,13 +198,13 @@ LUM_TEST(MaterialPickup, respectsActualServerBackpackCapacityBeforeRequestingANe
 
 LUM_TEST(MaterialPickup, storageAndHuntingTasksOwnCollectionUntilTheyAreCancelled) {
     CollectingBot fixture; prepareMaterialClient(fixture);
-    for(const char* name:{"auto-geiger","plant-harvest","auto-cook","auto-fish","factory","farm rotation"}) {
+    for(const char* name:{"auto-geiger","plant-harvest","auto-cook","auto-fish","factory","farm rotation","auto-ghost"}) {
         LUM_CHECK(fixture.bot.automation()->enqueue(std::make_shared<MaterialNamedTask>(name),1).isOk());
         LUM_CHECK(fixture.bot.automationOwnsCollection());
         fixture.bot.automation()->cancelAll(); LUM_CHECK(!fixture.bot.automationOwnsCollection());
     }
     // A held-out activity never takes ownership of the collector.
-    const auto disabled=fixture.bot.automation()->enqueue(std::make_shared<MaterialNamedTask>("auto-ghost"),1);
+    const auto disabled=fixture.bot.automation()->enqueue(std::make_shared<MaterialNamedTask>("auto-crime"),1);
     LUM_CHECK(!disabled.isOk()); LUM_CHECK(fixture.bot.automation()->idle());
     LUM_CHECK(!fixture.bot.automationOwnsCollection());
     fixture.bot.setWorldSetupSupplyFilter(true); LUM_CHECK(fixture.bot.automationOwnsCollection());

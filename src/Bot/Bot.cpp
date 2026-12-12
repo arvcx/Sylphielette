@@ -1653,6 +1653,14 @@ bool Bot::tileInReach(float worldX, float worldY, int32_t fromX, int32_t fromY, 
     return dx <= reach && dy <= reach;
 }
 
+bool Bot::inPunchReach(int32_t tileX, int32_t tileY) const {
+    const game::Player* player = players_.local();
+    if (player == nullptr) return false;
+    const int32_t reported = punchRange_.load();
+    const int32_t reach = reported > 0 ? reported : kDefaultTileReach;
+    return tileInReach(player->worldX, player->worldY, player->x, player->y, tileX, tileY, reach);
+}
+
 core::Status Bot::sendTileAction(int32_t fromX, int32_t fromY, int32_t tileX, int32_t tileY,
                                  int32_t itemId, bool punch, bool ovenIngredient) {
     const core::Status paced = gate(ActionKind::Tile);
@@ -1676,7 +1684,6 @@ core::Status Bot::sendTileAction(int32_t fromX, int32_t fromY, int32_t tileX, in
             .with("reach", std::to_string(reach))
             .with("tile", std::to_string(tileX) + "," + std::to_string(tileY));
     }
-
     const float worldX = player->worldX;
     const float worldY = player->worldY;
     if (ovenIngredient) {

@@ -2,7 +2,9 @@
 
 This is a bounded source review and local regression change, not certification
 of successful real-game operation or of an account's ban risk. Crime, Surgery
-and Ghost Hunt availability is handled by the release policy separately.
+and Ghost Hunt availability is handled by the release policy separately. Since
+2026-12-12 only Auto Crime is held back; Auto Surgery and Ghost Hunt are enabled
+with the fixes recorded in `PUBLIC_RELEASE_READINESS.md`.
 
 ## Concrete changes
 

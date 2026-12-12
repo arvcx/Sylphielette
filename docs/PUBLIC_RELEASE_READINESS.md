@@ -6,15 +6,20 @@ and tested with that toolchain before distribution.
 
 ## Activities held out of this client
 
-Auto Crime (`auto-crime`), Auto Surgery (`auto-surgery`) and Ghost Hunt
-(`auto-ghost`) are temporarily disabled by
-`AutomationManager::disabledReason`. The queue rejects them before startup;
-tick also cancels a disabled activity already in the queue before driving it.
-All three panels show the same policy message and expose no Start/Resume action.
-Existing settings and module indices are preserved. There is no runtime setting
-or Lua flag that enables these built-in activities. Their implementation and
-pure/local fixtures remain in source for future verified work; this is not a
-claim that the disabled features work in the real game.
+Auto Crime (`auto-crime`) remains temporarily disabled by
+`AutomationManager::disabledReason`. The queue rejects it before startup, tick
+cancels a disabled activity already in the queue, and the Crime panel shows the
+policy message instead of Start/Resume. Only one recorded defeat exists and the
+villain-deck model is not established, so its card policy cannot be verified.
+
+Auto Surgery (`auto-surgery`) and Ghost Hunt (`auto-ghost`) were re-enabled on
+2026-12-12 after the live defects were fixed: the surgery policy now matches the
+retail tool names ("Surgical Sponge"/"Surgical Scalpel", items.dat 1258/1260)
+as well as the bare labels; the ghost controller walks into punch reach instead
+of firing refused punches, keeps a reachable lure through bounded timer
+extensions, and steps back to the armed jar instead of quitting on a one-tile
+server position echo. Both remain live-unverified end-to-end; the panels expose
+their real Start/Pause/Stop controls again.
 
 The reported ban is not proof that a particular ghost packet caused it. No new
 live login or account retry was spent during this audit.
