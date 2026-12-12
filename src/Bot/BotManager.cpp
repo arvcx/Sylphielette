@@ -1299,7 +1299,7 @@ static core::Status saveBotProfiles(const std::vector<BotConfig>& profiles) {
         core::JsonValue autoBuyPack = core::JsonValue::object();
         autoBuyPack.set("enabled", config.autoBuyPack.enabled);
         autoBuyPack.set("pack", std::string(
-            BotConfig::AutoBuyPackSettings::packInfo(config.autoBuyPack.pack).storeId));
+            BotConfig::AutoBuyPackSettings::packStoreId(config.autoBuyPack.pack)));
         autoBuyPack.set("gems_limit", config.autoBuyPack.gemsLimit);
         autoBuyPack.set("storage_world", config.autoBuyPack.storageWorld);
         entry.set("auto_buy_pack", std::move(autoBuyPack));

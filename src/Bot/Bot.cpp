@@ -4682,11 +4682,29 @@ BotConfig::AutoBuyPackSettings::packInfo(Pack pack) {
 BotConfig::AutoBuyPackSettings::Pack
 BotConfig::AutoBuyPackSettings::packFromStoreId(std::string_view storeId) {
     for (const PackInfo& info : kPacks) {
-        if (storeId == info.storeId) return info.pack;
+        if (storeId == packStoreId(info.pack)) return info.pack;
     }
     // A missing or unknown id (an old bots.json has no pack key at all) is the
     // plain World Lock pack: the behaviour before pack choice existed.
     return Pack::WorldLock;
+}
+
+const char* BotConfig::AutoBuyPackSettings::packStoreId(Pack pack) {
+    switch (pack) {
+        case Pack::WorldLock10: return "world_lock_10_pack";
+        case Pack::SignalJammer: return "signal_jammer";
+        case Pack::WorldLock: break;
+    }
+    return "world_lock";
+}
+
+const char* BotConfig::AutoBuyPackSettings::packLabel(Pack pack) {
+    switch (pack) {
+        case Pack::WorldLock10: return "World Lock x10";
+        case Pack::SignalJammer: return "Signal Jammer";
+        case Pack::WorldLock: break;
+    }
+    return "World Lock x1";
 }
 
 int BotConfig::AutoBuyPackSettings::packIndex(Pack pack) {
@@ -4747,7 +4765,7 @@ bool Bot::tickAutoBuyPack(uint64_t now) {
         run.origin = world_.name();
         run.storage = settings.storageWorld;
         run.phase = Phase::Buy;
-        run.storeId = info.storeId;
+        run.storeId = Settings::packStoreId(info.pack);
         run.itemId = info.itemId;
         run.price = info.price;
         run.quantity = static_cast<uint32_t>(info.quantity);
@@ -4755,7 +4773,7 @@ bool Bot::tickAutoBuyPack(uint64_t now) {
         run.deadline = now + kRequestTimeoutMs;
         stopWalk();
         log(core::LogLevel::Info, "auto-buy pack: buying %s (%s, %d gems)",
-            info.label, info.storeId, info.price);
+            Settings::packLabel(info.pack), Settings::packStoreId(info.pack), info.price);
     }
     if (!isOnline(current)) {
         if (current == BotState::Banned || current == BotState::Disconnected || current == BotState::Error) {

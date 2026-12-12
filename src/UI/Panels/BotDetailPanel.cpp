@@ -1312,11 +1312,11 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, const zephyr::bot::BotS
                                            static_cast<int>(Settings::kPacks.size()) - 1);
             const Settings::PackInfo& packInfo = Settings::kPacks[autoBuyPackDraft_];
             ImGui::SetNextItemWidth(200.0f);
-            if (ImGui::BeginCombo("Pack", packInfo.label)) {
+            if (ImGui::BeginCombo("Pack", Settings::packLabel(packInfo.pack))) {
                 for (size_t i = 0; i < Settings::kPacks.size(); ++i) {
                     const Settings::PackInfo& info = Settings::kPacks[i];
                     const bool selected = static_cast<int>(i) == autoBuyPackDraft_;
-                    if (ImGui::Selectable(info.label, selected)) {
+                    if (ImGui::Selectable(Settings::packLabel(info.pack), selected)) {
                         autoBuyPackDraft_ = static_cast<int>(i);
                     }
                     if (selected) ImGui::SetItemDefaultFocus();
@@ -1336,7 +1336,7 @@ void BotDetailPanel::drawOverview(zephyr::bot::Bot& bot, const zephyr::bot::BotS
             const bool validWorld = Settings::validStorageWorld(autoBuyStorageDraft_);
             if (!validGems) {
                 mutedText("Minimum " + std::to_string(packInfo.price) + " gems for " +
-                          std::string(packInfo.label) + ".");
+                          std::string(Settings::packLabel(packInfo.pack)) + ".");
             }
             ImGui::BeginDisabled(!validGems || !validWorld || bots == nullptr);
             if (ImGui::Button("Apply")) {

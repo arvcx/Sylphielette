@@ -1,5 +1,39 @@
 # AGENTS.md
 
+## 2026-12-13: xollvm anti-decompiler (`adec`) enabled on the license path; `vm` tried and skipped
+
+The owner asked whether xollvm's anti-decompiler protection can be used. It has
+two: `adec` (indirectbr trampolines, asm junk, pointer aliasing — aimed squarely
+at decompiler output) and `vm` (whole-body bytecode virtualisation). Zephyr used
+only `mba`/`bcf`/`flattening` before. Now:
+
+- **`adec(prob=50,strength=2)`** is on all three annotated `License.cpp`
+  functions and on `SecurityIntegrity::evaluate`. Proven with an
+  `-obf-report-json` probe compile of the real TUs: adec **ran** everywhere —
+  activate +965 insts, fromJson +1014, toJson +1021, evaluate +15.
+- **`vm` does not apply to this codebase.** Tried on `LicenseData::toJson()`
+  (replacing flattening, per the documented vm/flattening conflict); the report
+  says `skipped, "EH/invoke"`. Every annotated function worth protecting is
+  C++ with throwing calls under /EHsc, i.e. invoke-based EH, which vm refuses.
+  The one EH-free candidate, `fnv1a`, is a hot loop over the module bytes. The
+  token was removed again rather than left as a protective-looking no-op.
+- **Discovery: `flattening` was already a silent no-op** on all three license
+  functions — `"funclet-based EH (WinEH) — incompatible with flattening"`. The
+  tokens stay (harmless, and correct if the target ever changes), but on this
+  Windows EH target the effective stack is mba + bcf + adec.
+- Verified the way this tree verifies protection: `tools\build-release-olllvm.bat`
+  green end to end (twice — once with the vm trial token, once final), leak
+  report `protected enough for now`, and all six suites passing **on the
+  protected binaries**. Signing skipped (no `ARVC_PFX_PASSWORD` in env), so the
+  produced `ReleaseXollvm\Zephyr.exe` is tested but not a signed release.
+
+Found on the way, while that pipeline ran: the Auto Buy Pack table from the
+previous block put string literals (`storeId`/`label`) inside a `constexpr`
+struct array, and the shadow-tree build turned each literal into a runtime
+`enc::d(...)` decode call — no longer a constant expression, so the protected
+build stopped compiling at `Bot.hpp`. The table is numeric-only now; wire id
+and label are ordinary functions (`packStoreId`/`packLabel`).
+
 ## 2026-12-12 (c): Auto Buy Pack buys a chosen store pack (World Lock ×1 / ×10, Signal Jammer)
 
 The owner asked for the Growtopia Store packs to be selectable in Auto Buy Pack:

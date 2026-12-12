@@ -357,21 +357,25 @@ struct BotConfig {
         /// the purchase confirmation (gem drop + exact quantity gain) is what
         /// keeps a wrong row from dropping the wrong thing, and blocks instead.
         enum class Pack { WorldLock, WorldLock10, SignalJammer };
+        /// Numeric-only, so the table can stay `constexpr`: the protected
+        /// build encrypts every string literal into a runtime decode call,
+        /// and a literal in a constexpr initializer stops compiling there.
+        /// The wire id and label are plain functions below for that reason.
         struct PackInfo {
             Pack pack;
-            const char* storeId;
             int price;
             uint16_t itemId;
             int quantity;
-            const char* label;
         };
         static constexpr std::array<PackInfo, 3> kPacks{{
-            {Pack::WorldLock, "world_lock", 2000, 242, 1, "World Lock x1"},
-            {Pack::WorldLock10, "world_lock_10_pack", 20000, 242, 10, "World Lock x10"},
-            {Pack::SignalJammer, "signal_jammer", 2000, 226, 1, "Signal Jammer"},
+            {Pack::WorldLock, 2000, 242, 1},
+            {Pack::WorldLock10, 20000, 242, 10},
+            {Pack::SignalJammer, 2000, 226, 1},
         }};
 
         [[nodiscard]] static const PackInfo& packInfo(Pack pack);
+        [[nodiscard]] static const char* packStoreId(Pack pack);
+        [[nodiscard]] static const char* packLabel(Pack pack);
         [[nodiscard]] static Pack packFromStoreId(std::string_view storeId);
         [[nodiscard]] static int packIndex(Pack pack);
         [[nodiscard]] const PackInfo& selectedPack() const { return packInfo(pack); }
