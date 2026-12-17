@@ -692,6 +692,15 @@ bool isRefusalText(std::string_view text) {
            lower.find("invalid credentials") != std::string::npos ||
            lower.find("token is invalid") != std::string::npos ||
            lower.find("invalid token") != std::string::npos ||
+           // A required client update. It can arrive on `action|set_url` +
+           // `action|logon_fail` (handled separately below) or as the server's
+           // own console text (`UPDATE REQUIRED! ... GrowtopiaInstaller.exe`).
+           // Recognising the wording here is what lets connect() retry with a
+           // freshly adopted identity instead of timing out with no trace.
+           lower.find("update required") != std::string::npos ||
+           lower.find("update_required") != std::string::npos ||
+           lower.find("please update") != std::string::npos ||
+           lower.find("download latest version") != std::string::npos ||
            // The account-state refusals. Growtopia says "this account is
            // currently banned" / "...suspended" / "...disabled"; all three mean
            // the same thing and none is retryable. Without these the refusal is

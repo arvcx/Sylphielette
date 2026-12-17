@@ -7,6 +7,7 @@
 #include <chrono>
 #include <concepts>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -16,6 +17,7 @@
 #include "Bot/ProviderToken.hpp"
 #include "Core/Json.hpp"
 #include "Core/Logger.hpp"
+#include "Core/Update.hpp"
 #include "Protocol/Crypto.hpp"
 
 namespace zephyr::bot {
@@ -326,26 +328,57 @@ core::Result<std::string> GrowtopiaAuthenticator::fetchLatestGameVersion() {
     // The App Store lookup is the public listing that answers one compact JSON
     // object; the Play Store page is a heavy document whose shape changes with
     // every redesign. Both describe the same build, so take the cheap one.
+    //
+    // But a rollout is regional, and one country is not the current build: on
+    // 2026-12-17 the US listing still published 5.62 (released 2026-11-18)
+    // while id/de/sg/my/au/gb already published 5.63, and the game server was
+    // already demanding the newer build. Asking only `country=us` made the
+    // update-required fallback report "the store still publishes 5.62" and
+    // give up permanently. Probe several regions and take the newest; stop
+    // as soon as any region is ahead of the build we are sending.
+    constexpr std::string_view kCountries[] = {"us", "id", "gb", "de", "au", "sg"};
     net::HttpClient client = makeClient();
-    net::HttpRequest request;
-    request.method = net::HttpRequest::Method::Get;
-    request.url =
-        "https://itunes.apple.com/lookup?bundleId=com.rtsoft.growtopia&country=us";
-    request.timeoutMs = kHttpTimeoutMs;
-    request.userAgent = constants_.browserUserAgent;
+    std::string best;
+    std::optional<core::Error> firstError;
+    for (const std::string_view country : kCountries) {
+        net::HttpRequest request;
+        request.method = net::HttpRequest::Method::Get;
+        request.url = "https://itunes.apple.com/lookup?bundleId=com.rtsoft.growtopia&country=" +
+                      std::string(country);
+        request.timeoutMs = kHttpTimeoutMs;
+        request.userAgent = constants_.browserUserAgent;
 
-    core::Result<net::HttpResponse> response = client.perform(request);
-    if (response.hasError()) {
-        return core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
-                           "the store listing could not be reached: " +
-                               response.error().toString());
+        core::Result<net::HttpResponse> response = client.perform(request);
+        if (response.hasError()) {
+            if (!firstError) {
+                firstError = core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
+                                         "the store listing could not be reached: " +
+                                             response.error().toString());
+            }
+            continue;
+        }
+        if (!response.value().ok()) {
+            if (!firstError) {
+                firstError = core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
+                                         "the store listing returned HTTP " +
+                                             std::to_string(response.value().statusCode));
+            }
+            continue;
+        }
+        core::Result<std::string> parsed = game::parseLatestGameVersion(response.value().body);
+        if (parsed.hasError()) {
+            if (!firstError) firstError = parsed.error();
+            continue;
+        }
+        best = game::newerGameVersion(best, parsed.value());
+        if (core::compareVersions(best, constants_.gameVersion) > 0) {
+            return best;
+        }
     }
-    if (!response.value().ok()) {
-        return core::Error(core::ErrorCode::BOT_LOGIN_FAILED,
-                           "the store listing returned HTTP " +
-                               std::to_string(response.value().statusCode));
+    if (!best.empty()) {
+        return best;
     }
-    return game::parseLatestGameVersion(response.value().body);
+    return *firstError;
 }
 
 core::Result<game::DashboardLinks> GrowtopiaAuthenticator::fetchDashboardLinks() {    // The dashboard needs the same session identity the login would send: the

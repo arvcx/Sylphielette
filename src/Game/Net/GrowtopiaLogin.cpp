@@ -359,6 +359,12 @@ core::Result<std::string> parseLatestGameVersion(const std::string& body) {
     return version;
 }
 
+std::string newerGameVersion(std::string_view left, std::string_view right) {
+    if (left.empty()) return std::string(right);
+    if (right.empty()) return std::string(left);
+    return core::compareVersions(left, right) >= 0 ? std::string(left) : std::string(right);
+}
+
 core::Result<std::string> extractCsrfToken(const std::string& html) {
     // Look for the hidden input the login page carries. Scanning tags and
     // asking for the attribute is enough; no HTML parser needed.

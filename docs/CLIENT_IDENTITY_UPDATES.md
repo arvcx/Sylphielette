@@ -1,10 +1,11 @@
 # Automatic client compatibility profiles
 
-Default identity is protocol **228**, redirect protocol **228**, game version
-**5.62**. Protocol 228 comes from the owner's December 1 retail greeting;
-the [Growtopia team's 5.62 release announcement](https://steamcommunity.com/app/866020/allnews/)
-corroborates the game version. Historical 227/5.61 capture and KLV tests retain
-their explicit old inputs.
+Default identity is protocol **230**, redirect protocol **230**, game version
+**5.63**, revision **2026121801**. The [Growtopia team's 5.63 release announcement](https://steamcommunity.com/app/866020/allnews/)
+corroborates the game version. The signed profile from the license server is
+applied first; the App Store version probe is only a bounded fallback. A wire
+layout change still needs a new Zephyr build. Historical 227/5.61 capture and
+KLV tests retain their explicit old inputs.
 
 ## Runtime behavior
 
@@ -37,13 +38,13 @@ The signed payload is a release-shaped object with a `client_identity` member:
 
 ```json
 {
-  "version": "5.62",
+  "version": "5.63",
   "client_identity": {
     "schema": 1,
-    "revision": 2026120101,
-    "protocol": 228,
-    "redirect_protocol": 228,
-    "game_version": "5.62",
+    "revision": 2026121801,
+    "protocol": 230,
+    "redirect_protocol": 230,
+    "game_version": "5.63",
     "greeting_fields": { "adc": "1" }
   }
 }
@@ -105,5 +106,7 @@ Installed binary SHA256:
 `b555645c0b86a3a1f851c03f7e32387f3b73b0a1f3d3ff2920e6f3dbe65e3e56`.
 Public health and profile endpoints returned HTTP 200; the production envelope
 was independently verified against Zephyr's compiled production public key.
-It reports revision **2026120101**, protocol **228**, version **5.62**.
+It reported revision **2026120101**, protocol **228**, version **5.62** at the
+time; the current compiled default baseline is revision **2026121801**,
+protocol **230**, version **5.63**.
 No customer activation or game login was used for these checks.

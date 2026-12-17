@@ -1,5 +1,49 @@
 # AGENTS.md
 
+## 2026-12-18: client identity defaults to protocol 230 / 5.63, the store probe asks every region, and the signed profile is live on the VPS
+
+A live bot was refused permanently (`client update required`) and the
+update-required fallback gave up with "the store still publishes 5.62".
+Three stale things lined up: the VPS still served the Dec 1 profile
+(revision `2026120101`, protocol 228, version 5.62), the running exe
+predated the compiled-default bump, and the fallback probed only the US
+App Store listing — which published 5.62 from 2026-11-18 while the
+id/de/sg/my/au/gb listings already published 5.63 (2026-12-17) and Google
+Play was on 5.63 (updated 2026-12-14). A rollout is regional; one
+country's listing is not the current build.
+
+- **Compiled defaults raised** (`GrowtopiaLogin.hpp`): `protocol` and
+  `redirectProtocol` 228 -> 230, `gameVersion` 5.62 -> 5.63. A stale
+  cached/server profile cannot pull an existing install back below them:
+  `applyClientIdentityProfile` refuses `profile.protocol` /
+  `redirectProtocol` / version below the compiled identity, not just a
+  lower revision (`ClientIdentityProfile.cpp`).
+- **The console-wording path triggers adoption** (`BotConnection.cpp`):
+  `isRefusalText` now also matches `update required` / `update_required` /
+  `please update` / `download latest version`, so an `UPDATE REQUIRED!`
+  console line arms the same forced-refresh + retry the `set_url` frame
+  does instead of timing out.
+- **The store probe folds regions** (`GrowtopiaAuthenticator::
+  fetchLatestGameVersion`): iTunes lookups for us/id/gb/de/au/sg, folded
+  through the new pure `game::newerGameVersion`, stopping as soon as any
+  region beats the build being sent. A failed region is tolerated; the
+  first error surfaces only when no region answered. Pinned by
+  `GrowtopiaLogin.aStoreRolloutPicksTheNewestRegionalListing`.
+- **The signed profile is published on the VPS** (ops, no binary deploy):
+  `/opt/zephyr-license/client-profile.json` (owner `sylphie`, revision
+  `2026121801`, protocol 230, version 5.63) named by a new
+  `ZEPHYR_CLIENT_PROFILE_FILE` line in `/etc/sylphie-license.env`
+  (backup `sylphie-license.env.bak-20261217190138`), service restarted.
+  Verified from outside: profile envelope carries the new identity,
+  `/v1/health` ok, monitor status ok, licences untouched. The backend
+  source default (`client_profile.go`) already carried this payload.
+
+Debug x64, 2026-12-18: six suites **786 passed, 0 failed** — GameTests
+510, UITests 76, ProtocolTests 45, SmokeTests 79, CoreTests 50,
+LicenseTests 26. `Zephyr.exe` (Debug) rebuilt; the protected
+`ReleaseXollvm` binary was not rebuilt in this change. No live login was
+spent verifying — the owner restarts the refused bot.
+
 ## 2026-12-13: xollvm anti-decompiler (`adec`) enabled on the license path; `vm` tried and skipped
 
 The owner asked whether xollvm's anti-decompiler protection can be used. It has

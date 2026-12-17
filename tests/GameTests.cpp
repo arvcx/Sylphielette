@@ -9593,12 +9593,12 @@ LUM_TEST(GrowtopiaLogin, klvIsStableAndDependsOnEveryInput) {
 
 LUM_TEST(ClientIdentity, theTwoLoginPacketsDifferWhereTheyShouldAndAgreeWhereTheyShould) {
     const auto& c = zephyr::game::growtopiaConstants();
-    // The December 1 trace updates the default wire protocol to 228; the
-    // official store version is 5.62. The one per-hop value that differs is GDPR between the
+    // The December 18 default wire protocol is 230; the official store version
+    // is 5.63. The one per-hop value that differs is GDPR between the
     // two redirect *kinds*: the login door carried 1 (the web value), and only
     // the world-entry redirect (lmode 3) of the same session carried 3.
-    LUM_CHECK_EQ(c.protocol, 228u);
-    LUM_CHECK_EQ(c.redirectProtocol, 228u);
+    LUM_CHECK_EQ(c.protocol, 230u);
+    LUM_CHECK_EQ(c.redirectProtocol, 230u);
     LUM_CHECK_EQ(c.webGdpr, 1);
     LUM_CHECK_EQ(c.redirectGdpr, 1);
     LUM_CHECK_EQ(c.redirectWorldEntryGdpr, 3);
@@ -9608,7 +9608,7 @@ LUM_TEST(ClientIdentity, theTwoLoginPacketsDifferWhereTheyShouldAndAgreeWhereThe
     LUM_CHECK_EQ(c.redirectCbits, 0);
     // Everything that has nothing to do with the handshake agrees, because
     // divergence there would mean the same client claiming two identities.
-    LUM_CHECK_EQ(c.gameVersion, std::string("5.62"));
+    LUM_CHECK_EQ(c.gameVersion, std::string("5.63"));
     LUM_CHECK_EQ(c.webPlatformIds, c.redirectPlatformIds);
     LUM_CHECK_EQ(c.valKey, std::string("40db4045f2d8c572efe8c4a060605726"));
 }
@@ -10075,6 +10075,21 @@ LUM_TEST(GrowtopiaLogin, readsTheCurrentBuildOutOfAStoreListing) {
     LUM_CHECK(zephyr::game::parseLatestGameVersion(R"({"version":""})").hasError());
 }
 
+LUM_TEST(GrowtopiaLogin, aStoreRolloutPicksTheNewestRegionalListing) {
+    // The rollout is regional: on 2026-12-17 the US listing still said 5.62
+    // while id/de/sg/my/au/gb already said 5.63. The probe folds the regional
+    // answers through newerGameVersion, so the lagging region must not win.
+    LUM_CHECK_EQ(zephyr::game::newerGameVersion("5.62", "5.63"), std::string("5.63"));
+    LUM_CHECK_EQ(zephyr::game::newerGameVersion("5.63", "5.62"), std::string("5.63"));
+    LUM_CHECK_EQ(zephyr::game::newerGameVersion("5.63", "5.63"), std::string("5.63"));
+    LUM_CHECK_EQ(zephyr::game::newerGameVersion("5.62", "5.62"), std::string("5.62"));
+    // An empty accumulator (no region answered yet) loses to any listing.
+    LUM_CHECK_EQ(zephyr::game::newerGameVersion("", "5.63"), std::string("5.63"));
+    LUM_CHECK_EQ(zephyr::game::newerGameVersion("5.63", ""), std::string("5.63"));
+    // Dotted-numeric compare, not lexicographic: 5.9 is older than 5.62.
+    LUM_CHECK_EQ(zephyr::game::newerGameVersion("5.9", "5.62"), std::string("5.62"));
+}
+
 LUM_TEST(ClientIdentity, ltokenExportKeepsTheAcceptedDeviceAndRequiresFourFields) {
     using bot::BotConnection;
     LUM_CHECK_EQ(BotConnection::formatLtoken("sample-token", "sample-rid", "02:00:00:00:00:01",
@@ -10119,7 +10134,7 @@ LUM_TEST(ClientIdentity, overridesApplyOnlyTheKeysPresent) {
     LUM_CHECK_EQ(identity.redirectProtocol, 212u);
     // Untouched: the protocol the login uses is a separate key, so overriding
     // the redirect cannot silently move the other one.
-    LUM_CHECK_EQ(identity.protocol, 228u);
+    LUM_CHECK_EQ(identity.protocol, 230u);
     LUM_CHECK_EQ(identity.webFz, zephyr::game::growtopiaConstants().webFz);
 }
 
@@ -10145,7 +10160,7 @@ LUM_TEST(ClientIdentity, refusesOverridesThatAreNotAnObject) {
     core::JsonValue notAnObject = core::JsonValue::array();
     LUM_CHECK(zephyr::game::applyIdentityOverrides(identity, notAnObject).hasError());
     // Nothing was touched.
-    LUM_CHECK_EQ(identity.protocol, 228u);
+    LUM_CHECK_EQ(identity.protocol, 230u);
 }
 
 LUM_TEST(ClientIdentity, constantsFromJsonStartsFromTheVerifiedDefaults) {
@@ -10408,12 +10423,12 @@ LUM_TEST(GrowtopiaLogin, pipeBodyIsTheFormatTheDashboardExpects) {
 
 LUM_TEST(GrowtopiaLogin, constantsMatchTheClient) {
     const auto& c = growtopiaConstants();
-    // Protocol/version follow the December 1 trace and official store release.
+    // Protocol/version follow the December 18 default client identity.
     // The remaining historical fields came from the October 30 capture; fz and zf are per-session telemetry, but the
     // server does not validate them, so the captured values are what a client
     // sends when nothing overrides them.
-    LUM_CHECK_EQ(c.protocol, uint32_t{228});
-    LUM_CHECK_EQ(c.gameVersion, std::string("5.62"));
+    LUM_CHECK_EQ(c.protocol, uint32_t{230});
+    LUM_CHECK_EQ(c.gameVersion, std::string("5.63"));
     LUM_CHECK_EQ(c.fhash, -716928004);
     LUM_CHECK_EQ(c.valKey, std::string("40db4045f2d8c572efe8c4a060605726"));
     LUM_CHECK_EQ(c.webFz, 23883768);
@@ -13293,8 +13308,8 @@ LUM_TEST(AutoGhost, aReachableLureIsNotDroppedOnTheFirstTimer) {
 #include "InventoryPickupTests.inc"
 
 namespace {
-core::JsonValue identityProfileFixture(uint64_t revision=2026120101ULL,uint32_t protocol=228,
-                                      uint32_t redirect=228,std::string version="5.62") {
+core::JsonValue identityProfileFixture(uint64_t revision=2026121801ULL,uint32_t protocol=230,
+                                      uint32_t redirect=230,std::string version="5.63") {
     auto value=core::JsonValue::object();
     value.set("schema",int64_t{1}); value.set("revision",static_cast<int64_t>(revision));
     value.set("protocol",static_cast<int64_t>(protocol));
@@ -13309,27 +13324,27 @@ LUM_TEST(ClientIdentityProfile, parsesTheVerifiedCurrentProfileAndBuildsItsGreet
     const auto parsed=game::parseClientIdentityProfile(identityProfileFixture());
     LUM_CHECK(parsed.hasValue());
     const auto& profile=parsed.value();
-    LUM_CHECK_EQ(profile.revision,uint64_t{2026120101ULL});
-    LUM_CHECK_EQ(profile.protocol,uint32_t{228}); LUM_CHECK_EQ(profile.redirectProtocol,uint32_t{228});
-    LUM_CHECK_EQ(profile.gameVersion,std::string("5.62"));
+    LUM_CHECK_EQ(profile.revision,uint64_t{2026121801ULL});
+    LUM_CHECK_EQ(profile.protocol,uint32_t{230}); LUM_CHECK_EQ(profile.redirectProtocol,uint32_t{230});
+    LUM_CHECK_EQ(profile.gameVersion,std::string("5.63"));
     LUM_CHECK_EQ(profile.greetingFields,(std::vector<std::pair<std::string,std::string>>{{"adc","1"}}));
     game::GrowtopiaConstants constants;
     LUM_CHECK(game::applyClientIdentityProfile(constants,profile).isOk());
-    LUM_CHECK_EQ(constants.protocol,uint32_t{228}); LUM_CHECK_EQ(constants.gameVersion,std::string("5.62"));
-    const auto greeting=bot::BotConnection::buildLoginGreeting("228","fixture-token","0,1,1","5.62","0",false,profile.greetingFields);
-    LUM_CHECK_EQ(greeting,std::string("protocol|228\nltoken|fixture-token\nplatformID|0,1,1\nadc|1\n"));
+    LUM_CHECK_EQ(constants.protocol,uint32_t{230}); LUM_CHECK_EQ(constants.gameVersion,std::string("5.63"));
+    const auto greeting=bot::BotConnection::buildLoginGreeting("230","fixture-token","0,1,1","5.63","0",false,profile.greetingFields);
+    LUM_CHECK_EQ(greeting,std::string("protocol|230\nltoken|fixture-token\nplatformID|0,1,1\nadc|1\n"));
 }
 
 LUM_TEST(ClientIdentityProfile, rejectsMissingOrNonIntegerProtocolAndRevisionFields) {
     for(const std::string field:{"protocol","redirect_protocol"}) {
-        for(const auto& invalid:std::vector<core::JsonValue>{int64_t{0},int64_t{-1},int64_t{65536},228.0,true,std::string("228")}) {
+        for(const auto& invalid:std::vector<core::JsonValue>{int64_t{0},int64_t{-1},int64_t{65536},230.0,true,std::string("230")}) {
             auto value=identityProfileFixture(); value.set(field,invalid);
             LUM_CHECK(game::parseClientIdentityProfile(value).hasError());
         }
         auto missing=identityProfileFixture(); missing.erase(field);
         LUM_CHECK(game::parseClientIdentityProfile(missing).hasError());
     }
-    for(const auto& invalid:std::vector<core::JsonValue>{int64_t{0},int64_t{-1},2026120101.0,true,std::string("2026120101")}) {
+    for(const auto& invalid:std::vector<core::JsonValue>{int64_t{0},int64_t{-1},2026121801.0,true,std::string("2026121801")}) {
         auto value=identityProfileFixture(); value.set("revision",invalid);
         LUM_CHECK(game::parseClientIdentityProfile(value).hasError());
     }
@@ -13349,11 +13364,11 @@ LUM_TEST(ClientIdentityProfile, refusesUnknownSchemasAndNonObjectProfiles) {
 }
 
 LUM_TEST(ClientIdentityProfile, rejectsMalformedOrInjectedVersions) {
-    for(const std::string version:{"","latest","5..62","5.62\nprotocol|229","5.62|adc","5.62-beta"}) {
+    for(const std::string version:{"","latest","5..63","5.63\nprotocol|231","5.63|adc","5.63-beta"}) {
         auto value=identityProfileFixture(); value.set("game_version",version);
         LUM_CHECK(game::parseClientIdentityProfile(value).hasError());
     }
-    auto value=identityProfileFixture(); value.set("game_version",5.62);
+    auto value=identityProfileFixture(); value.set("game_version",5.63);
     LUM_CHECK(game::parseClientIdentityProfile(value).hasError());
     value=identityProfileFixture(); value.erase("game_version");
     LUM_CHECK(game::parseClientIdentityProfile(value).hasError());
@@ -13401,28 +13416,28 @@ LUM_TEST(ClientIdentityProfile, acceptedProfilesCannotRollBackAnyIdentityDimensi
     const auto first=game::parseClientIdentityProfile(identityProfileFixture()); LUM_CHECK(first.hasValue());
     LUM_CHECK(game::applyClientIdentityProfile(constants,first.value()).isOk());
     const core::JsonValue regressions[]={
-        identityProfileFixture(2026120100ULL),
-        identityProfileFixture(2026120102ULL,227,228),
-        identityProfileFixture(2026120102ULL,228,227),
-        identityProfileFixture(2026120102ULL,228,228,"5.61"),
+        identityProfileFixture(2026121800ULL),
+        identityProfileFixture(2026121802ULL,229,230),
+        identityProfileFixture(2026121802ULL,230,229),
+        identityProfileFixture(2026121802ULL,230,230,"5.62"),
     };
     for(const auto& value:regressions) {
         const auto older=game::parseClientIdentityProfile(value); LUM_CHECK(older.hasValue());
         LUM_CHECK(!game::applyClientIdentityProfile(constants,older.value()).isOk());
-        LUM_CHECK_EQ(constants.protocol,uint32_t{228}); LUM_CHECK_EQ(constants.redirectProtocol,uint32_t{228});
-        LUM_CHECK_EQ(constants.gameVersion,std::string("5.62"));
+        LUM_CHECK_EQ(constants.protocol,uint32_t{230}); LUM_CHECK_EQ(constants.redirectProtocol,uint32_t{230});
+        LUM_CHECK_EQ(constants.gameVersion,std::string("5.63"));
     }
 }
 
 LUM_TEST(ClientIdentityProfile, futureProtocolUsesTheSameValidatedWireSchemaWithoutProbing) {
-    auto value=identityProfileFixture(2026120102ULL,229,229,"5.63");
+    auto value=identityProfileFixture(2026121802ULL,231,231,"5.64");
     value["greeting_fields"].set("verified_test_flag",std::string("fixture-only"));
     const auto future=game::parseClientIdentityProfile(value); LUM_CHECK(future.hasValue());
     game::GrowtopiaConstants constants;
     LUM_CHECK(game::applyClientIdentityProfile(constants,future.value()).isOk());
-    LUM_CHECK_EQ(constants.protocol,uint32_t{229}); LUM_CHECK_EQ(constants.redirectProtocol,uint32_t{229});
+    LUM_CHECK_EQ(constants.protocol,uint32_t{231}); LUM_CHECK_EQ(constants.redirectProtocol,uint32_t{231});
     const auto greeting=bot::BotConnection::buildLoginGreeting(std::to_string(constants.protocol),"fixture-token","0,1,1",constants.gameVersion,"0",false,future.value().greetingFields);
-    LUM_CHECK(greeting.find("protocol|229\n")!=std::string::npos);
+    LUM_CHECK(greeting.find("protocol|231\n")!=std::string::npos);
     LUM_CHECK(greeting.find("adc|1\n")!=std::string::npos);
     LUM_CHECK(greeting.find("verified_test_flag|fixture-only\n")!=std::string::npos);
     LUM_CHECK_EQ(greeting.find("adc|1\n"),greeting.rfind("adc|1\n"));
@@ -13432,12 +13447,12 @@ LUM_TEST(ClientIdentityProfile, aNewerRevisionCanAddAnExtraWithoutChangingTheGam
     game::GrowtopiaConstants constants;
     const auto first=game::parseClientIdentityProfile(identityProfileFixture()); LUM_CHECK(first.hasValue());
     LUM_CHECK(game::applyClientIdentityProfile(constants,first.value()).isOk());
-    auto value=identityProfileFixture(2026120102ULL);
+    auto value=identityProfileFixture(2026121802ULL);
     value["greeting_fields"].set("verified_test_flag",std::string("fixture-only"));
     const auto newer=game::parseClientIdentityProfile(value); LUM_CHECK(newer.hasValue());
     LUM_CHECK(game::applyClientIdentityProfile(constants,newer.value()).isOk());
-    LUM_CHECK_EQ(constants.gameVersion,std::string("5.62"));
-    LUM_CHECK_EQ(constants.protocol,uint32_t{228});
+    LUM_CHECK_EQ(constants.gameVersion,std::string("5.63"));
+    LUM_CHECK_EQ(constants.protocol,uint32_t{230});
     LUM_CHECK(!game::applyClientIdentityProfile(constants,first.value()).isOk());
 }
 

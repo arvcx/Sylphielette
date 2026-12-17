@@ -40,18 +40,19 @@ using core::Result;
 /// Constants the game client sends. They are not secret and they are not
 /// Startup defaults; signed compatibility profiles may update supported fields.
 struct GrowtopiaConstants {
-    /// Owner's December 1 retail greeting reports protocol 228.
-    uint32_t protocol = 228;
+    /// Default wire protocol. Raised 228 -> 230 on 2026-12-18; a signed
+    /// compatibility profile from the license server can still move it at
+    /// runtime, and the client keeps the highest revision it has verified.
+    uint32_t protocol = 230;
     uint64_t compatibilityRevision = 0; // Local profile metadata, never transmitted.
     std::vector<std::pair<std::string,std::string>> greetingFields{{"adc","1"}};
     /// The client version string sent in the web requests.
-    /// Bumped 5.59 -> 5.61 on 2026-10-24: 5.59 drew `action|set_url`
-    /// "Download Latest Version" + `action|logon_fail`, and the store listings
-    /// published 5.61 on 2026-10-21. When this goes stale again the client
-    /// learns the current build itself (`parseLatestGameVersion`) instead of
-    /// waiting for a rebuild -- but the default here is what a fresh install
-    /// sends, so it has to be current.
-    std::string gameVersion = "5.62";
+    /// Raised 5.62 -> 5.63 on 2026-12-18. When this goes stale again the client
+    /// learns the current build itself: a signed compatibility profile from the
+    /// license server is applied first, and `parseLatestGameVersion` is the
+    /// bounded store-listing fallback when the server demands an update. The
+    /// default here is what a fresh install sends, so it has to be current.
+    std::string gameVersion = "5.63";
     /// The build hash the dashboard form has to agree with.
     int32_t fhash = -716928004;
     /// The valKey query argument the login endpoints expect.
@@ -98,7 +99,7 @@ struct GrowtopiaConstants {
     /// checktoken body's value, not the redirect's, and the door login that kept
     /// sending 1024 drew eight seconds of silence from the door host (live log
     /// 2026-10-30 20:56, wanstonks).
-    uint32_t redirectProtocol = 228;
+    uint32_t redirectProtocol = 230;
     int32_t redirectFz = 23883768;
     int32_t redirectCbits = 0;
     int32_t redirectPlayerAge = 25;
@@ -205,6 +206,15 @@ struct ServerData {
 /// This is the only public source of the current build, and it is a fact about
 /// the game rather than about a proxy: the caller decides where the request goes.
 [[nodiscard]] core::Result<std::string> parseLatestGameVersion(const std::string& body);
+
+/// The newer of two store-listing versions, by dotted-numeric compare.
+///
+/// A store rollout is regional: on 2026-12-17 the US App Store listing still
+/// said 5.62 while the id/de/sg/my/au/gb listings already said 5.63, so one
+/// country's answer is not "the current build". Callers fold several regional
+/// listings through here and adopt the newest. An empty side loses, so an
+/// empty accumulator is safe to start from.
+[[nodiscard]] std::string newerGameVersion(std::string_view left, std::string_view right);
 
 /// Pulls the CSRF token out of the login page HTML. GrowNest uses a CSS
 /// selector on `input[name='_token']`; this is the same thing without a HTML

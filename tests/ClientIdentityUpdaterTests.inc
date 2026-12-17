@@ -32,8 +32,8 @@ struct ClientProfileIdentityGuard {
     game::GrowtopiaConstants saved=game::growtopiaConstants();
     ClientProfileIdentityGuard() {
         game::GrowtopiaConstants baseline;
-        baseline.protocol=baseline.redirectProtocol=228;
-        baseline.gameVersion="5.62";
+        baseline.protocol=baseline.redirectProtocol=230;
+        baseline.gameVersion="5.63";
         baseline.compatibilityRevision=0;
         baseline.greetingFields={{"adc","1"}};
         game::setGrowtopiaConstants(std::move(baseline));
@@ -41,8 +41,8 @@ struct ClientProfileIdentityGuard {
     ~ClientProfileIdentityGuard() { game::setGrowtopiaConstants(std::move(saved)); }
 };
 
-core::JsonValue updaterReleaseFixture(uint64_t revision=100,uint32_t protocol=229,
-                                      std::string version="5.63",int schema=1) {
+core::JsonValue updaterReleaseFixture(uint64_t revision=100,uint32_t protocol=231,
+                                      std::string version="5.64",int schema=1) {
     core::JsonValue fields=core::JsonValue::object();
     fields.set("adc","1");
     // This extra is synthetic schema evidence, never an invented production field.
@@ -56,7 +56,7 @@ core::JsonValue updaterReleaseFixture(uint64_t revision=100,uint32_t protocol=22
     return release;
 }
 
-void checkUpdaterIdentity(uint64_t revision=100,uint32_t protocol=229,std::string_view version="5.63") {
+void checkUpdaterIdentity(uint64_t revision=100,uint32_t protocol=231,std::string_view version="5.64") {
     const auto active=game::growtopiaConstants();
     LUM_CHECK_EQ(active.compatibilityRevision,revision);
     LUM_CHECK_EQ(active.protocol,protocol); LUM_CHECK_EQ(active.redirectProtocol,protocol);
@@ -82,7 +82,7 @@ LUM_TEST(ClientIdentityUpdater, verifiedFutureProfilePersistsAndRestoresWithoutF
     const auto active=game::growtopiaConstants();
     const auto greeting=bot::BotConnection::buildLoginGreeting(std::to_string(active.protocol),
         "fixture-token","0,1,1",active.gameVersion,"0",false,active.greetingFields);
-    LUM_CHECK(greeting.find("protocol|229\n")!=std::string::npos);
+    LUM_CHECK(greeting.find("protocol|231\n")!=std::string::npos);
     LUM_CHECK(greeting.find("adc|1\n")!=std::string::npos);
     LUM_CHECK(greeting.find("verified_test_flag|fixture-only\n")!=std::string::npos);
 
@@ -106,13 +106,13 @@ LUM_TEST(ClientIdentityUpdater, unsignedTamperedMalformedAndRollbackProfilesPres
     const auto original=game::growtopiaConstants().greetingFields;
 
     auto tampered=core::JsonValue::parse(good); LUM_CHECK(tampered.hasValue());
-    tampered.value().set("payload",core::base64Encode(updaterReleaseFixture(101,230,"5.64").dump()));
-    auto mismatched=updaterReleaseFixture(101); mismatched.set("version","5.64");
+    tampered.value().set("payload",core::base64Encode(updaterReleaseFixture(101,232,"5.65").dump()));
+    auto mismatched=updaterReleaseFixture(101); mismatched.set("version","5.65");
     core::JsonValue missing=core::JsonValue::object(); missing.set("version","5.63");
     const std::vector<std::string> refused={
         updaterReleaseFixture().dump(),
         tampered.value().dump(),
-        keys.envelope(updaterReleaseFixture(101,229,"5.63",2).dump()),
+        keys.envelope(updaterReleaseFixture(101,231,"5.64",2).dump()),
         keys.envelope(updaterReleaseFixture(99).dump()),
         keys.envelope(updaterReleaseFixture(101,228,"5.62").dump()),
         keys.envelope(mismatched.dump()),
@@ -155,7 +155,7 @@ LUM_TEST(ClientIdentityUpdater, disabledUpdatesNeverFetchOrRestoreEvenASignedCac
     core::ClientIdentityUpdater updater(config,(tree.path/"config.json").string(),"fixture",
         [&]()->core::Result<std::string>{++calls;return std::string("unused");},keys.publicKey);
     LUM_CHECK(updater.restore().isOk()); LUM_CHECK(updater.refresh().isOk()); LUM_CHECK(updater.refresh(true).isOk());
-    LUM_CHECK_EQ(calls,0u); checkUpdaterIdentity(0,228,"5.62");
+    LUM_CHECK_EQ(calls,0u); checkUpdaterIdentity(0,230,"5.63");
     LUM_CHECK(!std::filesystem::exists(tree.path/"config.json"));
 }
 
@@ -203,8 +203,20 @@ LUM_TEST(ClientIdentityUpdater, throwingFetchReleasesWaitersAndAllowsAForcedReco
     for(unsigned i=0;i<8;++i) workers.emplace_back([&]{if(!updater.refresh().isOk()) ++failures;});
     for(auto& worker:workers) worker.join();
     LUM_CHECK_EQ(failures.load(),8u); LUM_CHECK_EQ(probes.load(),1u);
-    checkUpdaterIdentity(0,228,"5.62");
+    checkUpdaterIdentity(0,230,"5.63");
     LUM_CHECK(updater.refresh(true).isOk()); LUM_CHECK_EQ(probes.load(),2u); checkUpdaterIdentity();
+}
+
+LUM_TEST(ClientIdentityUpdater, discoveredStoreVersionAdvancesOnlyTheGameVersionAndNeverDowngrades) {
+    ClientProfileIdentityGuard identity;
+    LUM_CHECK(game::adoptDiscoveredGameVersion("5.64"));
+    const auto active=game::growtopiaConstants();
+    LUM_CHECK_EQ(active.gameVersion,std::string("5.64"));
+    LUM_CHECK_EQ(active.protocol,uint32_t{230});
+    LUM_CHECK(!game::adoptDiscoveredGameVersion("5.64"));
+    LUM_CHECK(!game::adoptDiscoveredGameVersion("5.63"));
+    LUM_CHECK(!game::adoptDiscoveredGameVersion("5.64\nprotocol|1"));
+    LUM_CHECK_EQ(game::growtopiaConstants().gameVersion,std::string("5.64"));
 }
 
 LUM_TEST(ClientIdentityUpdater, reentrantConfigurationCallbackCannotDeadlockTheRefresh) {
