@@ -990,7 +990,7 @@ bool beginCard(const std::string& id, const std::string& title, float width,
         // Reference strip (nxrth PanelBegin): a kTitleBg-equivalent fill across
         // the top, an accent-dim underline, and the title centred on it.
         const ImVec2 windowPos = ImGui::GetWindowPos();
-        const float headerHeight = ImGui::GetTextLineHeight() + space(3);
+        const float headerHeight = ImGui::GetTextLineHeight() + space(2);
         ImGui::GetWindowDrawList()->AddRectFilled(
             windowPos, ImVec2(windowPos.x + ImGui::GetWindowWidth(), windowPos.y + headerHeight),
             ImGui::GetColorU32(ImVec4(0.055f, 0.078f, 0.145f, 1.0f)));
@@ -1010,7 +1010,7 @@ bool beginCard(const std::string& id, const std::string& title, float width,
         }
         ImGui::PopStyleColor();
         ImGui::SetCursorScreenPos(ImVec2(windowPos.x + padding.x,
-                                         windowPos.y + headerHeight + space(2)));
+                                         windowPos.y + headerHeight + space(1)));
     }
     return open;
 }

@@ -117,7 +117,7 @@ LUM_TEST(ClothingGhost, actualServerEquipmentPacketsUnlockGhostPreflightAndChasi
     task.stop(client);
 }
 
-LUM_TEST(ClothingGhost, onlyGunPackAndJarsAreRequiredEvenWithoutRewardOrGoggleDefinitions) {
+LUM_TEST(ClothingGhost, rewardDefinitionIsRequiredWhileGogglesStayOptional) {
     GhostHuntFixture f;
     LUM_CHECK(f.fixture.items->loadFromBuffer(makeItemsDat({
         {.id=kGhostTestGun,.name="Neutron Gun",.actionType=itemType::kClothing,.clothingType=5},
@@ -125,6 +125,21 @@ LUM_TEST(ClothingGhost, onlyGunPackAndJarsAreRequiredEvenWithoutRewardOrGoggleDe
         {.id=kGhostTestJar,.name="Ghost Jar",.actionType=itemType::kConsumable}
     })).isOk());
     auto& client=f.fixture.bot;
+    // Capture confirmation is the Ghost-In-A-Jar inventory count rising;
+    // without its item definition every attempt would expire "unconfirmed"
+    // and feed the miss limit, so start refuses the missing definition.
+    bot::AutoGhostTask missingReward({});
+    const auto refused=missingReward.start(client);
+    LUM_CHECK(!refused.isOk());
+    LUM_CHECK(std::string(refused.error().message()).find("Ghost-In-A-Jar")!=std::string::npos);
+    LUM_CHECK(f.fixture.items->loadFromBuffer(makeItemsDat({
+        {.id=kGhostTestGun,.name="Neutron Gun",.actionType=itemType::kClothing,.clothingType=5},
+        {.id=kGhostTestPack,.name="Neutron Pack",.actionType=itemType::kClothing,.clothingType=6},
+        {.id=kGhostTestJar,.name="Ghost Jar",.actionType=itemType::kConsumable},
+        {.id=kGhostTestReward,.name="Ghost-In-A-Jar",.actionType=itemType::kConsumable}
+    })).isOk());
+    // Goggles remain optional: gun, pack, jars and the reward definition are
+    // all the hunt requires.
     client.inventory().applyUpdate(2,kGhostTestGoggles,0);
     dispatchGhostEquipmentAck(client,4242,true,true,false);
     bot::AutoGhostTask task({});

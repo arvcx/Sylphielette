@@ -1,5 +1,6 @@
 #include "Bot/Automation/LiveDialogTask.hpp"
 #include <algorithm>
+#include <array>
 #include <charconv>
 
 namespace zephyr::bot {
@@ -25,12 +26,16 @@ std::string fingerprint(const DialogRequest& d) {
     std::string out;
     for(const auto& row:d.rows) if(row.kind==DialogRequest::Row::Kind::Text) {
         const auto line=activity::normalized(row.text);
-        if(line.starts_with("pulse:")||line.starts_with("temp:")||line.starts_with("incisions:")||line.find(" - life:")!=std::string::npos||line.starts_with("patient ")||line.starts_with("patient's "))out+=line+'\n';
+        if(line.starts_with("pulse:")||line.starts_with("temp:")||line.starts_with("incisions:")||line.starts_with("status:")||line.starts_with("site:")||line.find(" - life:")!=std::string::npos||line.starts_with("patient ")||line.starts_with("patient's "))out+=line+'\n';
     }
     if(out.empty())out=activity::normalized(d.text);
     for(const auto& b:d.buttons)if(!b.id.empty())out+='|'+b.id;
     return out;
 }
+// Crime victory wording is not captured yet (docs/CRIME_TODO.md item 18).
+// Populate this ONLY from a live victory capture -- guessing wording is what
+// the malady detector refused to do. Empty recognises no victory token.
+constexpr std::array<std::string_view,0> kCrimeVictoryTokens{};
 }
 LiveDialogTask::LiveDialogTask(Kind k):LiveDialogTask(k,Config{}) {}
 LiveDialogTask::LiveDialogTask(Kind k,Config c):kind_(k),config_(bounded(c)) {}
@@ -71,7 +76,10 @@ LiveDialogTask::Outcome LiveDialogTask::outcome(Kind k,std::string_view message)
         if(t.find("you saved your patient")!=std::string::npos)return Outcome::Success;
         for(const auto token:{"your medical license is revoked", "you are not allowed to perform surgery", "the patient has bled out", "the patient has succumbed", "you abandoned your patient", "you couldn't save them", "smashed your surgical robot"})
             if(t.find(token)!=std::string::npos)return Outcome::Failure;
-    } else if(t.find("you are defeated")!=std::string::npos)return Outcome::Failure;
+    } else {
+        if(t.find("you are defeated")!=std::string::npos)return Outcome::Failure;
+        for(const auto token:kCrimeVictoryTokens)if(!token.empty() && t.find(token)!=std::string::npos)return Outcome::Success;
+    }
     return Outcome::None;
 }
 bool LiveDialogTask::skillFailure(std::string_view message) {
@@ -81,6 +89,12 @@ bool LiveDialogTask::skillFailure(std::string_view message) {
 }
 void LiveDialogTask::hold(std::string reason) {
     progress_.paused=true;progress_.phase=Phase::Paused;progress_.status=std::move(reason);
+}
+void LiveDialogTask::hold(Bot& bot,std::string reason) {
+    // The pause used to exist only in the panel status text; one log line
+    // puts the reason into the bot's own log as well.
+    bot.log(core::LogLevel::Warn,"AutoDialog: %s",reason.c_str());
+    hold(std::move(reason));
 }
 TaskState LiveDialogTask::finish(Outcome result,std::string reason) {
     progress_.outcome=result;progress_.paused=false;
@@ -135,6 +149,9 @@ TaskState LiveDialogTask::update(Bot& bot,uint64_t now) {
     if(stopped_)return TaskState::Cancelled;
     if(!startedAt_)startedAt_=now;
     progress_.elapsedMs=now>=startedAt_?now-startedAt_:0;
+    // pause(false) used to clear the dialog deadline for good, so a timeout
+    // hold + Resume sat with no deadline at all. Re-arm one round on resume.
+    if(rearmDeadline_){deadline_=now+config_.timeoutMs;rearmDeadline_=false;}
     if(!bot.hasWorld() || !isOnline(bot.state()) || bot.world().name()!=world_ || bot.worldGeneration()!=worldGeneration_)return finish(Outcome::Failure,"Connection or world changed; start a new activity session");
     accountInventory(bot);
     const auto messages=bot.serverActivitySince(consoleSequence_);
@@ -142,41 +159,49 @@ TaskState LiveDialogTask::update(Bot& bot,uint64_t now) {
     for(const auto& [id,text]:messages.messages) {
         (void)id;
         const auto result=outcome(kind_,text);
-        if(result!=Outcome::None)return finish(result,result==Outcome::Success?"Surgery completed (server confirmed)":"Activity failed (server confirmed)");
+        if(result!=Outcome::None)return finish(result,result==Outcome::Success?(kind_==Kind::Surgery?"Surgery completed (server confirmed)":"Battle won (server confirmed)"):"Activity failed (server confirmed)");
         if(deadline_ && skillFailure(text) && !failureSinceAction_) {
             failureSinceAction_=true;++progress_.skillFailures;++progress_.consecutiveFailures;
         }
     }
-    if(messages.gap){hold("Server activity messages were lost; inspect and start a new session");return TaskState::Waiting;}
+    if(messages.gap){hold(bot,"Server activity messages were lost; inspect and start a new session");return TaskState::Waiting;}
     if(progress_.paused)return TaskState::Waiting;
-    if(progress_.consecutiveFailures>=config_.maxConsecutiveFailures){hold("Consecutive skill failure limit reached");return TaskState::Waiting;}
+    if(progress_.consecutiveFailures>=config_.maxConsecutiveFailures){hold(bot,"Consecutive skill failure limit reached");return TaskState::Waiting;}
     const auto d=bot.lastDialog();
     if(d.sequence<=sequence_) {
-        if(deadline_ && now>=deadline_)hold("No new server dialog before timeout; inspect manually before resuming");
+        if(deadline_ && now>=deadline_)hold(bot,"No new server dialog before timeout; inspect manually before resuming");
         return TaskState::Waiting;
     }
     if(now<next_)return TaskState::Waiting;
-    if(d.name!=(kind_==Kind::Surgery?"surgery":"crime_edit")){hold("Activity dialog changed; inspect before continuing");return TaskState::Waiting;}
+    if(d.name!=(kind_==Kind::Surgery?"surgery":"crime_edit")){hold(bot,"Activity dialog changed; inspect before continuing");return TaskState::Waiting;}
     const auto terminal=outcome(kind_,d.text);
-    if(terminal!=Outcome::None)return finish(terminal,terminal==Outcome::Success?"Surgery completed":"Defeated");
+    if(terminal!=Outcome::None)return finish(terminal,terminal==Outcome::Success?(kind_==Kind::Surgery?"Surgery completed":"Battle won"):"Defeated");
     if(deadline_ && skillFailure(d.text) && !failureSinceAction_) {
         failureSinceAction_=true;++progress_.skillFailures;++progress_.consecutiveFailures;
         if(progress_.consecutiveFailures>=config_.maxConsecutiveFailures) {
-            hold("Consecutive skill failure limit reached");return TaskState::Waiting;
+            hold(bot,"Consecutive skill failure limit reached");return TaskState::Waiting;
         }
     }
     if(kind_==Kind::Crime && activity::embeddedNumber(d,"state")!=1) {
-        hold("Battle is no longer active; inspect the server result");return TaskState::Waiting;
+        // The battle dialog ended. Defeat is recognized by the console check
+        // above; with no captured victory token (kCrimeVictoryTokens) there is
+        // no verdict left to act on, so fail terminally instead of holding the
+        // bot's queue forever behind "inspect the server result".
+        bot.log(core::LogLevel::Warn,"AutoCrime: battle ended without a recognized verdict");
+        return finish(Outcome::Failure,"Battle ended without a recognized verdict; inspect the result and start a new session");
     }
     if(kind_==Kind::Crime) {
         const auto x=activity::embeddedNumber(d,"tilex"), y=activity::embeddedNumber(d,"tiley");
         if(!x || !y || !crimeTarget_ || *crimeTarget_!=std::pair{*x,*y}) {
-            hold("Battle target changed; start a new activity session");return TaskState::Waiting;
+            hold(bot,"Battle target changed; start a new activity session");return TaskState::Waiting;
         }
     }
     progress_.patient=d.text;
     progress_.phase=Phase::Evaluating;
-    if(progress_.turns>=config_.maxTurns){hold("Turn limit reached");return TaskState::Waiting;}
+    // Turn limit and no-progress cannot be cured by Resume: the counters never
+    // reset and the same dialog re-evaluates identically. Finishing Failure
+    // frees the bot's queue instead of holding it behind an unresumable pause.
+    if(progress_.turns>=config_.maxTurns)return finish(Outcome::Failure,"Turn limit reached");
     auto decisionDialog=d;
     if(kind_==Kind::Surgery) {
         const auto patient=activity::surgeryPatient(d);
@@ -189,22 +214,28 @@ TaskState LiveDialogTask::update(Bot& bot,uint64_t now) {
         if(offersFix)fixed_=false;
     }
     const auto signature=fingerprint(d);
-    if(signature==lastText_ && unchanged_>=config_.maxNoProgress){hold("Patient state did not progress across repeated actions");return TaskState::Waiting;}
+    if(signature==lastText_ && unchanged_>=config_.maxNoProgress)return finish(Outcome::Failure,"Patient state did not progress across repeated actions");
     const auto choice=kind_==Kind::Surgery?activity::surgeryChoice(decisionDialog,fixed_):activity::crimeChoice(d);
     progress_.proposedAction=choice.button;progress_.status=choice.reason;
-    if(choice.button.empty()){hold(choice.reason);return TaskState::Waiting;}
+    if(choice.button.empty()){hold(bot,choice.reason);return TaskState::Waiting;}
     if(choice.consumesTool) {
         const auto id=toolId(choice.button);
         if(!id || !bot.inventoryReceived() || bot.inventory().countOf(*id)<config_.minimumToolStock) {
-            hold("Required surgical tool is missing or below minimum stock");return TaskState::Waiting;
+            hold(bot,"Required surgical tool is missing or below minimum stock");return TaskState::Waiting;
         }
     }
     const auto reply=fields(kind_,d,choice.button);
-    if(reply.empty()){hold("Invalid or ambiguous dialog response fields");return TaskState::Waiting;}
+    if(reply.empty()){hold(bot,"Invalid or ambiguous dialog response fields");return TaskState::Waiting;}
     progress_.phase=Phase::ExecutingAction;
     const auto sent=bot.replyToWrenchDialog(d.sequence,reply,ActionKind::Dialog);
     if(pacedOut(sent)){progress_.phase=Phase::Evaluating;return TaskState::Waiting;}
-    if(!sent.isOk()){hold(sent.error().toString());return TaskState::Waiting;}
+    if(!sent.isOk()){
+        // The reactor can replace the dialog between the read above and the
+        // send, which replyToWrenchDialog refuses as INVALID_ARGUMENT. The next
+        // tick evaluates the fresh dialog; holding here paused a race forever.
+        if(sent.error().code()==ErrorCode::INVALID_ARGUMENT){progress_.phase=Phase::Evaluating;return TaskState::Waiting;}
+        hold(bot,sent.error().toString());return TaskState::Waiting;
+    }
     if(!failureSinceAction_)progress_.consecutiveFailures=0;
     pendingFix_=kind_==Kind::Surgery && !choice.consumesTool;
     if(const auto patient=activity::surgeryPatient(d))pendingFixIncisions_=patient->incisions;
@@ -227,7 +258,7 @@ void LiveDialogTask::pause(bool value) {
     std::lock_guard lock(mutex_);
     if(stopped_ || progress_.phase==Phase::Completed || progress_.phase==Phase::Failed)return;
     if(value)hold("Paused by user");
-    else {progress_.paused=false;progress_.phase=Phase::WaitingForDialog;progress_.status="Waiting for a newer server dialog; no action will be resent";deadline_=0;}
+    else {progress_.paused=false;progress_.phase=Phase::WaitingForDialog;progress_.status="Waiting for a newer server dialog; no action will be resent";deadline_=0;rearmDeadline_=true;}
 }
 LiveDialogTask::Progress LiveDialogTask::progress()const {std::lock_guard lock(mutex_);return progress_;}
 }

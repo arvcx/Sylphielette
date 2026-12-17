@@ -12413,6 +12413,12 @@ LUM_TEST(LiveDialog, socketAdapterSendsOnceAndWaitsForFreshServerState) {
     LUM_CHECK(task.progress().paused);
     task.pause(false);task.update(fixture.bot,12000);
     LUM_CHECK_EQ(socket.frames.size(),size_t{1});
+    // Resume re-arms the dialog deadline: the old code cleared it for good,
+    // so a resumed task could wait for a new dialog forever with no timeout.
+    LUM_CHECK(!task.progress().paused);
+    task.update(fixture.bot,12000+Task::Config{}.timeoutMs);
+    LUM_CHECK(task.progress().paused);
+    LUM_CHECK_EQ(socket.frames.size(),size_t{1});
     fixture.bot.connection().setPacketSink({});
 }
 LUM_TEST(LiveDialog, skillFailureReevaluatesPartialSuccessAndEnforcesLimits) {
@@ -12488,7 +12494,14 @@ LUM_TEST(LiveDialog, noProgressAndTurnLimitsBoundUnchangingServerUpdates) {
         Task task(Task::Kind::Surgery,c);LUM_CHECK(task.start(fixture.bot).isOk());task.update(fixture.bot,1000);
         fixture.bot.pacer().reset(0);liveSurgeryDialog(fixture.bot);task.update(fixture.bot,3000);
         fixture.bot.pacer().reset(0);liveSurgeryDialog(fixture.bot);task.update(fixture.bot,5000);
-        LUM_CHECK(task.progress().paused);LUM_CHECK(socket.frames.size()<3);
+        // Both limits are terminal now: Resume cannot cure them (the counters
+        // never reset and the same dialog re-evaluates identically), so the
+        // task fails and frees the bot's queue instead of holding it forever.
+        LUM_CHECK(task.progress().phase==Task::Phase::Failed);
+        LUM_CHECK(task.progress().outcome==Task::Outcome::Failure);
+        LUM_CHECK(!task.progress().paused);
+        LUM_CHECK(socket.frames.size()<3);
+        LUM_CHECK(task.update(fixture.bot,6000)==bot::TaskState::Failed);
     }
 }
 
@@ -12534,6 +12547,61 @@ LUM_TEST(LiveDialog, failureTextInsideTheDialogIsCountedOnceBeforeAnotherAction)
     task.update(fixture.bot,3000);task.update(fixture.bot,5000);
     LUM_CHECK(task.progress().paused);LUM_CHECK_EQ(task.progress().skillFailures,1u);
     LUM_CHECK_EQ(socket.frames.size(),size_t{1});
+}
+
+LUM_TEST(LiveDialog, aStandaloneStatusLineCountsAsProgress) {
+    using Task=bot::LiveDialogTask;
+    CollectingBot fixture;fixture.bot.dispatchPacket(inventoryPacket(inventoryBlob(30,{})));
+    fixture.bot.inventory().applyUpdate(0,1260,20);fixture.bot.inventory().applyUpdate(1,1262,20);
+    // The fixtures put Status on the Pulse line; a live dialog may give it its
+    // own line. Either way a consciousness change is progress and must reset
+    // the no-progress count (the old fingerprint ignored a standalone line).
+    const auto dialog=[&](const char* status) {
+        fixture.bot.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnDialogRequest,{
+            {"add_smalltext","Patient suffers from lung tumor.|left|"},
+            {"add_smalltext","Pulse: Strong|left|"},
+            {"add_smalltext",std::string("Status: ")+status+"|left|"},
+            {"add_smalltext","Temp: 98.6    Operation site: Clean|left|"},
+            {"add_smalltext","Incisions: 0|left|"},
+            {"add_button_with_icon","tool1260|Scalpel|noflags|1260|20|"},
+            {"add_button_with_icon","tool1262|Anesthetic|noflags|1262|20|"},
+            {"end_dialog","surgery|||"}}));
+    };
+    dialog("Unconscious");ActivitySocket socket(fixture.bot);
+    Task::Config c;c.maxNoProgress=1;
+    Task task(Task::Kind::Surgery,c);LUM_CHECK(task.start(fixture.bot).isOk());
+    task.update(fixture.bot,1000);
+    fixture.bot.pacer().reset(0);dialog("Awake");task.update(fixture.bot,3000);
+    fixture.bot.pacer().reset(0);dialog("Awake");task.update(fixture.bot,5000);
+    LUM_CHECK(task.progress().phase!=Task::Phase::Failed);
+    LUM_CHECK_EQ(socket.frames.size(),size_t{3});
+    fixture.bot.connection().setPacketSink({});
+}
+
+LUM_TEST(LiveDialog, crimeBattleEndingWithoutARecognizedVerdictFailsTerminally) {
+    using Task=bot::LiveDialogTask;
+    CollectingBot fixture;fixture.bot.dispatchPacket(inventoryPacket(inventoryBlob(30,{})));
+    const auto dialog=[&](const char* tile,const char* state) {
+        fixture.bot.dispatchPacket(callFunctionPacket(protocol::callFunction::kOnDialogRequest,{
+            {"add_smalltext","Player - Life: 10/10|left|"},
+            {"add_smalltext","Jimmy Snow - Life: 10/10|left|"},
+            {"embed_data",std::string("tilex|")+tile}, {"embed_data","tiley|23"}, {"embed_data",std::string("state|")+state},
+            {"add_button","c2308|Ice Shards|"},{"end_dialog","crime_edit|||"}}));
+    };
+    dialog("17","1");ActivitySocket socket(fixture.bot);Task task(Task::Kind::Crime);
+    LUM_CHECK(task.start(fixture.bot).isOk());task.update(fixture.bot,1000);
+    LUM_CHECK_EQ(socket.frames.size(),size_t{1});
+    fixture.bot.pacer().reset(0);
+    // state|3 ends the battle with no captured defeat line and no victory
+    // token exists yet (kCrimeVictoryTokens is empty on purpose): the verdict
+    // is unknown, so the task fails terminally instead of holding the queue
+    // behind "inspect the server result" forever.
+    dialog("17","3");
+    LUM_CHECK(task.update(fixture.bot,3000)==bot::TaskState::Failed);
+    LUM_CHECK(task.progress().phase==Task::Phase::Failed);
+    LUM_CHECK(task.progress().outcome==Task::Outcome::Failure);
+    LUM_CHECK(task.progress().status.find("verdict")!=std::string::npos);
+    fixture.bot.connection().setPacketSink({});
 }
 
 namespace {
@@ -13303,6 +13371,46 @@ LUM_TEST(AutoGhost, aReachableLureIsNotDroppedOnTheFirstTimer) {
     LUM_CHECK(client.ghostHuntSnapshot().phase==bot::GhostHuntPhase::Approaching);
     LUM_CHECK(client.ghostHuntSnapshot().target.has_value());
     LUM_CHECK(client.ghostHuntSnapshot().shots>0);
+}
+
+LUM_TEST(AutoGhost, aPacedStanceWalkBackIsNotMistakenForDeparture) {
+    GhostHuntFixture f; f.connect(); auto& client=f.fixture.bot;
+    bot::AutoGhostTask task({.maxMisses=1}); f.beginPlacement(task);
+    f.npc(8,game::npcType::kGhostJar,5,6,f.now+1);
+    LUM_CHECK(task.update(client,f.now+1)==bot::TaskState::Waiting);
+    LUM_CHECK(client.ghostHuntSnapshot().phase==bot::GhostHuntPhase::Arming);
+    // The Walk pacer is still cooling down (the live 500 ms default), so the
+    // walk back sends nothing. The old guard armed its throttle before the
+    // call and fell through to fail() on the next tick, ending the hunt on
+    // the very echo the walk back exists to repair.
+    client.pacer().setSettings({.walkMs=500,.tileMs=0,.chatMs=0,.inventoryMs=0,.warpMs=0,.jitterMs=0});
+    LUM_CHECK(client.pacer().allow(bot::ActionKind::Walk,f.now));
+    LUM_CHECK(client.players().updatePosition(4242,6,5,0,0,game::PlayerState::Idle));
+    LUM_CHECK(task.update(client,f.now+300)==bot::TaskState::Waiting);
+    LUM_CHECK(client.ghostHuntSnapshot().phase==bot::GhostHuntPhase::Arming);
+    // Next tick, throttle still cooling: Waiting, not the old fall-through fail.
+    LUM_CHECK(task.update(client,f.now+350)==bot::TaskState::Waiting);
+    LUM_CHECK(client.ghostHuntSnapshot().phase==bot::GhostHuntPhase::Arming);
+    LUM_CHECK(client.ghostHuntSnapshot().detail.find("moved away")==std::string::npos);
+}
+
+LUM_TEST(AutoGhost, aPacedOutShotDoesNotSpendTheShotClock) {
+    GhostHuntFixture f; f.connect(); auto& client=f.fixture.bot;
+    bot::AutoGhostTask task({.maxMisses=1}); f.beginPlacement(task);
+    f.npc(8,game::npcType::kGhostJar,5,6,f.now+1);
+    LUM_CHECK(task.update(client,f.now+1)==bot::TaskState::Waiting);
+    LUM_CHECK(client.ghostHuntSnapshot().phase==bot::GhostHuntPhase::Arming);
+    // Shot clock due, Tile pacer cooling: the refused punch sent nothing, so
+    // it must not start a fresh shot interval.
+    const uint64_t at=f.now+2600;
+    client.pacer().setSettings({.walkMs=0,.tileMs=500,.chatMs=0,.inventoryMs=0,.warpMs=0,.jitterMs=0});
+    LUM_CHECK(client.pacer().allow(bot::ActionKind::Tile,at));
+    const auto before=client.ghostHuntSnapshot().shots;
+    LUM_CHECK(task.update(client,at)==bot::TaskState::Waiting);
+    LUM_CHECK_EQ(client.ghostHuntSnapshot().shots,before);
+    client.pacer().reset(0);
+    LUM_CHECK(task.update(client,at)==bot::TaskState::Waiting);
+    LUM_CHECK(client.ghostHuntSnapshot().shots>before);
 }
 
 #include "InventoryPickupTests.inc"

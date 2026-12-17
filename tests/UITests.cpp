@@ -2064,7 +2064,9 @@ LUM_TEST(ConsolePanel, floatingLogRowsAdvanceWithAndWithoutABotTag) {
     context.app = &app;
     zephyr::ui::ConsolePanel console;
     zephyr::bot::Bot client(1, zephyr::bot::BotConfig{.name = "Test bot"}, nullptr, &app.items);
-    for (int i = 0; i < 8; ++i) {
+    // 32 rows: enough that the compact row metrics still overflow the 440px
+    // floating window and the list has somewhere to scroll.
+    for (int i = 0; i < 16; ++i) {
         zephyr::core::LogRecord appRecord;
         appRecord.message = "App message";
         zephyr::core::Logger::instance().submitUi(appRecord);

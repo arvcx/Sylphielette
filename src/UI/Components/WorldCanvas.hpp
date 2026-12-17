@@ -4,7 +4,9 @@
 //
 // Draws the world the way the game does: one 32x32 sprite per tile, taken from
 // the game's own atlases and addressed through the real items.dat, layered
-// background, foreground, trees, dropped items, characters, then overlays.
+// background, foreground, trees, dropped items, player name labels, then
+// overlays. Player characters themselves are not drawn: the name label at a
+// player's tile is the only marker, so the labels carry the information.
 //
 // Sprites come from AtlasTextures, which decodes them off the render path; a
 // tile whose atlas has not arrived yet is drawn as a flat block carrying its

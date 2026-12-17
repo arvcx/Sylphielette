@@ -87,7 +87,8 @@ void WorldPage::draw(PanelContext& context) {
             if (app.bots == nullptr || app.bots->count() == 0) {
                 emptyState("No bots", "Add a bot on the Bots page to see its world here.");
             } else {
-                emptyState("No bot selected");
+                emptyState("No bot selected",
+                           "Select a bot on the Bots page to see its world here.");
             }
             drawAssetStatus(context);
         } else {
@@ -101,24 +102,30 @@ void WorldPage::draw(PanelContext& context) {
                     const game::Player* local = bot->localPlayer();
                     const std::string position = local == nullptr
                         ? std::string{}
-                        : "Bot " + std::to_string(local->x) + ", " + std::to_string(local->y);
+                        : "Bot at " + std::to_string(local->x) + ", " + std::to_string(local->y);
                     const float leaveWidth = ImGui::CalcTextSize(
                         icon::label(icon::SignOut, "Leave world")).x + space(5);
-                    const float gap = ImGui::GetStyle().ItemSpacing.x;
+                    // The name is the subject of the row and the dimensions,
+                    // player count and bot position are its caption: one wider
+                    // gap before the caption group and between its items keeps
+                    // the three facts from running together into the name.
+                    const float groupGap = space(3);
+                    const float groupCount = position.empty() ? 2.0f : 3.0f;
                     const float metadataWidth = ImGui::CalcTextSize(dimensions.c_str()).x +
                                                 ImGui::CalcTextSize(players.c_str()).x +
-                                                ImGui::CalcTextSize(position.c_str()).x + gap * 4.0f;
+                                                ImGui::CalcTextSize(position.c_str()).x +
+                                                groupGap * groupCount;
                     const float nameWidth = std::max(1.0f,
                         availableWidth - metadataWidth - leaveWidth);
                     ImGui::AlignTextToFramePadding();
                     textEllipsized(icon::label(icon::World, bot->world().name().c_str()), nameWidth);
-                    ImGui::SameLine();
+                    ImGui::SameLine(0.0f, groupGap);
                     mutedText(dimensions);
                     setTooltip("World size in tiles");
-                    ImGui::SameLine();
+                    ImGui::SameLine(0.0f, groupGap);
                     mutedText(players);
                     if (!position.empty()) {
-                        ImGui::SameLine();
+                        ImGui::SameLine(0.0f, groupGap);
                         mutedText(position);
                         setTooltip("The local player's tile");
                     }
@@ -139,7 +146,8 @@ void WorldPage::draw(PanelContext& context) {
                     bot->state() == bot::BotState::EnteringWorld) {
                     worldSelectMenu(*bot, worldMenuName_, worldMenuStatus_);
                 } else {
-                    emptyState("Bot is not in a world");
+                    emptyState("Bot is not in a world",
+                               "Start the bot, then enter a world here.");
                 }
                 drawAssetStatus(context);
             } else {
@@ -150,7 +158,7 @@ void WorldPage::draw(PanelContext& context) {
                     std::clamp(available * kInspectorMaxFraction, kMinInspectorWidth, kInspectorWidth);
                 const float mapWidth =
                     showInspector_
-                        ? std::max(120.0f, available - inspectorWidth - 8.0f)
+                        ? std::max(120.0f, available - inspectorWidth - space(2))
                         : available;
 
                 ImGui::BeginChild("##world_map", ImVec2(mapWidth, 0.0f), ImGuiChildFlags_None);
@@ -205,21 +213,33 @@ void WorldPage::draw(PanelContext& context) {
                 // on top of it. Drawn in game look too -- that is the default,
                 // and hiding the only hint there would hide it always.
                 {
+                    // A raised surface with a border, not the flat page
+                    // background: over the map the pill is the one opaque
+                    // thing standing between the hint and a busy tile, so it
+                    // needs an edge to read as a caption and not a smudge.
                     const ImVec2 winPos = ImGui::GetWindowPos();
                     const ImVec2 winSize = ImGui::GetWindowSize();
-                    const char* legend = "Left click: Walk  |  Right click: Wrench  |  Wheel: Zoom";
+                    const char* legend = "Click: Walk  ·  Right-click: Wrench  ·  Wheel: Zoom";
                     const ImVec2 text = ImGui::CalcTextSize(legend);
-                    const ImVec2 pad(8.0f, 4.0f);
+                    const ImVec2 pad(space(2), space(1));
                     const ImVec2 pill(text.x + pad.x * 2.0f, text.y + pad.y * 2.0f);
-                    const ImVec2 min(winPos.x + winSize.x - pill.x - 8.0f,
-                                     winPos.y + winSize.y - pill.y - 8.0f);
+                    const ImVec2 min(winPos.x + winSize.x - pill.x - space(2),
+                                     winPos.y + winSize.y - pill.y - space(2));
                     const ImVec2 max(min.x + pill.x, min.y + pill.y);
                     const Palette p = palette();
-                    ImGui::GetWindowDrawList()->AddRectFilled(
+                    const float rounding = activeTheme().rounding;
+                    auto* draw = ImGui::GetWindowDrawList();
+                    draw->AddRectFilled(
                         min, max,
-                        ImGui::ColorConvertFloat4ToU32(p.background),
-                        activeTheme().rounding);
-                    ImGui::GetWindowDrawList()->AddText(
+                        ImGui::ColorConvertFloat4ToU32(
+                            ImVec4(p.surfaceOverlay.x, p.surfaceOverlay.y, p.surfaceOverlay.z, 0.94f)),
+                        rounding);
+                    draw->AddRect(
+                        min, max,
+                        ImGui::ColorConvertFloat4ToU32(
+                            ImVec4(p.border.x, p.border.y, p.border.z, 0.8f)),
+                        rounding, 0, 1.0f);
+                    draw->AddText(
                         ImVec2(min.x + pad.x, min.y + pad.y),
                         ImGui::ColorConvertFloat4ToU32(p.textPrimary),
                         legend);
@@ -259,7 +279,7 @@ void WorldPage::draw(PanelContext& context) {
                 }
 
                 if (showInspector_) {
-                    ImGui::SameLine();
+                    ImGui::SameLine(0.0f, space(2));
                     if (ImGui::BeginChild("##world_inspector", ImVec2(inspectorWidth, 0.0f),
                                           ImGuiChildFlags_Borders)) {
                         drawInspector(*bot);
@@ -716,7 +736,13 @@ void WorldPage::drawToolbar(PanelContext& context, zephyr::bot::Bot& bot) {
             warpWorld_ = bot.config().world;
         }
         ImGui::SameLine(0.0f, space(4));
-        worldNameField("world_warp_target", warpWorld_, "World to enter", 0, space(40));
+        // The field takes a share of what is left of the row, capped, instead
+        // of a fixed width that pushed the View button off the edge on a
+        // narrow window. The cap is the old fixed width, so a wide window
+        // keeps the layout it already had.
+        const float warpWidth = std::clamp(ImGui::GetContentRegionAvail().x * 0.34f,
+                                           space(20), space(40));
+        worldNameField("world_warp_target", warpWorld_, "World to enter", 0, warpWidth);
         ImGui::SameLine();
         if (actionButton(icon::World, "Warp", !warpWorld_.empty(), "Enter this world", 0, 0.0f,
                          ButtonVariant::Primary)) {
@@ -730,7 +756,9 @@ void WorldPage::drawToolbar(PanelContext& context, zephyr::bot::Bot& bot) {
         // window was too narrow: a hidden control is worse than a nested one.
         const ImGuiStyle& style = ImGui::GetStyle();
         const float right = ImGui::GetContentRegionMax().x;
-        const std::string viewLabel = icon::label(icon::CaretDown, "View");
+        // The caret follows the word, the way a menu trigger reads everywhere
+        // else in the app, instead of leading it like an icon would.
+        const std::string viewLabel = std::string("View ") + icon::CaretDown;
         const float menuWidth =
             ImGui::CalcTextSize(viewLabel.c_str()).x + style.FramePadding.x * 2.0f + 10.0f;
         ImGui::SameLine(std::max(ImGui::GetCursorPosX(), right - menuWidth));
@@ -788,17 +816,25 @@ void WorldPage::drawToolbar(PanelContext& context, zephyr::bot::Bot& bot) {
     // request says nothing at all: the bot visibly moves, and a line per click
     // would be noise.
     if (!walkStatus_.empty()) {
-        coloredText(walkStatus_, walkStatusKind_);
+        coloredText(walkStatus_, walkStatusKind_, true);
     }
 
-    // Diagnostics, only when there is something true to report.
+    // Diagnostics, only when there is something true to report. The healthy
+    // case -- sprites on disk, nothing queued, nothing failed -- drew a badge
+    // and a counts line on every frame under the toolbar, which spent a row
+    // of the page saying everything is fine. Silence is the tidy version of
+    // that; loading, partial and built-in-only still say so, because each of
+    // those changes what the map is actually showing.
     if (context.atlas != nullptr) {
         const AtlasTextures& atlas = *context.atlas;
         if (!spritesAvailable(atlas)) {
             coloredText(std::string("no sprite atlases available; tiles are drawn as blocks "
                                     "carrying their real item id. Set the install directory in the "
                                     "Database page's Game assets section."),
-                         StatusKind::Warning);
+                         StatusKind::Warning, true);
+        } else if (atlas.assetRootUsable() && atlas.queuedCount() == 0 &&
+                   atlas.failedCount() == 0) {
+            // Ready: nothing to report.
         } else {
             badge(atlasStateLabel(atlas), atlasStateKind(atlas));
             ImGui::SameLine();
@@ -841,7 +877,10 @@ void WorldPage::drawInspector(zephyr::bot::Bot& bot) {
     }
 
     if (!world.inBounds(x, y)) {
-        emptyState("No tile selected");
+        // A plain caption at the top of the column, not the page empty state:
+        // centred in a tall narrow inspector, that block floated in the
+        // middle of a column that is otherwise all blank space.
+        mutedText("Hover a tile to inspect it, or click one to walk there.", true);
         return;
     }
 
@@ -895,7 +934,11 @@ void WorldPage::drawInspector(zephyr::bot::Bot& bot) {
         for (const int32_t netId : occupants) {
             const game::Player* player = bot.players().find(netId);
             if (player != nullptr) {
-                ImGui::TextUnformatted(player->name.c_str());
+                // Stripped for display, like the canvas labels: a raw name
+                // can carry colour codes that would print as literal text
+                // here. The tooltip keeps the name exactly as it arrived.
+                const std::string displayName = game::colorStripped(player->name);
+                ImGui::TextUnformatted(displayName.c_str());
                 setTooltip(player->name);
                 ImGui::SameLine();
                 mutedText("#" + std::to_string(netId));
@@ -928,7 +971,7 @@ void WorldPage::drawAssetStatus(PanelContext& context) {
     if (!assets.root.empty() && assets.itemsPath.empty()) {
         coloredText("No items.dat under " + assets.root +
                         "; item names and sprites are unavailable",
-                    StatusKind::Warning);
+                    StatusKind::Warning, true);
     } else if (assets.root.empty()) {
         const std::vector<std::string> tried = game::candidateAssetRoots();
         std::string first;
@@ -939,7 +982,9 @@ void WorldPage::drawAssetStatus(PanelContext& context) {
             first += path;
         }
         if (!first.empty()) {
-            mutedText("Searched: " + first);
+            // The searched paths are long enough to run off the page edge
+            // unwrapped; wrapping keeps the whole list readable.
+            mutedText("Searched: " + first, true);
         }
     }
 }

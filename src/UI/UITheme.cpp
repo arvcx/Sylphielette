@@ -85,20 +85,20 @@ TextStyleScope::TextStyleScope(TextStyle style) {
 TextStyleScope::~TextStyleScope() { ImGui::PopFont(); }
 
 float space(int steps) { return 4.0f * static_cast<float>(steps) * effectiveScale(); }
-float rowHeightToken() { return 30.0f * effectiveScale(); }
+float rowHeightToken() { return 26.0f * effectiveScale(); }
 float toolbarRowHeight() {
     // Dense command rows should clear the current frame without becoming a
     // second header. At 150% DPI the old 34px token became 51px around a ~30px
     // control, leaving more empty space than control in stacked toolbars.
-    return std::max(30.0f * effectiveScale(), baseFontSize() + 12.0f * effectiveScale());
+    return std::max(28.0f * effectiveScale(), baseFontSize() + 8.0f * effectiveScale());
 }
 float headerHeight() {
     // Sized for the H1 it actually holds. It was 38 logical px while the title
     // was accidentally 43 physical px tall on a 150% display, so the row only
     // looked right because the title overflowed it.
-    return std::max(32.0f * effectiveScale(), baseFontSize() + 12.0f * effectiveScale());
+    return std::max(28.0f * effectiveScale(), baseFontSize() + 8.0f * effectiveScale());
 }
-float statusBarHeight() { return 26.0f * effectiveScale(); }
+float statusBarHeight() { return 22.0f * effectiveScale(); }
 
 void colorFromHex(const std::string& hex, float out[4]) {
     unsigned int value = 0;
@@ -778,17 +778,20 @@ void applyTheme(const Theme& theme) {
     // never used, so the checkbox did nothing; it works now.
     // Keep compact mode dense enough for tables, but not so tight that a new
     // user has difficulty identifying the row or clicking a control.
-    const float rowScale = theme.compactRows ? 0.68f : 1.0f;
+    const float rowScale = theme.compactRows ? 0.60f : 1.0f;
     const float spacing = theme.itemSpacing * rowScale;
     const float frame = theme.framePadding * rowScale;
 
     // --- Geometry: reference spacing (nxrth theme.cpp), scaled by the theme's
-    // own tokens so the DPI scale and compactRows still apply.
+    // own tokens so the DPI scale and compactRows still apply. The vertical
+    // fractions are a notch tighter than the horizontal ones: rows read as
+    // one dense list instead of a stack of separate strips, and a table fits
+    // about a fifth more rows on the same screen.
     style.WindowPadding = ImVec2(theme.windowPadding, theme.windowPadding * rowScale);
-    style.FramePadding = ImVec2(frame, frame * 0.6f);
-    style.ItemSpacing = ImVec2(spacing, spacing * 0.9f);
-    style.ItemInnerSpacing = ImVec2(spacing * 0.6f, spacing * 0.5f);
-    style.CellPadding = ImVec2(spacing * 0.6f, frame * 0.5f);
+    style.FramePadding = ImVec2(frame, frame * 0.5f);
+    style.ItemSpacing = ImVec2(spacing, spacing * 0.78f);
+    style.ItemInnerSpacing = ImVec2(spacing * 0.6f, spacing * 0.45f);
+    style.CellPadding = ImVec2(spacing * 0.6f, frame * 0.42f);
     style.ScrollbarSize = theme.scrollbarSize * rowScale;
     style.ScrollbarPadding = 2.0f;
     style.GrabMinSize = 10.0f;

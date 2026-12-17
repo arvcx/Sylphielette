@@ -1,5 +1,70 @@
 # AGENTS.md
 
+## 2026-12-18 (c): compact shell metrics
+
+A density pass over `UITheme.cpp`, `UIChrome.cpp`, `UIWidgets.cpp`; `space()`
+(the 4px grid) is untouched on purpose — shrinking it moved the width
+thresholds two narrow-layout tests pin. Instead:
+
+- `applyTheme`: compact `rowScale` 0.68 -> 0.60; vertical fractions tightened
+  only (`FramePadding.y` 0.5, `ItemSpacing.y` 0.78, `ItemInnerSpacing.y` 0.45,
+  `CellPadding.y` 0.42 of their old factors).
+- Tokens: `rowHeightToken` 30 -> 26, `toolbarRowHeight`/`headerHeight` 30/32
+  -> 28 (font + 8), `statusBarHeight` 26 -> 22; `actionBarHeight` +4 -> +2.
+- `beginContentRegion` inset space(3),space(2) -> space(2),space(1);
+  `formSection` spare row space(2) -> space(1); `beginCard` header strip
+  `space(3)` -> `space(2)` and its top gap `space(2)` -> `space(1)`.
+- `UITests` `floatingLogRowsAdvanceWithAndWithoutABotTag`: the fixture now
+  seeds 32 rows (was 16) — compact rows let 16 fit the 440px floating window,
+  leaving `ScrollMax.y == 0`. Behaviour unchanged.
+
+Debug x64, 2026-12-18: six suites **790 passed, 0 failed** — GameTests 514,
+UITests 76, ProtocolTests 45, SmokeTests 79, CoreTests 50, LicenseTests 26.
+
+## 2026-12-18 (b): World Viewer polish, Ghost/Surgery runtime defects, Crime verdict seam
+
+- **World Viewer polish** (`WorldCanvas.cpp`, `WorldPage.cpp`): grid clipped
+  to world bounds; selected tile gets an accent wash under its outline;
+  marker/NPC labels get a drop shadow; bottom readout and legend sit in
+  bordered raised pills; player name labels get a translucent `shadow`-token
+  backing (text position, shadow and name colours unchanged); empty states
+  carry hints; toolbar metadata separated into groups, responsive warp field
+  (34% clamped), "View" caret after the word, healthy atlas status silent,
+  long warnings wrap, player names `colorStripped` for display with the raw
+  name in the tooltip.
+- **AutoGhostTask defects**: G1 — the off<=2 stance walk-back now waits while
+  its 250 ms throttle cools and treats a paced-out `walkTo` as Waiting (it
+  used to fall through to `fail("Player moved away…")` on the next tick);
+  G2 — `shotAt_` is set only after the paced-out check so a refused punch
+  does not spend the shot interval, and an invalid ghost position is counted
+  once per shot clock; G4 — `pickupMaterials` / reward `collectObject` errors
+  log and retry to the existing deadline instead of failing the hunt; G5 —
+  `start()` requires the `Ghost-In-A-Jar` definition (without it capture
+  confirmation was impossible and every attempt expired as a miss).
+  Deferred hypotheses: G3 (collect never walks to a reward drop) and L4
+  (vitals exact-substring formats / Fix It callback shape).
+- **LiveDialogTask (Surgery live path)**: turn-limit and no-progress are
+  terminal `finish(Failure)` (Resume can never cure them; frees the queue);
+  `pause(false)` re-arms the dialog deadline on the next `update` instead of
+  clearing it forever; `hold(Bot&,…)` logs the reason; a stale-sequence
+  `INVALID_ARGUMENT` from the send retries next tick instead of pausing;
+  `fingerprint()` includes standalone `status:` / `site:` lines.
+- **Crime terminal seam (gate still OFF)**: `outcome()` has a victory branch
+  driven by `kCrimeVictoryTokens` — intentionally EMPTY until a live victory
+  capture supplies the wording (never guess, cf. malades). A Crime dialog
+  whose embedded `state != 1` now logs `AutoCrime: battle ended without a
+  recognized verdict` and finishes Failure (was: paused forever on "inspect
+  the server result"). Defeat path unchanged, `AutomationManager::
+  disabledReason("auto-crime")` untouched; `docs/CRIME_TODO.md` item 18
+  notes the terminal handling is in and the capture is still required.
+- New tests: `AutoGhost.aPacedStanceWalkBackIsNotMistakenForDeparture`,
+  `AutoGhost.aPacedOutShotDoesNotSpendTheShotClock`,
+  `LiveDialog.aStandaloneStatusLineCountsAsProgress`,
+  `LiveDialog.crimeBattleEndingWithoutARecognizedVerdictFailsTerminally`;
+  updated `noProgressAndTurnLimitsBoundUnchangingServerUpdates`,
+  `socketAdapterSendsOnceAndWaitsForFreshServerState`,
+  `rewardDefinitionIsRequiredWhileGogglesStayOptional`.
+
 ## 2026-12-18: client identity defaults to protocol 230 / 5.63, the store probe asks every region, and the signed profile is live on the VPS
 
 A live bot was refused permanently (`client update required`) and the

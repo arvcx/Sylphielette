@@ -37,6 +37,7 @@ public:
     static const char* phaseName(Phase phase);
 private:
     void hold(std::string reason);
+    void hold(Bot& bot, std::string reason);
     TaskState finish(Outcome outcome, std::string reason);
     void accountInventory(Bot& bot);
     Kind kind_;
@@ -48,6 +49,7 @@ private:
     std::string world_, lastText_, lastButton_, diagnosis_;
     unsigned unchanged_ = 0;
     bool stopped_ = false, fixed_ = false, pendingFix_ = false, failureSinceAction_ = false;
+    bool rearmDeadline_ = false;
     std::optional<unsigned> pendingFixIncisions_;
     std::optional<std::pair<int,int>> crimeTarget_;
     std::map<uint16_t, uint32_t> inventory_;

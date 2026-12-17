@@ -113,8 +113,13 @@ core::Status AutoGhostTask::start(Bot& bot) {
     const auto gun=item(bot,"Neutron Gun"), pack=item(bot,"Neutron Pack"), jar=item(bot,"Ghost Jar");
     if (!gun || !pack || !jar)
         return Error(ErrorCode::ITEM_NOT_FOUND,"The item database must contain Neutron Gun, Neutron Pack and Ghost Jar.");
+    // Capture confirmation is the reward's inventory count rising; without its
+    // id every attempt would expire "unconfirmed" and feed the miss limit.
+    const auto reward=item(bot,"Ghost-In-A-Jar");
+    if (!reward)
+        return Error(ErrorCode::ITEM_NOT_FOUND,"The item database must contain Ghost-In-A-Jar to confirm captures.");
     equipment_={*gun,*pack}; jar_=*jar;
-    filled_=item(bot,"Ghost-In-A-Jar").value_or(0); seed_=item(bot,"Ghost Jar Seed").value_or(0);
+    filled_=*reward; seed_=item(bot,"Ghost Jar Seed").value_or(0);
     normalizeWorld(settings_.world); normalizeWorld(settings_.pickupWorld); normalizeWorld(settings_.storageWorld);
     huntWorld_=settings_.world.empty()?bot.world().name():settings_.world;
     if(huntWorld_.empty()) return Error(ErrorCode::BOT_NO_WORLD,"Enter a world or configure the hunt world first.");
@@ -170,12 +175,14 @@ TaskState AutoGhostTask::resumeHunt(Bot& bot, uint64_t now) {
 
 TaskState AutoGhostTask::shoot(Bot& bot, const game::Npc& ghost, uint64_t now, uint64_t positionTime) {
     if (!wearing(bot,equipment_[0]) || !wearing(bot,equipment_[1])) return fail(bot,"Gun or pack was unequipped during the hunt.");
+    if(now<shotAt_) return TaskState::Waiting;
     const auto position = ghost.positionAt(positionTime);
     if (!position || position->first < 0 || position->second < 0 ||
         position->first >= bot.world().world().width()*32.0f || position->second >= bot.world().world().height()*32.0f) {
+        // Counted once per shot clock, not once per tick: an invalid position
+        // used to inflate the counter and restart the clock every tick.
         ++invalidAim_; shotAt_=now+settings_.shotIntervalMs; return TaskState::Waiting;
     }
-    if(now<shotAt_) return TaskState::Waiting;
     const auto* player=bot.localPlayer();
     if (!player) return fail(bot,"Local player disappeared while aiming.");
     const bool anchored=state_.phase==GhostHuntPhase::Placing || state_.phase==GhostHuntPhase::Arming || state_.phase==GhostHuntPhase::Capturing;
@@ -187,9 +194,20 @@ TaskState AutoGhostTask::shoot(Bot& bot, const game::Npc& ghost, uint64_t now, u
         // the model still stood on the stance). Only a genuine departure ends it.
         const int32_t offX=std::abs(player->x-state_.jarX);
         const int32_t offY=std::abs(player->y-(state_.jarY-1));
-        if (offX+offY<=2 && now>=walkAt_) {
-            walkAt_=now+250;
-            static_cast<void>(bot.walkTo(state_.jarX,state_.jarY-1));
+        // Within two tiles the walk back is attempted on a throttle and the
+        // guard waits for it. Falling through while the throttle is cooling
+        // or the walk was paced out (Walk pacer still draining from the walk
+        // to the stance) read the stale position as a departure and ended the
+        // hunt on the very next tick. Only an off>2 echo is a real departure.
+        if (offX+offY<=2) {
+            if (now>=walkAt_) {
+                walkAt_=now+250;
+                const auto walked=bot.walkTo(state_.jarX,state_.jarY-1);
+                if (!walked.isOk() && !pacedOut(walked)) {
+                    bot.log(core::LogLevel::Info,"AutoGhost stance: player=%d,%d jar=%d,%d",player->x,player->y,state_.jarX,state_.jarY);
+                    return fail(bot,"Could not walk back to the stance above the armed jar; stopping to avoid wasting more jars.");
+                }
+            }
             return TaskState::Waiting;
         }
         bot.log(core::LogLevel::Info,"AutoGhost stance: player=%d,%d jar=%d,%d",player->x,player->y,state_.jarX,state_.jarY);
@@ -205,8 +223,10 @@ TaskState AutoGhostTask::shoot(Bot& bot, const game::Npc& ghost, uint64_t now, u
         return TaskState::Waiting;
     }
     const auto result=bot.punch(aimX,aimY,false);
-    shotAt_=now+settings_.shotIntervalMs;
+    // A paced-out punch sent nothing, so it must not start a fresh shot
+    // interval: the shared tile pacer is already the only cost of the retry.
     if (pacedOut(result)) return TaskState::Waiting;
+    shotAt_=now+settings_.shotIntervalMs;
     if (!result.isOk()) {
         // An escaped ghost can leave punch reach; let this jar expire without chasing away from it.
         if (result.error().code()==ErrorCode::INVALID_ARGUMENT) { ++outOfRange_; return TaskState::Waiting; }
@@ -225,7 +245,10 @@ TaskState AutoGhostTask::collect(Bot& bot, uint64_t now) {
             std::abs(drop.x/32.0f-state_.jarX)>2 || std::abs(drop.y/32.0f-state_.jarY)>2) continue;
         const auto result=bot.collectObject(drop.x,drop.y,drop.uid);
         nextAction_=now+250;
-        if (!result.isOk() && !pacedOut(result)) return fail(bot,"Could not collect the ghost reward; check inventory capacity and pickup reach.");
+        // A refused pickup (protected drop, a blocked re-path) is retried until
+        // the Collecting deadline instead of discarding a confirmed capture.
+        if (!result.isOk() && !pacedOut(result))
+            bot.log(core::LogLevel::Warn,"AutoGhost collect: %s",result.error().toString().c_str());
         return TaskState::Waiting;
     }
     if (received) return finishAttempt(bot,now,true);
@@ -291,7 +314,14 @@ TaskState AutoGhostTask::supplies(Bot& bot, uint64_t now) {
         for(const auto id:{equipment_[0],equipment_[1],jar_}) if(!bot.inventory().has(id)) missing[count++]=id;
         if(count) {
             const auto result=pickupMaterials(bot,std::span<const uint16_t>(missing.data(),count));
-            if(result.hasError()) return fail(bot,"Could not retrieve the missing ghost hunting supplies.");
+            if(result.hasError()) {
+                // Retry to the 60 s supplyDeadline_: a first non-paced failure
+                // (a protected drop, a destination blocked since pathing) is
+                // usually transient and used to end the whole hunt at once.
+                bot.log(core::LogLevel::Warn,"AutoGhost supplies: %s",result.error().toString().c_str());
+                nextAction_=now+250;
+                return TaskState::Waiting;
+            }
             nextAction_=now+(result.value()==MaterialPickup::Requested?750:250);
             return TaskState::Waiting;
         }

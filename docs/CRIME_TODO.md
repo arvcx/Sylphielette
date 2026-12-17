@@ -15,7 +15,7 @@
 - [ ] Establish NPC type/name mapping and add independent World Viewer villain selection.
 - [x] Connect the owner's captured dialog/card response grammar to a per-bot live task.
 - [x] Select offered cards using actual HP, effects and established villain decks.
-- [ ] Capture and verify victory semantics and successful live completion.
+- [ ] Capture and verify victory semantics and successful live completion (terminal handling is in: a battle that ends without a recognized verdict fails terminally instead of pausing; the victory token list in LiveDialogTask.cpp is intentionally empty until a live victory capture supplies the wording).
 
 Live dialog assistance is implemented; deck selection, battle start and unknown
 villains remain manual. Full live release qualification remains incomplete.

@@ -162,7 +162,9 @@ void WorldCanvas::drawEmpty(const std::string& hint) {
     const ImVec2 available = ImGui::GetContentRegionAvail();
     ImGui::Dummy(ImVec2(0.0f, available.y * 0.25f));
     const float width = ImGui::GetContentRegionAvail().x;
-    ImGui::SetCursorPosX((width - ImGui::CalcTextSize(hint.c_str()).x) * 0.5f);
+    // Clamped at the left edge: a hint wider than the canvas would otherwise
+    // start off-screen and lose its beginning, which is the identifying part.
+    ImGui::SetCursorPosX(std::max(0.0f, (width - ImGui::CalcTextSize(hint.c_str()).x) * 0.5f));
     coloredText(hint, StatusKind::Idle);
 }
 
@@ -424,14 +426,21 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
     drawTileGrid(bot, state, atlas, worldOrigin, tile, firstX, firstY, lastX, lastY);
 
     if (state.showGrid && !state.gameLook && tile >= 8.0f) {
+        // The grid stops at the world's own edges. Drawing it across the whole
+        // canvas turned the void around a centred world into graph paper,
+        // which read as more world than there is.
+        const float gridTop = std::max(origin.y, originY);
+        const float gridBottom = std::min(origin.y + size.y, originY + drawnH);
+        const float gridLeft = std::max(origin.x, originX);
+        const float gridRight = std::min(origin.x + size.x, originX + drawnW);
         const ImU32 gridColor = toU32(palette().border, 0.28f);
         for (int32_t x = firstX; x <= lastX + 1; ++x) {
             const float px = originX + static_cast<float>(x) * tile;
-            drawList->AddLine(ImVec2(px, origin.y), ImVec2(px, origin.y + size.y), gridColor);
+            drawList->AddLine(ImVec2(px, gridTop), ImVec2(px, gridBottom), gridColor);
         }
         for (int32_t y = firstY; y <= lastY + 1; ++y) {
             const float py = originY + static_cast<float>(y) * tile;
-            drawList->AddLine(ImVec2(origin.x, py), ImVec2(origin.x + size.x, py), gridColor);
+            drawList->AddLine(ImVec2(gridLeft, py), ImVec2(gridRight, py), gridColor);
         }
     }
 
@@ -444,7 +453,12 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
     if (!state.gameLook && state.selectedX >= 0) {
         const ImVec2 a(originX + static_cast<float>(state.selectedX) * tile,
                        originY + static_cast<float>(state.selectedY) * tile);
-        drawList->AddRect(a, ImVec2(a.x + tile, a.y + tile), toU32(palette().accent, 1.0f), 0, 0, 1.5f);
+        const ImVec2 b(a.x + tile, a.y + tile);
+        // A faint accent wash under the outline: over a busy sprite the bare
+        // 1.5px line alone can vanish, and the selected tile is the one tile
+        // the inspector is describing.
+        drawList->AddRectFilled(a, b, toU32(palette().accent, 0.18f));
+        drawList->AddRect(a, b, toU32(palette().accent, 1.0f), 0, 0, 1.5f);
     }
 
     for (const auto& marker : state.tileMarkers) {
@@ -455,8 +469,14 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
         if (marker.progress > 0.0f)
             drawList->AddRectFilled(ImVec2(min.x, max.y - 2.0f),
                                     ImVec2(min.x + tile * marker.progress, max.y), marker.color);
-        if (!marker.label.empty() && tile >= ImGui::CalcTextSize(marker.label.c_str()).x + 4.0f)
+        if (!marker.label.empty() && tile >= ImGui::CalcTextSize(marker.label.c_str()).x + 4.0f) {
+            // The same black drop shadow the player names carry, so a marker
+            // label stays readable over a bright tile instead of dissolving
+            // into the sprite under it.
+            drawList->AddText(ImVec2(min.x + 3.0f, min.y + 2.0f), IM_COL32(0, 0, 0, 180),
+                              marker.label.c_str());
             drawList->AddText(ImVec2(min.x + 2.0f, min.y + 1.0f), marker.color, marker.label.c_str());
+        }
     }
 
     // The canvas itself never acts: it reports a hovered tile every frame and a
@@ -548,7 +568,20 @@ void WorldCanvas::draw(zephyr::bot::Bot& bot, WorldCanvasState& state, AtlasText
                       world.height(), scrolls ? "   wheel scrolls" : "", zoom,
                       state.allowClick ? "   click to walk" : "",
                       state.allowPan ? "   drag to pan" : "");
-        drawList->AddText(ImVec2(origin.x + 8.0f, origin.y + size.y - 22.0f),
+        // Bare muted text over the tiles was unreadable wherever the world
+        // behind it was bright. The readout sits on a small opaque raised
+        // pill in the same corner, so it reads as one caption whatever is
+        // under it.
+        const ImVec2 readoutSize = ImGui::CalcTextSize(readout);
+        const ImVec2 pad(space(2), space(1));
+        const ImVec2 pillMin(origin.x + space(2), origin.y + size.y - readoutSize.y - pad.y * 2.0f -
+                                                      space(2));
+        const ImVec2 pillMax(pillMin.x + readoutSize.x + pad.x * 2.0f,
+                             pillMin.y + readoutSize.y + pad.y * 2.0f);
+        const float rounding = activeTheme().rounding;
+        drawList->AddRectFilled(pillMin, pillMax, toU32(p.surfaceElevated, 1.0f), rounding);
+        drawList->AddRect(pillMin, pillMax, toU32(p.border, 0.6f), rounding, 0, 1.0f);
+        drawList->AddText(ImVec2(pillMin.x + pad.x, pillMin.y + pad.y),
                           toU32(p.textMuted, 1.0f), readout);
 
         // Hover tooltip, only while the pointer is actually over the map.
@@ -800,8 +833,10 @@ void WorldCanvas::drawEntities(zephyr::bot::Bot& bot, WorldCanvasState& state,
             if (tile >= 14.0f) {
                 char label[24];
                 std::snprintf(label, sizeof(label), "npc %u", npc.id);
-                drawList->AddText(ImVec2(centre.x + tile * 0.35f, centre.y - tile * 0.4f),
-                                  toU32(palette().warning, 1.0f), label);
+                const ImVec2 labelPos(centre.x + tile * 0.35f, centre.y - tile * 0.4f);
+                drawList->AddText(ImVec2(labelPos.x + 1.0f, labelPos.y + 1.0f),
+                                  IM_COL32(0, 0, 0, 180), label);
+                drawList->AddText(labelPos, toU32(palette().warning, 1.0f), label);
             }
         }
     }
@@ -869,6 +904,19 @@ void WorldCanvas::drawEntities(zephyr::bot::Bot& bot, WorldCanvasState& state,
             const ImVec2 textPos(anchor.x - textSize.x * 0.5f,
                                  anchor.y - tile - textSize.y - 2.0f);
             const ImU32 color = playerNameColor(isOwner, hasAccess, player->isLocal);
+            // A tight translucent backing behind the shadowed text. Over a
+            // bright sky tile the shadow alone turned the pale access-green
+            // and the plain colour into a smudge; the backing keeps every
+            // label word legible in one piece, and is drawn from the theme's
+            // shadow token (black at a stronger alpha than the UI shadows
+            // use) rather than a new colour. Text position, the black drop
+            // shadow and the name colours are unchanged.
+            const ImVec2 backingPad(3.0f, 1.0f);
+            drawList->AddRectFilled(
+                ImVec2(textPos.x - backingPad.x, textPos.y - backingPad.y),
+                ImVec2(textPos.x + textSize.x + backingPad.x,
+                       textPos.y + textSize.y + backingPad.y),
+                toU32(palette().shadow, 0.42f), activeTheme().rounding);
             drawList->AddText(ImVec2(textPos.x + 1.0f, textPos.y + 1.0f),
                               IM_COL32(0, 0, 0, 220), label.c_str());
             drawList->AddText(textPos, color, label.c_str());

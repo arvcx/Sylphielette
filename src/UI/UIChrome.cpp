@@ -317,7 +317,7 @@ Page drawTopNavigation(Page current, Page lastTool) {
 }
 
 bool beginContentRegion(bool fullWidth) {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(fullWidth ? 0.0f : space(3), space(2)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(fullWidth ? 0.0f : space(2), space(1)));
     const bool visible = ImGui::BeginChild("##content", ImVec2(0.0f, 0.0f),
                              ImGuiChildFlags_AlwaysUseWindowPadding,
                              ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar |
@@ -348,7 +348,7 @@ bool beginActionBar(const char* id) {
                              ImGuiChildFlags_None);
 }
 
-float actionBarHeight() { return toolbarRowHeight() + 4.0f; }
+float actionBarHeight() { return toolbarRowHeight() + 2.0f; }
 
 void endActionBarRow() {
     ImGui::EndChild();
@@ -519,7 +519,7 @@ void formSection(const char* title) {
         ImVec2(ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMin().x, y),
         ImVec2(ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x, y),
         ImGui::GetColorU32(p.border), 1.0f);
-    ImGui::Dummy(ImVec2(0.0f, space(2)));
+    ImGui::Dummy(ImVec2(0.0f, space(1)));
 }
 
 void formValue(const char* label, const std::string& value, StatusKind kind) {
